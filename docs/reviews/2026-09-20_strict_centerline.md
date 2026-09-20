@@ -130,20 +130,73 @@ monitor's body-crossing recovery test has been asserting on a single
 apostrophe/character equivalence for a while; it does not touch
 ``lane/reference.py``.
 
-## Re-run expectations
+## What the gate fix did NOT do: the envelope smuggled the lane back in
 
-After the fix the town run should:
+The gate change on its own was cosmetic.  ``lateral_reference``
+(``planning/lateral_ref.py``) fell through to ``lane_envelope.center``
+BEFORE the strict check, so the lane the gate had just refused came
+straight back as the steering reference under a different label.
 
-* drop painted-line lateral mean toward -1.8 m (own lane centre) from
-  the buggy +1.18 m (right of divider)
-* drop ``stall`` count dramatically (no more "stop because lane_ref
-  dev=0" frames)
-* either reach the goal (best case) or fail with a different mode
-  (e.g. perception-not-paired -> SRC_UNAVAILABLE -> minimal-risk
-  stop) that does NOT involve straddling the divider
+Measured on the offline closed-loop fixture, before vs after the gate
+fix:
 
-If the post-fix run still stalls at the centreline, the next
-investigation is which specific sensor read keeps producing
-``off in [0, 0.2]`` and whether the SIDE gate threshold should move
-further right (e.g. -0.5 to match the lane-width contract) - that is
+| | before | after |
+| --- | --- | --- |
+| ``lane_src`` | sensor | perception-unavailable |
+| ``lateral_reference`` src | sensor | envelope |
+| ref median y | **0.060** | **0.060** |
+| ``best_path`` median y | **0.060** | **0.060** |
+
+Same geometry, different tag - the car still drove the road centre
+line.  The envelope centre is the whole-road corridor centre, which on
+a two-way road IS the centre line: exactly what the gate exists to
+refuse.
+
+Fixed by moving the strict check ahead of the envelope fallback.  The
+envelope still supplies hard BOUNDARIES; only its centre stopped being
+a steering reference under strict perception.
+
+## The deeper cause, still open: perception puts the centre on the centre line
+
+The closed-loop fixture feeds markings at road lat 0 (yellow centre
+line) and -3.5 (white right edge), so the lane centre is -1.75.  The
+pairing derives the right answer in the car frame - ``center0 = -0.58``,
+which is -1.77 in world coordinates - but ``lane_envelope.center``
+comes out at world y = 0.060, i.e. the road centre line.
+
+So perception is producing a lane centre that sits on the divider.
+Reference-layer gates can refuse it; they cannot make it correct.
+This is the actual source of the centre-line ride and is not fixed.
+
+## Live verification: none
+
+No live run completed after the fix.  The one attempt (started 21:29)
+produced no scorecard because ``BeamNG.tech.x64.exe`` died mid-run and
+the controller then hung at 0% CPU with its socket in ``SYN_SENT``,
+waiting on a reply that never came.  The user called a stop to live
+runs after that.
+
+The two fixes are therefore verified by unit tests only - 59 passing
+across ``test_lane_reference.py`` and ``test_run_manifest.py`` - plus
+the offline closed-loop fixture, not on the car.
+
+## Known consequence
+
+Strict scenes whose perception cannot supply a trustworthy lane now
+fail closed (no path, car stops) instead of driving the corridor
+centre.  That is the intended contract, but it currently fails
+``test_fsd_closed_loop_recovers_from_a_body_crossing``: that fixture
+expects the car to creep back out of a body crossing, and with the
+perception defect above there is no trustworthy lane to recover
+along.  Fixing the perception centre is what makes both true at once.
+
+## Aside: the town goal sits off the lane
+
+Measured geometry at start node 22209: road centreline at Y=740.7,
+right road edge at Y=744.9, half-width 4.2 m (LiDAR reads 4.15-4.3).
+Lane width is 3.6 m, so there is 0.6 m of paved shoulder beyond the
+lane.  Lane centre is Y=742.5 and the lane's right boundary Y=744.3,
+but the town goal is ``(868.3, 744.9)`` - 0.6 m outside the lane, on
+the shoulder, 2.4 m right of the lane centre.  Chasing that goal
+pushes the car off the lane independently of everything above.
 a separate design discussion, not part of this fix.
