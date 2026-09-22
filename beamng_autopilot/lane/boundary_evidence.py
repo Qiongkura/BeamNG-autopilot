@@ -167,6 +167,14 @@ LINE_LAT_SPREAD_M = 0.35
 LINE_CHAIN_STEP_M = 0.4
 LINE_CHAIN_MIN_BINS = 3
 LINE_LAT_MIN_ABS_M = 1.2
+#: A lane boundary beside an ego that is ON the road lies within this many
+#: metres.  Measured on a real straight stretch (2026-09-22, italy, the
+#: wide road at the default spawn): the longest thin chain was a structure
+#: 18.9-19.7 m to the LEFT, and publishing it as "the boundary" while the
+#: pavement-edge candidates sat 3.6 px from the mask edge was wrong.  The
+#: band is an ego-centric relevance window, not a map offset: chains
+#: outside it are still recorded, with identity, as ``distant_chains``.
+LINE_LAT_MAX_M = 8.0
 
 
 def _thin_lateral_cluster(lat: np.ndarray, members: list[int]):
@@ -268,7 +276,26 @@ def line_consistent_candidates(points, pos, heading: float, *,
         out.meta["reason"] = "no chain of thin clusters"
         return out
     usable.sort(key=lambda ch: (-ch["bins"], ch["first_bin"]))
-    main = usable[0]
+    # A chain 19 m to the side is evidence of SOMETHING, but not of the lane
+    # boundary beside the car: relevance is distance to the ego path, not
+    # chain length.  Out-of-band chains are kept (with identity) so nothing
+    # is thrown away, and the lane-plausible ones are published.
+    band = [ch for ch in usable if abs(float(ch["lat"])) <= LINE_LAT_MAX_M]
+    distant = [ch for ch in usable if abs(float(ch["lat"])) > LINE_LAT_MAX_M]
+    out.meta["lat_band_m"] = [-LINE_LAT_MAX_M, LINE_LAT_MAX_M]
+    out.meta["distant_chains"] = [
+        {"bins": int(ch["bins"]),
+         "lat_offset_m": round(float(ch["lat"]), 3),
+         "points": [[round(float(v), 3) for v in q]
+                    for q in p[idx[np.unique(np.asarray(
+                        ch["members"], dtype=int))]][:, :2]]}
+        for ch in distant[:6]]
+    if not band:
+        out.meta["reason"] = (f"no chain within {LINE_LAT_MAX_M:.1f} m of "
+                              f"the ego path ({len(distant)} distant chain(s) "
+                              f"recorded, not published as a lane boundary)")
+        return out
+    main = band[0]
     sel = np.unique(np.asarray(main["members"], dtype=int))
     out.points = p[idx[sel]][:, :2]
     span = np.sort(f[sel])
@@ -278,11 +305,19 @@ def line_consistent_candidates(points, pos, heading: float, *,
     out.meta["lat_spread_m"] = round(float(
         np.percentile(lat[sel], 90) - np.percentile(lat[sel], 10)), 3)
     out.meta["chain_bins"] = int(main["bins"])
-    out.meta["other_chains"] = [
-        {"bins": int(ch["bins"]),
-         "lat_offset_m": round(float(ch["lat"]), 3),
-         "last_bin": int(ch["last_bin"])}
-        for ch in usable[1:6]]
+    # each chain keeps its OWN points: a two-sided stretch (the left and the
+    # right boundary of one lane) is only measurable if the second line is
+    # published with its geometry, not just as a summary
+    out.meta["other_chains"] = []
+    for ch in band[1:6]:
+        sel_ch = np.unique(np.asarray(ch["members"], dtype=int))
+        out.meta["other_chains"].append({
+            "bins": int(ch["bins"]),
+            "lat_offset_m": round(float(ch["lat"]), 3),
+            "last_bin": int(ch["last_bin"]),
+            "points": [[round(float(v), 3) for v in q]
+                       for q in p[idx[sel_ch]][:, :2]],
+        })
     out.confidence = float(min(1.0, len(sel) / 20.0))
     return out
 

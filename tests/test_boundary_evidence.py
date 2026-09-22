@@ -307,8 +307,44 @@ class TestLineConsistency:
         # the LONGER chain is the published line; the other is recorded by
         # identity, never averaged into the published offset
         assert ev.meta["lat_offset_m"] == pytest.approx(3.5, abs=0.1)
-        assert ev.meta["other_chains"][0]["lat_offset_m"] == pytest.approx(
-            -3.5, abs=0.1)
+        other = ev.meta["other_chains"][0]
+        assert other["lat_offset_m"] == pytest.approx(-3.5, abs=0.1)
+        # and the second chain keeps its OWN geometry: a two-sided stretch
+        # cannot be measured from a summary alone
+        assert len(other["points"]) >= 15
+        assert ev.meta["lat_offset_m"] * other["lat_offset_m"] < 0.0
+
+    def test_a_long_chain_far_to_the_side_is_not_the_lane_boundary(self):
+        """Measured counterexample: the longest chain can be irrelevant.
+
+        On a real straight stretch (2026-09-22) the longest thin chain sat
+        18.9-19.7 m to the LEFT while the pavement-edge candidates were
+        3.6 px from the mask edge.  Publishing the far structure as "the
+        boundary" was wrong, so relevance is distance from the ego path:
+        out-of-band chains are recorded with identity, in-band ones are
+        published.
+        """
+        from beamng_autopilot.lane.boundary_evidence import (
+            LINE_LAT_MAX_M, line_consistent_candidates)
+        far = _line_beside(19.0, fwd0=3.5, fwd1=14.0, n=60)
+        near = _line_beside(-2.6, fwd0=3.5, fwd1=8.0, n=25)
+        ev = line_consistent_candidates(np.vstack([far, near]),
+                                        np.zeros(3), 0.0)
+        assert ev.meta["lat_offset_m"] == pytest.approx(-2.6, abs=0.1)
+        assert abs(ev.meta["lat_offset_m"]) <= LINE_LAT_MAX_M
+        distant = ev.meta["distant_chains"]
+        assert len(distant) == 1
+        assert distant[0]["lat_offset_m"] == pytest.approx(19.0, abs=0.2)
+        assert len(distant[0]["points"]) >= 30, "kept, with its geometry"
+
+    def test_with_only_a_distant_chain_nothing_is_published(self):
+        from beamng_autopilot.lane.boundary_evidence import (
+            line_consistent_candidates)
+        ev = line_consistent_candidates(_line_beside(19.0),
+                                        np.zeros(3), 0.0)
+        assert len(ev.points) == 0
+        assert "no chain within" in ev.meta["reason"]
+        assert len(ev.meta["distant_chains"]) == 1
 
     def test_it_uses_no_map_and_no_world_frame(self):
         from beamng_autopilot.lane import boundary_evidence as be
