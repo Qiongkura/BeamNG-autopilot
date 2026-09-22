@@ -101,6 +101,53 @@ class TestAuthorityCap:
 class TestDriveLoopWire:
     """The plan's acceptance: assert the command that was SENT."""
 
+    def test_limited_authority_reaches_the_wire(self, monkeypatch, tmp_path):
+        """The plan's scenario: the wheel is already outside the new limit.
+
+        Tick 1 drives at full authority; tick 2 the reference stabiliser
+        withdraws authority to 0.15.  Before the fix the shaped command was
+        still well above the limit on the wire.
+        """
+        import test_fsd_drive_pipeline as pipe
+        from beamng_autopilot import fsd_drive as fd
+        monkeypatch.setattr(fd, "REF_STABILITY_ENABLED", True)
+        frames, conn = pipe.drive(
+            monkeypatch, tmp_path, caps=(6.0, 6.0), delays=(0.5, 0.5),
+            speed=4.0, lateral=6.0, ref_authority=[None, "limited"])
+        limit = fd.REF_STABILITY_LIMITED_STEER
+        # the fixture MUST have commanded more than the new limit before
+        # the drop, or the test proves nothing about the drop
+        assert abs(float(frames[0]["steer"])) > limit, frames[0]["steer"]
+        assert float(frames[1]["steer_authority_cap"]) == pytest.approx(limit)
+        for frame in frames:
+            cap = float(frame["steer_authority_cap"])
+            sent = [c for t, c in conn.commands if t == frame["cmd_t"]]
+            assert sent, "no command reached the wire"
+            # every command sent in this step answers to the authority
+            # published for this step (plan T04 acceptance)
+            for c in sent:
+                assert abs(float(c["steering"])) <= cap + 1e-6, (
+                    f"authority {cap} exceeded on the wire: "
+                    f"steering={c['steering']}")
+            assert abs(float(frame["steer"])) <= cap + 1e-6
+        # ...and the drop itself was honoured (the counterexample)
+        assert abs(float(frames[1]["steer"])) <= limit + 1e-6
+        assert int(frames[1]["steer_shaper"]["capped"]) >= 1
+
+    def test_full_authority_is_not_restricted(self, monkeypatch, tmp_path):
+        """Positive control: the same demand with full authority stays large.
+
+        Without this, "everything is clamped" would pass the test above.
+        """
+        import test_fsd_drive_pipeline as pipe
+        from beamng_autopilot import fsd_drive as fd
+        monkeypatch.setattr(fd, "REF_STABILITY_ENABLED", True)
+        frames, _ = pipe.drive(
+            monkeypatch, tmp_path, caps=(6.0, 6.0), delays=(0.5, 0.5),
+            speed=4.0, lateral=6.0, ref_authority=[None, None])
+        peak = max(abs(float(f["steer"])) for f in frames)
+        assert peak > fd.REF_STABILITY_LIMITED_STEER
+
 
 if __name__ == "__main__":       # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))

@@ -277,6 +277,14 @@ class TestShadowOnly:
         assert not any("steer" in m or "command" in m or "act" == m
                        for m in methods), methods
 
+    def test_the_drive_loop_only_records_it(self):
+        src = (ROOT / "beamng_autopilot" / "fsd_drive.py").read_text("utf-8")
+        # only the telemetry assignment and no arithmetic on it
+        assert '"lane_shadow": out.meta.get("lane_shadow")' in src
+        for line in src.splitlines():
+            if "lane_shadow" in line and "out.meta.get" not in line:
+                assert "shadow" not in line.lower() or "steer" not in line, line
+
 
 if __name__ == "__main__":       # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))
