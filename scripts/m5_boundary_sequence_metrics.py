@@ -122,6 +122,27 @@ def _cells(points, cell_m: float) -> set[tuple[int, int]]:
             for x, y in p[:, :2]}
 
 
+def _lateral_offset(points, pos, heading: float):
+    """Ego-frame lateral offset (+ = left) of world points, one per point."""
+    p = np.asarray(points, dtype=float)
+    if p.ndim != 2 or len(p) == 0:
+        return np.empty(0, dtype=float)
+    h = float(heading)
+    left = np.array([-math.sin(h), math.cos(h)])
+    return (p[:, :2] - np.asarray(pos, dtype=float)[:2]) @ left
+
+
+def _chain_points(line_ev) -> dict:
+    """``{"published": ndarray, "other": [ndarray, ...]}`` for one frame."""
+    other = []
+    for ch in line_ev.meta.get("other_chains") or []:
+        pts = np.asarray(ch.get("points") or [], dtype=float)
+        if pts.ndim == 2 and len(pts):
+            other.append(pts)
+    return {"published": np.asarray(line_ev.points, dtype=float),
+            "other": other}
+
+
 def _mask_agreement(points, mask, cam, pos, heading: float, ground_z: float,
                     boundary: np.ndarray, edge_px: float) -> dict:
     """Where do these world points sit relative to the semantic road mask?
@@ -214,6 +235,20 @@ def analyse(seq_path: str, *, edge_px: float = DEFAULT_EDGE_PX,
         line_pts = line.points
         row["curb_line_meta"] = dict(line.meta)
         row["curb_line_n"] = int(len(line_pts))
+        # Two-sidedness: a stretch whose BOTH boundaries are published is the
+        # case the lane reference needs; measure it from every usable chain,
+        # not only from the longest one that gets published.
+        chains = _chain_points(line)
+        all_chains = ([chains["published"]] if len(chains["published"])
+                      else []) + chains["other"]
+        offs = [_lateral_offset(c, pos, heading) for c in all_chains]
+        row["curb_line_chains"] = len(all_chains)
+        row["curb_line_left_chains"] = sum(
+            1 for o in offs if len(o) and float(np.median(o)) > 0.0)
+        row["curb_line_right_chains"] = sum(
+            1 for o in offs if len(o) and float(np.median(o)) < 0.0)
+        row["curb_line_both_sides"] = bool(
+            row["curb_line_left_chains"] and row["curb_line_right_chains"])
         row["curb_line_residual_p50_m"] = (
             None if len(line_pts) == 0 else round(_pca_residual(line_pts), 4))
         if len(line_pts) and len(kept.points):
@@ -242,6 +277,27 @@ def analyse(seq_path: str, *, edge_px: float = DEFAULT_EDGE_PX,
                                         ground_z, boundary, edge_px)
                 for k, v in stats.items():
                     row[f"{k}{tag}"] = v
+            # per side: the RAW candidate set (what a boundary detector has to
+            # work with) ...
+            lat_raw = _lateral_offset(raw.points, pos, heading)
+            for side, sel in (("left", lat_raw > 0.0),
+                              ("right", lat_raw < 0.0)):
+                stats = _mask_agreement(np.asarray(raw.points)[sel], mask, cam,
+                                        pos, heading, ground_z, boundary,
+                                        edge_px)
+                for k, v in stats.items():
+                    row[f"{k}_raw_{side}"] = v
+            # ... and the CHAINS the filter actually published
+            if all_chains:
+                lat_all = np.concatenate(offs) if offs else np.empty(0)
+                pts_all = np.vstack(all_chains)
+                for side, sel in (("left", lat_all > 0.0),
+                                  ("right", lat_all < 0.0)):
+                    stats = _mask_agreement(pts_all[sel], mask, cam, pos,
+                                            heading, ground_z, boundary,
+                                            edge_px)
+                    for k, v in stats.items():
+                        row[f"{k}_line_{side}"] = v
         elif mask is not None:
             row["note"] = "mask present but no camera model recorded"
         rows.append(row)
@@ -256,8 +312,35 @@ def analyse(seq_path: str, *, edge_px: float = DEFAULT_EDGE_PX,
                 "proj_inside_road", "proj_outside_road", "proj_edge_px_p50",
                 "proj_n_line", "proj_on_edge_line", "proj_inside_road_line",
                 "proj_outside_road_line", "proj_edge_px_p50_line",
-                "curb_world_cells_raw", "curb_world_cells_persisted"):
+                "proj_n_line_left", "proj_on_edge_line_left",
+                "proj_edge_px_p50_line_left", "proj_n_line_right",
+                "proj_on_edge_line_right", "proj_edge_px_p50_line_right",
+                "proj_n_raw_left", "proj_on_edge_raw_left",
+                "proj_edge_px_p50_raw_left", "proj_n_raw_right",
+                "proj_on_edge_raw_right", "proj_edge_px_p50_raw_right",
+                "curb_line_chains", "curb_world_cells_raw",
+                "curb_world_cells_persisted"):
         summary[f"{key}_p50"] = med(key)
+    # publication rate and two-sidedness are COUNTS, not medians
+    summary["frames"] = len(rows)
+    summary["line_published_frames"] = sum(
+        1 for r in rows if (r.get("curb_line_n") or 0) > 0)
+    summary["line_published_rate"] = (
+        None if not rows else round(summary["line_published_frames"]
+                                    / len(rows), 4))
+    summary["both_sides_frames"] = sum(
+        1 for r in rows if r.get("curb_line_both_sides"))
+    summary["both_sides_rate"] = (
+        None if not rows else round(summary["both_sides_frames"] / len(rows), 4))
+    for side in ("left", "right"):
+        for label in ("raw", "line"):
+            n = sum(r.get(f"proj_n_{label}_{side}", 0) or 0 for r in rows)
+            e = sum(r.get(f"proj_on_edge_{label}_{side}", 0) or 0 for r in rows)
+            summary[f"edge_share_{label}_{side}"] = (
+                None if not n else round(e / n, 4))
+    summary["side_candidates_raw"] = {
+        side: sum(r.get(f"proj_on_edge_raw_{side}", 0) or 0 for r in rows)
+        for side in ("left", "right")}
     for tag in ("", "_line"):
         n = sum(r.get(f"proj_n{tag}", 0) or 0 for r in rows)
         edge_n = sum(r.get(f"proj_on_edge{tag}", 0) or 0 for r in rows)
