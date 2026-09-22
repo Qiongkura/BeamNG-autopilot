@@ -448,6 +448,60 @@ model 臂 0.0046）→ 扫描 111 个标注目录后换成人工标注批；自�
 真实连续片段上的完整标注与质量统计未做；**金帧复制/相邻片段检测未做**；旧 `logs/` 采集没有新字段，
 训练入口对其如实打印回退提示（新字段只对之后的采集生效）。
 
+## 8. 提交切分与逐提交验证（本轮收尾）
+
+工作树按 `scripts/check_commit_scope.py` 的模块定义（`beamng_autopilot/<子包或顶层模块>` / `scripts` / `tests` /
+`docs` / 顶层文件，测试跟随它验证的模块）重提为 **21 个提交**，`--last 21` → `OK - 每个提交只动一个模块`。
+
+**验证方法**：把每个提交单独 checkout 到自己的 worktree（junction `weights/`、`logs/`、`data/`、`.yolo/`
+使离线测试可用），在其中运行 `pytest -o addopts='' -q`。结果（通过数随模块递增）：
+
+| # | 提交主题 | 通过 |
+| --- | --- | --- |
+| 1 | geometry（T05） | 1580 |
+| 2 | obstacle_risk | 1588 |
+| 3 | occupancy | 1588 |
+| 4 | planning（T09） | 1638 |
+| 5 | safety_monitor（T09） | 1703 |
+| 6 | telemetry_contract | 1713 |
+| 7 | eval（T03） | 1733 |
+| 8 | lane（T06/T07/T08） | 1876 |
+| 9 | vision（T10） | 1910 |
+| 10 | control（T04） | 1910 |
+| 11 | rl | 1915 |
+| 12 | beamng_autopilot_tech | 1932 |
+| 13 | fsd_stack | 1951 |
+| 14 | fsd_drive（T02/T04/T06） | 2016 |
+| 15 | run_manifest | 2016 |
+| 16 | runtime | 2016 |
+| 17 | traffic | 2016 |
+| 18 | labeling（T10） | 2035 |
+| 19 | scripts | 2272 |
+| 20 | docs | 2282 |
+| 21 | README | 2282 |
+
+**验证环境造成的 3 项排除**（都在主工作树 HEAD 上通过，且排除项本身有据）：
+
+- `test_benchmark_manifest::test_manifest_records_the_commit_and_dirty_state`：读的是 worktree 的 git 状态；
+- `test_fsd_closed_loop::test_fsd_closed_loop_recovers_from_a_body_crossing`：在**改动前基线 21c32ab** 的
+  worktree 上同样失败（已实测），属 worktree 环境而非本轮改动；
+- `test_phase0_contracts::test_seg_eval_ignores_255_in_metrics`：需要只存在于主工作树 `logs/`（gitignore）里的
+  训练检查点，worktree 里没有该文件。
+
+**该过程抓到的真问题（不是文档问题）**：
+
+1. **分层倒置**：`planning/hold_audit.py` 曾从 `lane.lateral_risk` 取停止余量模型——规划模块依赖 lane 包，
+   在中间提交上表现为真实 `ImportError`。修法：模型移到 `obstacle_risk`（它已持有 `RISK_*` 与
+   `stop_distance_m`），lane 侧改为委托，并新增回归测试"planning 不得导入 lane"（`tests/test_planning.py`）。
+2. **测试与模块错配**：5 个测试文件验证的是驾驶回路/工具（`fsd_drive`、`m5_run_metrics`、
+   `m5_seg_stage_eval`、测试夹具 `test_fsd_drive_pipeline`），却与更早的模块同提交。修法：较早提交里提交
+   **去掉这些测试的中间版本**（它们失效正是该提交自己引入的 API 变更所致），在落地对应模块的提交里提交完整版本。
+3. **oracle 脚本归属**：几何/障碍的测试需要后来才提交的 oracle 脚本（`m5_geometry_audit.py` 等），
+   故测试改随其验证的脚本提交。
+
+复现脚本（未纳入版本库，属工作区临时件）：`.workbuddy-ai/tmp_commit_split.sh`、`.workbuddy-ai/tmp_verify_commits.sh`、
+`.workbuddy-ai/make_test_variants.py`、结果 `.workbuddy-ai/commit_verify7.txt`。
+
 ## 7. 回归与自查
 
 - `pytest tests/ -o addopts='' -q` → **2222 passed**（本轮新增 200 例：reference 18、terminal 12、
