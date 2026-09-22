@@ -172,6 +172,29 @@ class TestSceneReference:
         assert a.geom_id == b.geom_id
         assert a.geom_id != c.geom_id
 
+    def test_the_slew_writes_back_into_the_published_reference(self):
+        """The slew must move the ONE accepted object, not a local copy.
+
+        ``fsd_stack`` used to slew a local ``lane_ref`` while the Scene read
+        ``lane_ref_out.scene_ref`` (the un-slewed centre): planner and
+        controller then disagreed about where the lane was.
+        """
+        from beamng_autopilot.fsd_stack import FSDStack
+        from beamng_autopilot.planning.lateral_ref import limit_reference_slew
+        ref = LaneReference(center=_straight_ref(-3.0), src=SRC_SENSOR,
+                            frame_used=True)
+        before = ref.geom_id
+        prev = _straight_ref(-0.5)
+        slewed, _hold = limit_reference_slew(prev, 0.0, ref.center,
+                                             now=1.0, pos=np.zeros(3),
+                                             heading=0.0)
+        assert slewed is not None
+        assert not np.allclose(slewed, ref.center), (
+            "the test needs a slew that actually moved the geometry")
+        assert FSDStack._publish_reference_geometry(ref, slewed) is True
+        np.testing.assert_allclose(ref.center, slewed)
+        assert ref.geom_id != before
+
 
 # --------------------------------------------------------------------------
 # Stack level: the same two rules, on a real FSDStack.tick
@@ -257,6 +280,65 @@ def _pair_frame(obs_seq: int, inferred: bool = False, lat_m: float = -1.8):
 
 class TestStackReferenceContract:
     """The counterexamples of plan §2.2 as stack-level regressions."""
+
+    def test_a_constructed_reference_does_not_get_full_authority(self):
+        st = _stack()
+        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+            obs_seq=int(getattr(st, "_tick_num", 0)), inferred=True)
+        out = st.tick()
+        assert out.meta.get("ref_authority") == AUTHORITY_LIMITED
+        assert out.meta.get("lane_ref_two_sided") == 0
+
+    def test_a_two_sided_fresh_reference_gets_full_authority(self):
+        st = _stack()
+        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+            obs_seq=int(getattr(st, "_tick_num", 0)))
+        out = st.tick()
+        assert out.meta.get("lane_ref_two_sided") == 1
+        assert out.meta.get("lane_ref_fresh_obs") == 1
+        # ...and the first observation cannot be "stable", so authority
+        # only reaches full on the second consecutive agreeing tick.
+        out2 = st.tick()
+        assert out2.meta.get("ref_authority") == AUTHORITY_FULL
+
+    def test_a_replayed_observation_never_promotes_the_reference(self):
+        """Same geometry, same frame object state, but the observation
+        behind it belongs to an earlier tick: a hold."""
+        st = _stack()
+        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+            obs_seq=int(getattr(st, "_tick_num", 0)))
+        st.tick()
+        st.tick()
+        held = _pair_frame(obs_seq=1)          # stale observation number
+        st._sensor_lane = lambda out, pos, heading: held
+        out = st.tick()
+        assert out.meta.get("lane_ref_fresh_obs") == 0
+        assert out.meta.get("ref_authority") == AUTHORITY_LIMITED
+
+    def test_the_planner_and_the_controller_share_one_geometry(self):
+        """Slew limiter included: the write-back keeps both on one object.
+
+        Tick 2 asks for a reference 4.2 m away from tick 1's; the limiter
+        (``LANE_REF_SLEW_MAX_M = 0.8``) holds the old geometry.  Before the
+        write-back the controller got the held geometry while the planner
+        Scene got the requested one.
+        """
+        st = _stack()
+        st.strict_sensor = True            # enables the slew limiter
+        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+            obs_seq=int(getattr(st, "_tick_num", 0)), lat_m=-1.8)
+        st.tick()
+        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+            obs_seq=int(getattr(st, "_tick_num", 0)), lat_m=-6.0)
+        out = st.tick()
+        assert "scene_ref_geom_mismatch" not in out.meta
+        assert out.scene is not None and out.scene.lane_ref is not None
+        assert out.meta["scene_ref_geom_id"] == out.meta["lane_ref_geom_id"]
+        np.testing.assert_allclose(np.asarray(out.lane_ref, dtype=float),
+                                   np.asarray(out.scene.lane_ref, dtype=float))
+        # and the limiter really did act (the requested -6.0 was refused)
+        median_lat = float(np.median(np.asarray(out.lane_ref)[:, 1]))
+        assert abs(median_lat - (-6.0)) > 1.0
 
 
 if __name__ == "__main__":       # pragma: no cover
