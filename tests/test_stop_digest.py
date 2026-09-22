@@ -124,3 +124,40 @@ def test_boolean_flags_are_counted_not_treated_as_missing():
                          final_stop=[True, True, False]), settle_s=0.0)
     assert d["final_stop_frames"] == 2
     assert "final_stop" not in d["unknown"]
+
+
+def test_ref_stability_digest_counts_flips_jumps_and_authority():
+    """P1-2 acceptance: flips, centre jumps, authority and provenance."""
+    from scripts.m5_run_metrics import ref_stability_digest
+
+    hist = [
+        {"t": 0.0, "ref_lat_m": -1.5, "ref_authority": "limited",
+         "ref_stable_ticks": 1, "ref_side_flips": 0, "lane_src_sel": "sensor"},
+        {"t": 1.0, "ref_lat_m": -1.6, "ref_authority": "full",
+         "ref_stable_ticks": 2, "ref_side_flips": 0, "lane_src_sel": "sensor",
+         "lane_paired": 1, "pair_paired": 1},
+        {"t": 2.0, "ref_lat_m": 1.4, "ref_authority": "limited",
+         "ref_stable_ticks": 1, "ref_side_flips": 1, "ref_flip": 1,
+         "lane_src_sel": "perception-unavailable"},
+        {"t": 3.0, "lane_src_sel": "sensor", "lane_from": "divider_right_shift"},
+    ]
+    d = ref_stability_digest(hist)
+    assert d["frames"] == 4
+    assert d["side_flip_frames"] == 1
+    assert d["ref_side_flips_total"] == 1
+    assert d["centre_jump_m"]["n"] == 2          # the gap restarts the pairs
+    assert d["centre_jump_m"]["max"] == pytest.approx(3.0)
+    assert d["authority_frames"] == {"limited": 2, "full": 1, "absent": 1}
+    assert d["lane_paired_frames"] == 1
+    assert d["pair_paired_frames"] == 1
+    assert d["provenance_frames"]["perception-unavailable"] == 1
+    assert d["provenance_frames"]["sensor|divider_right_shift"] == 1
+
+
+def test_ref_stability_digest_reports_unknown_not_zero_without_columns():
+    from scripts.m5_run_metrics import ref_stability_digest
+
+    d = ref_stability_digest([{"t": 0.0}, {"t": 1.0}])
+    assert d["centre_jump_m"]["n"] == 0
+    assert d["centre_jump_m"]["p50"] is None
+    assert d["authority_frames"] == {"absent": 2}
