@@ -44,6 +44,7 @@ from m5_marking_identity_probe import (  # noqa: E402
 from beamng_autopilot.lane.map_association import (  # noqa: E402
     DIR_HARD_DEG,
     DIR_TOL_DEG,
+    SENSE_FLIP_DEG,
     MapLinkPrior,
     PerceptionCandidate,
     compare_arms,
@@ -61,7 +62,7 @@ _JOINT_RULE = "not hard-conflicted AND on_line_frac >= 0.5"
 def _new_counters() -> dict:
     """One arm's raw counters; the block builder turns them into evidence."""
     return {"n": 0, "accepted": 0, "hard": 0, "soft": 0, "abstain": 0,
-            "rank_changed": 0,
+            "rank_changed": 0, "sense_measured": 0, "sense_flipped": 0,
             "measured": 0, "judged": 0, "on_paint": 0, "on_road": 0,
             "off_road": 0, "false_acc": 0, "false_rej": 0,
             "paint_only_acc": 0, "paint_only_conflicted": 0,
@@ -94,6 +95,11 @@ def _accumulate(c: dict, rows, by_id) -> None:
         else:
             c["accepted"] += 1
         cand = by_id.get(row["candidate_id"], {})
+        sense = row.get("sense_delta_deg")
+        if sense is not None:
+            c["sense_measured"] += 1
+            if float(sense) > SENSE_FLIP_DEG:
+                c["sense_flipped"] += 1
         frac = cand.get("on_line_frac")
         if frac is None:
             continue
@@ -134,6 +140,15 @@ def _block_from(c: dict) -> dict:
     """The evidence block for one arm: what it keeps, and what that costs."""
     block = {"n_candidates": c["n"], "accepted": c["accepted"],
              "hard": c["hard"], "soft": c["soft"], "abstain": c["abstain"]}
+    if c["sense_measured"]:
+        block["direction_sense"] = {
+            "measured": c["sense_measured"],
+            "flipped": c["sense_flipped"],
+            "flipped_frac": round(c["sense_flipped"] / c["sense_measured"], 4),
+            "note": ("the map link's stored order runs against the ego's "
+                     "travel for these candidates: reported, NOT penalised - "
+                     "a lane marking has no arrowhead, so the axis is graded"),
+        }
     if c["measured"]:
         block["paint"] = {
             "measured": c["measured"], "judged": c["judged"],
@@ -289,6 +304,8 @@ def _aggregate(frames_out) -> dict:
         agg["joint_gate"] = block["joint_gate"]
     if "paint_only_gate" in block:
         agg["paint_only_gate"] = block["paint_only_gate"]
+    if "direction_sense" in block:
+        agg["direction_sense"] = block["direction_sense"]
     for name in agg["arm_order"]:
         arm_block = _block_from(per_arm[name])
         arm_block["rank_changed_frames"] = int(
@@ -654,6 +671,12 @@ def main() -> int:
                       f"/{j.get('dropped_off_road', '-')}"
                       f"   {po.get('accepted', '-')}"
                       f"({po.get('direction_conflicted', '-')})")
+            for name in agg["arm_order"]:
+                ds = (agg["arms"].get(name) or {}).get("direction_sense") or {}
+                if ds:
+                    print(f"    {name}: link sense against travel for "
+                          f"{ds['flipped']}/{ds['measured']} candidates "
+                          f"({ds['flipped_frac']}) - reported, not penalised")
             for name in agg["arm_order"]:
                 d = (agg["arms"].get(name) or {}).get("direction") or {}
                 print(f"    {name}: per-frame median |d| "

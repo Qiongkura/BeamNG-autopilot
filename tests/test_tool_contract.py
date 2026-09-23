@@ -776,6 +776,32 @@ class TestMapAssocPairedArms:
         assert d["frames_measured"] == 2
         assert d["per_frame_median_deg"] == [0.0, 0.0]
 
+    def test_the_probe_grades_axes_and_counts_the_sense_flips(self):
+        """A marking running the other way round is the SAME axis.
+
+        Measured: on three driving-along runs (33/48/59 candidates) the chord
+        agreed in sense every time, so the axis reduction is a no-op there
+        and only removes the ~180 deg artefact elsewhere - but it must be
+        reported when it happens, not silently dropped.
+        """
+        probe = self._probe()
+        cands = [self._cand(probe, "mk0", 180.0)]
+        blk = probe._direction_error(cands, self._prior(probe))
+        assert blk["median_deg"] == 0.0, "an axis test is orientation-free"
+        rows = probe.compare_arms(cands, self._prior(probe))["arm_b"]
+        assert rows[0]["sense_delta_deg"] == pytest.approx(180.0)
+        fr = {"frame": 0, "link_id": "a->b", "direction_deg": 0.0,
+              "tangent_deg": None, "tangent_alt_deg": None,
+              "direction_source": "chord", "arc_offset_m": None,
+              "radius_m": None, "n_candidates": 1, "rows": rows,
+              "rank_changed": False,
+              "candidates": [dict(cands[0].__dict__)]}
+        agg = probe._aggregate([fr])
+        ds = agg["direction_sense"]
+        assert ds["measured"] == 1 and ds["flipped"] == 1
+        assert ds["flipped_frac"] == 1.0
+        assert agg["accepted"] == 1, "a flipped sense is not a conflict"
+
     def test_the_cli_can_skip_the_map_graph(self):
         src = (ROOT / "scripts" / "m5_map_assoc_probe.py").read_text(
             encoding="utf-8")
