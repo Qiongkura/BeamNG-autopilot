@@ -48,6 +48,7 @@ import numpy as np
 from beamng_autopilot import config
 from beamng_autopilot.connector import BeamNGConnector
 from beamng_autopilot.runtime import build_camera_ring_provider
+from beamng_autopilot.vision.ring import camera_ring_models
 
 # Collection resolution: the segmentation training contract is 536x403.
 W, H = 536, 403
@@ -163,6 +164,19 @@ def main() -> int:
                             "NOT provided by the game - see module doc)",
             "audits_last_frame": audits,
             "palette_source": palette.get("source"),
+            # The camera model per view, so a later identity check can
+            # project pixels to the ground plane.  Without it a collection
+            # can only be compared in the image plane: measured on the
+            # first frozen holdouts, per-candidate identity needs the
+            # extrinsics and the ring collector did not save them.
+            "cameras": {r: {"offset": [float(v) for v in m.offset],
+                            "fwd": [float(v) for v in m.fwd_local],
+                            "up": [float(v) for v in m.up_local],
+                            "fov_deg": float(m.fov_deg),
+                            "width": int(m.width),
+                            "height": int(m.height)}
+                        for r, m in sorted(camera_ring_models(W, H).items())
+                        if r in counts},
             "frames": frame_records,
             "note": "one run dir per mount so --split per-run holds each "
                     "view out separately; every view of one grab shares "

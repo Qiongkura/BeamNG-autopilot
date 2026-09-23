@@ -224,3 +224,88 @@ class TestFreezeHoldout:
         assert fh.main(["--runs", str(d), "--holdout-all",
                         "--out", str(out)]) == 4
         assert "--force" in capsys.readouterr().out
+
+
+class TestMarkingIdentityProbe:
+    """T08 prerequisite: candidates confirmed against an INDEPENDENT source.
+
+    The engine's annotation is rendered from its own materials, so it can
+    confirm or deny a perception candidate without touching the model.  The
+    maths must refuse to score where the comparison is undefined: a frame
+    with no engine line pixels has no recall, and reporting 1.0 there would
+    be "no data reads as pass".
+    """
+
+    def test_mask_comparison_reports_none_where_undefined(self):
+        import numpy as np
+        probe = _load("m5_marking_identity_probe",
+                      "scripts/m5_marking_identity_probe.py")
+        empty = np.zeros((4, 4), dtype=bool)
+        full = np.ones((4, 4), dtype=bool)
+        r = probe.compare_masks(empty, empty)
+        assert r["precision"] is None and r["recall"] is None
+        assert r["iou"] is None
+        r2 = probe.compare_masks(full, empty)
+        # precision HAS a denominator here, so 0.0 is a real measurement
+        # ("none of what the model calls a line is confirmed"); recall has
+        # none, so it stays None instead of becoming 1.0
+        assert r2["precision"] == 0.0 and r2["recall"] is None
+
+    def test_mask_comparison_math_and_sides(self):
+        import numpy as np
+        probe = _load("m5_marking_identity_probe",
+                      "scripts/m5_marking_identity_probe.py")
+        perc = np.zeros((4, 4), dtype=bool)
+        eng = np.zeros((4, 4), dtype=bool)
+        perc[1, 0:2] = True          # left half
+        eng[1, 0:2] = True           # engine agrees
+        eng[2, 3] = True             # engine has a line the model missed
+        r = probe.compare_masks(perc, eng)
+        assert r["n_perception_px"] == 2 and r["n_engine_px"] == 3
+        assert r["n_intersection"] == 2
+        assert r["precision"] == pytest.approx(1.0)
+        assert r["recall"] == pytest.approx(2 / 3, abs=1e-3)
+        assert r["recall_left"] == pytest.approx(1.0)
+        assert r["engine_px_right"] == 1
+        assert r["recall_right"] == pytest.approx(0.0)
+        assert r["engine_sides"] == 2 and r["perception_sides"] == 1
+
+    def test_a_shape_mismatch_is_reported_not_smoothed(self):
+        import numpy as np
+        probe = _load("m5_marking_identity_probe",
+                      "scripts/m5_marking_identity_probe.py")
+        r = probe.compare_masks(np.zeros((4, 4), dtype=bool),
+                                np.zeros((3, 4), dtype=bool))
+        assert "reason" in r
+
+    def test_a_run_without_labels_is_refused(self, tmp_path):
+        import numpy as np
+        probe = _load("m5_marking_identity_probe",
+                      "scripts/m5_marking_identity_probe.py")
+        d = tmp_path / "front_main"
+        d.mkdir()
+        np.savez_compressed(d / "frame_00000.npz",
+                            colour=np.zeros((8, 8, 3), dtype=np.uint8))
+        res = probe.probe(d)
+        assert "no label array" in res.get("reason", "")
+
+    def test_an_empty_run_is_refused(self, tmp_path):
+        probe = _load("m5_marking_identity_probe",
+                      "scripts/m5_marking_identity_probe.py")
+        d = tmp_path / "front_main"
+        d.mkdir()
+        res = probe.probe(d)
+        assert "no frame_*.npz" in res.get("reason", "")
+
+    def test_the_camera_model_is_read_or_reported_missing(self):
+        probe = _load("m5_marking_identity_probe",
+                      "scripts/m5_marking_identity_probe.py")
+        assert probe.camera_from_meta({}, "front_main") is None
+        assert probe.camera_from_meta({"cameras": {"front_main": {}}},
+                                      "front_main") is None
+        meta = {"cameras": {"front_main": {
+            "offset": [0.0, 1.5, 1.4], "fwd": [0.0, 1.0, 0.0],
+            "up": [0.0, 0.0, 1.0], "fov_deg": 65.0, "width": 536,
+            "height": 403}}}
+        cam = probe.camera_from_meta(meta, "front_main")
+        assert cam is not None and cam.width == 536
