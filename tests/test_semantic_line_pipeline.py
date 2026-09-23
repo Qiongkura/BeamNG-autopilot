@@ -360,3 +360,83 @@ def test_head_does_not_republish_old_segmenter_timing(monkeypatch):
     out = SemanticHead(segmenter=seg, enable_evidence=False).run(
         _ctx(role="pillar_left"))
     assert out.meta["segmentation_ms"] == {"road": None, "line": None}
+
+
+class TestLineCandidateGate:
+    """T08: the union's classic-CV arm needs the gate the yellow arm has.
+
+    The union ``line | cv_white`` recovers paint the model misses, but the
+    classic arm is a brightness/contrast rule that fires on kerbs, seams
+    and shadows: measured against the engine's own annotation, 40-85% of
+    the union candidates lay off the pavement and none on labelled paint.
+    A candidate the LEARNED mask supports is kept as is - applying the
+    elongation rule to everything deleted all 100 mask-backed candidates
+    on an urban junction (zebra crossing = wide blocks).
+    """
+
+    def _mk(self, pixels, **kw):
+        from beamng_autopilot.vision.lanes import LaneMarking
+        import numpy as np
+        return LaneMarking(world=np.zeros((len(pixels), 2)),
+                           pixels=np.asarray(pixels, dtype=float),
+                           color=kw.get("color", "white"),
+                           kind=kw.get("kind", "thin"),
+                           confidence=1.0)
+
+    def test_an_unsupported_blob_is_dropped_and_an_elongated_on_road_kept(self):
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        h = w = 60
+        line = np.zeros((h, w), dtype=bool)
+        road = np.zeros((h, w), dtype=bool)
+        road[30:, :] = True
+        blob = self._mk([[20 + (i % 5), 40 + (i // 5)] for i in range(25)])
+        stroke = self._mk([[10 + i, 45] for i in range(20)])      # 20x1
+        kept, dropped, on = gate_line_candidates([blob, stroke], line, road)
+        assert on is True
+        assert kept == [stroke], "only the elongated, on-road one survives"
+        assert dropped.get("blob") == 1
+        assert kept[0].meta["learned_frac"] == 0.0
+        assert kept[0].meta["on_road_frac"] == 1.0
+        assert kept[0].meta["aspect"] >= 2.5
+
+    def test_an_unsupported_stroke_off_the_pavement_is_dropped(self):
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((40, 40), dtype=bool)
+        road = np.zeros((40, 40), dtype=bool)
+        road[30:, :] = True                     # pavement only at the bottom
+        off = self._mk([[2 + i, 5] for i in range(15)])           # top-left
+        kept, dropped, _ = gate_line_candidates([off], line, road)
+        assert kept == [] and dropped.get("off_pavement") == 1
+
+    def test_a_learned_backed_candidate_is_kept_whatever_its_shape(self):
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((60, 60), dtype=bool)
+        road = np.zeros((60, 60), dtype=bool)   # nothing on the road at all
+        wide = self._mk([[20 + (i % 10), 20 + (i // 10)] for i in range(50)])
+        for px, py in wide.pixels.astype(int):
+            line[py, px] = True                 # the learned mask supports it
+        kept, dropped, _ = gate_line_candidates([wide], line, road)
+        assert kept == [wide] and dropped == {}
+        assert kept[0].meta["learned_frac"] == 1.0
+
+    def test_the_gate_can_be_disabled_for_an_ab(self):
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((40, 40), dtype=bool)
+        road = np.zeros((40, 40), dtype=bool)
+        blob = self._mk([[2 + (i % 4), 2 + (i // 4)] for i in range(16)])
+        kept, dropped, on = gate_line_candidates([blob], line, road,
+                                                 gate_on=False)
+        assert on is False and kept == [blob] and dropped == {}
+
+    def test_a_candidate_without_pixels_is_counted_not_crashed(self):
+        import numpy as np
+        from beamng_autopilot.vision.lanes import LaneMarking
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        empty = LaneMarking(world=np.zeros((0, 2)), pixels=np.zeros((0, 2)))
+        kept, dropped, _ = gate_line_candidates(
+            [empty], np.zeros((10, 10), dtype=bool), None)
+        assert kept == [] and dropped.get("no_pixels") == 1
