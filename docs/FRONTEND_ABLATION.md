@@ -361,6 +361,55 @@
 引擎标注不含褪色漆线与 `DRIVING_INSTRUCTIONS` 类涂装（§5.4 已单列）；本留出集一经用于调参即作废，
 需按 `m5_freeze_holdout.py` 重新冻结。
 
+
+### 5.7 线通道数据层修复：受控微调与前后对比（本轮首个正向结果）
+
+**配方（在看到留出集数字之前固定）**：以 `seg_model_v13b/best.pt` 为初值微调 **3 轮**，`batch 4`、
+`lr 3e-4`、`seed 42`、`--split tail --val-frac 0.2`，训练集是**出处明确的开发采集 158 帧**
+（四组 `ident_probe_*`、`ident_material_*`，以及按计划规则已转为开发资料的 `holdout_town_*` 与 `holdout_lines_*`）。
+**训练清单里不含 `holdout_lines2_20260924`**（对照上面的命令与 §5.6 的冻结清单即可核对）。
+未纳入的训练数据及原因：`run_tech_ann_20260912_160000`（320 帧，出处明确 `label_source=beamng_tech_annotation`，
+但**无漆线**，line_frac 0.0000）、`..._y`（320 帧、line_frac 0.1043，但**没有 `label_source`**，
+标注出处不明 → 用它训练会让结果无法解释）。
+
+```
+.venv\Scripts\python.exe scripts\m5_train_seg.py   --runs logs/m5_seg/ident_probe_20260923/front_main          logs/m5_seg/ident_probe_straight_20260923/front_main          logs/m5_seg/ident_probe_plain_20260923/front_main          logs/m5_seg/ident_material_20260923/front_main          logs/m5_seg/holdout_town_20260923/front_main          logs/m5_seg/holdout_lines_20260923/front_main   --split tail --val-frac 0.2 --epochs 3 --batch 4 --lr 3e-4 --seed 42   --init logs/m5_seg/seg_model_v13b/best.pt --out logs/m5_seg/seg_model_v13b_ft_t08
+```
+
+训练耗时 ~32 s（RTX 5070）；**内部验证**（同批运行的尾部 31 帧）：mIoU 0.666→0.822，
+**line IoU 0.115 → 0.313 → 0.533**，即它确实学会了训练分布里的线。
+
+**冻结留出集 `frozen_holdout_lines2`（digest `a0f229e0a5a4531f`，20 帧）上的前后对比**
+（同一调用路径 `predict_with_probs`，参照为引擎漆线像素）：
+
+| 模型 | 掩码像素 | precision | recall | IoU |
+| --- | --- | --- | --- | --- |
+| 基线 `v13b` | 194 140 | 0.175 | 0.924 | 0.172 |
+| **微调 `ft_t08`** | **80 464** | **0.423** | **0.928** | **0.410** |
+
+→ **precision +142%（相对）、recall 不变（+0.4 个百分点）、IoU 2.4 倍**。这是"线通道精度不足需要
+数据层修复"这条结论的**首个正向验证**：不是后处理调参，而是用同源标注做一次短微调。
+
+**候选层同步改善（新采集位姿，微调模型）**：`on_engine_line` 从**一直为 0** 变成 **9**；
+候选对引擎漆线的覆盖率 0.0001→**0.0075**；掩码在该段的 recall p50 达 **1.0**、precision p50 **0.211**；
+匹配率 0.125 vs **零假设 0.0156（8 倍）**，匹配者角色一致 **0.9375（15/16）**——
+T08 一直缺失的"候选与真实标线的对应关系"在这条有漆线的路段上**首次部分成立**。
+
+**必须一起读的三条边界**：
+
+1. **改进不均匀**：同一个微调模型在 `ident_probe_straight`（城郊路口引道）上**毫无改善**——
+   该段掩码 recall p50 仍是 **0.0**、`on_engine_line` 仍是 0。所以这不是"线通道修好了"，而是
+   "**在与训练分布相近的有漆线路段上**修好了"，其余场景仍待数据覆盖。
+2. **内部验证与留出集的差距**：line IoU 内部 0.533 vs 留出集 0.410 —— 泛化是部分的，符合小样本微调的预期。
+3. **留出集已消耗**：本次评估是一次模型变更决策，按计划规则 `frozen_holdout_lines2`（digest
+   `a0f229e0a5a4531f`）**自此转为开发资料**；下一次要找**新的有漆线窗口**再冻结（§5.6 的搜索法已记录）。
+
+**未接线**：微调检查点**没有**设为生产默认（生产仍用 `default_model_path()`）。把它接进感知需要
+T07/T08/T09 的全链验收（边界证据、身份/关联、安全风险）与真实闭环对照，**本轮只做到静态指标对比**。
+
+**限制**：训练集仅 158 帧、单一 seed、单一初值、同一地图与会话；标注来自引擎（不含褪色漆线、
+不含 `DRIVING_INSTRUCTIONS` 类涂装）；留出集只有 20 帧、19.8 m、一个时间点；未做多 seed 方差与跨地图验证。
+
 ## 6. 未做
 
 - **训练类消融**（弱特征增强、多尺度/小波、轻量骨干、存在性/可见性/属性分支）：需要先有对应标注与损失定义
