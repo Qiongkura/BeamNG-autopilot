@@ -218,12 +218,36 @@ class TestArmsComparison:
 
 
 class TestRejectionsOnWrongMaps:
-    """错误地图必须能被拒绝（计划原话）。"""
+    """错误地图必须能被拒绝（计划原话）。
 
-    def test_a_map_pointing_the_other_way_is_rejected(self):
+    2026-09-24 更正：旧版把"链路方向"当**有向**的（`direction_rad=pi` 判硬冲突）。
+    标线**没有箭头**，所以"反向"不是反证；判据改为**轴比对**（mod 180），
+    "反向"作为**并列诊断**报告（`sense_delta_deg` / `direction_sense:*`）而不再否决。
+    实测量级：三次**沿路行驶**的实车运行（33/48/59 个候选）里弦参考的方向一致性都是 100%——
+    所以这个改动在车头朝路时是恒等变换，只在车头与道路无关时把伪 180° 去掉。
+    """
+
+    def test_a_map_pointing_the_other_way_is_reported_not_penalised(self):
         r = associate_candidate(_cand(bearing_rad=0.0),
                                 _prior(direction_rad=math.pi))
+        assert r.conflicts == [], "a lane marking has no arrowhead"
+        assert r.sense_delta_deg == pytest.approx(180.0)
+        assert any("direction_sense:flipped" in f for f in r.map_fields)
+        # the axis verdict itself is unchanged and still published
+        assert any("direction_source:chord" in f for f in r.map_fields)
+
+    def test_a_map_across_the_road_is_still_rejected(self):
+        """The axis test must not become a rubber stamp: 90 deg is 90 deg."""
+        r = associate_candidate(_cand(bearing_rad=0.0),
+                                _prior(direction_rad=math.pi / 2.0))
         assert any("direction_mismatch" in c for c in r.conflicts)
+        assert r.sense_delta_deg == pytest.approx(90.0)
+
+    def test_an_aligned_link_says_so(self):
+        r = associate_candidate(_cand(bearing_rad=0.0), _prior(direction_rad=0.0))
+        assert r.conflicts == []
+        assert r.sense_delta_deg == pytest.approx(0.0)
+        assert any("direction_sense:aligned" in f for f in r.map_fields)
 
     def test_a_one_way_map_with_a_two_sided_pair_is_flagged(self):
         r = associate_candidate(_cand(width_m=7.0),

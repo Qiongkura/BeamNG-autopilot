@@ -165,6 +165,12 @@ class AssociationResult:
     conflicts: list[str] = field(default_factory=list)
     abstain: str | None = None
     map_fields: list[str] = field(default_factory=list)
+    #: |bearing - reference| WITHOUT the axis reduction (0..180).  A lane
+    #: marking has no arrowhead, so the sense is not evidence - but a link
+    #: whose stored order runs against the ego's travel is worth SEEING
+    #: (measured at 4 of 5 sampled locations, ~178-179 deg), so it is
+    #: reported next to the axis delta instead of being penalised.
+    sense_delta_deg: float | None = None
 
     def as_dict(self) -> dict:
         return {"candidate_id": self.candidate_id,
@@ -172,7 +178,9 @@ class AssociationResult:
                 "score": round(float(self.score), 4),
                 "conflicts": list(self.conflicts),
                 "abstain": self.abstain,
-                "map_fields": list(self.map_fields)}
+                "map_fields": list(self.map_fields),
+                "sense_delta_deg": (None if self.sense_delta_deg is None
+                                    else round(float(self.sense_delta_deg), 2))}
 
 
 def _wrap(a: float) -> float:
@@ -185,12 +193,34 @@ def _dir_delta_deg(a: float | None, b: float | None) -> float | None:
     return abs(math.degrees(_wrap(float(a) - float(b))))
 
 
+#: Above this the two directions are read as "opposite senses" rather than
+#: as an axis error, i.e. the reference runs against the travel direction.
+SENSE_FLIP_DEG = 135.0
+
+
 def direction_delta_deg(bearing_rad: float | None,
-                        reference_rad: float | None) -> float | None:
-    """Angular distance (deg, 0..180) between a candidate bearing and a
-    reference direction.  Public so a probe can report the SAME quantity
-    the acceptance test grades, instead of re-deriving it."""
-    return _dir_delta_deg(bearing_rad, reference_rad)
+                        reference_rad: float | None, *,
+                        axis: bool = True) -> float | None:
+    """Angular distance (deg) between a candidate bearing and a reference.
+
+    ``axis=True`` (the default, and what the acceptance test grades) treats
+    both directions as ORIENTATION-FREE LINES: a lane marking has no
+    arrowhead, so a sense-sensitive test measures which way round the map's
+    link is stored and which way the ego happens to face, not whether the
+    marking runs along the road.  ``axis=False`` is the raw sense-sensitive
+    distance, kept public so the flip stays reportable.
+
+    Measured, so the choice is not a matter of taste: on three real runs
+    driving along the road (33/48/59 candidates) the chord reference agreed
+    in sense every single time - the axis reduction is therefore a no-op
+    when the ego faces along the road, and only removes the artefact when it
+    does not (a probe that teleports with an arbitrary heading measures
+    ~179 deg differences that are exactly this).
+    """
+    d = _dir_delta_deg(bearing_rad, reference_rad)
+    if d is None or not axis:
+        return d
+    return min(d, 180.0 - d)
 
 
 def direction_reference_rad(prior: "MapLinkPrior | None", *,
@@ -319,16 +349,25 @@ def associate_candidate(cand: PerceptionCandidate, prior: MapLinkPrior | None,
                                   "one_way", "drivability") if getattr(
                                       prior, f, None) is not None]
     res.map_fields.append(f"direction_source:{_ref_source}")
-    dd = _dir_delta_deg(cand.bearing_rad, _ref_dir)
+    # AXIS comparison: a lane marking is a LINE, so the sense of the stored
+    # link order is not evidence against it - it is reported instead (see
+    # direction_delta_deg for the measurement behind that choice).
+    sense = direction_delta_deg(cand.bearing_rad, _ref_dir, axis=False)
+    res.sense_delta_deg = sense
+    if sense is not None:
+        res.map_fields.append(
+            "direction_sense:flipped" if sense > SENSE_FLIP_DEG
+            else "direction_sense:aligned")
+    dd = direction_delta_deg(cand.bearing_rad, _ref_dir)
     if dd is not None:
         if dd > DIR_HARD_DEG:
             res.conflicts.append(
                 f"direction_mismatch: candidate {dd:.0f} deg off the map "
-                f"link direction (hard {DIR_HARD_DEG:.0f})")
+                f"link axis (hard {DIR_HARD_DEG:.0f})")
         elif dd > DIR_TOL_DEG:
             res.conflicts.append(
                 f"direction_loose: candidate {dd:.0f} deg off the map link "
-                f"direction")
+                f"axis")
             score *= (1.0 - W_CONFLICT * 0.5)
         else:
             score *= (1.0 + W_MATCH)
