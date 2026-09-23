@@ -185,6 +185,31 @@ def _dir_delta_deg(a: float | None, b: float | None) -> float | None:
     return abs(math.degrees(_wrap(float(a) - float(b))))
 
 
+def direction_delta_deg(bearing_rad: float | None,
+                        reference_rad: float | None) -> float | None:
+    """Angular distance (deg, 0..180) between a candidate bearing and a
+    reference direction.  Public so a probe can report the SAME quantity
+    the acceptance test grades, instead of re-deriving it."""
+    return _dir_delta_deg(bearing_rad, reference_rad)
+
+
+def direction_reference_rad(prior: "MapLinkPrior | None", *,
+                            use_tangent: bool = False,
+                            direction_source: str | None = None
+                            ) -> tuple[float | None, str]:
+    """``(reference_rad, source)`` - the direction the test grades against.
+
+    The chord is the default; a tangent is used only when asked for AND
+    present, and the recorded source always names the reference that was
+    really used, so a declared source cannot outrun the data.
+    """
+    if prior is None:
+        return None, "chord"
+    if use_tangent and prior.tangent_rad is not None:
+        return float(prior.tangent_rad), (direction_source or "tangent_arc")
+    return prior.direction_rad, "chord"
+
+
 def local_tangent_rad(pos, in_pos, out_pos, radius_m: float):
     """``(tangent, tangent_alt, offset_m, radius)`` from a circular-arc model.
 
@@ -199,7 +224,8 @@ def local_tangent_rad(pos, in_pos, out_pos, radius_m: float):
     dx = float(out_pos[0]) - float(in_pos[0])
     dy = float(out_pos[1]) - float(in_pos[1])
     chord = math.hypot(dx, dy)
-    if chord <= 1e-6 or radius_m is None or not math.isfinite(radius_m)             or radius_m <= 1.0:
+    if (chord <= 1e-6 or radius_m is None
+            or not math.isfinite(radius_m) or radius_m <= 1.0):
         return None, None, None, None
     ux, uy = dx / chord, dy / chord
     px = float(pos[0]) - float(in_pos[0])
@@ -241,7 +267,8 @@ TRUST_RIGHT_HAND_DRIVE = False
 def associate_candidate(cand: PerceptionCandidate, prior: MapLinkPrior | None,
                         *, other_links: int = 0,
                         trust_right_hand_drive: bool | None = None,
-                        use_tangent: bool = False
+                        use_tangent: bool = False,
+                        direction_source: str | None = None
                         ) -> AssociationResult:
     """Map-assisted association score for ONE candidate (shadow).
 
@@ -283,12 +310,11 @@ def associate_candidate(cand: PerceptionCandidate, prior: MapLinkPrior | None,
     # |delta| is 17.9 deg against the chord vs ~80 deg against either
     # tangent sign - those radii are 3.5 m here, i.e. NOT the link's arc
     # radius.  The tangent is therefore opt-in and the source is recorded.
-    _ref_dir = (prior.tangent_rad if (use_tangent
-                                      and prior.tangent_rad is not None)
-                else prior.direction_rad)
-    _ref_source = ("tangent_arc" if (use_tangent
-                                     and prior.tangent_rad is not None)
-                   else "chord")
+    # ``direction_source`` lets a caller name a DIFFERENT tangent source
+    # (e.g. the road graph's polyline); it is only ever recorded when a
+    # tangent really was the reference, so the label cannot outrun the data.
+    _ref_dir, _ref_source = direction_reference_rad(
+        prior, use_tangent=use_tangent, direction_source=direction_source)
     res.map_fields = [f for f in ("link_id", "direction_rad", "lanes_hint",
                                   "one_way", "drivability") if getattr(
                                       prior, f, None) is not None]
@@ -336,13 +362,18 @@ def associate_candidate(cand: PerceptionCandidate, prior: MapLinkPrior | None,
 
 
 def compare_arms(candidates, prior: MapLinkPrior | None, *,
-                 other_links: int = 0, use_tangent: bool = False) -> dict:
+                 other_links: int = 0, use_tangent: bool = False,
+                 direction_source: str | None = None) -> dict:
     """Arm A (perception only) vs arm B (map-assisted), and the diff.
 
     The falsifiable numbers: how many candidate RANKINGS changed, and how
     many of those changes happened while a conflict was recorded.  A map
     that raises a conflicted candidate is producing false acceptance, and
     this comparison counts it instead of arguing about it.
+
+    ``direction_source`` is the label arm B records for the reference it
+    graded against (see ``associate_candidate``), so several arms can be
+    compared on the same candidate set without mis-labelling the source.
     """
     arm_a: list[dict] = []
     arm_b: list[dict] = []
@@ -351,7 +382,9 @@ def compare_arms(candidates, prior: MapLinkPrior | None, *,
     for c in candidates:
         ra = AssociationResult(candidate_id=str(c.cand_id),
                                score=float(c.confidence))
-        rb = associate_candidate(c, prior, other_links=other_links)
+        rb = associate_candidate(c, prior, other_links=other_links,
+                                 use_tangent=use_tangent,
+                                 direction_source=direction_source)
         if rb.abstain:
             # Abstaining means "the map has nothing to say": the perception
             # score is left EXACTLY as arm A had it (the reason is recorded

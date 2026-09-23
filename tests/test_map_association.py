@@ -342,3 +342,77 @@ class TestChordIsTheDefaultReference:
         res = associate_candidate(self._cand(), self._prior(), use_tangent=True)
         assert any("direction_mismatch" in c for c in res.conflicts)
         assert any("direction_source:tangent_arc" in f for f in res.map_fields)
+
+
+class TestTheRecordedSourceNeverOutrunsTheData:
+    """T08 余项: a second tangent source (the map graph's polyline) exists.
+
+    ``in/outRadius`` is 3.5 m on this map - not a road arc radius - so the
+    probe can grade against the map graph's centre-line polyline instead.
+    A declared source is a LABEL, and a label must never claim a reference
+    the test did not use: when no tangent was the reference (not asked for,
+    or none available) the source stays ``chord``.
+    """
+
+    def _cand(self, deg=0.0):
+        from beamng_autopilot.lane.map_association import PerceptionCandidate
+        return PerceptionCandidate(cand_id="c", side="left", kind="solid",
+                                   bearing_rad=math.radians(deg),
+                                   confidence=0.9, span_m=5.0, fresh=True)
+
+    def _prior(self, tangent_deg=None):
+        from beamng_autopilot.lane.map_association import MapLinkPrior
+        return MapLinkPrior(
+            link_id="a->b", direction_rad=0.0, lanes_hint=2,
+            tangent_rad=(None if tangent_deg is None
+                         else math.radians(tangent_deg)),
+            direction_source="chord")
+
+    def test_a_declared_source_is_only_recorded_when_a_tangent_was_used(self):
+        from beamng_autopilot.lane.map_association import (
+            associate_candidate, direction_reference_rad)
+        prior = self._prior(tangent_deg=25.0)
+        ref, src = direction_reference_rad(prior, use_tangent=True,
+                                          direction_source="tangent_roadnet")
+        assert src == "tangent_roadnet"
+        assert math.degrees(ref) == pytest.approx(25.0)
+        # not asked for -> chord, even though a label was offered
+        ref, src = direction_reference_rad(prior, direction_source="tangent_roadnet")
+        assert src == "chord" and math.degrees(ref) == pytest.approx(0.0)
+        # asked for but nothing to use -> still chord, never a phantom source
+        ref, src = direction_reference_rad(self._prior(), use_tangent=True,
+                                          direction_source="tangent_roadnet")
+        assert src == "chord" and ref == pytest.approx(0.0)
+        res = associate_candidate(self._cand(), self._prior(),
+                                  use_tangent=True,
+                                  direction_source="tangent_roadnet")
+        assert not any("tangent_roadnet" in f for f in res.map_fields)
+
+    def test_the_polyline_arm_is_graded_and_labelled_as_itself(self):
+        from beamng_autopilot.lane.map_association import associate_candidate
+        prior = self._prior(tangent_deg=25.0)
+        res = associate_candidate(self._cand(deg=25.0), prior,
+                                  use_tangent=True,
+                                  direction_source="tangent_roadnet")
+        assert res.conflicts == [], "candidate agrees with the polyline tangent"
+        assert any("direction_source:tangent_roadnet" in f
+                   for f in res.map_fields)
+
+    def test_compare_arms_passes_the_source_through(self):
+        from beamng_autopilot.lane.map_association import compare_arms
+        prior = self._prior(tangent_deg=25.0)
+        rep = compare_arms([self._cand(deg=25.0)], prior, use_tangent=True,
+                           direction_source="tangent_roadnet")
+        row = rep["arm_b"][0]
+        assert "direction_source:tangent_roadnet" in row["map_fields"]
+        assert row["conflicts"] == []
+
+    def test_the_delta_helper_is_the_same_quantity_the_test_grades(self):
+        from beamng_autopilot.lane.map_association import (
+            DIR_HARD_DEG, direction_delta_deg)
+        assert direction_delta_deg(0.0, math.radians(30.0)) == pytest.approx(30.0)
+        assert direction_delta_deg(math.radians(-179.0),
+                                   math.radians(179.0)) == pytest.approx(2.0)
+        assert direction_delta_deg(None, 0.0) is None
+        assert direction_delta_deg(0.0, None) is None
+        assert isinstance(DIR_HARD_DEG, float)
