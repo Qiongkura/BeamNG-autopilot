@@ -67,6 +67,11 @@ def main() -> int:
                     help="output root (default logs/m5_seg/ring_<stamp>)")
     ap.add_argument("--teleport", nargs=3, type=float, default=None,
                     metavar=("X", "Y", "YAW_DEG"))
+    ap.add_argument("--save-annotation", action="store_true",
+                    help="also store the engine palette frame (annotation_raw) "
+                         "for the requested roles: material-level diagnosis "
+                         "(building/sky/grass vs road) needs the palette, not just "
+                         "the 3-class label")
     ap.add_argument("--step", type=int, default=10,
                     help="simulation steps between grabs (moves the car "
                          "slowly if it is already rolling)")
@@ -137,12 +142,19 @@ def main() -> int:
                     continue
                 d = root / role
                 d.mkdir(parents=True, exist_ok=True)
+                _save_ann = bool(args.save_annotation) and role in set(
+                    args.roles or [role])
 
                 idx = counts.get(role, 0)
-                np.savez_compressed(
-                    d / f"frame_{idx:05d}.npz",
-                    colour=np.asarray(sample["colour"], dtype=np.uint8),
-                    label=np.asarray(sample["label"], dtype=np.uint8))
+                _payload = {
+                    "colour": np.asarray(sample["colour"], dtype=np.uint8),
+                    "label": np.asarray(sample["label"], dtype=np.uint8)}
+                if _save_ann:
+                    _payload["annotation_raw"] = np.asarray(
+                        ann, dtype=np.uint8)
+                    _payload["palette_version"] = np.array(
+                        [str(palette.get("version") or "")])
+                np.savez_compressed(d / f"frame_{idx:05d}.npz", **_payload)
                 counts[role] = idx + 1
                 audits[role] = dict(audit)
                 frame_records.append({

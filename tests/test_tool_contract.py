@@ -385,3 +385,62 @@ class TestCandidateIdentity:
         assert len(horizon) == 0
         near = p.project_pixels([cam.cx], [int(cam.height * 0.85)], cam)
         assert len(near) == 1 and 0.0 < float(near[0, 0]) < 30.0
+
+
+class TestFpMaterialDecomp:
+    """T11 baseline: where the line channel's false positives come from.
+
+    The decomposition is only as good as its reference: the engine's own
+    palette.  A run without a saved palette frame, or without a palette at
+    all, must say so instead of reporting an empty table as a clean result.
+    """
+
+    def _tool(self):
+        return _load("m5_fp_material_decomp",
+                     "scripts/m5_fp_material_decomp.py")
+
+    def test_the_material_lut_skips_malformed_entries(self):
+        tool = self._tool()
+        lut = tool.material_lut({"ASPHALT": [28, 28, 28], "BROKEN": None,
+                                 "SHORT": [1, 2], "GRASS": [10, 200, 10]})
+        assert lut[(28, 28, 28)] == "ASPHALT"
+        assert lut[(10, 200, 10)] == "GRASS"
+        assert len(lut) == 2
+
+    def test_a_run_without_palette_frames_is_refused(self, tmp_path):
+        import numpy as np
+        tool = self._tool()
+        d = tmp_path / "run" / "front_main"
+        d.mkdir(parents=True)
+        np.savez_compressed(d / "frame_00000.npz",
+                            colour=np.zeros((8, 8, 3), dtype=np.uint8),
+                            label=np.zeros((8, 8), dtype=np.uint8))
+        res = tool.decompose(tmp_path / "run",
+                             {"ASPHALT": [28, 28, 28]})
+        assert "annotation_raw" in res.get("reason", "")
+
+    def test_an_empty_palette_is_refused(self, tmp_path):
+        import numpy as np
+        tool = self._tool()
+        d = tmp_path / "run" / "front_main"
+        d.mkdir(parents=True)
+        np.savez_compressed(d / "frame_00000.npz",
+                            colour=np.zeros((8, 8, 3), dtype=np.uint8),
+                            label=np.zeros((8, 8), dtype=np.uint8),
+                            annotation_raw=np.zeros((8, 8, 3),
+                                                    dtype=np.uint8))
+        res = tool.decompose(tmp_path / "run", {})
+        assert "no palette" in res.get("reason", "")
+
+    def test_a_missing_run_directory_is_refused(self, tmp_path):
+        tool = self._tool()
+        res = tool.decompose(tmp_path / "nope", {"ASPHALT": [28, 28, 28]})
+        assert "no frames" in res.get("reason", "")
+
+    def test_the_palette_sidecar_is_read_without_the_simulator(self, tmp_path):
+        tool = self._tool()
+        (tmp_path / "palette_classes.json").write_text(
+            json.dumps({"ASPHALT": [28, 28, 28]}), encoding="utf-8")
+        pal = tool.load_palette(tmp_path, fetch_live=True)
+        assert pal == {"ASPHALT": [28, 28, 28]}, \
+            "a saved sidecar must win, so no simulator is touched"
