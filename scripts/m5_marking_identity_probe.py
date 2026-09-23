@@ -321,18 +321,28 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
         if cam is not None:
             eng_lines = engine_lines(label == CLS_LINE, cam)
             cands = []
+            cand_px = np.zeros(label.shape, dtype=bool)
             for mk in ((out.meta.get("markings") if out is not None else None)
                        or []):
                 px = np.asarray(mk.pixels) if mk.pixels is not None                     else np.empty((0, 2))
                 if px.size == 0:
                     continue
+                _ui = np.clip(np.round(px[:, 0]).astype(int), 0,
+                              label.shape[1] - 1)
+                _vi = np.clip(np.round(px[:, 1]).astype(int), 0,
+                              label.shape[0] - 1)
+                cand_px[_vi, _ui] = True
                 gp = project_pixels(px[:, 0], px[:, 1], cam, stride=2)
                 if len(gp) == 0:
                     continue
                 lat = float(np.median(gp[:, 1]))
+                prov = dict(getattr(mk, "meta", None) or {})
                 cands.append({"kind": mk.kind, "colour": mk.color,
                               "lat_m": round(lat, 3),
                               "role": role_of(lat), "n_px": int(len(gp)),
+                              "learned_frac": prov.get("learned_frac"),
+                              "on_road_frac": prov.get("on_road_frac"),
+                              "aspect": prov.get("aspect"),
                               **candidate_label_breakdown(px, label)})
             cands = assign_roles(cands)
             null_shift = float(null_shift_m or 0.0)
@@ -363,6 +373,23 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
             stats["role_agreement_rate"] = (None if not matched
                                             else round(agree / matched, 4))
             stats["candidate_roles"] = by_role
+            # Did the candidate SET cover the engine's paint at all?  This
+            # is the question the per-candidate fractions cannot answer: a
+            # set can be entirely off-paint even when one candidate
+            # overlaps a few paint pixels.
+            eng_mask = (label == CLS_LINE)
+            n_eng = int(eng_mask.sum())
+            stats["candidate_paint_recall"] = (
+                None if n_eng == 0 else
+                round(float((cand_px & eng_mask).sum()) / n_eng, 4))
+            stats["candidates_learned_backed"] = sum(
+                1 for c in cands
+                if (c.get("learned_frac") or 0.0) >= 0.5)
+            stats["candidates_cv_only"] = sum(
+                1 for c in cands
+                if (c.get("learned_frac") or 0.0) < 0.5)
+            stats["line_candidate_gate"] = (out.meta.get("line_candidates")
+                                            if out is not None else None)
             stats["n_candidates_matched_null"] = n_null
             stats["candidates_on_line"] = sum(
                 1 for c in cands if (c.get("on_line_frac") or 0.0) >= 0.5)
@@ -418,6 +445,9 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
         "candidates_on_engine_line": total("candidates_on_line"),
         "candidates_on_road_only": total("candidates_on_road_only"),
         "candidates_off_road": total("candidates_off_road"),
+        "candidates_learned_backed": total("candidates_learned_backed"),
+        "candidates_cv_only": total("candidates_cv_only"),
+        "candidate_paint_recall_p50": p50("candidate_paint_recall"),
         "precision_p50": p50("precision"),
         "recall_p50": p50("recall"),
         "iou_p50": p50("iou"),
