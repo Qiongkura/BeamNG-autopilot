@@ -15,6 +15,7 @@
 | 未跟踪（有意不提交） | `.git.bak-20260920/`、`.workbuddy-ai/`、`rescue-20260920/` |
 | 有效开关 | `BEHAVIOUR_SWITCHES` 共 22 项，本轮 shell **全部未设**（继承模块默认）；`BEAMNG_LINE_REFINE`、`BEAMNG_LINE_CAND_GATE` 均走默认（前者 `off`，后者 `on`） |
 | 模型哈希（sha256 前 16） | `v13b` `7c0075677d26257d`；`ft_t08` `2bca9a850c2f99fe`；**`ft_t11` `a4c6e07e1b53b935`** |
+| 跨地图冻结清单 | `frozen_holdout_eastcoast.json` 帧 digest **`92116b54d717117d`**（`east_coast_usa`，25 帧，训练集无该地图帧） |
 | 冻结清单 | `frozen_holdout_wide2.json` 文件 `35685e3dbc989fa5` / 帧 digest **`5af57693878615cf`**；`frozen_holdout_lines2.json` 文件 `0dd569e29ba20e4c` / 帧 digest `a0f229e0a5a4531f`（后者已在 §5.7 消耗） |
 | 训练 run 清单 | `ident_probe_20260923/front_main`、`ident_material_20260923/front_main`、`holdout_town_20260923/front_main`、`holdout_lines_20260923/front_main`、`diverse_wide_20260924/front_main`、`diverse_town_20260924/front_main`、`_ft_probe5_{junction,straight,plain}`（静止采集各取前 5 帧）= **188 帧** |
 | 控制权冲突 | 本轮**没有**接任何驾驶；生产的 `default_model_path()` 仍指向 `logs/m5_seg/seg_model/best.pt`，本轮的 `ft_t11` **未被任何驾驶路径引用**（可用 `grep -r seg_model_v13b_ft_t11 beamng_autopilot/` 复核为空） |
@@ -80,7 +81,12 @@
 | 微调的退化场景靠"场景多样化数据"消除 | 是（产出 `ft_t11`，188 帧） | 加 `diverse_wide/town` + 三个静止场景各 5 帧 | 路缘位姿 0.000/0.000 → **0.554/0.411**；城郊引道 0.000/0.000 → **0.575/0.631**；`frozen_wide2` precision 0.265→**0.597**、recall 0.942→0.987、IoU 0.261→0.592 | **支持**（两处退化消失；独立路段 2.3×） | **未在未见地图/街区验证**；同一街走廊、同一会话 |
 | `ft_t11` 应接入生产 | **未激活** | — | 静态指标改善，但没有闭环与全链验收 | **未支持**（不接线） | 驾驶层收益与风险 |
 
-**未测清单（不得当成通过）**：跨地图/跨街区未见场景；夜间/强光/阴影下的线通道；鱼眼域**微调后**的增益
+**本轮补充的跨地图结果**：`east_coast_usa`（25 帧，训练集无该地图）上 `v13b` 基线 precision 0.044 / recall 0.569 /
+IoU 0.043 → `ft_t11` **0.303 / 0.345 / 0.192**（precision 7×、IoU 4.5×，**但跨地图召回从 0.987 掉到 0.345**）。
+跨地图**训练**数据采集三次尝试均在 `east_coast_usa` 上中断（单视角环同样中断，固定位姿采集成功）→
+登记为模拟器阻断 + 下一步配方（路网引导沿路采样）。
+
+**未测清单（不得当成通过）**：跨地图**训练数据**与跨街区未见场景；夜间/强光/阴影下的线通道；鱼眼域**微调后**的增益
 （本轮只把鱼眼帧采进数据，未单独评估）；驾驶层的碰撞/压线/出铺装/停车/推进/deadline；
 `ft_t11` 的推理延迟；多 seed 方差。
 
