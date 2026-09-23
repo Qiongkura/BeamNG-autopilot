@@ -587,6 +587,201 @@ class TestMapAssocProbeModelFlag:
         assert "Segmenter(" in src and "model_path=args.model" in src
 
 
+class TestMapAssocPairedArms:
+    """T08 余项: all three references are graded on ONE candidate set.
+
+    ``in/outRadius`` are 3.5 m on this map, so the tangent has to come from
+    the map graph's own centre-line polyline.  Two separate runs are NOT a
+    controlled comparison (measured 32 vs 43 candidates between runs), so
+    the chord / arc-tangent / roadnet-polyline arms are built per frame in
+    one process; each arm reports its own direction deviation, its own
+    paint confirmation and its own joint gate.
+    """
+
+    def _probe(self):
+        return _load("m5_map_assoc_probe", "scripts/m5_map_assoc_probe.py")
+
+    def _cand(self, probe, cand_id, bearing_deg, *, on_line=None,
+              on_road=None, fresh=True):
+        import math as _math
+        c = probe.PerceptionCandidate(
+            cand_id=cand_id, side="left", kind="solid",
+            bearing_rad=(None if bearing_deg is None
+                         else _math.radians(bearing_deg)),
+            confidence=0.9, span_m=5.0, fresh=fresh)
+        if on_line is not None:
+            c.__dict__["on_line_frac"] = on_line
+        if on_road is not None:
+            c.__dict__["on_road_frac"] = on_road
+        return c
+
+    def _prior(self, probe, tangent_deg=None):
+        import math as _math
+        return probe.MapLinkPrior(
+            link_id="a->b", direction_rad=0.0, lanes_hint=2,
+            tangent_rad=(None if tangent_deg is None
+                         else _math.radians(tangent_deg)),
+            direction_source="chord")
+
+    def test_the_direction_deviation_is_measured_per_reference(self):
+        import math as _math
+        probe = self._probe()
+        cands = [self._cand(probe, "mk0", 0.0)]
+        prior = self._prior(probe, tangent_deg=20.0)
+        chord = probe._direction_error(cands, prior)
+        arc = probe._direction_error(cands, prior, use_tangent=True,
+                                     direction_source="tangent_arc")
+        road = probe._direction_error(
+            cands, probe.MapLinkPrior(link_id="a->b", direction_rad=0.0,
+                                      tangent_rad=_math.radians(30.0)),
+            use_tangent=True, direction_source="tangent_roadnet")
+        assert chord["reference_source"] == "chord"
+        assert chord["median_deg"] == 0.0 and chord["n"] == 1
+        assert arc["median_deg"] == 20.0 and arc["within_hard_frac"] == 1.0
+        assert road["median_deg"] == 30.0
+        assert road["reference_source"] == "tangent_roadnet"
+
+    def test_a_polyline_that_disagrees_is_reported_as_a_hard_deviation(self):
+        import math as _math
+        probe = self._probe()
+        road = probe._direction_error(
+            [self._cand(probe, "mk0", 0.0)],
+            probe.MapLinkPrior(link_id="a->b", direction_rad=0.0,
+                               tangent_rad=_math.radians(60.0)),
+            use_tangent=True, direction_source="tangent_roadnet")
+        assert road["median_deg"] == 60.0
+        assert road["within_hard_frac"] == 0.0
+
+    def test_an_unmeasurable_bearing_is_an_empty_block_not_a_zero(self):
+        probe = self._probe()
+        cand = self._cand(probe, "mk0", None)
+        blk = probe._direction_error([cand], self._prior(probe))
+        assert blk["n"] == 0 and "median_deg" not in blk
+        assert blk["delta_deg"] == []
+
+    def test_the_aggregate_keeps_one_block_per_arm(self):
+        """Same frame, two arms, different verdicts - a paired comparison."""
+        probe = self._probe()
+        painted = self._cand(probe, "mk0", 0.0, on_line=0.8, on_road=0.8)
+        unpainted = self._cand(probe, "mk1", 0.0, on_line=0.0, on_road=1.0)
+        cands = [dict(c.__dict__) for c in (painted, unpainted)]
+        prior = self._prior(probe, tangent_deg=60.0)
+        arm_priors = {
+            "chord": (prior, False, "chord"),
+            "tangent_roadnet": (prior, True, "tangent_roadnet"),
+        }
+        rows, arms_dir = {}, {}
+        for arm, (pr, use, src) in arm_priors.items():
+            rep = probe.compare_arms([painted, unpainted], pr,
+                                     use_tangent=use, direction_source=src)
+            rows[arm] = rep["arm_b"]
+            arms_dir[arm] = probe._direction_error([painted, unpainted], pr,
+                                                   use_tangent=use,
+                                                   direction_source=src)
+        fr = {"frame": 0, "link_id": "a->b", "direction_deg": 0.0,
+              "tangent_deg": 60.0, "tangent_alt_deg": None,
+              "direction_source": "chord", "arc_offset_m": None,
+              "radius_m": None, "n_candidates": 2, "rows": rows["chord"],
+              "rank_changed": False, "arms": rows,
+              "arms_direction": arms_dir,
+              "arms_rank_changed": {a: False for a in arm_priors},
+              "candidates": cands}
+        agg = probe._aggregate([fr])
+        assert agg["arm_order"] == ["chord", "tangent_roadnet"]
+        chord, road = agg["arms"]["chord"], agg["arms"]["tangent_roadnet"]
+        # the chord arm accepts both; only one of them is on engine paint
+        assert (chord["accepted"], chord["hard"]) == (2, 0)
+        assert chord["paint"]["false_acceptance"] == 1
+        assert chord["paint"]["judged"] == 2
+        assert chord["joint_gate"]["accepted"] == 1
+        assert chord["joint_gate"]["dropped_road_only"] == 1
+        # the 60 deg polyline tangent rejects both, so no false acceptance
+        assert (road["accepted"], road["hard"]) == (0, 2)
+        assert road["paint"]["false_acceptance"] == 0
+        assert road["paint"]["false_rejection"] == 1
+        assert road["joint_gate"]["dropped_paint_confirmed"] == 1
+        assert road["direction"]["median_deg"] == 60.0
+        assert chord["direction"]["median_deg"] == 0.0
+        # top level stays the PRIMARY arm's view (old evidence comparable)
+        assert agg["accepted"] == 2 and agg["arms"]["chord"]["accepted"] == 2
+        assert agg["paint"]["false_acceptance"] == 1
+
+    def test_the_joint_buckets_sum_to_the_judged_rows(self):
+        """Every judged candidate lands in exactly one joint-gate bucket."""
+        probe = self._probe()
+        cands = [self._cand(probe, "p0", 0.0, on_line=0.9, on_road=0.9),
+                 self._cand(probe, "p1", 0.0, on_line=0.0, on_road=0.9),
+                 self._cand(probe, "p2", 0.0, on_line=0.0, on_road=0.0),
+                 self._cand(probe, "p3", 60.0, on_line=0.9, on_road=0.9),
+                 self._cand(probe, "p4", 0.0, on_line=None, on_road=0.9)]
+        rows = [{"candidate_id": c.cand_id, "conflicts": []} for c in cands]
+        rows[3] = {"candidate_id": "p3", "conflicts": [
+            "direction_mismatch: candidate 60 deg off the map link direction"]}
+        fr = {"frame": 0, "link_id": "a->b", "direction_deg": 0.0,
+              "tangent_deg": None, "tangent_alt_deg": None,
+              "direction_source": "chord", "arc_offset_m": None,
+              "radius_m": None, "n_candidates": len(rows), "rows": rows,
+              "rank_changed": False,
+              "candidates": [dict(c.__dict__) for c in cands]}
+        agg = probe._aggregate([fr])
+        j = agg["joint_gate"]
+        assert j["judged"] == 4, "p4 has no paint fraction and is not judged"
+        assert j["accepted"] == 1
+        assert j["dropped_paint_confirmed"] == 1
+        assert j["dropped_road_only"] == 1
+        assert j["dropped_off_road"] == 1
+        assert j["buckets_sum_to_judged"] is True
+        po = agg["paint_only_gate"]
+        assert (po["accepted"], po["direction_conflicted"]) == (2, 1), \
+            "paint alone keeps the direction-condemned candidate"
+
+    def test_an_abstained_candidate_is_not_a_false_acceptance(self):
+        probe = self._probe()
+        cand = self._cand(probe, "mk0", 0.0, on_line=0.0, on_road=1.0,
+                          fresh=False)
+        rows = [{"candidate_id": "mk0", "conflicts": [],
+                 "abstain": "candidate is not a fresh observation"}]
+        fr = {"frame": 0, "link_id": "a->b", "direction_deg": 0.0,
+              "tangent_deg": None, "tangent_alt_deg": None,
+              "direction_source": "chord", "arc_offset_m": None,
+              "radius_m": None, "n_candidates": 1, "rows": rows,
+              "rank_changed": False,
+              "candidates": [dict(cand.__dict__)]}
+        agg = probe._aggregate([fr])
+        assert agg["abstain"] == 1 and agg["accepted"] == 0
+        p = agg["paint"]
+        assert p["measured"] == 1 and p["judged"] == 0
+        assert p["false_acceptance"] == 0
+        assert p["false_acceptance_rate"] is None, \
+            "a refusal has no rate - it is not a denominator"
+        assert agg["joint_gate"]["accepted"] == 0
+
+    def test_the_aggregate_reports_the_pooled_per_frame_medians(self):
+        probe = self._probe()
+        cands = [self._cand(probe, "mk0", 0.0)]
+        out = []
+        for k in range(2):
+            out.append({"frame": k, "link_id": "a->b", "direction_deg": 0.0,
+                        "tangent_deg": None, "tangent_alt_deg": None,
+                        "direction_source": "chord", "arc_offset_m": None,
+                        "radius_m": None, "n_candidates": 1, "rows": [],
+                        "rank_changed": False, "candidates": [],
+                        "arms": {"chord": []},
+                        "arms_direction": {"chord": probe._direction_error(
+                            cands, self._prior(probe))},
+                        "arms_rank_changed": {"chord": False}})
+        agg = probe._aggregate(out)
+        d = agg["arms"]["chord"]["direction"]
+        assert d["n"] == 2 and d["median_deg"] == 0.0
+        assert d["frames_measured"] == 2
+        assert d["per_frame_median_deg"] == [0.0, 0.0]
+
+    def test_the_cli_can_skip_the_map_graph(self):
+        src = (ROOT / "scripts" / "m5_map_assoc_probe.py").read_text(
+            encoding="utf-8")
+        assert '"--no-roadnet"' in src
+
+
 class TestCandidateBearingOrientation:
     """A marking stored backwards must not read as a 180-degree conflict.
 
@@ -692,3 +887,53 @@ class TestMapAssocFalseAcceptance:
             encoding="utf-8")
         assert '"--frames"' in src and '"--direction"' in src
         assert '"--annotations"' in src
+
+
+class TestRoadnetPolylineTangent:
+    """T08: the tangent comes from the map GRAPH, not the 3.5 m radii.
+
+    ``inRadius/outRadius`` are not road arc radii on this map (measured),
+    so the tangent arm now uses ``RoadNetwork.nearby_polylines`` - the same
+    node graph the routing uses.  A +-10 m window on NODE arc positions can
+    contain a single node (measured with a 10 m spacing), so the immediate
+    neighbours are the fallback; a missing graph returns None rather than a
+    guessed direction.
+    """
+
+    def _tool(self):
+        return _load("m5_map_assoc_probe", "scripts/m5_map_assoc_probe.py")
+
+    class _RN:
+        ready = True
+
+        def nearby_polylines(self, xy, radius=60.0):
+            import numpy as _np
+            return [_np.array([[0.0, 0.0], [10.0, 0.0], [20.0, 0.0],
+                               [30.0, 3.0], [40.0, 6.0]])]
+
+    def test_a_straight_run_gives_the_run_direction(self):
+        import math
+        import numpy as np
+        tool = self._tool()
+        t, span, off = tool.roadnet_tangent_rad(self._RN(),
+                                                np.array([10.0, 0.0, 0.0]), 0.0)
+        assert math.degrees(t) == pytest.approx(0.0, abs=1e-6)
+        assert span == pytest.approx(20.0)
+        assert off == pytest.approx(0.0)
+
+    def test_a_bend_gives_the_local_direction_not_the_far_end(self):
+        import math
+        import numpy as np
+        tool = self._tool()
+        t, span, off = tool.roadnet_tangent_rad(
+            self._RN(), np.array([33.0, 3.5, 0.0]), math.radians(15.0))
+        assert t is not None, "the neighbour fallback must beat the window"
+        deg = math.degrees(t)
+        assert 10.0 < deg < 25.0, f"local bend direction, got {deg:.1f}"
+        assert span is not None and span > 0.0
+
+    def test_a_missing_graph_is_not_a_guessed_direction(self):
+        import numpy as np
+        tool = self._tool()
+        assert tool.roadnet_tangent_rad(None, np.zeros(3), 0.0) == (None, None,
+                                                                    None)
