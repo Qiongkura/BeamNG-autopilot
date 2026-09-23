@@ -60,6 +60,10 @@ def main() -> int:
     ap.add_argument("--runtime", choices=("auto", "steam", "tech"),
                     default="tech")
     ap.add_argument("--attach", action="store_true")
+    ap.add_argument("--map", type=str, default="italy",
+                    help="map for the connector; the ATTACH path uses whatever "
+                         "the running session already has loaded, so this only "
+                         "matters when the collector must load the scenario")
     ap.add_argument("--frames", type=int, default=30)
     ap.add_argument("--roles", nargs="*", default=None,
                     help="ring roles to collect (default: the whole ring)")
@@ -87,7 +91,7 @@ def main() -> int:
         prepare_annotation_sample)
 
     conn = BeamNGConnector(
-        "italy", "etk800",
+        str(args.map), "etk800",
         port=config.runtime_port(args.runtime),
         home=config.runtime_home(args.runtime))
     stamp = time.strftime("%Y%m%d_%H%M%S")
