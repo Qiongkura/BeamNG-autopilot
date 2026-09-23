@@ -64,6 +64,10 @@ class FrameRef:
     view: str = ""
     #: True when ``t`` is a frame index because no wall clock was recorded.
     t_is_index: bool = False
+    #: The recording's own file path, when the collector wrote one: the
+    #: strongest duplicate evidence there is (a copied "golden frame" has
+    #: two paths or two identical bytes, not two positions in time).
+    path: str = ""
 
     @property
     def group(self) -> str:
@@ -146,7 +150,8 @@ def frame_refs_from_meta(meta, *, run: str, start_index: int = 0):
             exposure=exposure,
             view=str(rec.get("view") or rec.get("role") or ""),
             line_frac=fraq,
-            hard_neg=float(rec.get("hard_neg") or 0.0)))
+            hard_neg=float(rec.get("hard_neg") or 0.0),
+            path=str(rec.get("path") or rec.get("file") or "")))
     notes: list[str] = []
     if not map_name:
         notes.append(f"{run}: no map_name in the recording; the group is "
@@ -198,6 +203,156 @@ def cross_view_leak(plan, refs=None) -> dict:
             "leaked_groups": leaked,
             "reason": ("" if groups else
                        "no exposure counters in this recording")}
+
+
+def duplicate_groups(refs) -> dict:
+    """Groups of frames that are the SAME SAMPLE recorded more than once.
+
+    The plan's T10 wants duplicate samples reported SEPARATELY from frame
+    and group overlap, because a copied "golden frame" inflates whichever
+    side it lands on while looking like two independent samples.  Evidence
+    is used in order of strength and each group says which one fired:
+
+    * ``same_path`` - the recording names the same file twice;
+    * ``same_exposure_view`` - the same grab, same camera, twice;
+    * ``same_wall_clock`` - the same instant in the same view twice.
+
+    Two VIEWS of one exposure are NOT duplicates (that is the cross-view
+    case, reported separately), and a recording without paths, exposures
+    or wall clocks yields an empty mapping - the caller must then report
+    that it could not check, not that it passed.
+    """
+    out: dict[str, dict] = {}
+    seen_path: dict[str, list] = {}
+    seen_exp: dict[tuple, list] = {}
+    seen_t: dict[tuple, list] = {}
+    for r in refs:
+        if r.path:
+            seen_path.setdefault(str(r.path), []).append(r)
+        if r.exposure is not None:
+            seen_exp.setdefault((r.group, int(r.exposure), r.view),
+                                []).append(r)
+        if r.t_wall is not None:
+            seen_t.setdefault((r.group, r.view, round(float(r.t_wall), 3)),
+                              []).append(r)
+    # One finding per set of frames, carrying the STRONGEST evidence that
+    # fired for it: a recording that writes paths AND exposures would
+    # otherwise report the same duplicate twice and inflate the count.
+    best: dict[frozenset, tuple] = {}
+
+    def _add(key: str, why: str, rank: int, members: list) -> None:
+        if len(members) <= 1:
+            return
+        ids = frozenset(int(m.index) for m in members)
+        if ids in best and best[ids][0] <= rank:
+            return
+        best[ids] = (rank, key, why, sorted(ids))
+
+    for path, members in sorted(seen_path.items()):
+        _add(f"path:{path}", "same_path", 0, members)
+    for (group, exp, view), members in sorted(seen_exp.items()):
+        _add(f"{group}#e{exp}:{view}", "same_exposure_view", 1, members)
+    for (group, view, t), members in sorted(seen_t.items()):
+        _add(f"{group}@{t}:{view}", "same_wall_clock", 2, members)
+    for _, key, why, ids in best.values():
+        out[key] = {"why": why, "n": len(ids), "indexes": ids}
+    return out
+
+
+def _same_sample_pairs(refs) -> set:
+    """Index pairs that are the same sample (duplicate or same exposure)."""
+    pairs = set()
+    for info in duplicate_groups(refs).values():
+        idx = info["indexes"]
+        for i, a in enumerate(idx):
+            for b in idx[i + 1:]:
+                pairs.add(frozenset((a, b)))
+    for members in cross_view_groups(refs).values():
+        idx = [int(m.index) for m in members]
+        for i, a in enumerate(idx):
+            for b in idx[i + 1:]:
+                pairs.add(frozenset((a, b)))
+    return pairs
+
+
+def temporal_neighbours(refs, *, gap_s: float = 0.5,
+                        exclude_pairs=None) -> list:
+    """Frame PAIRS closer in wall-clock time than ``gap_s``.
+
+    Adjacent segments that a split must not separate: two frames recorded
+    a fraction of a second apart are the same moment of the same drive,
+    so putting one in training and the other in validation leaks content
+    even when their indexes, groups and exposures all differ.  Pairs that
+    are already reported as duplicates or as one exposure seen by several
+    views are EXCLUDED (``exclude_pairs``), so the four statements stay
+    separate.  Only frames with a real wall clock participate.
+    """
+    skip = exclude_pairs or set()
+    timed = [r for r in refs if r.t_wall is not None]
+    timed.sort(key=lambda r: float(r.t_wall))
+    out = []
+    for a, b in zip(timed, timed[1:]):
+        if frozenset((int(a.index), int(b.index))) in skip:
+            continue
+        dt = abs(float(b.t_wall) - float(a.t_wall))
+        if dt <= float(gap_s):
+            out.append({"dt_s": round(dt, 4), "a": int(a.index),
+                        "b": int(b.index),
+                        "groups": sorted({a.group, b.group})})
+    return out
+
+
+def split_audit(plan, refs=None, *, gap_s: float = 0.5) -> dict:
+    """Report every leak kind SEPARATELY, each with whether it could run.
+
+    The plan's T10 lists statements that must not be merged into one "no
+    leak": frame overlap, group overlap, temporal adjacency, duplicated
+    samples, and the cross-view exposure case.  Each section carries
+    ``checked`` plus a reason when it could not run, so a recording
+    without clocks reports "unchecked" rather than "clean".
+    """
+    all_refs = list(refs if refs is not None else
+                    (list(plan.train) + list(plan.val)))
+    train_idx = {int(r.index) for r in plan.train}
+    base = leak_check(plan, all_refs)
+    dup = duplicate_groups(all_refs)
+    dup_cross = [k for k, v in dup.items()
+                 if len({i in train_idx for i in v["indexes"]}) > 1]
+    near = temporal_neighbours(all_refs, gap_s=gap_s,
+                               exclude_pairs=_same_sample_pairs(all_refs))
+    near_cross = [p for p in near
+                  if len({p["a"] in train_idx, p["b"] in train_idx}) > 1]
+    xview = cross_view_leak(plan, all_refs)
+    timed = [r for r in all_refs if r.t_wall is not None]
+    return {
+        "frame_overlap": {"checked": True,
+                          "n": len(base["leaked_frames"]),
+                          "detail": base["leaked_frames"][:8]},
+        "group_overlap": {"checked": True,
+                          "n": len(base["leaked_groups"]),
+                          "detail": base["leaked_groups"][:8]},
+        "temporal_adjacency": {
+            "checked": bool(timed),
+            "n_pairs": len(near),
+            "n_crossing": len(near_cross),
+            "gap_s": float(gap_s),
+            "detail": near_cross[:6],
+            "reason": ("" if timed else
+                       "no wall clock in this recording: adjacency "
+                       "unchecked")},
+        "duplicates": {"checked": bool(dup),
+                       "n_groups": len(dup),
+                       "n_crossing": len(dup_cross),
+                       "detail": dup_cross[:6],
+                       "reason": ("" if dup else
+                                  "no duplicate evidence available "
+                                  "(no path/exposure/wall clock)")},
+        "cross_view_exposure": {"checked": bool(xview["checked"]),
+                                "n_groups": int(xview["n_cross_view_groups"]),
+                                "n_crossing": len(xview["leaked_groups"]),
+                                "detail": xview["leaked_groups"][:6],
+                                "reason": xview["reason"]},
+    }
 
 
 def split_by_group(refs, val_frac: float = 0.2, *,
