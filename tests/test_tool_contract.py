@@ -203,8 +203,8 @@ class TestFreezeHoldout:
         fh = _load("m5_freeze_holdout", "scripts/m5_freeze_holdout.py")
         d = self._collection(tmp_path, "coll_c", frames=4)
         out = tmp_path / "frozen.json"
-        rc = fh.main(["--runs", str(d), "--holdout-all", "--out", str(out),
-                      "--json", str(tmp_path / "rep.json")])
+        rc = fh.main(["--runs", str(d), "--holdout-all", "--min-frames", "4",
+                      "--out", str(out), "--json", str(tmp_path / "rep.json")])
         assert rc == 0
         rep = json.loads((tmp_path / "rep.json").read_text(encoding="utf-8"))
         assert rep["n_val"] == 4 and rep["n_train"] == 0
@@ -218,10 +218,10 @@ class TestFreezeHoldout:
         fh = _load("m5_freeze_holdout", "scripts/m5_freeze_holdout.py")
         d = self._collection(tmp_path, "coll_d")
         out = tmp_path / "frozen.json"
-        assert fh.main(["--runs", str(d), "--holdout-all",
+        assert fh.main(["--runs", str(d), "--holdout-all", "--min-frames", "1",
                         "--out", str(out)]) == 0
         capsys.readouterr()
-        assert fh.main(["--runs", str(d), "--holdout-all",
+        assert fh.main(["--runs", str(d), "--holdout-all", "--min-frames", "1",
                         "--out", str(out)]) == 4
         assert "--force" in capsys.readouterr().out
 
@@ -531,3 +531,46 @@ class TestFollowRoadPlacement:
         src = (ROOT / "scripts" / "m5_collect_seg_ring.py").read_text(
             encoding="utf-8")
         assert '"--follow-road"' in src and "ROADNET" in src
+
+
+class TestFreezeHoldoutSizeGuard:
+    """A 1-frame "holdout" is an artefact, not a test set.
+
+    Measured: a walk that stopped after one placement still produced a run
+    directory, and the freeze tool happily wrote a 1-frame manifest.  The
+    guard refuses a set below ``--min-frames`` unless ``--force`` is given,
+    so a failed collection cannot masquerade as an evaluation baseline.
+    """
+
+    def _tool(self):
+        return _load("m5_freeze_holdout", "scripts/m5_freeze_holdout.py")
+
+    def _run(self, tmp_path, frames: int):
+        d = tmp_path / "coll" / "front_main"
+        d.mkdir(parents=True, exist_ok=True)
+        for i in range(frames):
+            (d / f"frame_{i:05d}.npz").write_bytes(b"")
+        return d
+
+    def test_a_one_frame_set_is_refused(self, tmp_path, capsys):
+        tool = self._tool()
+        d = self._run(tmp_path, 1)
+        rc = tool.main(["--runs", str(d), "--holdout-all",
+                        "--out", str(tmp_path / "f.json")])
+        assert rc == 5
+        assert not (tmp_path / "f.json").exists()
+        assert "artefact" in capsys.readouterr().out
+
+    def test_force_still_allows_a_deliberate_tiny_set(self, tmp_path):
+        tool = self._tool()
+        d = self._run(tmp_path, 2)
+        rc = tool.main(["--runs", str(d), "--holdout-all", "--min-frames", "2",
+                        "--out", str(tmp_path / "f.json")])
+        assert rc == 0 and (tmp_path / "f.json").is_file()
+
+    def test_a_normal_set_passes_the_default_guard(self, tmp_path):
+        tool = self._tool()
+        d = self._run(tmp_path, 6)
+        rc = tool.main(["--runs", str(d), "--holdout-all",
+                        "--out", str(tmp_path / "f.json")])
+        assert rc == 0

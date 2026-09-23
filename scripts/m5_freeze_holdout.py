@@ -62,6 +62,10 @@ def main(argv=None) -> int:
     ap.add_argument("--dev-runs", nargs="*", default=[],
                     help="run names (or paths) already used for development; "
                          "freezing one of these is refused")
+    ap.add_argument("--min-frames", type=int, default=5,
+                    help="refuse to freeze a set smaller than this: a "
+                         "1-frame holdout is an artefact, not a test set "
+                         "(measured: a failed walk froze exactly that)")
     ap.add_argument("--val-frac", type=float, default=0.35)
     ap.add_argument("--holdout-all", action="store_true",
                     help="the VALIDATION side is every frame of --runs "
@@ -96,6 +100,11 @@ def main(argv=None) -> int:
         r, nxt = _refs_for_run(rd, nxt)
         refs.extend(r)
         per_run[rd.name] = len(r)
+    if len(refs) < int(args.min_frames) and not args.force:
+        print(f"[freeze] REFUSING: only {len(refs)} frame(s); a set this "
+              f"small is an artefact - pass --force if that is really "
+              f"intended")
+        return 5
     plan = split_by_group(refs, val_frac=float(args.val_frac))
     if args.holdout_all:
         # A locked holdout is the WHOLE held-out set: no frame of it may
