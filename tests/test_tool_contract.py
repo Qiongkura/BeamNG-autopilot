@@ -465,6 +465,50 @@ class TestRingCollectorStepM:
         assert "safe_teleport" in src
 
 
+class TestCollectedMapIdentity:
+    """The recorded map must be the SESSION's, not the argument's.
+
+    Measured defect: the collector wrote the literal ``"italy"`` while the
+    running session had ``east_coast_usa`` / ``gridmap_v2`` loaded, so two
+    ring collections carry the wrong map and the training entry's map
+    identity is wrong for them.  ``--map`` is only what the connector was
+    told to load, and on ``--attach`` that says nothing about the session.
+    """
+
+    def _tool(self):
+        return _load("m5_collect_seg_ring",
+                     "scripts/m5_collect_seg_ring.py")
+
+    class _Scenario:
+        def __init__(self, level):
+            self._level = level
+
+        def get_current(self):
+            if self._level is None:
+                raise RuntimeError("scenario not started")
+            return type("S", (), {"level": self._level})()
+
+    def test_the_session_map_wins_over_the_argument(self):
+        tool = self._tool()
+        bng = type("B", (), {"scenario": self._Scenario("east_coast_usa")})()
+        name, source = tool.session_map_name(bng, "italy")
+        assert name == "east_coast_usa" and source != "argument-fallback"
+
+    def test_a_session_that_cannot_be_asked_falls_back_and_says_so(self):
+        tool = self._tool()
+        name, source = tool.session_map_name(self._Scenario(None), "italy")
+        assert name == "italy" and source == "argument-fallback"
+        name, source = tool.session_map_name(object(), "gridmap_v2")
+        assert name == "gridmap_v2" and source == "argument-fallback"
+
+    def test_the_hardcoded_map_is_gone_from_the_meta(self):
+        src = (ROOT / "scripts" / "m5_collect_seg_ring.py").read_text(
+            encoding="utf-8")
+        assert '"map_name": "italy"' not in src, \
+            "the literal made two collections claim the wrong map"
+        assert '"map_name_source"' in src
+
+
 class TestFollowRoadPlacement:
     """T10/T11: staying ON the roadnet between placements.
 

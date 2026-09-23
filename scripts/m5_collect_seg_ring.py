@@ -54,6 +54,28 @@ from beamng_autopilot.vision.ring import camera_ring_models
 W, H = 536, 403
 
 
+def session_map_name(bng, fallback: str) -> tuple[str, str]:
+    """``(map_name, source)`` read from the RUNNING session, not the argument.
+
+    Measured defect: this collector wrote the literal ``"italy"`` while the
+    session had ``east_coast_usa`` / ``gridmap_v2`` loaded, so two ring
+    collections carry the wrong map in their meta and the training entry's
+    map identity is wrong for them.  ``--map`` is only what the connector
+    was TOLD to load, and on ``--attach`` that says nothing about the
+    session.  The source is returned too, so a reader can see whether the
+    identity is real or a fallback.
+    """
+    try:
+        sc = getattr(bng, "scenario", None)
+        cur = sc.get_current() if sc is not None else None
+        level = str(getattr(cur, "level", "") or "")
+        if level:
+            return level, "session.get_current().level"
+    except Exception:                        # noqa: BLE001
+        pass
+    return str(fallback), "argument-fallback"
+
+
 def follow_road_step(rn, pos, heading: float, advance_m: float = 2.0,
                      snap_m: float = 6.0):
     """One ROADNET-guided placement step: ``(target_xy, heading, note)``.
@@ -173,6 +195,9 @@ def main() -> int:
         get_ann = getattr(conn.bng, "get_annotations", None)
         tech_ann = get_ann() if callable(get_ann) else None
         palette = annotation_palette(tech_ann)
+        map_name, map_name_source = session_map_name(conn.bng, args.map)
+        print(f"[ring-collect] session map: {map_name} "
+              f"(source: {map_name_source})", flush=True)
         ring, mode = build_camera_ring_provider(
             conn, args.runtime, W, H, roles=(tuple(args.roles)
                                              if args.roles else None),
@@ -289,7 +314,8 @@ def main() -> int:
             "stamp": stamp, "roles": {r: counts[r] for r in sorted(counts)},
             "width": W, "height": H,
             "classes": ["background", "road", "line"],
-            "map_name": "italy",
+            "map_name": map_name,
+            "map_name_source": map_name_source,
             "source_id": f"ring_{stamp}",
             "label_source": "beamng_annotation (road dense; line class is "
                             "NOT provided by the game - see module doc)",
