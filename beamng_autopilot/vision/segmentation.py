@@ -660,6 +660,21 @@ class Segmenter:
         ym = yellow_line_mask(frame_rgb)
         cv_yellow = cv_yellow | ym
         cv_white = cv_white & ~ym
+        # Optional appearance refinement of the mask the CANDIDATES are
+        # built from (T11/T08).  Default OFF: measured on dev scenes the
+        # polarity-agnostic outlier test is a clean win on one scene
+        # (precision 0.194 -> 0.243 at unchanged recall) and a 20-point
+        # recall cost on another, and it cannot repair a mask whose recall
+        # is zero - so it is a switch to A/B, not a new default.
+        # BEAMNG_LINE_REFINE=appearance enables it for the candidate path.
+        if os.environ.get("BEAMNG_LINE_REFINE", "off").lower() in (
+                "appearance", "1", "on"):
+            from beamng_autopilot.vision.seg_probs import refine_line_mask
+            line, _ref_stats = refine_line_mask(
+                line, road_mask if road_mask is not None else line, frame_rgb,
+                on_road_dilate_px=0)
+            if debug is not None:
+                debug["line_refine"] = dict(_ref_stats)
         out: list = []
         white_mask = (line | cv_white).astype(np.uint8) * 255
         if white_mask.any():
