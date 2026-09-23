@@ -188,7 +188,11 @@ def cross_view_leak(plan, refs=None) -> dict:
 
     Frames of the same exposure are the same instant of the same scene, so
     they must never be split - and a plan that has no exposure information
-    reports ``checked=False`` rather than a clean result.
+    reports ``checked=False`` rather than a clean result.  When the list
+    holds only ONE view the cross-view case cannot arise at all, and the
+    reason says so: it is NOT that the recording lacks exposure counters
+    (measured: a single-view training list was told "no exposure counters"
+    while all 173 refs carried one).
     """
     all_refs = list(refs if refs is not None else
                     (list(plan.train) + list(plan.val)))
@@ -199,10 +203,18 @@ def cross_view_leak(plan, refs=None) -> dict:
         sides = {(id(r) in in_train) for r in members}
         if len(sides) > 1:
             leaked.append(key)
+    with_exposure = sum(1 for r in all_refs if r.exposure is not None)
+    if groups:
+        reason = ""
+    elif with_exposure:
+        reason = ("no exposure carries more than one view in this list, so "
+                  "the cross-view case cannot arise here")
+    else:
+        reason = "no exposure counters in this recording"
     return {"checked": bool(groups), "n_cross_view_groups": len(groups),
             "leaked_groups": leaked,
-            "reason": ("" if groups else
-                       "no exposure counters in this recording")}
+            "n_refs_with_exposure": with_exposure,
+            "reason": reason}
 
 
 def duplicate_groups(refs) -> dict:
@@ -213,7 +225,12 @@ def duplicate_groups(refs) -> dict:
     side it lands on while looking like two independent samples.  Evidence
     is used in order of strength and each group says which one fired:
 
-    * ``same_path`` - the recording names the same file twice;
+    * ``same_path`` - the recording names the same file twice.  The path is
+      matched WITHIN one run: collectors write collection-relative paths
+      (``front_main/frame_00000.npz``), so keying on the path alone groups
+      identically-named frames of DIFFERENT collections - measured on a
+      six-collection training list that produced 39 false groups while
+      every frame was unique;
     * ``same_exposure_view`` - the same grab, same camera, twice;
     * ``same_wall_clock`` - the same instant in the same view twice.
 
@@ -228,7 +245,7 @@ def duplicate_groups(refs) -> dict:
     seen_t: dict[tuple, list] = {}
     for r in refs:
         if r.path:
-            seen_path.setdefault(str(r.path), []).append(r)
+            seen_path.setdefault(f"{r.run}|{r.path}", []).append(r)
         if r.exposure is not None:
             seen_exp.setdefault((r.group, int(r.exposure), r.view),
                                 []).append(r)
@@ -324,6 +341,13 @@ def split_audit(plan, refs=None, *, gap_s: float = 0.5) -> dict:
                   if len({p["a"] in train_idx, p["b"] in train_idx}) > 1]
     xview = cross_view_leak(plan, all_refs)
     timed = [r for r in all_refs if r.t_wall is not None]
+    # "checked" must mean "the evidence existed to run this check", NOT
+    # "something was found": collapsing the two made a clean list report
+    # checked=False with the reason "no duplicate evidence available" even
+    # though all 173 refs carried a path, an exposure and a wall clock
+    # (measured on the T13 training list).
+    has_dup_evidence = any(r.path or r.exposure is not None
+                           or r.t_wall is not None for r in all_refs)
     return {
         "frame_overlap": {"checked": True,
                           "n": len(base["leaked_frames"]),
@@ -340,11 +364,16 @@ def split_audit(plan, refs=None, *, gap_s: float = 0.5) -> dict:
             "reason": ("" if timed else
                        "no wall clock in this recording: adjacency "
                        "unchecked")},
-        "duplicates": {"checked": bool(dup),
+        "duplicates": {"checked": has_dup_evidence,
                        "n_groups": len(dup),
                        "n_crossing": len(dup_cross),
+                       "n_evidence": {
+                           "path": sum(1 for r in all_refs if r.path),
+                           "exposure": sum(1 for r in all_refs
+                                           if r.exposure is not None),
+                           "wall_clock": len(timed)},
                        "detail": dup_cross[:6],
-                       "reason": ("" if dup else
+                       "reason": ("" if has_dup_evidence else
                                   "no duplicate evidence available "
                                   "(no path/exposure/wall clock)")},
         "cross_view_exposure": {"checked": bool(xview["checked"]),

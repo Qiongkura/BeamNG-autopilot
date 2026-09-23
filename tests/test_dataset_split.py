@@ -342,6 +342,20 @@ class TestCrossViewGrouping:
         assert rep["checked"] is False and rep["leaked_groups"] == []
         assert "no exposure counters" in rep["reason"]
 
+    def test_a_single_view_list_says_that_is_why_it_could_not_check(self):
+        """The old reason claimed missing exposure counters even when every
+        ref carried one (measured: 173/173 refs, single-view list)."""
+        from beamng_autopilot.vision.dataset_split import (
+            SplitPlan, cross_view_leak)
+        refs = [_ref(0, t_wall=10.0, exposure=0),
+                _ref(1, t_wall=10.5, exposure=1)]
+        plan = SplitPlan(train=[refs[0]], val=[refs[1]])
+        rep = cross_view_leak(plan, refs)
+        assert rep["checked"] is False and rep["leaked_groups"] == []
+        assert rep["n_refs_with_exposure"] == 2
+        assert "no exposure counters" not in rep["reason"]
+        assert "more than one view" in rep["reason"]
+
 
 def _ref(index: int, *, t_wall=None, exposure=None, view="front_main",
          path="", source="s1", map_name="italy", run="run_a"):
@@ -366,6 +380,22 @@ class TestLeakKindsStaySeparate:
         assert audit["frame_overlap"]["n"] == 0, \
             "different indexes are not a frame overlap"
         assert audit["group_overlap"]["n"] == 1, "same source is one group"
+
+    def test_the_same_relative_path_in_two_collections_is_not_a_duplicate(self):
+        """Collectors write collection-RELATIVE paths, so the path alone
+        cannot identify a frame: on a six-collection training list that
+        produced 39 false duplicate groups while every frame was unique."""
+        from beamng_autopilot.vision.dataset_split import duplicate_groups
+        refs = [_ref(0, path="front_main/frame_00000.npz", run="run_a",
+                     source="s1"),
+                _ref(1, path="front_main/frame_00000.npz", run="run_b",
+                     source="s2")]
+        assert duplicate_groups(refs) == {}, \
+            "same relative path, different collection: not the same file"
+        # ...and a genuine repeat inside one collection still fires
+        same = [_ref(0, path="front_main/f0.npz", run="run_a"),
+                _ref(1, path="front_main/f0.npz", run="run_a")]
+        assert len(duplicate_groups(same)) == 1
 
     def test_two_views_of_one_exposure_are_not_duplicates(self):
         from beamng_autopilot.vision.dataset_split import (
@@ -426,3 +456,19 @@ class TestLeakKindsStaySeparate:
         assert audit["duplicates"]["n_groups"] == 0
         assert audit["temporal_adjacency"]["n_pairs"] == 2
         assert audit["temporal_adjacency"]["n_crossing"] == 0
+
+    def test_checked_means_the_check_ran_not_that_it_found_something(self):
+        """Zero duplicates with full evidence is a CLEAN result, not an
+        uncheckable one; the old payload reported checked=False and the
+        reason 'no duplicate evidence' for a list where every frame had a
+        path, an exposure and a wall clock."""
+        from beamng_autopilot.vision.dataset_split import (
+            split_audit, SplitPlan)
+        refs = [_ref(0, t_wall=10.0, exposure=0, path="a/f0.npz"),
+                _ref(1, t_wall=10.4, exposure=1, path="a/f1.npz")]
+        audit = split_audit(SplitPlan(train=refs[:1], val=refs[1:]), refs)
+        dup = audit["duplicates"]
+        assert dup["checked"] is True and dup["n_groups"] == 0
+        assert dup["reason"] == ""
+        assert dup["n_evidence"] == {"path": 2, "exposure": 2,
+                                     "wall_clock": 2}
