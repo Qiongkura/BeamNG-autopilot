@@ -636,3 +636,59 @@ class TestCandidateBearingOrientation:
         assert abs(c.bearing_rad) < math.radians(45), \
             "sideways-but-forward, never backwards"
         assert c.side == "left"
+
+
+class TestMapAssocFalseAcceptance:
+    """T08's required quantity: accepted by the prior, not paint-confirmed.
+
+    Measured on 12 real frames of a painted stretch (chord reference):
+    49 candidates, 19 accepted, only 2 sitting on engine paint -> the
+    strict pixel criterion puts the false-acceptance upper bound at 75%.
+    The aggregator is a pure function, so the arithmetic is pinned here
+    and an UNMEASURED paint check stays empty instead of reading as zero.
+    """
+
+    def _probe(self):
+        return _load("m5_map_assoc_probe", "scripts/m5_map_assoc_probe.py")
+
+    def _frame(self, rows, cands, source="chord", rank=False):
+        return {"frame": 0, "link_id": "a->b", "direction_deg": 0.0,
+                "tangent_deg": None, "tangent_alt_deg": None,
+                "direction_source": source, "arc_offset_m": None,
+                "radius_m": None, "n_candidates": len(rows), "rows": rows,
+                "rank_changed": rank, "candidates": cands}
+
+    def test_the_verdict_and_paint_counts(self):
+        probe = self._probe()
+        rows = [{"candidate_id": "c0", "conflicts": []},
+                {"candidate_id": "c1",
+                 "conflicts": ["direction_mismatch: 60 deg off (hard 45)"]},
+                {"candidate_id": "c2",
+                 "conflicts": ["direction_loose: 30 deg off"]}]
+        cands = [{"cand_id": "c0", "on_line_frac": 0.0, "on_road_frac": 1.0},
+                 {"cand_id": "c1", "on_line_frac": 1.0, "on_road_frac": 0.0},
+                 {"cand_id": "c2", "on_line_frac": 0.0, "on_road_frac": 0.0}]
+        agg = probe._aggregate([self._frame(rows, cands, rank=True)])
+        assert (agg["accepted"], agg["hard"], agg["soft"]) == (1, 1, 1)
+        p = agg["paint"]
+        assert (p["on_paint"], p["on_road_only"], p["off_road"]) == (1, 1, 1)
+        # "accepted" here means the prior did NOT reject it: a soft conflict
+        # has a penalty but still passes, so it counts as a false acceptance
+        # when the paint check does not confirm it (c0 and c2).
+        assert p["false_acceptance"] == 2, "not-rejected but not paint-confirmed"
+        assert p["false_rejection"] == 1, "hard-conflicted but paint-confirmed"
+        assert agg["rank_changed_frames"] == 1
+        assert agg["direction_sources"] == {"chord": 1}
+
+    def test_without_the_paint_check_the_block_stays_empty(self):
+        probe = self._probe()
+        rows = [{"candidate_id": "c0", "conflicts": []}]
+        agg = probe._aggregate([self._frame(rows, [{"cand_id": "c0"}])])
+        assert agg["accepted"] == 1
+        assert agg["paint"] == {}, "an unmeasured quantity is not zero"
+
+    def test_the_cli_exposes_frames_and_direction(self):
+        src = (ROOT / "scripts" / "m5_map_assoc_probe.py").read_text(
+            encoding="utf-8")
+        assert '"--frames"' in src and '"--direction"' in src
+        assert '"--annotations"' in src

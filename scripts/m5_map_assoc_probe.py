@@ -22,12 +22,22 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+for _p in (str(ROOT), str(ROOT / "scripts")):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from beamng_autopilot import config  # noqa: E402
 from beamng_autopilot import geometry as G  # noqa: E402
 from beamng_autopilot.connector import BeamNGConnector  # noqa: E402
+from beamng_autopilot.labeling.tech_annotation import (  # noqa: E402
+    prepare_annotation_sample,
+)
+from beamng_autopilot_tech.annotations import (  # noqa: E402
+    annotation_palette,
+)
+from m5_marking_identity_probe import (  # noqa: E402
+    candidate_label_breakdown,
+)
 from beamng_autopilot.lane.map_association import (  # noqa: E402
     MapLinkPrior,
     PerceptionCandidate,
@@ -36,6 +46,64 @@ from beamng_autopilot.lane.map_association import (  # noqa: E402
 from beamng_autopilot.runtime import build_camera_ring_provider  # noqa: E402
 from beamng_autopilot.vision.hydra import FrameContext, HydraNet  # noqa: E402
 from beamng_autopilot.vision.heads.semantic import SemanticHead  # noqa: E402
+
+
+def _aggregate(frames_out) -> dict:
+    """Counts the T08 acceptance wants: verdicts, paint confirmation, A/B.
+
+    ``false_acceptance`` is the plan's required quantity: a candidate the
+    prior kept (no hard conflict) that the ENGINE's own annotation does NOT
+    confirm as paint.  ``false_rejection`` is the mirror image.  Both are
+    only reported when the annotated frame was grabbed - otherwise the
+    verdict counts stand alone and the paint block stays empty, because an
+    unmeasured quantity must not read as zero.
+    """
+    agg = {"frames": len(frames_out), "n_candidates": 0, "accepted": 0,
+           "hard": 0, "soft": 0, "abstain": 0, "rank_changed_frames": 0,
+           "direction_sources": {}, "paint": {}}
+    on_paint = on_road = off_road = measured = 0
+    false_acc = false_rej = 0
+    for fr in frames_out:
+        agg["direction_sources"][fr["direction_source"]] = agg[
+            "direction_sources"].get(fr["direction_source"], 0) + 1
+        if fr["rank_changed"]:
+            agg["rank_changed_frames"] += 1
+        by_id = {c["cand_id"]: c for c in fr["candidates"]}
+        for row in fr["rows"]:
+            agg["n_candidates"] += 1
+            conf = row.get("conflicts") or []
+            hard = any("direction_mismatch" in str(x) for x in conf)
+            soft = any("direction_loose" in str(x) for x in conf)
+            if row.get("abstain"):
+                agg["abstain"] += 1
+            elif hard:
+                agg["hard"] += 1
+            elif soft:
+                agg["soft"] += 1
+            else:
+                agg["accepted"] += 1
+            cand = by_id.get(row["candidate_id"], {})
+            frac = cand.get("on_line_frac")
+            if frac is None:
+                continue
+            measured += 1
+            if float(frac) >= 0.5:
+                on_paint += 1
+            elif float(cand.get("on_road_frac") or 0.0) >= 0.5:
+                on_road += 1
+            else:
+                off_road += 1
+            if hard and float(frac) >= 0.5:
+                false_rej += 1
+            if (not hard) and not row.get("abstain") and float(frac) < 0.5:
+                false_acc += 1
+    if measured:
+        agg["paint"] = {"measured": measured, "on_paint": on_paint,
+                        "on_road_only": on_road, "off_road": off_road,
+                        "false_acceptance": false_acc,
+                        "false_acceptance_rate": round(false_acc / measured, 4),
+                        "false_rejection": false_rej}
+    return agg
 
 
 def _candidates_from_markings(markings, pos, heading) -> list[PerceptionCandidate]:
@@ -85,6 +153,16 @@ def main() -> int:
     ap.add_argument("--map", type=str, default="italy")
     ap.add_argument("--vehicle", type=str, default="etk800")
     ap.add_argument("--json", type=str, default=None)
+    ap.add_argument("--frames", type=int, default=1,
+                    help="place the car forward and repeat: one frame gives a ''point'', "
+                         "many frames give the false-acceptance distribution T08 asks for")
+    ap.add_argument("--step-m", type=float, default=1.0)
+    ap.add_argument("--annotations", action="store_true",
+                    help="also grab the engine's annotated frame, so every candidate "
+                         "can be checked against the engine's own paint")
+    ap.add_argument("--direction", choices=("tangent", "chord"), default="tangent",
+                    help="grade against the LOCAL arc tangent (default) or the raw "
+                         "link chord; the source used is recorded per candidate")
     ap.add_argument("--model", default=None,
                     help="segmentation checkpoint for the candidates; the "
                          "default is segmentation.default_model_path()")
@@ -100,16 +178,14 @@ def main() -> int:
             conn.attach_vehicle(already_open=True)
         except Exception:
             conn.load_scenario()
-        st = conn.get_state()
-        pos = np.asarray(st.pos, dtype=float)
-        heading = float(st.heading)
-        direction = np.asarray(getattr(st, "dir", (np.cos(heading),
-                                                   np.sin(heading), 0.0)),
-                               dtype=float)
-        prior = MapLinkPrior.from_road_rule(
-            conn.read_current_road_rule(pos, direction))
-        ring, mode = build_camera_ring_provider(conn, args.runtime, 320, 240)
-        cands: list[PerceptionCandidate] = []
+        ring, mode = build_camera_ring_provider(
+            conn, args.runtime, 320, 240,
+            annotations=bool(args.annotations))
+        pal = None
+        if args.annotations:
+            get_ann = getattr(conn.bng, "get_annotations", None)
+            pal = annotation_palette(get_ann() if callable(get_ann) else None)
+        net = None
         if ring is not None:
             net = HydraNet()
             if args.model:
@@ -118,17 +194,85 @@ def main() -> int:
                     model_path=args.model)))
             else:
                 net.add(SemanticHead())
-            snap = ring.grab_ring()
-            role = "front_main" if "front_main" in snap else next(iter(snap))
-            frame, cam = snap[role]
-            ctx = FrameContext(frame_rgb=frame, cam=cam, pos=pos,
-                               heading=heading,
-                               ground_z=G.ego_ground_z(pos), role=role)
-            out = net.run(ctx).get("semantic")
-            if out is not None:
-                cands = _candidates_from_markings(
-                    out.meta.get("markings", []), pos, heading)
-        rep = compare_arms(cands, prior)
+        frames_out: list = []
+        n_frames = max(1, int(args.frames))
+        for k in range(n_frames):
+            if k > 0 and float(args.step_m) > 0.0:
+                st_prev = conn.get_state()
+                hdg = float(st_prev.heading)
+                p_prev = np.asarray(st_prev.pos, dtype=float)
+                nx = float(p_prev[0]) + float(args.step_m) * float(np.cos(hdg))
+                ny = float(p_prev[1]) + float(args.step_m) * float(np.sin(hdg))
+                if not conn.safe_teleport(nx, ny,
+                                          heading_deg=float(np.degrees(hdg))):
+                    print(f"[map-assoc] frame {k}: placement failed; stopping")
+                    break
+                conn.step(8)
+            st = conn.get_state()
+            pos = np.asarray(st.pos, dtype=float)
+            heading = float(st.heading)
+            direction = np.asarray(getattr(st, "dir", (np.cos(heading),
+                                                       np.sin(heading), 0.0)),
+                                   dtype=float)
+            prior = MapLinkPrior.from_road_rule(
+                conn.read_current_road_rule(pos, direction), pos=pos)
+            _use_tangent = (args.direction == "tangent")
+            cands: list[PerceptionCandidate] = []
+            label = None
+            if net is not None:
+                snap = ring.grab_ring()
+                role = ("front_main" if "front_main" in snap
+                        else next(iter(snap)))
+                frame, cam = snap[role]
+                ctx = FrameContext(frame_rgb=frame, cam=cam, pos=pos,
+                                   heading=heading,
+                                   ground_z=G.ego_ground_z(pos), role=role)
+                out = net.run(ctx).get("semantic")
+                if out is not None:
+                    cands = _candidates_from_markings(
+                        out.meta.get("markings", []), pos, heading)
+                    if args.annotations:
+                        labels = ring.grab_ring_labels()
+                        if labels:
+                            r2 = (role if role in labels
+                                  else next(iter(labels)))
+                            colour, ann = labels[r2]
+                            _s, _a = prepare_annotation_sample(
+                                colour, ann, width=320, height=240, palette=pal)
+                            label = np.asarray(_s["label"])
+                            for c, m in zip(cands, out.meta.get("markings", [])):
+                                pk = np.asarray(getattr(m, "pixels", None),
+                                                dtype=float)
+                                if pk.ndim == 2 and len(pk) and label is not None:
+                                    c.__dict__.update(
+                                        candidate_label_breakdown(pk, label))
+            rep = compare_arms(cands, prior,
+                               use_tangent=_use_tangent)
+            frames_out.append({"frame": k, "link_id": prior.link_id,
+                               "direction_deg": (None if prior.direction_rad
+                                                 is None else round(
+                                                     np.degrees(
+                                                         prior.direction_rad),
+                                                     2)),
+                               "tangent_deg": (None if prior.tangent_rad is None
+                                               else round(np.degrees(
+                                                   prior.tangent_rad), 2)),
+                               "tangent_alt_deg": (
+                                   None if getattr(prior, "tangent_alt_rad",
+                                                   None) is None
+                                   else round(np.degrees(
+                                       prior.tangent_alt_rad), 2)),
+                               "direction_source": (
+                                   "tangent_arc" if
+                                   _use_tangent else "chord"),
+                               "arc_offset_m": prior.arc_offset_m,
+                               "radius_m": prior.radius_m,
+                               "n_candidates": len(cands),
+                               "rows": rep["arm_b"],
+                               "rank_changed": rep["rank_changed"],
+                               "candidates": [dict(c.__dict__) for c in cands]})
+        rep = (frames_out[0] if frames_out else {})
+        prior = MapLinkPrior.from_road_rule(None)
         payload = {"runtime": mode,
                    "map_link": {
                        "link_id": prior.link_id,
@@ -143,17 +287,36 @@ def main() -> int:
                    "n_candidates": len(cands),
                    "candidates": [c.__dict__ for c in cands],
                    "comparison": rep}
-        print(f"[map-assoc] link={prior.link_id} lanes={prior.lanes_hint} "
-              f"dir={payload['map_link']['direction_deg']} "
-              f"oneway={prior.one_way} rht={prior.right_hand_drive}")
-        print(f"[map-assoc] perception candidates: {len(cands)}")
-        for row in rep["arm_b"]:
+        payload = {"runtime": mode, "frames": frames_out}
+        agg = _aggregate(frames_out)
+        payload["aggregate"] = agg
+        for fr in frames_out[:1] if len(frames_out) == 1 else []:
+            print(f"[map-assoc] link={fr['link_id']} "
+                  f"dir={fr['direction_deg']} tangent={fr['tangent_deg']} "
+                  f"alt={fr['tangent_alt_deg']} src={fr['direction_source']} "
+                  f"arc_s={fr['arc_offset_m']} R={fr['radius_m']}")
+        print(f"[map-assoc] {agg['frames']} frame(s) | candidates "
+              f"{agg['n_candidates']} | direction_source "
+              f"{agg['direction_sources']}")
+        print(f"[map-assoc] candidate verdicts: accepted "
+              f"{agg['accepted']} / hard-conflict {agg['hard']} / "
+              f"soft {agg['soft']} / abstain {agg['abstain']}")
+        if agg.get("paint", {}).get("measured"):
+            p = agg["paint"]
+            print(f"[map-assoc] engine-paint check ({p['measured']} candidates "
+                  f"measured): on_paint {p['on_paint']} / on_road_only "
+                  f"{p['on_road_only']} / off_road {p['off_road']}")
+            print(f"[map-assoc] FALSE ACCEPTANCE: prior accepted and NOT "
+                  f"paint-confirmed = {p['false_acceptance']}"
+                  f" ({p['false_acceptance_rate']}) | FALSE REJECTION: "
+                  f"hard-conflicted but paint-confirmed = "
+                  f"{p['false_rejection']}")
+        print(f"[map-assoc] rank changed frames: {agg['rank_changed_frames']}"
+              f"/{agg['frames']}")
+        for row in (frames_out[0]["rows"] if frames_out else []):
             print(f"    {row['candidate_id']:6s} score={row['score']:.3f} "
                   f"hyp={row['hypothesis_id']} abstain={row['abstain']} "
                   f"conflicts={row['conflicts']}")
-        print(f"[map-assoc] rank changed={rep['rank_changed']} "
-              f"score changes={rep['n_changed_scores']} "
-              f"(with conflict: {rep['n_changed_with_conflict']})")
         print("[map-assoc] shadow only: no geometry is created, moved or "
               "authorised by this comparison")
         if args.json:
