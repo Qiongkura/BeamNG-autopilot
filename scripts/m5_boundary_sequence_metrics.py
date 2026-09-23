@@ -355,6 +355,25 @@ def analyse(seq_path: str, *, edge_px: float = DEFAULT_EDGE_PX,
     summary["side_candidates_raw"] = {
         side: sum(r.get(f"proj_on_edge_raw_{side}", 0) or 0 for r in rows)
         for side in ("left", "right")}
+    # The SLOPE of the stretch, from the recorded ground height: the plan's
+    # acceptance matrix has a "slope" row, and a slope claim must come from
+    # the data, not from the operator remembering a hill.
+    travel = 0.0
+    gz = [r["ground_z"] for r in rows]
+    pos_all = [r["pos"] for r in rows]
+    for a, b in zip(pos_all, pos_all[1:]):
+        travel += float(math.hypot(b[0] - a[0], b[1] - a[1]))
+    if len(gz) > 1 and travel > 0.0:
+        summary["travel_m"] = round(travel, 3)
+        summary["dz_m"] = round(float(gz[-1] - gz[0]), 3)
+        summary["grade_pct"] = round(abs(float(gz[-1] - gz[0])) / travel * 100.0,
+                                     2)
+        local = [abs(float(gz[i + 1] - gz[i]))
+                 / max(1e-6, float(math.hypot(
+                     pos_all[i + 1][0] - pos_all[i][0],
+                     pos_all[i + 1][1] - pos_all[i][1])))
+                 for i in range(len(gz) - 1)]
+        summary["max_local_grade_pct"] = round(max(local) * 100.0, 2)
     # Engine-label summary: which edge does this stretch actually have?
     for key in ("guard_rail", "grass", "nature", "sidewalk", "asphalt"):
         vals = [r.get(f"ann_{key}") for r in rows if isinstance(
