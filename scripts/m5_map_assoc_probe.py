@@ -39,9 +39,19 @@ from beamng_autopilot.vision.heads.semantic import SemanticHead  # noqa: E402
 
 
 def _candidates_from_markings(markings, pos, heading) -> list[PerceptionCandidate]:
-    """Perception candidates WITH identity (kind, side, bearing, span)."""
+    """Perception candidates WITH identity (kind, side, bearing, span).
+
+    The bearing is normalised to point AWAY from the car (forward).  The
+    extractor does not guarantee a near->far point order, so an unnormalised
+    ``world[-1] - world[0]`` is a coin flip in sign - measured live on two
+    painted stretches: both candidates on a straight link came back as
+    "179 deg" / "154 deg" direction conflicts, i.e. a convention artefact
+    rather than two wrong markings.  Only the EGO heading is used here: no
+    map, no lateral geometry.
+    """
     out: list[PerceptionCandidate] = []
     p = np.asarray(pos, dtype=float)[:2]
+    fwd = np.array([np.cos(float(heading)), np.sin(float(heading))])
     left = np.array([-np.sin(float(heading)), np.cos(float(heading))])
     for i, m in enumerate(markings or []):
         world = np.asarray(getattr(m, "world", None), dtype=float) \
@@ -52,6 +62,8 @@ def _candidates_from_markings(markings, pos, heading) -> list[PerceptionCandidat
         lateral = float(np.median(rel @ left))
         span = float(np.linalg.norm(world[-1, :2] - world[0, :2]))
         seg = world[-1, :2] - world[0, :2]
+        if float(np.linalg.norm(seg)) > 1e-6 and float(seg @ fwd) < 0.0:
+            seg = -seg                       # orient away from the car
         bearing = (float(np.arctan2(seg[1], seg[0]))
                    if float(np.linalg.norm(seg)) > 1e-6 else None)
         out.append(PerceptionCandidate(
@@ -73,6 +85,9 @@ def main() -> int:
     ap.add_argument("--map", type=str, default="italy")
     ap.add_argument("--vehicle", type=str, default="etk800")
     ap.add_argument("--json", type=str, default=None)
+    ap.add_argument("--model", default=None,
+                    help="segmentation checkpoint for the candidates; the "
+                         "default is segmentation.default_model_path()")
     args = ap.parse_args()
 
     conn = BeamNGConnector(
@@ -97,7 +112,12 @@ def main() -> int:
         cands: list[PerceptionCandidate] = []
         if ring is not None:
             net = HydraNet()
-            net.add(SemanticHead())
+            if args.model:
+                from beamng_autopilot.vision.segmentation import Segmenter
+                net.add(SemanticHead(segmenter=Segmenter(
+                    model_path=args.model)))
+            else:
+                net.add(SemanticHead())
             snap = ring.grab_ring()
             role = "front_main" if "front_main" in snap else next(iter(snap))
             frame, cam = snap[role]

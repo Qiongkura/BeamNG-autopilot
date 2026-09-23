@@ -574,3 +574,65 @@ class TestFreezeHoldoutSizeGuard:
         rc = tool.main(["--runs", str(d), "--holdout-all",
                         "--out", str(tmp_path / "f.json")])
         assert rc == 0
+
+
+class TestMapAssocProbeModelFlag:
+    """The map-prior A/B must be runnable with the SAME checkpoint as the
+    identity work, or the two halves of T08 describe different models."""
+
+    def test_the_probe_can_select_a_checkpoint(self):
+        src = (ROOT / "scripts" / "m5_map_assoc_probe.py").read_text(
+            encoding="utf-8")
+        assert '"--model"' in src
+        assert "Segmenter(" in src and "model_path=args.model" in src
+
+
+class TestCandidateBearingOrientation:
+    """A marking stored backwards must not read as a 180-degree conflict.
+
+    Measured live on two painted stretches: with the raw
+    ``world[-1] - world[0]`` bearing, BOTH candidates on a straight link
+    came back as "179 deg" / "154 deg" direction conflicts.  The extractor
+    gives no near->far ordering guarantee, so the probe now orients the
+    bearing away from the car using the ego heading ONLY (no map, no
+    lateral geometry).
+    """
+
+    def _probe(self):
+        return _load("m5_map_assoc_probe", "scripts/m5_map_assoc_probe.py")
+
+    def _marking(self, world):
+        import numpy as np
+
+        class _M:
+            kind = "solid"
+            conf = 0.9
+        m = _M()
+        m.world = np.asarray(world, dtype=float)
+        return m
+
+    def test_a_backwards_polyline_gives_the_same_bearing(self):
+        import numpy as np
+        probe = self._probe()
+        fwd_world = [[2.0, 0.0], [6.0, 0.0], [10.0, 0.0]]
+        back_world = list(reversed(fwd_world))
+        pos = np.zeros(3)
+        a = probe._candidates_from_markings(
+            [self._marking(fwd_world)], pos, 0.0)[0]
+        b = probe._candidates_from_markings(
+            [self._marking(back_world)], pos, 0.0)[0]
+        assert a.bearing_rad == pytest.approx(0.0, abs=1e-9)
+        assert b.bearing_rad == pytest.approx(a.bearing_rad, abs=1e-9), \
+            "the stored order must not flip the reported direction"
+
+    def test_the_bearing_always_points_away_from_the_car(self):
+        import math
+        import numpy as np
+        probe = self._probe()
+        # a line beside the car, stored from far to near
+        world = [[10.0, 3.0], [6.0, 3.0], [2.0, 3.0]]
+        c = probe._candidates_from_markings([self._marking(world)],
+                                            np.zeros(3), 0.0)[0]
+        assert abs(c.bearing_rad) < math.radians(45), \
+            "sideways-but-forward, never backwards"
+        assert c.side == "left"
