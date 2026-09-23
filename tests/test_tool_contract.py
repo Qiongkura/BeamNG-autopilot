@@ -157,3 +157,70 @@ class TestTruthMeasure:
                 if banned in line and "f.get(" not in line and "#" not in line:
                     raise AssertionError(f"truth measurement reads {banned}: "
                                          f"{line.strip()}")
+
+
+class TestFreezeHoldout:
+    """T10: a locked holdout must be identifiable, and must refuse dev runs.
+
+    The first two freezes written by ``m5_freeze_holdout.py`` produced the
+    SAME digest for two different collections, because the identity was the
+    role directory name (``front_main``) plus a frame counter.  A manifest
+    that cannot tell two collections apart cannot lock anything.
+    """
+
+    def _collection(self, tmp_path, name: str, frames: int = 3):
+        d = tmp_path / name / "front_main"
+        d.mkdir(parents=True, exist_ok=True)
+        for i in range(frames):
+            (d / f"frame_{i:05d}.npz").write_bytes(b"")
+        return d
+
+    def test_two_collections_of_the_same_view_do_not_collide(self, tmp_path):
+        from beamng_autopilot.vision.dataset_split import (SplitPlan,
+                                                           freeze_testset)
+        fh = _load("m5_freeze_holdout", "scripts/m5_freeze_holdout.py")
+        a = self._collection(tmp_path, "coll_a")
+        b = self._collection(tmp_path, "coll_b")
+        ra, _ = fh._refs_for_run(a, 0)
+        rb, _ = fh._refs_for_run(b, 0)
+        assert {r.run for r in ra} == {"coll_a/front_main"}
+        assert {r.run for r in rb} == {"coll_b/front_main"}
+        da = freeze_testset(SplitPlan(val=ra), tmp_path / "a.json")["digest"]
+        db = freeze_testset(SplitPlan(val=rb), tmp_path / "b.json")["digest"]
+        assert da != db, "two collections must not share a digest"
+
+    def test_a_development_run_is_refused(self, tmp_path, capsys):
+        fh = _load("m5_freeze_holdout", "scripts/m5_freeze_holdout.py")
+        d = self._collection(tmp_path, "coll_a")
+        rc = fh.main(["--runs", str(d), "--dev-runs", "front_main",
+                      "--out", str(tmp_path / "frozen.json")])
+        assert rc == 3
+        assert "REFUSING" in capsys.readouterr().out
+        assert not (tmp_path / "frozen.json").exists()
+
+    def test_holdout_all_freezes_every_frame_and_checks_back(self, tmp_path):
+        from beamng_autopilot.vision.dataset_split import check_frozen_testset
+        fh = _load("m5_freeze_holdout", "scripts/m5_freeze_holdout.py")
+        d = self._collection(tmp_path, "coll_c", frames=4)
+        out = tmp_path / "frozen.json"
+        rc = fh.main(["--runs", str(d), "--holdout-all", "--out", str(out),
+                      "--json", str(tmp_path / "rep.json")])
+        assert rc == 0
+        rep = json.loads((tmp_path / "rep.json").read_text(encoding="utf-8"))
+        assert rep["n_val"] == 4 and rep["n_train"] == 0
+        assert rep["check"]["ok"] is True
+        from beamng_autopilot.vision.dataset_split import SplitPlan
+        refs, _ = fh._refs_for_run(d, 0)
+        assert check_frozen_testset(out, SplitPlan(val=refs))["ok"] is True
+
+    def test_an_existing_manifest_is_not_silently_replaced(self, tmp_path,
+                                                           capsys):
+        fh = _load("m5_freeze_holdout", "scripts/m5_freeze_holdout.py")
+        d = self._collection(tmp_path, "coll_d")
+        out = tmp_path / "frozen.json"
+        assert fh.main(["--runs", str(d), "--holdout-all",
+                        "--out", str(out)]) == 0
+        capsys.readouterr()
+        assert fh.main(["--runs", str(d), "--holdout-all",
+                        "--out", str(out)]) == 4
+        assert "--force" in capsys.readouterr().out
