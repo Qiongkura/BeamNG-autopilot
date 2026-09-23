@@ -244,3 +244,101 @@ class TestRejectionsOnWrongMaps:
             r = associate_candidate(_cand(), _prior(**kw))
             assert not hasattr(r, "authority")
             assert r.score <= 1.25      # bounded gain, never a permission
+
+
+class TestLocalTangent:
+    """T08: the direction prior must be the LOCAL tangent, not the chord.
+
+    Measured live: candidates on long links sat 33-45 deg off the chord
+    because the chord spans the whole link while the car is at one point of
+    it.  The arc model uses the link's OWN reported radius (inRadius /
+    outRadius from the same Lua call) - no new data source - and returns
+    BOTH turn signs, because BeamNG's radius sign convention is not
+    documented; the caller pins it empirically and `direction_source`
+    records what was graded against.
+    """
+
+    def test_the_arc_tangent_matches_the_analytic_rotation(self):
+        from beamng_autopilot.lane.map_association import local_tangent_rad
+        # chord along +x, 100 m long; ego 20 m along it; R = 50 m
+        t, t_alt, off, r = local_tangent_rad((20.0, 0.0, 0.0), (0.0, 0.0),
+                                             (100.0, 0.0), 50.0)
+        assert off == pytest.approx(20.0)
+        assert r == pytest.approx(50.0)
+        assert math.degrees(t) == pytest.approx(math.degrees(0.4), abs=1e-6)
+        assert math.degrees(t_alt) == pytest.approx(-math.degrees(0.4),
+                                                    abs=1e-6)
+
+    def test_the_offset_is_clamped_to_the_link(self):
+        from beamng_autopilot.lane.map_association import local_tangent_rad
+        t, _, off, _ = local_tangent_rad((500.0, 0.0, 0.0), (0.0, 0.0),
+                                         (100.0, 0.0), 50.0)
+        assert off == pytest.approx(100.0)
+        assert math.degrees(t) == pytest.approx(math.degrees(2.0), abs=1e-6)
+
+    def test_no_radius_means_no_tangent_rather_than_a_guess(self):
+        from beamng_autopilot.lane.map_association import local_tangent_rad
+        assert local_tangent_rad((10.0, 0.0, 0.0), (0.0, 0.0),
+                                 (100.0, 0.0), 0.0) == (None, None, None, None)
+        assert local_tangent_rad((10.0, 0.0, 0.0), (0.0, 0.0),
+                                 (0.0, 0.0), 50.0)[0] is None
+
+    def test_the_prior_records_which_direction_was_used(self):
+        from beamng_autopilot.lane.map_association import MapLinkPrior
+
+        class _Rule:
+            lanes = "++"
+            in_pos = (0.0, 0.0, 0.0)
+            out_pos = (100.0, 0.0, 0.0)
+            in_radius = 50.0
+            out_radius = 50.0
+            n1 = "a"
+            n2 = "b"
+            one_way = False
+            drivability = 1.0
+            right_hand_drive = False
+        straight = MapLinkPrior.from_road_rule(_Rule())
+        assert straight.direction_source == "chord" and straight.tangent_rad is None
+        with_pos = MapLinkPrior.from_road_rule(_Rule(), pos=(20.0, 3.0, 0.0))
+        assert with_pos.direction_source == "tangent_arc"
+        assert math.degrees(with_pos.tangent_rad) == pytest.approx(
+            math.degrees(0.4), abs=1e-6)
+        assert with_pos.arc_offset_m == pytest.approx(20.0)
+
+
+class TestChordIsTheDefaultReference:
+    """Measured: the arc tangent (from in/outRadius) is NOT usable here.
+
+    On a straight link the chord is constant while the tangent estimate
+    swept 4..166 deg, and the candidates' median |delta| was 17.9 deg
+    against the chord vs ~80 deg against either tangent sign - because
+    those radii are 3.5 m, not a road arc radius.  The graded reference is
+    therefore the chord unless the caller opts in, and the result records
+    which one was used.
+    """
+
+    def _cand(self):
+        from beamng_autopilot.lane.map_association import PerceptionCandidate
+        return PerceptionCandidate(cand_id="c", side="left", kind="solid",
+                                   bearing_rad=0.0, confidence=0.9,
+                                   span_m=5.0, fresh=True)
+
+    def _prior(self):
+        from beamng_autopilot.lane.map_association import MapLinkPrior
+        return MapLinkPrior(link_id="a->b", direction_rad=0.0, lanes_hint=2,
+                            tangent_rad=math.radians(80.0),
+                            tangent_alt_rad=math.radians(-80.0),
+                            arc_offset_m=5.0, radius_m=3.5,
+                            direction_source="tangent_arc")
+
+    def test_default_grades_the_chord(self):
+        from beamng_autopilot.lane.map_association import associate_candidate
+        res = associate_candidate(self._cand(), self._prior())
+        assert res.conflicts == [], "chord agrees with the candidate"
+        assert any("direction_source:chord" in f for f in res.map_fields)
+
+    def test_the_tangent_is_opt_in_and_then_disagrees(self):
+        from beamng_autopilot.lane.map_association import associate_candidate
+        res = associate_candidate(self._cand(), self._prior(), use_tangent=True)
+        assert any("direction_mismatch" in c for c in res.conflicts)
+        assert any("direction_source:tangent_arc" in f for f in res.map_fields)

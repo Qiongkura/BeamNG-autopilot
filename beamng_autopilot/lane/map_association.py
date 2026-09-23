@@ -55,6 +55,19 @@ class MapLinkPrior:
     drivability: float | None = None
     right_hand_drive: bool | None = None
     source: str = "map.findBestRoad"
+    # --- local tangent (T08: the direction prior must not be the CHORD) ---
+    #: Direction of the ARC at the ego's offset along the link, degrees-rad.
+    #: ``None`` when the link carries no usable radius (straight or unknown).
+    tangent_rad: float | None = None
+    #: The same arc with the OPPOSITE turn sign: the sign convention of
+    #: BeamNG's ``inRadius/outRadius`` is pinned empirically, so both are
+    #: published instead of one being assumed.
+    tangent_alt_rad: float | None = None
+    #: How far along the chord the ego sits, and the radius used.
+    arc_offset_m: float | None = None
+    radius_m: float | None = None
+    #: "chord" | "tangent_arc" - what ``associate_candidate`` graded against.
+    direction_source: str = "chord"
 
     @staticmethod
     def parse_lane_count(lane_string) -> tuple[int | None, int | None]:
@@ -78,8 +91,14 @@ class MapLinkPrior:
         return (total if total > 0 else None), None
 
     @classmethod
-    def from_road_rule(cls, rule) -> "MapLinkPrior":
-        """Build from a ``connector.read_current_road_rule`` result."""
+    def from_road_rule(cls, rule, pos=None) -> "MapLinkPrior":
+        """Build from a ``connector.read_current_road_rule`` result.
+
+        ``pos`` (the ego position) enables the LOCAL-TANGENT
+        estimate: the chord of a long link can be 30-45 deg off
+        the road direction where the car actually is (measured,
+        registered in docs/MAP_ASSOCIATION.md).
+        """
         if rule is None:
             return cls(link_id=None)
         total, fwd = cls.parse_lane_count(getattr(rule, "lanes", None))
@@ -100,11 +119,25 @@ class MapLinkPrior:
         n1, n2 = getattr(rule, "n1", None), getattr(rule, "n2", None)
         link_id = (f"{n1}->{n2}" if n1 is not None and n2 is not None
                    else None)
-        return cls(link_id=link_id, direction_rad=direction, lanes_hint=total,
+        # frozen dataclass: everything is decided BEFORE construction
+        t = t_alt = off = r_used = None
+        source = "chord"
+        if (direction is not None and pos is not None
+                and ip is not None and op is not None and radii):
+            t, t_alt, off, r_used = local_tangent_rad(
+                pos, (float(ip[0]), float(ip[1])),
+                (float(op[0]), float(op[1])), float(sum(radii) / len(radii)))
+            if t is not None:
+                source = "tangent_arc"
+        return cls(link_id=link_id, direction_rad=direction,
+                   lanes_hint=total,
                    one_way=getattr(rule, "one_way", None),
-                   curvature_1pm=cur, drivability=getattr(rule, "drivability",
-                                                          None),
-                   right_hand_drive=getattr(rule, "right_hand_drive", None))
+                   curvature_1pm=cur,
+                   drivability=getattr(rule, "drivability", None),
+                   right_hand_drive=getattr(rule, "right_hand_drive", None),
+                   tangent_rad=t, tangent_alt_rad=t_alt,
+                   arc_offset_m=off, radius_m=r_used,
+                   direction_source=source)
 
 
 @dataclass(frozen=True)
@@ -152,6 +185,31 @@ def _dir_delta_deg(a: float | None, b: float | None) -> float | None:
     return abs(math.degrees(_wrap(float(a) - float(b))))
 
 
+def local_tangent_rad(pos, in_pos, out_pos, radius_m: float):
+    """``(tangent, tangent_alt, offset_m, radius)`` from a circular-arc model.
+
+    The link is treated as an arc of ``radius_m`` through ``in_pos ->
+    out_pos``; the tangent at the ego's along-chord offset ``s`` is the
+    chord direction rotated by ``s / R``.  BeamNG stores the radius without
+    a documented sign convention, so BOTH rotations are returned: the
+    primary (``+s/R``) and the alternative (``-s/R``).  The caller picks
+    one after an empirical check, and ``direction_source`` records what was
+    used - an unverified sign must not hide inside a number.
+    """
+    dx = float(out_pos[0]) - float(in_pos[0])
+    dy = float(out_pos[1]) - float(in_pos[1])
+    chord = math.hypot(dx, dy)
+    if chord <= 1e-6 or radius_m is None or not math.isfinite(radius_m)             or radius_m <= 1.0:
+        return None, None, None, None
+    ux, uy = dx / chord, dy / chord
+    px = float(pos[0]) - float(in_pos[0])
+    py = float(pos[1]) - float(in_pos[1])
+    s = max(0.0, min(chord, px * ux + py * uy))
+    base = math.atan2(uy, ux)
+    turn = s / float(radius_m)
+    return (base + turn, base - turn, s, float(radius_m))
+
+
 def expected_side_for(kind: str, right_hand_drive: bool | None) -> str | None:
     """Which side of the ego lane a boundary of this KIND should be on.
 
@@ -182,7 +240,8 @@ TRUST_RIGHT_HAND_DRIVE = False
 
 def associate_candidate(cand: PerceptionCandidate, prior: MapLinkPrior | None,
                         *, other_links: int = 0,
-                        trust_right_hand_drive: bool | None = None
+                        trust_right_hand_drive: bool | None = None,
+                        use_tangent: bool = False
                         ) -> AssociationResult:
     """Map-assisted association score for ONE candidate (shadow).
 
@@ -218,7 +277,23 @@ def associate_candidate(cand: PerceptionCandidate, prior: MapLinkPrior | None,
         return res
     score = 1.0
     # --- direction ------------------------------------------------------
-    dd = _dir_delta_deg(cand.bearing_rad, prior.direction_rad)
+    # The CHORD is the default reference.  Measured on a straight link:
+    # the arc-tangent estimate (built from the link's in/outRadius) sweeps
+    # 4..166 deg while the chord stays constant, and the candidates' median
+    # |delta| is 17.9 deg against the chord vs ~80 deg against either
+    # tangent sign - those radii are 3.5 m here, i.e. NOT the link's arc
+    # radius.  The tangent is therefore opt-in and the source is recorded.
+    _ref_dir = (prior.tangent_rad if (use_tangent
+                                      and prior.tangent_rad is not None)
+                else prior.direction_rad)
+    _ref_source = ("tangent_arc" if (use_tangent
+                                     and prior.tangent_rad is not None)
+                   else "chord")
+    res.map_fields = [f for f in ("link_id", "direction_rad", "lanes_hint",
+                                  "one_way", "drivability") if getattr(
+                                      prior, f, None) is not None]
+    res.map_fields.append(f"direction_source:{_ref_source}")
+    dd = _dir_delta_deg(cand.bearing_rad, _ref_dir)
     if dd is not None:
         if dd > DIR_HARD_DEG:
             res.conflicts.append(
@@ -261,7 +336,7 @@ def associate_candidate(cand: PerceptionCandidate, prior: MapLinkPrior | None,
 
 
 def compare_arms(candidates, prior: MapLinkPrior | None, *,
-                 other_links: int = 0) -> dict:
+                 other_links: int = 0, use_tangent: bool = False) -> dict:
     """Arm A (perception only) vs arm B (map-assisted), and the diff.
 
     The falsifiable numbers: how many candidate RANKINGS changed, and how
