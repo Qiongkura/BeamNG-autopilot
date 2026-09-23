@@ -444,3 +444,22 @@ class TestFpMaterialDecomp:
         pal = tool.load_palette(tmp_path, fetch_live=True)
         assert pal == {"ASPHALT": [28, 28, 28]}, \
             "a saved sidecar must win, so no simulator is touched"
+
+
+class TestRingCollectorStepM:
+    """A stationary collector run is 20 copies of one frame, not a sequence.
+
+    Measured on a flat stretch: with only ``--step`` the car never moved and
+    the first and last poses were identical - a duplicate sample set that a
+    freeze would have locked as an "evaluation sequence".  ``--step-m``
+    places the car forward before each grab, the same semantics the boundary
+    capture tool uses, and the help text says why.
+    """
+
+    def test_the_collector_exposes_step_m_with_its_reason(self):
+        src = (ROOT / "scripts" / "m5_collect_seg_ring.py").read_text(
+            encoding="utf-8")
+        assert '"--step-m"' in src
+        assert "identical frames" in src, \
+            "the flag must carry the trap it was added for"
+        assert "safe_teleport" in src

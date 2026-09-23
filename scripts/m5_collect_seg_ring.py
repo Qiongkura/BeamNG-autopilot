@@ -72,6 +72,11 @@ def main() -> int:
                          "for the requested roles: material-level diagnosis "
                          "(building/sky/grass vs road) needs the palette, not just "
                          "the 3-class label")
+    ap.add_argument("--step-m", type=float, default=0.0,
+                    help="place the car this far along its heading before each "
+                         "grab: a STATIONARY car yields 20 identical frames "
+                         "(measured: first and last pose identical), which is a "
+                         "duplicate sample, not a sequence")
     ap.add_argument("--step", type=int, default=10,
                     help="simulation steps between grabs (moves the car "
                          "slowly if it is already rolling)")
@@ -120,6 +125,16 @@ def main() -> int:
         # cannot even check that leak.
         frame_records: list[dict] = []
         for i in range(max(1, int(args.frames))):
+            if i > 0 and float(args.step_m) > 0.0:
+                st_prev = conn.get_state()
+                hdg = float(st_prev.heading)
+                p_prev = np.asarray(st_prev.pos, dtype=float)
+                nx = float(p_prev[0]) + float(args.step_m) * float(np.cos(hdg))
+                ny = float(p_prev[1]) + float(args.step_m) * float(np.sin(hdg))
+                if not conn.safe_teleport(nx, ny, heading_deg=float(np.degrees(hdg))):
+                    print(f"[ring-collect] step {i}: placement failed; stopping")
+                    break
+                conn.step(max(1, int(args.step)))
             labels = ring.grab_ring_labels()
             if not labels:
                 print("[ring-collect] no annotated frames returned "
