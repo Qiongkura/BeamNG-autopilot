@@ -54,6 +54,64 @@ from beamng_autopilot.vision.ring import camera_ring_models
 W, H = 536, 403
 
 
+def follow_road_step(rn, pos, heading: float, advance_m: float = 2.0,
+                     snap_m: float = 6.0):
+    """One ROADNET-guided placement step: ``(target_xy, heading, note)``.
+
+    Picks the neighbour of the nearest road node whose direction best
+    matches the current heading, and returns a point ``advance_m`` along
+    that edge.  ``(None, heading, reason)`` when the road ends or the
+    graph is not ready, so the caller stops instead of guessing.
+
+    When the car is OFF the network (measured on east_coast_usa: the spawn
+    sat at ``road_px=22``, i.e. not on a road, and the very first step
+    found "no forward neighbour"), the step SNAPS to the nearest node and
+    aligns the heading with an incident edge - otherwise a walk can never
+    start from a spawn point that is not on the network.
+    """
+    import numpy as np
+
+    if rn is None or not getattr(rn, "ready", False) or rn.nodes is None:
+        return None, heading, "roadnet not ready"
+    p = np.asarray(pos, dtype=float)[:2]
+    i = int(rn._nearest(p))
+    here = np.asarray(rn.nodes[i], dtype=float)[:2]
+    best = None
+    for j, d in rn.adj.get(i, []):
+        tp = np.asarray(rn.nodes[j], dtype=float)[:2]
+        v = tp - here
+        n = float(np.linalg.norm(v))
+        if n < 1e-6:
+            continue
+        u = v / n
+        align = float(u[0] * np.cos(heading) + u[1] * np.sin(heading))
+        if best is None or align > best[0]:
+            best = (align, tp)
+    off_network = float(np.linalg.norm(here - p)) > float(snap_m)
+    if best is None:
+        if off_network:
+            return None, heading, "off the roadnet and the nearest node has no edge"
+        return None, heading, "no neighbour on the roadnet"
+    _, tp = best
+    if off_network:
+        u = tp - here
+        n = float(np.linalg.norm(u))
+        if n < 1e-6:
+            return None, heading, "degenerate edge at the snap node"
+        u = u / n
+        return here, float(np.arctan2(u[1], u[0])), "snapped onto the roadnet"
+    align, tp = best
+    if align <= 0.3:
+        return None, heading, "no forward neighbour on the roadnet"
+    u = (tp - p)
+    n = float(np.linalg.norm(u))
+    if n < 1e-6:
+        return None, heading, "degenerate edge"
+    u = u / n
+    tgt = p + advance_m * u
+    return tgt, float(np.arctan2(u[1], u[0])), ""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -76,6 +134,12 @@ def main() -> int:
                          "for the requested roles: material-level diagnosis "
                          "(building/sky/grass vs road) needs the palette, not just "
                          "the 3-class label")
+    ap.add_argument("--follow-road", action="store_true",
+                    help="place each step along the ROADNET instead of "
+                         "dead-reckoning on the heading: keeps a curving "
+                         "street's captures on the pavement, and avoids the "
+                         "map-wide teleports that killed the session on "
+                         "east_coast_usa")
     ap.add_argument("--step-m", type=float, default=0.0,
                     help="place the car this far along its heading before each "
                          "grab: a STATIONARY car yields 20 identical frames "
@@ -120,6 +184,21 @@ def main() -> int:
         print(f"[ring-collect] runtime={mode} roles="
               f"{','.join(sorted(ring.cameras))}", flush=True)
 
+        rn = None
+        if args.follow_road:
+            from beamng_autopilot.roadnet import RoadNetwork
+            rn = RoadNetwork()
+            _t0 = time.time()
+            while not rn.ready and time.time() - _t0 < 120:
+                try:
+                    if rn.build(conn.bng):
+                        break
+                except Exception:
+                    pass
+                time.sleep(1)
+            print(f"[ring-collect] follow-road: roadnet ready="
+                  f"{bool(rn.ready)}", flush=True)
+
         counts: dict[str, int] = {r: 0 for r in ring.cameras}
         skipped: dict[str, int] = {r: 0 for r in ring.cameras}
         audits: dict[str, dict] = {}
@@ -129,12 +208,31 @@ def main() -> int:
         # cannot even check that leak.
         frame_records: list[dict] = []
         for i in range(max(1, int(args.frames))):
-            if i > 0 and float(args.step_m) > 0.0:
+            if i > 0 and (float(args.step_m) > 0.0 or args.follow_road):
                 st_prev = conn.get_state()
                 hdg = float(st_prev.heading)
                 p_prev = np.asarray(st_prev.pos, dtype=float)
-                nx = float(p_prev[0]) + float(args.step_m) * float(np.cos(hdg))
-                ny = float(p_prev[1]) + float(args.step_m) * float(np.sin(hdg))
+                adv = float(args.step_m) if float(args.step_m) > 0.0 else 2.0
+                if args.follow_road:
+                    # ROADNET-GUIDED placement: step along the road through
+                    # the nearest node instead of dead-reckoning along the
+                    # heading.  Measured need: on curving streets (and on
+                    # other maps) a straight walk leaves the pavement within
+                    # a few metres, and map-wide teleport sampling killed
+                    # the session on east_coast_usa - staying ON the road
+                    # network between successive placements is what avoids
+                    # both.
+                    tgt, hdg_new, why = follow_road_step(
+                        rn, p_prev, hdg, adv)
+                    if tgt is None:
+                        print(f"[ring-collect] step {i}: follow-road "
+                              f"stopped ({why})")
+                        break
+                    nx, ny = float(tgt[0]), float(tgt[1])
+                    hdg = hdg_new
+                else:
+                    nx = float(p_prev[0]) + adv * float(np.cos(hdg))
+                    ny = float(p_prev[1]) + adv * float(np.sin(hdg))
                 if not conn.safe_teleport(nx, ny, heading_deg=float(np.degrees(hdg))):
                     print(f"[ring-collect] step {i}: placement failed; stopping")
                     break

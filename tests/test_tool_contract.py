@@ -463,3 +463,71 @@ class TestRingCollectorStepM:
         assert "identical frames" in src, \
             "the flag must carry the trap it was added for"
         assert "safe_teleport" in src
+
+
+class TestFollowRoadPlacement:
+    """T10/T11: staying ON the roadnet between placements.
+
+    Measured need: a straight placed walk leaves a curving street within
+    metres (and on east_coast_usa the 8-view ring plus map-wide teleport
+    sampling killed the simulator session).  The roadnet-guided step keeps
+    successive poses on the network; and when the car is OFF it - the
+    east_coast spawn sat at ``road_px=22``, and the first version then
+    reported "no forward neighbour" and captured nothing - the step SNAPS
+    to the nearest node instead of failing.
+    """
+
+    def _tool(self):
+        return _load("m5_collect_seg_ring",
+                     "scripts/m5_collect_seg_ring.py")
+
+    def _rn(self):
+        import numpy as np
+
+        class _RN:
+            ready = True
+            nodes = np.array([[0.0, 0.0], [10.0, 0.0], [30.0, 0.0]])
+
+            def __init__(self):
+                self.adj = {0: [(1, 10.0)], 1: [(0, 10.0), (2, 20.0)],
+                            2: [(1, 20.0)]}
+
+            def _nearest(self, p):
+                import numpy as _np
+                return int(_np.argmin(_np.linalg.norm(
+                    self.nodes - _np.asarray(p, float)[:2], axis=1)))
+        return _RN()
+
+    def test_a_far_off_network_pose_is_snapped_onto_the_road(self):
+        import numpy as np
+        tool = self._tool()
+        tgt, hdg, why = tool.follow_road_step(
+            self._rn(), np.array([40.0, 30.0]), 0.0, 2.0)
+        assert tgt is not None and "snapped" in why
+        assert tgt[0] == 30.0 and tgt[1] == 0.0, "snapped to the node itself"
+
+    def test_a_forward_pose_steps_along_the_edge(self):
+        import numpy as np
+        tool = self._tool()
+        tgt, hdg, why = tool.follow_road_step(
+            self._rn(), np.array([1.0, 0.0]), 0.0, 2.0)
+        assert why == "" and tgt is not None
+        assert tgt[0] > 1.0 and abs(tgt[1]) < 1e-6
+
+    def test_a_backward_heading_stops_instead_of_reversing(self):
+        import numpy as np
+        tool = self._tool()
+        tgt, _, why = tool.follow_road_step(
+            self._rn(), np.array([1.0, 0.0]), np.pi, 2.0)
+        assert tgt is None and "no forward neighbour" in why
+
+    def test_an_unready_roadnet_is_reported(self):
+        import numpy as np
+        tool = self._tool()
+        tgt, _, why = tool.follow_road_step(None, np.array([0.0, 0.0]), 0.0)
+        assert tgt is None and "not ready" in why
+
+    def test_the_collector_exposes_follow_road_with_its_reason(self):
+        src = (ROOT / "scripts" / "m5_collect_seg_ring.py").read_text(
+            encoding="utf-8")
+        assert '"--follow-road"' in src and "ROADNET" in src
