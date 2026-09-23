@@ -51,6 +51,24 @@ from beamng_autopilot.vision.dataset_split import (
 )
 
 
+def _run_key(rd: Path) -> str:
+    """A per-directory key that is unique across ring collections.
+
+    ``<collection>/<view>`` dirs share the basename ``front_main``; keying
+    ``per_run`` by the basename collapsed six collections into one entry
+    (measured: --split by-map-scene then trained on 25 of 173 frames).  The
+    key is the path relative to LOGS_DIR when possible, else the path
+    itself, so every directory is its own split group.
+    """
+    p = Path(rd).resolve()
+    try:
+        base = Path(config.LOGS_DIR).resolve()
+        rel = p.relative_to(base)
+        return rel.as_posix()
+    except Exception:                        # noqa: BLE001
+        return p.as_posix()
+
+
 def load_frames(
     run_dirs: list[Path], min_line_frac: float = 0.0,
     line_only_dirs: set[str] | None = None,
@@ -77,11 +95,16 @@ def load_frames(
         fs = sorted(glob.glob(str(rd / "frame_*.npz")))
         if not fs:
             raise SystemExit(f"没有找到数据: {rd}")
-        run_name = rd.name
+        # The KEY must be unique per directory, not per basename: ring
+        # collections are passed as <collection>/<view>, so six collections
+        # all named "front_main" collided and per_run kept only the last -
+        # with --split by-map-scene that silently trained on 25 of the 173
+        # frames (measured 2026-09-24).  The basename stays as a label.
+        run_name = _run_key(rd)
         n_run = n_kept = 0
         n_pix = 0
         line_px = 0
-        rec = {"frames": len(fs), "kept": 0,
+        rec = {"frames": len(fs), "kept": 0, "dir_name": rd.name,
                "line_px_frac": 0.0, "start": len(frames), "end": len(frames)}
         for f in fs:
             d = np.load(f)
@@ -121,11 +144,25 @@ def load_frames(
         # Real identities (T10): the collector's meta carries map/episode,
         # wall clock and the exposure counter.  The run DIRECTORY name is
         # kept only as a fallback, and the fallback is reported below.
-        meta_path = rd / "meta.json"
-        if meta_path.exists():
+        # A ring collection keeps its meta at the collection root while the
+        # frames live in <root>/<view>/, so it is read from there and
+        # FILTERED to this view - passing all eight views' frames as this
+        # run's identity would mis-state counts and exposures.
+        meta, meta_level = None, None
+        if (rd / "meta.json").exists():
+            meta, meta_level = rd / "meta.json", "self"
+        elif (rd.parent / "meta.json").exists():
+            meta, meta_level = rd.parent / "meta.json", "parent"
+        if meta is not None:
             try:
-                rec["meta"] = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception as exc:
+                blob = json.loads(meta.read_text(encoding="utf-8"))
+                if meta_level == "parent":
+                    blob = dict(blob, frames=[
+                        f for f in (blob.get("frames") or [])
+                        if str(f.get("view") or "").strip() == rd.name])
+                rec["meta"] = blob
+                rec["meta_level"] = meta_level
+            except Exception as exc:         # noqa: BLE001
                 rec["meta_error"] = f"{type(exc).__name__}: {exc}"
         per_run[run_name] = rec
     if not frames:
