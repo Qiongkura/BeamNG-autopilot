@@ -309,3 +309,79 @@ class TestMarkingIdentityProbe:
             "height": 403}}}
         cam = probe.camera_from_meta(meta, "front_main")
         assert cam is not None and cam.width == 536
+
+
+class TestCandidateIdentity:
+    """T08: identity from the engine's labels, in the VEHICLE frame.
+
+    The engine's annotation is independent of the perception model, so it
+    can assign a candidate its role (which side of the car, and whether it
+    bounds the ego's lane).  These tests pin the pure parts: the role
+    vocabulary, the near/far ranking, the three-valued label breakdown and
+    the match/null-shift arithmetic.
+    """
+
+    def _probe(self):
+        return _load("m5_marking_identity_probe",
+                     "scripts/m5_marking_identity_probe.py")
+
+    def test_role_comes_from_the_lateral_offset_sign(self):
+        p = self._probe()
+        assert p.role_of(2.0) == "left"
+        assert p.role_of(-2.0) == "right"
+        assert p.role_of(0.2) == "straddled"
+        assert p.role_of(None) == "unknown"
+
+    def test_the_nearest_line_on_a_side_bounds_the_lane(self):
+        p = self._probe()
+        lines = [{"lat_m": 5.0, "role": "left"}, {"lat_m": 1.8, "role": "left"},
+                 {"lat_m": -3.0, "role": "right"}]
+        out = p.assign_roles(lines)
+        roles = {round(ln["lat_m"], 1): ln["role"] for ln in out}
+        assert roles[1.8] == "near_left" and roles[5.0] == "far_left"
+        assert roles[-3.0] == "near_right", \
+            "the only line on a side is the near one"
+        # the input list is not mutated: callers keep their own view
+        assert lines[1]["role"] == "left"
+
+    def test_the_label_breakdown_separates_paint_road_and_offroad(self):
+        import numpy as np
+        p = self._probe()
+        label = np.zeros((4, 4), dtype=np.uint8)
+        label[0, :] = 2          # paint
+        label[1, :] = 1          # road
+        b = p.candidate_label_breakdown(np.array([[0.0, 0.0], [1.0, 1.0]]),
+                                        label)
+        assert b["n_px"] == 2
+        assert b["on_line_frac"] == 0.5 and b["on_road_frac"] == 0.5
+        assert b["off_road_frac"] == pytest.approx(0.0)
+        # a pixel outside the image is clamped, never dropped silently
+        b2 = p.candidate_label_breakdown(np.array([[99.0, 99.0]]), label)
+        assert b2["n_px"] == 1
+
+    def test_matching_uses_the_lateral_tolerance(self):
+        p = self._probe()
+        engine = [{"lat_m": -1.3, "role": "near_right"},
+                  {"lat_m": 5.0, "role": "near_left"}]
+        assert p.match_candidate(-1.7, engine) is not None
+        assert p.match_candidate(-2.5, engine) is None
+        # the CLOSEST line wins, not the first one found
+        engine2 = [{"lat_m": 5.0, "role": "near_left"},
+                   {"lat_m": 5.2, "role": "far_left"}]
+        assert p.match_candidate(5.15, engine2)["lat_m"] == 5.2
+
+    def test_the_projection_respects_its_range_window(self):
+        import json as _json
+        import numpy as np
+        p = self._probe()
+        meta = _json.loads((ROOT / "logs" / "m5_seg" /
+                            "ident_probe_straight_20260923" /
+                            "meta.json").read_text(encoding="utf-8"))
+        cam = p.camera_from_meta(meta, "front_main")
+        if cam is None:
+            pytest.skip("no recorded camera model")
+        # a horizon pixel has no ground hit; a near-road pixel does
+        horizon = p.project_pixels([cam.cx], [10], cam)
+        assert len(horizon) == 0
+        near = p.project_pixels([cam.cx], [int(cam.height * 0.85)], cam)
+        assert len(near) == 1 and 0.0 < float(near[0, 0]) < 30.0

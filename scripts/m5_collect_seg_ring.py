@@ -124,6 +124,7 @@ def main() -> int:
             t_wall = time.time()
             st = conn.get_state()
             rec_pos = [round(float(v), 3) for v in st.pos]
+            rec_hdg = round(float(getattr(st, "heading", 0.0) or 0.0), 5)
             for role, (colour, ann) in labels.items():
                 sample, audit = prepare_annotation_sample(
                     colour, ann, width=W, height=H, palette=palette)
@@ -148,6 +149,7 @@ def main() -> int:
                     "i": idx, "view": role, "exposure": i,
                     "t_wall": round(float(t_wall), 3),
                     "pos": rec_pos,
+                    "heading": rec_hdg,
                     "line_pixels": int(audit.get("line_pixels") or 0),
                     "pixels": int(W) * int(H),
                     "path": f"{role}/frame_{idx:05d}.npz",
