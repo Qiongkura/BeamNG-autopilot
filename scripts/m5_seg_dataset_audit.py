@@ -90,6 +90,8 @@ def main(argv=None) -> int:
     if report["consumed_sets_in_final"]:
         print(f"[dataset-audit] REFUSED: {len(report['consumed_sets_in_final'])} "
               f"frames of already-consumed sets were assigned to the final set")
+    for n in report["notes"]:
+        print(f"[dataset-audit] note: {n}")
     if args.digest_scan:
         cd = report["content_digests"]
         print(f"[dataset-audit] content digests: {cd['n_frames']} frames, "
