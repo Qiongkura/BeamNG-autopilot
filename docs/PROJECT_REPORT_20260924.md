@@ -98,7 +98,7 @@ IoU 0.0–0.68，会出现整条路失效）、候选身份率 6–19% 远低于
 | A 数据与标签 | **完成** | 逐通道覆盖（road/paint/pavement 分开）；**标线真值不可用 → 拒绝训练并进 `needs_review`**（实测 173 帧里 168 290 个"标线像素"被判不可信）；不可变 `dataset_id`；内容/曝光/组泄漏检查 |
 | B 训练与恢复 | **完成** | **中断续训 = 未中断**（CPU+`--deterministic` 逐位一致 n_diff=0，固化为 `tests/test_seg_resume.py`）；**GPU 续训容差实测**（控制组 3.26e-3、续训 2.87e-3、比值 **0.88** → 落在噪声带内，判据 1e-2）；**NaN / 标签污染立即失败**（故障注入测过）；小样本过拟合 2.82→1.07 证明梯度链 |
 | C 学习看板 + 探针 | **完成** | 实时 12 图监控页（`docs/TRAINING_MONITOR_20260924.md`，含三张实机截图）；7 视图看板；**固定探针图三档场景 + 同帧四阶段后处理对照 + `full_predict` 交叉检查** |
-| D 自动搜索 | **完成（离线）** | 真实数据上的**净负收益自动淘汰**；**连续 2–3 轮无人值守跑完并自行停止**；**决策重放逐字一致**；`run --once --dry-run` 只打印不执行 |
+| D 自动搜索 | **完成（离线）** | 真实数据上的**净负收益自动淘汰**；**连续 2–3 轮无人值守跑完并自行停止**；**决策重放逐字一致**；`run --once --dry-run` 只打印不执行。**3h 轮补齐接线**：数据因子真改输入、基线臂独立、按 seed 配对、未生效即拒绝训练（提交 `b7e687c`） |
 | E 新数据闭环 | **未测** | 需要用户授权（§6） |
 | F 驾驶晋级 | **未测** | 同上；离线判定最高只给 `shadow_candidate`，且明确不覆盖生产模型 |
 
@@ -122,6 +122,10 @@ IoU 0.0–0.68，会出现整条路失效）、候选身份率 6–19% 远低于
 | 14 | 提议因子（数据集组成键）被当命令行开关 | argparse 报 `unrecognized arguments` | 白名单映射训练器参数，跳过项记账 |
 | 15 | 探针目录残留上一轮旧图 | 目录里的图与清单不一致 | 写入前清理本目录探针图 |
 | 16 | 我自己的实验设计错：改 `--epochs` 当"中断" | 续训那轮 `lr=0`（换的是 LR 计划） | 加 `--stop-after`；把这条坑写进测试文档串 |
+| 17 | **手工标注导出丢身份** | 48 帧人工修订全部被判 `no map identity` → 标签无法分组/定位/划分 | 导出写 `map_name/source_id/pos/heading` 进 npz + `<out>/meta.json` 边车；缺什么记 `identity_missing`，**不默认地图名**（提交 `204a94e`） |
+| 18 | **旧 meta 的地图身份无来源** | 28 个采集目录只有 8 个有 `map_name_source`；20 个（2508 帧）值无来源，其中 5 个（`gm_*`/`ecrev_*`/`holdout_eastcoast`）目录名与 `italy` 矛盾 | 审计对"有值无来源"点名（提示不改判）；旧值在独立证据前不得用于决策（提交 `4532cb7`） |
+| 19 | **`rounds` 三处接线缺陷** | ① 数据因子只打印 `skipped_factors` 就照训（候选臂=基线臂）；② 第 0 轮拿候选自己的 IoU 当 champion；③ 按位置配对 seed、数量不一致就截断；④ 判定文件命名让 `replay` 重放不到 | `add_runs/drop_runs` 真改 `--runs`，未生效即拒绝训练；第 0 轮训练**基线臂**并落 `champion.json`；按 seed 键控配对，不一致拒绝；判定改名 `decision_{cand}.json` 并带 replay 四字段（提交 `b7e687c`） |
+| 20 | **`--allow-road-only` 只是"审计层许可"，训练侧不成立** | `mask_line_for_loss` 只改**已标注**的 line 像素；训练器是带类别权重的 CE，无类屏蔽 → 置零 line 权重 = 把未标注漆线当负例（方案 §1 禁止） | 审计门内建进 `rounds`（真实数据实测：不带开关判 `needs_review`、带开关判 `road_only_not_implemented`，均退出 3 且不训练）；整通道忽略列为下一步能力项 |
 
 ### 3.3 可复现性的适用域（重要）
 
@@ -147,6 +151,9 @@ CUDA 上无法逐位：`nll_loss2d`（本项目交叉熵）**没有确定性实�
 | 跨图召回 | **部分** | 0.322→0.454（加数据）但精度 →0.197；结构性 |
 | CUDA OOM 状态 | **未注入测试** | 只有预算耗尽与数据缺失路径有回归 |
 | T10 标注 GUI 与"分钟/有效标签" | **未做** | 需人工点击 |
+| 手工标注集的**可信身份** | **缺口（已定量）** | 28 个带 `map_name` 的目录只有 8 个有来源；20 个（2508 帧）无来源、5 个目录名与 `italy` 矛盾；48 帧人工修订因无身份被拒且**不可恢复**（见 3h 轮 `report.md` 结论 1–4） |
+| 3h 轮的训练臂（步骤 3/5） | **未开始（停止门）** | 数据准入门不通过：无"带身份 + 可信漆线真值"的数据；按纪律不开训练 |
+| 训练器"整条标线通道忽略" | **未实现** | 只有已标注像素 ignore + 类别权重；置零权重≠屏蔽（CE 分母仍含 line 类）。实现类屏蔽 CE + 指标屏蔽才能开路面通道实验 |
 
 ---
 
@@ -217,6 +224,15 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 # 离线自动循环（审计→提议→评估→判定→重放→多轮）
 .venv\Scripts\python.exe scripts\m5_seg_autoloop.py audit|propose|evaluate|replay|rounds|run --once --dry-run
 
+# 两臂命令逐项 diff（只列命令，不训练）：基线臂 vs 候选臂
+.venv\Scripts\python.exe scripts\m5_seg_autoloop.py rounds --run-id <run> `
+    --runs <训练目录...> --baseline-runs <基线目录...> --eval-runs <开发目录...> `
+    --proposals <提议.json> --plan-only
+
+# 手工标注（导出携带来源身份：npz 里 map_name/source_id/pos/heading + meta.json 边车；
+# 记录里没有的身份会写进 identity_missing，审计据此拒绝，绝不默认地图名）
+.venv\Scripts\python.exe scripts\m5_annotate_manual.py --frames-dir <帧目录>
+
 # 续训等价性：GPU 容差测量 / CPU 逐位验证
 .venv\Scripts\python.exe scripts\m5_seg_resume_tolerance.py --runs <目录> --seeds 42 43 44
 .venv\Scripts\python.exe scripts\m5_train_seg.py --device cpu --deterministic --stop-after 2 --resume ...
@@ -234,3 +250,4 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 | T07/T08/T09 三态验收台账 | `docs/ACCEPTANCE_T07_T08_T09_20260924.md` | `docs/MAP_ASSOCIATION.md` §7/§8、`docs/BOUNDARY_EVIDENCE.md` §5i |
 | 冻结阈值与运行配置 | `docs/t14_thresholds_v2.json`、`docs/t14_loop_config.example.json` | — |
 | 本轮 16 个缺陷的证据 | 各提交信息 + §3.2 表 | `git log --oneline -20` |
+| 3 小时计划轮（停止门 + 身份修复 + rounds 接线） | `docs/T14_PROGRESS_20260924.md` 结论 9/10 | `logs/experiments/t14_3h_20260924_1906/`（`report.md` 八项、`02_dataset_audit.json`、`03_needs_review.json` 48 帧、`04/05` 身份证据、`06/07/08` 回归门日志） |
