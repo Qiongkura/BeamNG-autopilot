@@ -44,7 +44,19 @@ from beamng_autopilot.experiments.proposer import (  # noqa: E402
     bucket_errors, load_eval_artifacts, needs_review, propose,
 )
 
-DEFAULT_THRESHOLDS = ROOT / "docs" / "t14_thresholds.json"
+THRESHOLDS_DIR = ROOT / "docs"
+
+
+def newest_thresholds_file() -> Path | None:
+    """取版本号最高的冻结阈值文件（`t14_thresholds[_vN].json`）。"""
+    import re
+    best, best_v = None, -1
+    for f in THRESHOLDS_DIR.glob("t14_thresholds*.json"):
+        m = re.search(r"_v(\d+)", f.name)
+        v = int(m.group(1)) if m else 1
+        if v > best_v:
+            best, best_v = f, v
+    return best
 
 
 def exp_dir(run_id: str) -> Path:
@@ -63,12 +75,22 @@ def _ev(run_id: str, phase: str, status: str, *, candidate: str = "loop",
 
 
 def thresholds(path: Path | None = None) -> Thresholds:
-    """读冻结阈值；没有配置文件时用代码里的默认值（并把来源写进输出）。"""
-    p = Path(path) if path else DEFAULT_THRESHOLDS
-    if p.exists():
+    """读冻结阈值（默认取版本最高的那份），并**校验文件里的 config_hash**。
+
+    冻结的意义在于"搜到一半不能改阈值"；如果只读值不校验，手改一个数字
+    也不会被发现。哈希不符时直接拒绝，让人去开新版本。
+    """
+    p = Path(path) if path else newest_thresholds_file()
+    if p is not None and p.exists():
         blob = json.loads(p.read_text(encoding="utf-8"))
         t = Thresholds(**{k: v for k, v in blob.get("thresholds", {}).items()
                           if k in Thresholds.__dataclass_fields__})
+        stored = blob.get("config_hash")
+        if stored and stored != t.config_hash:
+            raise ValueError(
+                f"{p} 里的 config_hash={stored} 与内容算出的 "
+                f"{t.config_hash} 不符：阈值文件被改过。冻结协议要求**开一个新"
+                f"版本文件**（docs/t14_thresholds_vN.json，N 递增），不能原地改。")
         return t
     return Thresholds()
 
@@ -176,7 +198,7 @@ def cmd_evaluate(args) -> int:
     blob = {"candidate_id": args.candidate_id, "thresholds": {
         "config_hash": t.config_hash,
         "source": str(Path(args.thresholds) if args.thresholds
-                      else DEFAULT_THRESHOLDS)},
+                      else newest_thresholds_file() or "code defaults")},
         "pairings": compared, "hard_gate_violations": violations,
         "decision": decision}
     # 事件先落、判定后落：反过来一旦状态机拒绝迁移，就会出现"有判定文件
