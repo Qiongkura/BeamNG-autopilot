@@ -1,0 +1,441 @@
+"""T14 阶段 A/B 的门与协议：按方案点名的用例逐条固定。
+
+方案 §130 列的测试覆盖：缺标签仍有可见漆线、部分标签损失屏蔽、内容重复、
+跨视角/近邻泄漏、训练与最终集串用、并发锁、中断恢复、负收益淘汰、缺列门槛、
+事件重放。这些都用合成小数据跑，不碰 GPU、不碰游戏。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.fspath(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, os.fspath(Path(__file__).resolve().parents[1] / "scripts"))
+
+
+# ---------------------------------------------------------------------------
+# 缺标签仍有可见漆线 / 部分标签损失屏蔽
+def _frame_with_visible_line(road_px: int = 800, line_px: int = 40):
+    """RGB 里有一道亮线，但标注里只有路面 —— 这就是"未标出的可见漆线"。"""
+    h, w = 30, 40
+    colour = np.full((h, w, 3), 60, np.uint8)
+    colour[10:20, 5:9] = 235                 # 可见漆线（很白）
+    label = np.zeros((h, w), np.uint8)
+    label[5:25, :] = 1                       # 只标了路面
+    return colour, label
+
+
+def test_visible_paint_without_truth_is_not_a_negative() -> None:
+    from beamng_autopilot.experiments.labels import (
+        audit_label, line_channel_mask, mask_line_for_loss)
+
+    _colour, label = _frame_with_visible_line()
+    audit = audit_label(label, paint_source="engine_annotation")
+    assert audit.road.valid and not audit.paint.valid
+    assert audit.unknown_reason.startswith("paint truth unusable")
+    # 通道掩码整帧为 False：line 损失与 line 指标都不许看这一帧
+    assert not line_channel_mask(label, audit).any()
+    masked = mask_line_for_loss(label, audit)
+    # 屏蔽后：有效区(label!=255)里不存在 line 类，所以"亮线"不可能被当负例
+    effective = masked != 255
+    assert not (masked[effective] == 2).any()
+    assert int((masked == 1).sum()) == int((label == 1).sum()), \
+        "road 标签必须原样保留（部分标签屏蔽不能连路面一起丢）"
+
+
+def test_a_verified_paint_source_keeps_the_line_channel() -> None:
+    from beamng_autopilot.experiments.labels import (
+        audit_label, line_channel_mask, mask_line_for_loss)
+
+    _colour, label = _frame_with_visible_line()
+    label[10:20, 5:9] = 2                    # 人工修订/已验证真值
+    audit = audit_label(label, paint_source="human_revision")
+    assert audit.paint.valid and audit.trainable
+    assert line_channel_mask(label, audit).all()
+    masked = mask_line_for_loss(label, audit)
+    assert int((masked == 2).sum()) == int((label == 2).sum())
+
+
+def test_pseudo_labels_are_refused_as_truth() -> None:
+    from beamng_autopilot.experiments.labels import audit_label
+
+    _colour, label = _frame_with_visible_line()
+    label[10:20, 5:9] = 2
+    audit = audit_label(label, paint_source="pseudo")
+    assert not audit.paint.valid
+    assert "pseudo" in audit.paint.reason
+
+
+# ---------------------------------------------------------------------------
+# 内容重复 / 跨视角与相邻帧泄漏 / 训练与最终集串用
+def _write_run(root: Path, name: str, *, frames: int, map_name: str,
+               source_id: str, dup_of: Path | None = None,
+               exposure_step: int = 1, base_gray: int = 60) -> Path:
+    d = root / name / "front_main"
+    d.mkdir(parents=True, exist_ok=True)
+    meta_frames = []
+    for i in range(frames):
+        colour = np.full((12, 16, 3), base_gray + i, np.uint8)
+        if dup_of is not None:
+            src = sorted(dup_of.glob("frame_*.npz"))[i]
+            colour = np.asarray(np.load(src)["colour"], np.uint8)
+        label = np.zeros((12, 16), np.uint8)
+        label[4:8, :] = 1
+        label[6, 2:6] = 2
+        np.savez(d / f"frame_{i:05d}.npz", colour=colour, label=label)
+        meta_frames.append({"i": i, "view": "front_main",
+                            "exposure": i * exposure_step,
+                            "t_wall": 1000.0 + i, "path":
+                            f"front_main/frame_{i:05d}.npz",
+                            "pixels": 12 * 16, "line_pixels": 0})
+    (root / name / "meta.json").write_text(json.dumps({
+        "stamp": "20260924_000000", "roles": {"front_main": frames},
+        "width": 16, "height": 12, "classes": ["background", "road", "line"],
+        "map_name": map_name, "map_name_source": "test",
+        "source_id": source_id, "frames": meta_frames,
+    }), encoding="utf-8")
+    return d
+
+
+def test_byte_identical_frames_are_rejected_not_split(tmp_path) -> None:
+    from beamng_autopilot.experiments.manifest import DatasetManifest
+
+    _write_run(tmp_path, "coll_a", frames=4, map_name="italy",
+               source_id="ring_a")
+    # 第二组把第一组的帧原样复制过来（内容哈希相同）
+    _write_run(tmp_path, "coll_b", frames=4, map_name="italy",
+               source_id="ring_b", dup_of=tmp_path / "coll_a" / "front_main")
+    mf = DatasetManifest.build(
+        [tmp_path / "coll_a" / "front_main", tmp_path / "coll_b" / "front_main"],
+        root=tmp_path)
+    rej = mf.rejected()
+    assert len(rej) == 4, "复制的 4 帧必须被隔离，而不是分到另一侧"
+    assert all("byte-identical" in r.reject_reason for r in rej)
+    audit = mf.audit()
+    assert audit["content_overlap"]["n"] == 0, "隔离后不存在跨集合同内容"
+    assert audit["n_rejected"] == 4
+
+
+def test_group_isolation_keeps_neighbours_and_exposures_together(tmp_path) -> None:
+    from beamng_autopilot.experiments.manifest import DatasetManifest
+
+    _write_run(tmp_path, "coll_a", frames=5, map_name="italy",
+               source_id="ring_a", exposure_step=1, base_gray=40)
+    _write_run(tmp_path, "coll_b", frames=5, map_name="italy",
+               source_id="ring_b", exposure_step=1, base_gray=120)
+    mf = DatasetManifest.build(
+        [tmp_path / "coll_a" / "front_main", tmp_path / "coll_b" / "front_main"],
+        root=tmp_path, dev_groups=["italy/ring_b"])
+    audit = mf.audit()
+    assert audit["n_rejected"] == 0,         "两组内容不同，不该有任何帧被隔离（否则本测试是假通过）"
+    assert audit["group_overlap"]["n"] == 0
+    assert audit["exposure_overlap"]["n"] == 0
+    assert audit["exposure_overlap"]["checked"] is True, \
+        "有曝光计数就必须真的检查过，不能报未检查"
+    # 相邻帧（同组、t_wall 相差 1 s）必然同侧：整组划分的硬保证
+    sides: dict = {}
+    for r in mf.records:
+        sides.setdefault(r.source_id, set()).add(r.split)
+    assert all(len(s) == 1 for s in sides.values())
+
+
+def test_a_consumed_set_may_not_pose_as_the_final_set(tmp_path) -> None:
+    from beamng_autopilot.experiments.manifest import DatasetManifest
+
+    _write_run(tmp_path, "holdout_wide2_20260924", frames=3,
+               map_name="italy", source_id="ring_old", base_gray=40)
+    _write_run(tmp_path, "coll_new", frames=3, map_name="italy",
+               source_id="ring_new", base_gray=150)
+    mf = DatasetManifest.build(
+        [tmp_path / "holdout_wide2_20260924" / "front_main",
+         tmp_path / "coll_new" / "front_main"],
+        root=tmp_path, final_groups=["italy/ring_old"])
+    assert mf.faces_known_to_contain(), \
+        "T13 已查看过的集合不得充当最终集"
+    # 最终集冻结后只能用于一次确认，不能被搜索反复使用
+    with pytest.raises(ValueError):
+        DatasetManifest.build([tmp_path / "coll_new" / "front_main"],
+                              root=tmp_path).freeze_final()
+    mf.groups = {"italy/ring_new": "final", "italy/ring_old": "train"}
+    for r in mf.records:
+        r.split = "final" if r.source_id == "ring_new" else "train"
+    assert mf.freeze_final()["n_final"] == 3
+    with pytest.raises(PermissionError):
+        mf.assert_final_unused(purpose="search")
+    mf.assert_final_unused(purpose="final_confirmation")   # 允许这一次
+
+
+def test_a_dataset_id_changes_when_the_content_changes(tmp_path) -> None:
+    from beamng_autopilot.experiments.manifest import DatasetManifest
+
+    _write_run(tmp_path, "coll_a", frames=3, map_name="italy",
+               source_id="ring_a")
+    runs = [tmp_path / "coll_a" / "front_main"]
+    first = DatasetManifest.build(runs, root=tmp_path)
+    np.savez(sorted(runs[0].glob("frame_*.npz"))[0],
+             colour=np.full((12, 16, 3), 200, np.uint8),
+             label=np.zeros((12, 16), np.uint8))
+    second = DatasetManifest.build(runs, root=tmp_path)
+    assert first.dataset_id != second.dataset_id, \
+        "内容变了就不是同一个数据版本"
+    p = first.save(tmp_path / "ds.json")
+    with pytest.raises(FileExistsError):
+        second.save(p)                                    # 不可变：拒绝覆盖
+    assert DatasetManifest.load(p).dataset_id == first.dataset_id
+
+
+# ---------------------------------------------------------------------------
+# 并发锁
+def test_two_controllers_cannot_run_at_once(tmp_path) -> None:
+    from beamng_autopilot.experiments.controller import InstanceLock
+
+    holder = subprocess.Popen([sys.executable, "-c",
+                               "import time; time.sleep(30)"])
+    try:
+        lock = InstanceLock(tmp_path / "ctrl.lock")
+        assert lock.acquire(pid=holder.pid)["acquired"] is True
+        res = lock.acquire(pid=holder.pid + 1)
+        assert res["acquired"] is False and "second controller" in res["reason"]
+    finally:
+        holder.terminate()
+        holder.wait(timeout=15)
+    assert InstanceLock(tmp_path / "ctrl.lock").acquire(pid=holder.pid + 1)[
+        "acquired"] is True, "持有者死后必须能接管（断电恢复）"
+
+
+def test_the_resource_gate_blocks_on_budget_and_vram() -> None:
+    from beamng_autopilot.experiments.controller import (
+        LoopConfig, ResourceState, resource_gate)
+
+    cfg = LoopConfig(dry_run=True, daily_gpu_minutes=100)
+    ok = resource_gate(cfg, ResourceState(now_hour=3, free_vram_mb=8000,
+                                          free_disk_gb=50,
+                                          gpu_minutes_today=10))
+    assert ok["allowed"] and any("dry_run" in w for w in ok["warnings"])
+    bad = resource_gate(cfg, ResourceState(now_hour=3, free_vram_mb=100,
+                                           free_disk_gb=50,
+                                           gpu_minutes_today=150))
+    assert bad["allowed"] is False
+    assert any("GPU budget" in r for r in bad["reasons"])
+    assert any("VRAM" in r for r in bad["reasons"])
+
+
+def test_the_stop_rule_counts_consecutive_rounds_without_gain() -> None:
+    from beamng_autopilot.experiments.controller import (
+        LoopConfig, RoundRecord, should_stop)
+
+    cfg = LoopConfig(max_rounds_without_gain=3)
+    hist = [RoundRecord(i, f"c{i}", "rejected", ["no gain"], gain=0.0)
+            for i in range(3)]
+    st = should_stop(cfg, hist, gpu_minutes_today=10, candidates_used=3)
+    assert st["stop"] and st["no_gain_streak"] == 3
+    hist[-1] = RoundRecord(2, "c2", "shadow_candidate", ["improved"], gain=0.1)
+    assert should_stop(cfg, hist, gpu_minutes_today=10,
+                       candidates_used=3)["stop"] is False
+
+
+# ---------------------------------------------------------------------------
+# 中断恢复所需的 checkpoint 字段
+def test_the_checkpoint_carries_everything_resume_needs() -> None:
+    from beamng_autopilot.experiments.checkpoint import (
+        checkpoint_extras, missing_extras, rng_state, restore_rng,
+        weights_equal)
+
+    import torch
+    ckpt = {"state_dict": {"w": torch.zeros(2)},
+            "optimizer": {}, "scheduler": {}, "next_epoch": 3,
+            "dataset_id": "ds1", **checkpoint_extras(dataset_id="ds1")}
+    assert missing_extras(ckpt) == [], "恢复字段齐了才允许声称可复现"
+    old = {"state_dict": {"w": torch.zeros(2)}, "optimizer": {},
+           "scheduler": {}, "next_epoch": 1}
+    miss = missing_extras(old)
+    assert "dataset_id" in miss and "torch_rng" in miss and \
+        "numpy_rng" in miss, "旧 checkpoint 缺随机状态与数据版本，必须报出来"
+
+    state = rng_state()
+    assert {"torch_rng", "numpy_rng", "python_rng"} <= set(state)
+    assert restore_rng(state) is True
+    assert restore_rng({}) is False, "缺项要返回 False，不能假装恢复成功"
+
+    a = {"w": torch.zeros(3)}
+    b = {"w": torch.zeros(3)}
+    assert weights_equal(a, b)["n_diff"] == 0
+    b["w"][0] = 1e-7
+    eq = weights_equal(a, b)
+    assert eq["n_diff"] == 1 and eq["max_abs_diff"] > 0
+
+
+# ---------------------------------------------------------------------------
+# 负收益淘汰 / 缺列门槛 / 重放确定性
+def _pair(metric, champ, cand, lower=False):
+    from beamng_autopilot.experiments.gates import paired_compare
+    return paired_compare(metric, champ, cand, lower_is_better=lower)
+
+
+def test_a_net_negative_round_is_eliminated_with_reasons() -> None:
+    from beamng_autopilot.experiments.gates import Thresholds, decide
+
+    t = Thresholds()
+    worse = decide(pairings={
+        "line_recall": _pair("line_recall", [0.80, 0.81, 0.79],
+                             [0.70, 0.71, 0.69]),
+        "offroad_false_line_px": _pair("offroad_false_line_px",
+                                       [10000, 11000, 9000],
+                                       [20000, 21000, 19000], lower=True)},
+        thresholds=t)
+    assert worse["decision"] == "rejected"
+    assert any("champion_better" in r for r in worse["reasons"])
+
+    flat = decide(pairings={
+        "line_recall": _pair("line_recall", [0.80, 0.79], [0.80, 0.79])},
+        thresholds=t)
+    assert flat["decision"] in ("rejected", "needs_evidence")
+
+    one_seed = decide(pairings={
+        "line_recall": _pair("line_recall", [0.8], [0.9])}, thresholds=t)
+    assert one_seed["decision"] == "needs_evidence", \
+        "单个最好 seed 不许晋级"
+
+    good = decide(pairings={
+        "line_recall": _pair("line_recall", [0.80, 0.79, 0.81],
+                             [0.85, 0.84, 0.86]),
+        "offroad_false_line_px": _pair("offroad_false_line_px",
+                                       [10000, 11000, 9000],
+                                       [8000, 9000, 7000], lower=True)},
+        thresholds=t)
+    assert good["decision"] == "shadow_candidate"
+    assert "shadow only" in good["reasons"][-1]
+
+    void = decide(pairings={}, thresholds=t, production_mismatch=True)
+    assert void["decision"] == "rejected" and "void" in void["reasons"][0]
+
+
+def test_a_missing_metric_is_not_a_pass() -> None:
+    from beamng_autopilot.experiments.gates import (
+        Thresholds, threshold_violations)
+
+    t = Thresholds()
+    v = threshold_violations({"line_recall": 0.9}, t)
+    assert any("candidate_identity_rate: UNKNOWN" in x for x in v)
+    assert any("inference_ms_p95: UNKNOWN" in x for x in v)
+    full = threshold_violations({
+        "candidate_identity_rate": 0.7, "line_recall": 0.8,
+        "line_precision": 0.5, "offroad_false_ratio": 0.01,
+        "inference_ms_p95": 20.0}, t)
+    assert full == []
+
+
+def test_the_same_inputs_give_the_same_decision() -> None:
+    from beamng_autopilot.experiments.gates import Thresholds, decide
+
+    t = Thresholds()
+    pairings = {"line_recall": _pair("line_recall", [0.80, 0.79, 0.81],
+                                     [0.85, 0.84, 0.86])}
+    a = decide(pairings=pairings, thresholds=t)
+    b = decide(pairings=dict(pairings), thresholds=t)
+    assert a == b, "相同输入重放必须得到相同决策与理由"
+    assert t.config_hash == Thresholds().config_hash, "阈值不许随成绩漂移"
+    assert Thresholds(line_recall_min=0.75).config_hash != t.config_hash
+
+
+# ---------------------------------------------------------------------------
+# 事件重放（含半写行与重启重复点）
+def _event(run_id: str, phase: str, status: str, **kw):
+    from beamng_autopilot.experiments.events import Event
+    base = dict(run_id=run_id, candidate_id="cand1", dataset_id="ds1",
+                config_hash="cfg1", seed=42)
+    base.update(kw)
+    return Event(phase=phase, status=status, **base)
+
+
+def test_event_log_replays_without_double_drawing(tmp_path) -> None:
+    from beamng_autopilot.experiments.events import EventLog, metric
+
+    log = EventLog(tmp_path / "run1")
+    log.append(_event("run1", "queued", "start"))
+    log.append(_event("run1", "auditing", "ok"))
+    log.append(_event("run1", "training", "epoch_end", epoch=0,
+                      metrics={"train_loss": metric(2.0, "loss"),
+                               "val_line_iou": metric(0.1, "iou")}))
+    # 断电：最后一行只有半条 JSON，且**没有换行**（最坏情况）
+    with log.path.open("a", encoding="utf-8") as fh:
+        fh.write('{"schema_version": 1, "run_id": "run1", "phase": "trai')
+
+    # 重启后重复写同一个 epoch（序号不同，点是一个）
+    log.append(_event("run1", "training", "epoch_end", epoch=0,
+                      metrics={"train_loss": metric(2.0, "loss")}))
+    rep = log.replay()
+    # 5 条写入（含半写行）里可读 4 条，其中 1 条是重启后的重复点 -> 保留 3 条
+    assert rep["n_events"] == 3
+    assert rep["dropped_duplicates"] == 1, "重复点必须被去掉并计数"
+    assert any("unreadable" in p for p in rep["problems"]), \
+        "半写行要报出来，不能静默跳过"
+    epochs = log.epochs()
+    assert [e["epoch"] for e in epochs] == [0]
+
+
+def test_a_missing_measurement_is_not_zero() -> None:
+    from beamng_autopilot.experiments.events import metric
+
+    m = metric(None, "px", missing="boundary not published")
+    assert m["value"] is None and m["missing"] == "boundary not published"
+    assert metric(12.0, "ms", numerator=3, denominator=7)["denominator"] == 7
+
+
+def test_phase_transitions_are_checked(tmp_path) -> None:
+    from beamng_autopilot.experiments.events import EventLog
+
+    log = EventLog(tmp_path / "run2")
+    log.append(_event("run2", "queued", "start"))
+    log.append(_event("run2", "auditing", "ok"))
+    with pytest.raises(ValueError):
+        log.append(_event("run2", "approved_for_review", "jump"))
+
+
+# ---------------------------------------------------------------------------
+# 提议器
+def test_proposals_change_one_factor_and_queue_unverifiable_errors() -> None:
+    from beamng_autopilot.experiments.proposer import (
+        FAMILIES, bucket_errors, needs_review, propose)
+
+    buckets = bucket_errors(pixel={
+        "offroad_false_line_px": 9000, "pred_line_px": 30000,
+        "missed_true_line_px": 1000, "gt_line_px": 20000, "model": "m"},
+        identity={"candidates_total": 100, "candidates_off_road": 70,
+                  "role_agreement_rate": 0.5,
+                  "candidate_paint_recall_p50": 0.001, "run": "r"})
+    q = needs_review(buckets)
+    assert any("candidates_not_on_paint" in item["name"] for item in q), \
+        "缺可信漆线真值的错误必须进复核队列"
+    props = propose(buckets=buckets,
+                    dataset={"n_train_frames": 173},
+                    champion={"steps": 129, "epochs": 3})
+    assert props and all(p.family in FAMILIES for p in props)
+    for p in props:
+        assert len(p.factor) == 1, "一次实验只改一个因子"
+    fams = [p.family for p in props]
+    assert fams == sorted(fams, key=FAMILIES.index), "提议按方案给定优先级排序"
+    # 已经试过的族不再重复提议
+    again = propose(buckets=buckets, dataset={"n_train_frames": 173},
+                    champion={"steps": 129, "epochs": 3},
+                    history=[{"family": props[0].family}])
+    assert props[0].family not in [p.family for p in again]
+
+
+def test_inference_latency_regression_is_a_hard_gate() -> None:
+    from beamng_autopilot.experiments.gates import (
+        Thresholds, threshold_violations)
+
+    v = threshold_violations({
+        "candidate_identity_rate": 0.7, "line_recall": 0.8,
+        "line_precision": 0.5, "offroad_false_ratio": 0.01,
+        "inference_ms_p95": 90.0}, Thresholds())
+    assert any("inference_ms_p95" in x for x in v)
