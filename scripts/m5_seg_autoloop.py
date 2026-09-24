@@ -473,6 +473,16 @@ def train_cmd(args, runs, out: Path, seed: int, extra: list) -> list:
             "--out", str(out), *road_only, *extra]
 
 
+def _mean_or_none(values) -> float | None:
+    """实测值求均值；**没有测量**时返回 None（UNKNOWN），绝不回落到命令行阈值。
+
+    方案点名过这个缺陷：`--hard-recall/--hard-precision/--hard-p95` 是命令行输入，
+    把它们当"测量结果"送进硬门，等于用阈值给自己打分。
+    """
+    vals = [float(v) for v in (values or []) if v is not None]
+    return None if not vals else round(sum(vals) / len(vals), 4)
+
+
 def _train_once(cmd: list, timeout_s: int):
     return subprocess.run(cmd, capture_output=True, text=True,
                           timeout=max(600, timeout_s))
@@ -672,6 +682,7 @@ def cmd_rounds(args) -> int:
         cand_by_seed: dict = {}
         offroads: list = []
         idents: list = []
+        hard_measured: dict = {}
         for seed in args.seeds:
             out = exp_dir(args.run_id) / f"round{rnd}" / f"seed{seed}"
             run = _train_once(train_cmd(args, cand_runs, out, seed, extra),
@@ -688,8 +699,16 @@ def cmd_rounds(args) -> int:
             cand_by_seed[str(seed)] = float(
                 metrics[_key] if metrics.get(_key) is not None
                 else metrics.get("line_iou") or 0.0)
-            offroads.append((metrics.get("offroad_false_line_px") or 0)
-                            / max(1, metrics.get("pred_line_px") or 1))
+            # 硬门输入一律取自**本轮实测**（方案点名：--hard-* 是命令行输入，
+            # 不能把阈值本身当测量结果；缺测就是 None=UNKNOWN）
+            offroads.append(metrics.get("offroad_false_frac_of_pred"))
+            hard_measured.setdefault("line_recall", []).append(
+                metrics.get("line_recall"))
+            hard_measured.setdefault("line_precision", []).append(
+                metrics.get("line_precision"))
+            if metrics.get("inference_ms_p95") is not None:
+                hard_measured.setdefault("inference_ms_p95", []).append(
+                    float(metrics["inference_ms_p95"]))
             ident = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
             if ident is not None:
                 idents.append(ident)
@@ -713,15 +732,19 @@ def cmd_rounds(args) -> int:
             hard = {"line_recall": None, "line_precision": None,
                     "candidate_identity_rate": None,
                     "offroad_false_ratio": None,
-                    "inference_ms_p95": args.hard_p95,
+                    "inference_ms_p95": _mean_or_none(
+                        hard_measured.get("inference_ms_p95")),
                     "note": "road-only：标线通道整通道屏蔽，标线/身份指标未测"}
             idents = []
         else:
-            hard = {"line_recall": args.hard_recall,
-                    "line_precision": args.hard_precision,
-                    "offroad_false_ratio": (round(sum(offroads) / len(offroads), 4)
-                                            if offroads else None),
-                    "inference_ms_p95": args.hard_p95,
+            hard = {"line_recall": _mean_or_none(
+                        hard_measured.get("line_recall")),
+                    "line_precision": _mean_or_none(
+                        hard_measured.get("line_precision")),
+                    "offroad_false_ratio": _mean_or_none(
+                        [x for x in offroads if x is not None]),
+                    "inference_ms_p95": _mean_or_none(
+                        hard_measured.get("inference_ms_p95")),
                     "candidate_identity_rate": (round(sum(idents) / len(idents), 4)
                                                 if idents else None)}
         dec = decide(pairings=paired, thresholds=t,
@@ -869,9 +892,13 @@ def main(argv=None) -> int:
     s.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
     s.add_argument("--thresholds", default=None)
     s.add_argument("--config", default=str(exp_dir("") / "loop_config.json"))
-    s.add_argument("--hard-recall", type=float, default=0.70)
-    s.add_argument("--hard-precision", type=float, default=0.40)
-    s.add_argument("--hard-p95", type=float, default=45.0)
+    s.add_argument("--hard-recall", type=float, default=0.70,
+                   help="已废弃：硬门输入取自本轮实测，不再用命令行值当测量"
+                        "（保留仅为兼容旧命令行）")
+    s.add_argument("--hard-precision", type=float, default=0.40,
+                   help="已废弃：同 --hard-recall")
+    s.add_argument("--hard-p95", type=float, default=45.0,
+                   help="已废弃：推理 p95 取自本轮实测（缺测记 UNKNOWN）")
     s.add_argument("--timeout-s", type=int, default=3600)
     s.set_defaults(func=cmd_rounds)
 

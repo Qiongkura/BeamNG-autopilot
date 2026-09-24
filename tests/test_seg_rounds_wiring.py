@@ -336,3 +336,20 @@ def test_a_round_decision_replays_byte_for_byte(tmp_path):
                        capture_output=True, text=True, env=env, timeout=600)
     assert r.returncode == 0, r.stdout[-500:] + r.stderr[-300:]
     assert "相同 1" in r.stdout and "不同 0" in r.stdout
+
+
+def test_hard_gates_come_from_measurements_not_from_thresholds(tmp_path):
+    """硬门输入必须来自本轮实测；没有测量就是 UNKNOWN，不能回落到命令行阈值。
+
+    方案点名过这个缺陷：`--hard-recall/--hard-precision/--hard-p95` 是命令行
+    输入，把它们当"测量结果"送进硬门等于用阈值给自己打分。
+    """
+    loop = _load()
+    assert loop._mean_or_none([]) is None
+    assert loop._mean_or_none([None, None]) is None
+    assert loop._mean_or_none([10.0, 20.0]) == 15.0
+    # CLI 里这三个开关要被标明"不再当测量"
+    help_text = _run(["rounds", "--help"], tmp_path, expect=0).stdout
+    for opt in ("--hard-recall", "--hard-precision", "--hard-p95"):
+        assert opt in help_text
+    assert help_text.count("已废弃") >= 3, "废弃说明必须写在 --help 里"
