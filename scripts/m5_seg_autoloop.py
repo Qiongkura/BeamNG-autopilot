@@ -150,15 +150,31 @@ def cmd_propose(args) -> int:
             pass
     dataset = {"n_train_frames": args.n_train_frames}
     champ = {"steps": args.champion_steps, "epochs": args.champion_epochs}
+    blocked: list = []
+    # 提议里引用的数据组必须真的存在：不存在就忽略并说明，不能让循环拿着
+    # 一个不存在的目录去训练（那会在训练器里以另一种方式失败）
+    avail: list = []
+    missing: list = []
+    for r in (args.available_runs or []):
+        (avail if Path(r).exists() else missing).append(str(r))
+    if missing:
+        print(f"[autoloop] --available-runs 里不存在的目录已忽略：{missing}")
+        blocked.append({"family": "scene_mix",
+                        "why": f"引用了不存在的训练目录：{missing}",
+                        "top_bucket": ""})
     props = propose(buckets=buckets, dataset=dataset, champion=champ,
-                    max_proposals=args.max_proposals, history=history)
+                    max_proposals=args.max_proposals, history=history,
+                    available_runs=avail, blocked=blocked)
     out = exp_dir(args.run_id)
     out.mkdir(parents=True, exist_ok=True)
     blob = {"buckets": [b.as_dict() for b in buckets],
             "needs_review": review,
             "proposals": [p.as_dict() for p in props],
+            "blocked_families": blocked,
             "champion": champ, "dataset": dataset,
-            "inputs": {"eval_dir": str(args.eval_dir)}}
+            "inputs": {"eval_dir": str(args.eval_dir),
+                       "available_runs": avail,
+                       "available_runs_missing": missing}}
     (out / "proposals.json").write_text(
         json.dumps(blob, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"[autoloop] 错误桶 {len(buckets)} 个，其中 {len(review)} 类"
@@ -167,6 +183,8 @@ def cmd_propose(args) -> int:
         print(f"  {b.name:26s} n={b.count:6d} rate={b.rate}")
     for p in props:
         print(f"  提议 {p.candidate_id} 族={p.family} 因子={p.factor}")
+    for b in blocked:
+        print(f"[autoloop] 族 {b['family']} 未产出提议：{b['why']}")
     if review:
         print("[autoloop] 复核队列（不得直接当负例训练）：")
         for r in review:
@@ -784,6 +802,9 @@ def main(argv=None) -> int:
     s.add_argument("--run-id", required=True)
     s.add_argument("--eval-dir", required=True)
     s.add_argument("--n-train-frames", type=int, default=0)
+    s.add_argument("--available-runs", nargs="*", default=None,
+                   help="可用的、尚未入训的数据组（场景配比族的输入；为空时"
+                        "该族不产出提议，而是报告需要新数据）")
     s.add_argument("--champion-steps", type=int, default=None)
     s.add_argument("--champion-epochs", type=int, default=3)
     s.add_argument("--max-proposals", type=int, default=3)

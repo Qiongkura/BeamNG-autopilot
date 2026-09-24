@@ -115,13 +115,20 @@ class TestProposeAndEliminate:
     def test_one_factor_proposals_and_a_review_queue(self, tmp_path):
         _load()
         d = self._eval_dir(tmp_path, iou=0.4)
+        # 场景配比族要的是"可用的未入训数据组"：给一个真实存在的目录，
+        # 提议才会是可执行的 add_runs；不给则要报告"需要新数据"而不是硬提议
+        _frames(tmp_path, "coll_new", line_px=6)
         r = _run(None, ["propose", "--run-id", "loop4", "--eval-dir",
-                        str(d), "--n-train-frames", "173"], tmp_path, expect=0)
+                        str(d), "--n-train-frames", "173",
+                        "--available-runs",
+                        "{tmp}/runs/coll_new/front_main"],
+                 tmp_path, expect=0)
         blob = json.loads((tmp_path / "logs" / "experiments" / "loop4"
                            / "proposals.json").read_text(encoding="utf-8"))
         assert blob["proposals"], "应当给出提议"
         for p in blob["proposals"]:
             assert len(p["factor"]) == 1, "一次实验只改一个因子"
+        assert list(blob["proposals"][0]["factor"]) == ["add_runs"],             "场景配比族的因子必须是训练器能应用的 add_runs"
         assert blob["needs_review"], "缺可信漆线真值的错误必须进复核队列"
         assert "candidates_not_on_paint" in json.dumps(blob["needs_review"],
                                                        ensure_ascii=False)
