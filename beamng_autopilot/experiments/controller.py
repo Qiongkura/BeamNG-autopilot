@@ -41,6 +41,20 @@ class LoopConfig:
     seeds: tuple = (42, 43, 44)
     dry_run: bool = True
     python: str = ""
+    # ---- 数据与训练配方（`run --no-dry-run` 复用 `rounds` 时需要）---------
+    # 这些**不是**调度参数而是"这一轮实验的输入"：放在配置里，配置哈希因此
+    # 覆盖数据路径与配方，事件里能对齐到具体输入。
+    runs: tuple = ()
+    baseline_runs: tuple = ()
+    eval_runs: tuple = ()
+    proposals: str = ""
+    rounds: int = 2
+    epochs: int = 3
+    batch: int = 4
+    lr: float = 1e-3
+    allow_road_only: bool = False
+    equal_steps: bool = True
+    trainer_script: str = "m5_train_seg.py"
 
     def hash(self) -> str:
         blob = json.dumps(asdict(self), sort_keys=True, default=str)
