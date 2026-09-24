@@ -282,9 +282,80 @@ def match_candidate(cand_lat: float, engine: list, *,
     return None if best is None else best[1]
 
 
+def overlay_image(colour, label, cands, cand_masks) -> np.ndarray:
+    """复核图：原图 + 引擎漆线（蓝）+ 候选（命中=绿 / 未命中=红）。
+
+    方案要求"错误候选可回查原始帧、候选像素"。先画引擎线再画候选，保证候选
+    像素一定可见（两者重叠时以候选色为准，但底下的蓝仍然露在边缘）。
+    """
+    ov = np.array(colour, dtype=np.uint8, copy=True)
+    eng = np.asarray(label) == CLS_LINE
+    if eng.any():
+        ov[eng] = (0.35 * ov[eng] + 0.65 * np.array((40, 110, 255))
+                   ).astype(np.uint8)
+    for c, m in zip(cands, cand_masks):
+        if m is None or not np.any(m):
+            continue
+        col = np.array((0, 220, 0) if c.get("matched") else (255, 45, 45))
+        ov[m] = (0.30 * ov[m] + 0.70 * col).astype(np.uint8)
+    return ov
+
+
+def crop_window(mask, shape, *, half_w: int = 96, half_h: int = 72):
+    """围绕候选像素质心的裁剪窗口 ``(y0, y1, x0, x1)``，边界处自动收窄。"""
+    ys, xs = np.nonzero(np.asarray(mask))
+    if len(xs) == 0:
+        return None
+    cy, cx = int(np.median(ys)), int(np.median(xs))
+    h, w = int(shape[0]), int(shape[1])
+    y0, y1 = max(0, cy - half_h), min(h, cy + half_h)
+    x0, x1 = max(0, cx - half_w), min(w, cx + half_w)
+    return (y0, y1, x0, x1)
+
+
+def review_crop(image, mask, *, zoom: int = 2) -> np.ndarray:
+    """把候选附近放大，便于判"这是不是真漆线"（整帧缩略图上判不出来）。"""
+    import cv2
+    win = crop_window(mask, image.shape)
+    if win is None:
+        return image
+    y0, y1, x0, x1 = win
+    sub = image[y0:y1, x0:x1]
+    return cv2.resize(sub, (sub.shape[1] * zoom, sub.shape[0] * zoom),
+                      interpolation=cv2.INTER_NEAREST)
+
+
+def caption_for(frame_name: str, idx: int, cands, label) -> str:
+    """复核图的题注：帧名、候选数、命中数、引擎漆线像素数、未命中候选的横向距。"""
+    n_match = sum(1 for c in cands if c.get("matched"))
+    n_eng = int((np.asarray(label) == CLS_LINE).sum())
+    lats = ", ".join(f"{c['lat_m']:+.2f}" for c in cands
+                     if not c.get("matched"))[:60]
+    return (f"{frame_name} i={idx} cand={len(cands)} matched={n_match} "
+            f"engine_px={n_eng} unmatched_lat_m=[{lats}]")
+
+
+def write_overlay(path: Path, image, caption: str) -> Path:
+    """把复核图写盘（题注画在最上面，黑描边保证任何底色都读得出）。"""
+    import cv2
+    out = image.copy()
+    for i, line in enumerate(caption.split(" | ")):
+        y = 16 + i * 16
+        cv2.putText(out, line, (6, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (0, 0, 0), 3)
+        cv2.putText(out, line, (6, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45,
+                    (255, 255, 255), 1)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR))
+    return path
+
+
 def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
           limit: int | None = None, model_path: str | None = None,
-          null_shift_m: float | None = None) -> dict:
+          null_shift_m: float | None = None,
+          overlay_dir: Path | None = None,
+          overlay_limit: int | None = None,
+          crop_limit: int | None = None) -> dict:
     fs = sorted(run_dir.glob("frame_*.npz"))
     if not fs:
         return {"reason": f"no frame_*.npz in {run_dir}"}
@@ -300,6 +371,8 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
     else:
         net.add(SemanticHead())
     rows = []
+    n_overlays = 0
+    n_crops = 0
     for i, f in enumerate(fs):
         z = np.load(f)
         colour = np.asarray(z["colour"])
@@ -321,6 +394,7 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
         if cam is not None:
             eng_lines = engine_lines(label == CLS_LINE, cam)
             cands = []
+            cand_masks: list = []
             cand_px = np.zeros(label.shape, dtype=bool)
             for mk in ((out.meta.get("markings") if out is not None else None)
                        or []):
@@ -335,6 +409,9 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
                 gp = project_pixels(px[:, 0], px[:, 1], cam, stride=2)
                 if len(gp) == 0:
                     continue
+                m = np.zeros(label.shape, dtype=bool)
+                m[_vi, _ui] = True
+                cand_masks.append(m)
                 lat = float(np.median(gp[:, 1]))
                 prov = dict(getattr(mk, "meta", None) or {})
                 cands.append({"kind": mk.kind, "colour": mk.color,
@@ -401,6 +478,30 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
                 1 for c in cands
                 if (c.get("on_line_frac") or 0.0) < 0.5
                 and (c.get("on_road_frac") or 0.0) < 0.5)
+            # 复核图只影响"看得到什么"，不影响测量范围：帧集由 --limit 决定，
+            # overlay_limit / crop_limit 只限制写多少张
+            if overlay_dir is not None and (overlay_limit is None
+                                            or n_overlays < int(overlay_limit)):
+                base = overlay_image(colour, label, cands, cand_masks)
+                write_overlay(Path(overlay_dir) / f"review_{i:03d}.png", base,
+                              caption_for(f.name, i, cands, label))
+                n_overlays += 1
+                if crop_limit:
+                    k = 0
+                    for c, m in zip(cands, cand_masks):
+                        if c.get("matched") or k >= int(crop_limit):
+                            continue
+                        cap = (f"{f.name} i={i} lat={c['lat_m']:+.2f}m "
+                               f"on_line={(c.get('on_line_frac') or 0):.2f} "
+                               f"on_road={(c.get('on_road_frac') or 0):.2f} "
+                               f"off={(c.get('off_road_frac') or 0):.2f} "
+                               f"kind={c.get('kind')} "
+                               f"learned={(c.get('learned_frac') or 0):.2f}")
+                        write_overlay(
+                            Path(overlay_dir) / f"crop_{i:03d}_{k}.png",
+                            review_crop(base, m), cap)
+                        k += 1
+                        n_crops += 1
         rows.append(stats)
     def p50(key):
         vals = [r[key] for r in rows
@@ -470,8 +571,12 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
         ],
     }
     summary["model"] = str(model_path) if model_path else "default_model_path"
-    return {"run": str(run_dir), "view": view, "summary": summary,
-            "rows": rows}
+    out = {"run": str(run_dir), "view": view, "summary": summary, "rows": rows}
+    if overlay_dir is not None:
+        out["overlay_dir"] = str(overlay_dir)
+        out["n_overlays"] = n_overlays
+        out["n_crops"] = n_crops
+    return out
 
 
 def main(argv=None) -> int:
@@ -488,6 +593,15 @@ def main(argv=None) -> int:
                     help="segmentation checkpoint (default: "
                          "segmentation.default_model_path())")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--overlay-out", default=None,
+                    help="把每帧复核图写到这个目录（原图 + 引擎漆线=蓝 + "
+                         "候选命中=绿/未命中=红 + 题注），供人工反例复核")
+    ap.add_argument("--overlay-limit", type=int, default=None,
+                    help="最多写多少张复核图（帧集仍由 --limit 决定，"
+                         "不影响测量范围）")
+    ap.add_argument("--crop-limit", type=int, default=0,
+                    help="每帧最多写几张『未匹配候选』的 2x 局部放大图，"
+                         "供人工判真线/假线（0=不写）")
     args = ap.parse_args(argv)
     meta = None
     if args.meta:
@@ -498,7 +612,11 @@ def main(argv=None) -> int:
         else:
             meta = json.loads(mp.read_text(encoding="utf-8"))
     res = probe(Path(args.run), meta, view=args.view, limit=args.limit,
-                model_path=args.model, null_shift_m=args.null_shift_m)
+                model_path=args.model, null_shift_m=args.null_shift_m,
+                overlay_dir=(Path(args.overlay_out) if args.overlay_out
+                             else None),
+                overlay_limit=args.overlay_limit,
+                crop_limit=args.crop_limit or None)
     if "reason" in res:
         print(f"[ident] {res['reason']}")
         return 2
