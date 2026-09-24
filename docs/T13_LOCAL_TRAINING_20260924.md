@@ -178,12 +178,25 @@
   --holdout-all --min-frames 5 \
   --out logs\goal_20260921\frozen_holdout_t13.json
 
-# 两臂 × 3 seed（脚本 .workbuddy-ai/t13_rounds.py，配方见 §3）
-# 评估
-.venv\Scripts\python.exe .workbuddy-ai/t13_eval_matrix.py          # 像素 + 性能
+# 两臂 × 3 seed：配方逐字固定（§3），臂 A 用 173 帧、臂 B 再加 t13_junction2/t13_corner；
+# 每臂三个 seed（42/43/44），逐条命令即 §3 的配方加 --seed 与 --out。
+# 当时的批量驱动脚本是工作区临时件（未入库），配方与清单已完整写在 §2/§3，可据此重放。
+
+# 评估（已入库的工具；同一批冻结输入、多 checkpoint 一行一个）
+.venv\Scripts\python.exe scripts\m5_seg_eval_matrix.py ^
+  --model production=logs\m5_seg\seg_model\best.pt ^
+  --model armA42=logs\m5_seg\seg_t13_data_20260924\armA_seed42\best.pt ^
+  --model armB44=logs\m5_seg\seg_t13_data_20260924\armB_seed44\best.pt ^
+  --runs logs\m5_seg\t13_testA2\front_main logs\m5_seg\t13_testB\front_main ^
+  --dev-runs logs\m5_seg\holdout_wide2_20260924\front_main ^
+  --json logs\m5_seg\seg_t13_data_20260924\06_eval_matrix.json
 .venv\Scripts\python.exe scripts\m5_seg_stage_eval.py --runs <frozen dirs> --model <ckpt>
 .venv\Scripts\python.exe scripts\m5_marking_identity_probe.py --run <dir> --meta <meta> \
   --model <ckpt> --null-shift-m 3.0
+
+# 数据集准入审计（T14 阶段 A 的入口，本轮当时是临时脚本）
+.venv\Scripts\python.exe scripts\m5_seg_dataset_audit.py --runs <帧目录...> --digest-scan ^
+  --out logs\experiments\dataset_audit.json
 ```
 
 **产物**：`logs/m5_seg/seg_t13_data_20260924/`（00 冻结、01 清单、02 准入、03 digest、04 冻结报告、05 重叠检查、
