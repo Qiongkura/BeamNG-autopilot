@@ -146,6 +146,12 @@ def load_frames(
             colour, label = d["colour"], d["label"]
             colour = np.asarray(colour, dtype=np.uint8)
             label = np.asarray(label, dtype=np.uint8)
+            _lab_vals = np.unique(label)
+            _bad = [int(v) for v in _lab_vals if int(v) not in (0, 1, 2, 255)]
+            if _bad:
+                raise SystemExit(
+                    f"标签污染：{f} 里出现未定义类别 {_bad}（只允许 "
+                    f"0/1/2/255）——按 T14 §4 立即失败，不静默当背景")
             if rd.name in line_only_dirs:
                 # hand annotations mark ONLY line pixels; every other
                 # pixel is unknown, not background/road
@@ -848,7 +854,15 @@ def main() -> None:
                                     / max(1, int((ys != 255).sum()))),
                              lr_v=float(sched.get_last_lr()[-1]),
                              step_s=time.perf_counter() - _t_step0)
-            total_loss += float(loss.item()) * len(batch)
+            _loss_v = float(loss.item())
+            if not math.isfinite(_loss_v):
+                # 方案 §4 要求 NaN 立即失败：继续跑只会把非有限权重写进
+                # checkpoint，而且"跑完 40 轮"看起来像成功。
+                raise FloatingPointError(
+                    f"非有限损失 loss={_loss_v}（epoch {ep}, step "
+                    f"{mon['step'] + 1}, lr={sched.get_last_lr()[-1]:g}）"
+                    f"：按 T14 §4 立即失败，已保留此前日志")
+            total_loss += _loss_v * len(batch)
             pred = logits.argmax(dim=1)
             valid = ys != 255
             correct += int(((pred == ys) & valid).sum())

@@ -78,3 +78,72 @@ def test_a_ring_collection_reads_the_collection_meta_for_its_view(tmp_path) -> N
     assert rec["meta_level"] == "parent"
     assert len(rec["meta"]["frames"]) == 2, "only THIS view's frames"
     assert {f["view"] for f in rec["meta"]["frames"]} == {"front_main"}
+
+
+def test_a_non_finite_loss_fails_immediately(tmp_path) -> None:
+    """方案 §4：NaN 立即失败，不能把非有限权重当"跑完了"。
+
+    故障注入：``--line-weight nan`` 让类别权重变 NaN，第一步损失就非有限。
+    """
+    import json as _json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    import numpy as np
+
+    root = Path(__file__).resolve().parents[1]
+    d = tmp_path / "runs" / "front_main"
+    d.mkdir(parents=True)
+    for i in range(4):
+        colour = np.full((16, 20, 3), 40 + i * 5, np.uint8)
+        label = np.zeros((16, 20), np.uint8)
+        label[4:12, :] = 1
+        label[8, :4] = 2
+        np.savez(d / f"frame_{i:05d}.npz", colour=colour, label=label)
+    run_id = "pytest_nan"
+    env = dict(os.environ)
+    env["BEAMNG_LOGS_DIR"] = str(tmp_path / "logs")
+    r = subprocess.run(
+        [sys.executable, str(root / "scripts" / "m5_train_seg.py"),
+         "--runs", str(tmp_path / "runs" / "front_main"), "--split", "tail",
+         "--val-frac", "0.5", "--epochs", "1", "--batch", "2",
+         "--line-weight", "nan", "--device", "cpu",
+         "--out", str(tmp_path / "out"), "--metrics-run", run_id],
+        capture_output=True, text=True, env=env, timeout=600)
+    assert r.returncode != 0, f"非有限损失必须失败：{r.stdout[-800:]}"
+    mfile = (tmp_path / "logs" / "experiments" / run_id / "metrics.jsonl")
+    assert mfile.exists()
+    recs = [_json.loads(ln) for ln in mfile.read_text(
+        encoding="utf-8").splitlines() if ln.strip()]
+    fails = [x for x in recs if x.get("status") == "failed"]
+    assert fails, "失败状态必须落盘（否则看板停在 running）"
+    assert "非有限" in fails[-1].get("error", ""), fails[-1]
+
+
+def test_a_poisoned_label_fails_before_training(tmp_path) -> None:
+    """标签污染（未定义类别）必须在训练前失败，而不是静默当背景。"""
+    import subprocess
+    import sys
+    from pathlib import Path
+    import numpy as np
+
+    root = Path(__file__).resolve().parents[1]
+    d = tmp_path / "runs" / "front_main"
+    d.mkdir(parents=True)
+    label = np.zeros((16, 20), np.uint8)
+    label[4:12, :] = 1
+    label[9, 3] = 7                      # 未定义类别
+    np.savez(d / "frame_00000.npz", colour=np.full((16, 20, 3), 60, np.uint8),
+             label=label)
+    np.savez(d / "frame_00001.npz", colour=np.full((16, 20, 3), 70, np.uint8),
+             label=label)
+    r = subprocess.run(
+        [sys.executable, str(root / "scripts" / "m5_train_seg.py"),
+         "--runs", str(tmp_path / "runs" / "front_main"), "--epochs", "1",
+         "--device", "cpu",
+         "--out", str(tmp_path / "out")],
+        capture_output=True, text=True, timeout=600)
+    assert r.returncode != 0
+    out = r.stdout + r.stderr
+    assert "标签污染" in out and "7" in out, out[-500:]
