@@ -32,6 +32,7 @@ import argparse
 import glob
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -486,6 +487,23 @@ def main() -> None:
     ap.add_argument("--monitor-interval", type=float, default=2.0, metavar="S",
                     help="硬件采样周期（秒），默认 2 s：GPU 功耗/利用率/显存、"
                          "CPU 利用率、系统内存")
+    ap.add_argument("--stop-after", type=int, default=None, metavar="N",
+                    help="跑到第 N 轮就落盘退出（用于验证『中断续训≈未中断』："
+                         "调度器仍按 --epochs 建，所以学习率计划与未中断时一致；"
+                         "改 --epochs 会改变 LR 计划，那不是中断，是换配方）")
+    ap.add_argument("--save-every-epoch", action="store_true",
+                    help="每个 epoch 另存 epoch_XX.pt。方案 §4 要求『保存所有被任务"
+                         "评估的 epoch』，便于按下游指标重选；也是定位"
+                         "『续训≠未中断』差异在哪一步的唯一办法")
+    ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
+                    help="训练设备。auto=有 CUDA 就用 CUDA；cpu 用于确定性"
+                         "核对（见 --deterministic：CUDA 上 nll_loss2d 没有确定性"
+                         "实现，逐位比较只能在 CPU 上做）")
+    ap.add_argument("--deterministic", action="store_true",
+                    help="强制确定性内核（cudnn.deterministic + "
+                         "use_deterministic_algorithms + CUBLAS workspace）："
+                         "T14 要求『中断续训≈未中断』可验证；默认关闭，因为"
+                         "它会让训练变慢，且部分算子没有确定性实现会直接报错")
     ap.add_argument("--vram-frac", type=float, default=0.6,
                     help="max fraction of GPU VRAM training may use; keeps "
                          "headroom for the running game so its rendering "
@@ -497,8 +515,30 @@ def main() -> None:
     except Exception:
         pass
 
+    if args.deterministic:
+        # 必须在 CUDA 初始化之前设：否则 cuBLAS 仍会用非确定性 GEMM
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        try:
+            torch.use_deterministic_algorithms(True)
+            print("[train] 确定性模式已开（cudnn.deterministic + "
+                  "use_deterministic_algorithms + CUBLAS workspace）",
+                  flush=True)
+        except Exception as exc:             # noqa: BLE001
+            print(f"[train] 确定性模式打开失败：{exc}", flush=True)
+            raise
     torch.manual_seed(args.seed)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if args.deterministic:
+        import random as _random
+        _random.seed(args.seed)              # python/numpy 也固定，方便比对
+        np.random.seed(args.seed)
+    if args.device == "cpu":
+        device = "cpu"
+    elif args.device == "cuda":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"[train] device={device}", flush=True)
 
     # --- T14 台账：事件流 + 候选身份（不传 --events 时全为空操作）---------
@@ -937,6 +977,11 @@ def main() -> None:
               f"val_acc={va_acc:.3f} val_mIoU={m_iou:.4f} "
               f"val_lineIoU={'n/a' if line_iou_ep is None else round(line_iou_ep, 4)} "
               f"({time.time() - t0:.0f}s)", flush=True)
+        if args.stop_after is not None and (ep + 1) >= int(args.stop_after):
+            print(f"[train] --stop-after={args.stop_after}：在 epoch {ep} 后"
+                  f"落盘并退出（模拟中断；--epochs 未变，LR 计划一致）",
+                  flush=True)
+            break
         if events is not None:
             # T14 事件协议：每个 epoch 一条 epoch_end，指标带单位与分子/分母；
             # 缺测写 missing 而不是 0（看板据此画断点而不是假 0）。
@@ -988,6 +1033,17 @@ def main() -> None:
             }, out_dir / "best.pt")
             print(f"[train] 保存最优 mIoU={m_iou:.4f} -> "
                   f"{out_dir / 'best.pt'}", flush=True)
+        if args.save_every_epoch:
+            # 逐 epoch 快照：方案要求保存所有被评估过的 epoch（按下游指标重选），
+            # 也是"续训到底哪一步开始不同"的定位手段
+            torch.save({
+                "state_dict": model.state_dict(),
+                "next_epoch": ep + 1, "epoch": ep,
+                "best_miou": best_miou, "hist": hist,
+                "dataset_id": args.dataset_id or "unversioned",
+                "train_args": {"epochs": args.epochs, "batch": args.batch,
+                               "lr": args.lr, "seed": args.seed},
+            }, out_dir / f"epoch_{ep:02d}.pt")
         ckpt = {
             "state_dict": model.state_dict(),
             "optimizer": opt.state_dict(),
