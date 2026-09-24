@@ -62,6 +62,28 @@ def line_pixel_metrics(pred_line: np.ndarray, label: np.ndarray) -> dict:
     }
 
 
+def road_pixel_metrics(pred_road: np.ndarray, label: np.ndarray) -> dict:
+    """一帧的**路面类**像素统计（纯函数）。
+
+    为什么要有它：line 通道被整通道屏蔽的实验（缺可信漆线真值）里，标线指标
+    没有任何真值，唯一可测的通道是路面。没有这个数，那种实验就只剩"未测"，
+    无法回答"扩充场景数据后路面是否变好"。
+    """
+    pred = np.asarray(pred_road).astype(bool)
+    lab = np.asarray(label)
+    if pred.shape != lab.shape:
+        raise ValueError(f"mask/label shape mismatch: {pred.shape} vs "
+                         f"{lab.shape}")
+    known = lab != IGNORE
+    gt = lab == 1                       # 1 = road（见 curve_schema）
+    pr = pred & known
+    tp = int((gt & pr).sum())
+    fp = int((pr & ~gt).sum())
+    fn = int((gt & ~pr & known).sum())
+    return {"r_tp_px": tp, "r_fp_px": fp, "r_fn_px": fn,
+            "pred_road_px": int(pred.sum()), "gt_road_px": int(gt.sum())}
+
+
 def accumulate(acc: dict, frame: dict) -> None:
     """把一帧的统计累加进总计（全局累加，不做逐帧平均）。"""
     for k, v in frame.items():
@@ -72,6 +94,9 @@ def totals_to_metrics(acc: dict, *, n_frames: int, ms: list) -> dict:
     """总计 -> 指标。分母为 0 时返回 None，绝不返回 0 冒充"测过了"。"""
     tp, fp, fn = acc.get("tp_px", 0), acc.get("fp_px", 0), acc.get("fn_px", 0)
     pred, gt = acc.get("pred_line_px", 0), acc.get("gt_line_px", 0)
+    rtp = acc.get("r_tp_px", 0)
+    rfp = acc.get("r_fp_px", 0)
+    rfn = acc.get("r_fn_px", 0)
     a = np.asarray(ms, dtype=float) if ms else np.asarray([], dtype=float)
     out = {
         "n_frames": int(n_frames),
@@ -85,6 +110,15 @@ def totals_to_metrics(acc: dict, *, n_frames: int, ms: list) -> dict:
         "line_recall": None if (tp + fn) == 0 else round(tp / (tp + fn), 4),
         "line_iou": (None if (tp + fp + fn) == 0
                      else round(tp / (tp + fp + fn), 4)),
+        # 路面类（road-only 实验的唯一可测通道；分母为 0 时仍返回 None）
+        "road_precision": (None if (rtp + rfp) == 0
+                           else round(rtp / (rtp + rfp), 4)),
+        "road_recall": (None if (rtp + rfn) == 0
+                        else round(rtp / (rtp + rfn), 4)),
+        "road_iou": (None if (rtp + rfp + rfn) == 0
+                     else round(rtp / (rtp + rfp + rfn), 4)),
+        "road_tp_px": rtp, "road_fp_px": rfp, "road_fn_px": rfn,
+        "gt_road_px": acc.get("gt_road_px", 0),
         "offroad_false_frac_of_pred": (None if pred == 0
                                        else round(acc.get(
                                            "offroad_false_line_px", 0) / pred,
@@ -126,9 +160,10 @@ def evaluate_model(model_path: Path, frames: list, *, device: str = "cuda"
     acc: dict = {}
     ms: list = []
     for _name, colour, label in frames:
-        _road, line, _probs = seg.predict_with_probs(colour)
+        road, line, _probs = seg.predict_with_probs(colour)
         ms.append(float((seg.last_timing_ms or {}).get("total") or 0.0))
         accumulate(acc, line_pixel_metrics(np.asarray(line) > 0, label))
+        accumulate(acc, road_pixel_metrics(np.asarray(road) > 0, label))
     out = totals_to_metrics(acc, n_frames=len(frames), ms=ms)
     out["model"] = str(model_path)
     out["sha256_16"] = file_sha16(model_path)
