@@ -458,13 +458,19 @@ def train_cmd(args, runs, out: Path, seed: int, extra: list) -> list:
     script = Path(args.trainer_script)
     if not script.is_absolute():
         script = ROOT / "scripts" / script
+    # road-only：两臂**都**整通道屏蔽 line 类（共享配方，不是因子差异）。
+    # 训练器有 class-masked CE 才能这么干；只把 line 权重置零是不够的
+    # （未标注漆线仍会在 softmax 分母里当负样本）。
+    road_only = (["--ignore-line-class", "--line-tversky-weight", "0",
+                  "--line-cldice-weight", "0"]
+                 if getattr(args, "allow_road_only", False) else [])
     return [sys.executable, str(script),
             "--runs", *[str(r) for r in runs],
             "--split", args.split, "--val-frac", "0.2",
             "--epochs", str(args.epochs), "--batch", str(args.batch),
             "--lr", str(args.lr), "--seed", str(seed),
             "--device", args.device, "--save-every-epoch",
-            "--out", str(out), *extra]
+            "--out", str(out), *road_only, *extra]
 
 
 def _train_once(cmd: list, timeout_s: int):
@@ -611,21 +617,12 @@ def cmd_rounds(args) -> int:
         if data_note["not_applied"]:
             print(f"[rounds] 第 {rnd + 1} 轮部分因子未生效（已记账）："
                   f"{data_note['not_applied']}")
-        # road-only 目前**只能在审计层使用**：方案 §1 要求"缺真值时整条标线通道
-        # 忽略"，而训练器只有 mask_line_for_loss（把**已标注**的 line 像素改
-        # ignore）+ 类别权重，没有类屏蔽。把 line 权重置零不是屏蔽：CE 的分母
-        # 仍含 line 类，等于教模型"未标注的可见漆线=背景"，正是方案禁止的错误
-        # 监督。所以这里拒绝训练，而不是让 --allow-road-only 变成"改个字符串让
-        # 审计通过、然后照训"。
+        # road-only：训练器已有 class-masked CE（line 类从 softmax 分母里
+        # 去掉，既无正样本也无负样本），所以路面通道实验可以真跑；代价是
+        # **标线指标没有任何真值**，必须记 UNKNOWN，不能拿 0 当"测过"。
         if getattr(args, "allow_road_only", False) and not args.plan_only:
-            note = ("road_only_not_implemented: 训练器没有'整条标线通道忽略'的"
-                    "实现（只有已标注像素 ignore + 类别权重）；置零 line 权重"
-                    "等于把未标注漆线当负例。需要类屏蔽 CE + 指标侧同样屏蔽，"
-                    "并在小数据上验证后才可开路面通道实验")
-            _log_give_up(log, args.run_id, "audit",
-                         "road_only_not_implemented", note)
-            print(f"[rounds] 第 {rnd + 1} 轮拒绝训练：{note}")
-            return 3
+            print("[rounds] road-only：两臂都带 --ignore-line-class（line 类整"
+                  "通道屏蔽）；标线/身份指标将记为 UNKNOWN，主指标为 road_iou")
         if args.plan_only:
             print(f"[plan] 第 {rnd + 1} 轮 {cand_id} factor={factor}")
             for seed in args.seeds:
@@ -653,7 +650,10 @@ def cmd_rounds(args) -> int:
                     return 1
                 m = _pixel_eval(out / "checkpoint_last.pt", args.eval_runs,
                                 args.device)
-                champ_by_seed[str(seed)] = float(m["line_iou"])
+                _key = "road_iou" if getattr(args, "allow_road_only", False)                     else "line_iou"
+                champ_by_seed[str(seed)] = float(
+                    m[_key] if m.get(_key) is not None
+                    else m.get("line_iou") or 0.0)
             champ_file.write_text(json.dumps({
                 "by_seed": champ_by_seed, "source": "baseline_arm",
                 "arm_runs": [str(r) for r in base_runs],
@@ -684,7 +684,10 @@ def cmd_rounds(args) -> int:
                 return 1
             metrics = _pixel_eval(out / "checkpoint_last.pt", args.eval_runs,
                                   args.device)
-            cand_by_seed[str(seed)] = float(metrics["line_iou"])
+            _key = "road_iou" if getattr(args, "allow_road_only", False)                 else "line_iou"
+            cand_by_seed[str(seed)] = float(
+                metrics[_key] if metrics.get(_key) is not None
+                else metrics.get("line_iou") or 0.0)
             offroads.append((metrics.get("offroad_false_line_px") or 0)
                             / max(1, metrics.get("pred_line_px") or 1))
             ident = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
@@ -700,15 +703,27 @@ def cmd_rounds(args) -> int:
             return 3
         champ = [champ_by_seed[str(s)] for s in args.seeds]
         cand = [cand_by_seed[str(s)] for s in args.seeds]
+        road_only = bool(getattr(args, "allow_road_only", False))
+        pair_metric = "road_iou" if road_only else "line_iou"
         paired = {name: paired_compare(name, champ, cand)
-                  for name in ("line_iou",)}
-        hard = {"line_recall": args.hard_recall,
-                "line_precision": args.hard_precision,
-                "offroad_false_ratio": (round(sum(offroads) / len(offroads), 4)
-                                        if offroads else None),
-                "inference_ms_p95": args.hard_p95,
-                "candidate_identity_rate": (round(sum(idents) / len(idents), 4)
-                                            if idents else None)}
+                  for name in (pair_metric,)}
+        if road_only:
+            # line 通道被整通道屏蔽：标线/身份指标**没有真值**，一律 UNKNOWN
+            # （记 None 而不是 0，避免"没测"被读成"很差"或被硬门当违反）
+            hard = {"line_recall": None, "line_precision": None,
+                    "candidate_identity_rate": None,
+                    "offroad_false_ratio": None,
+                    "inference_ms_p95": args.hard_p95,
+                    "note": "road-only：标线通道整通道屏蔽，标线/身份指标未测"}
+            idents = []
+        else:
+            hard = {"line_recall": args.hard_recall,
+                    "line_precision": args.hard_precision,
+                    "offroad_false_ratio": (round(sum(offroads) / len(offroads), 4)
+                                            if offroads else None),
+                    "inference_ms_p95": args.hard_p95,
+                    "candidate_identity_rate": (round(sum(idents) / len(idents), 4)
+                                                if idents else None)}
         dec = decide(pairings=paired, thresholds=t,
                      missing_metrics=[k for k, v in paired.items()
                                       if not v.get("n")],

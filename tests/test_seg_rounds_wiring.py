@@ -175,29 +175,31 @@ def test_an_unapplicable_factor_refuses_to_train(tmp_path):
     assert "needs_evidence" in phases
 
 
-def test_road_only_cannot_train_without_channel_masking(tmp_path):
-    """--allow-road-only 现在只能过审计：训练侧没有"整通道忽略"实现就拒绝。
+def test_road_only_masks_the_line_channel_in_both_arms(tmp_path):
+    """road-only 现在可跑，但必须**两臂都**整通道屏蔽 line 类，且标线记 UNKNOWN。
 
-    方案 §1 要求缺标线真值时"整个标线通道忽略"；训练器只有已标注像素 ignore
-    + 类别权重，置零权重会把未标注漆线当负例（方案禁止的错误监督），所以这里
-    必须拒绝，而不是让审计通过后照训。
+    只把 line 权重置零是不够的（未标注漆线仍会在 softmax 分母里当负样本）；
+    屏蔽能力在训练器的 class-masked CE 里（见 tests/test_seg_losses.py 的
+    "被屏蔽的类梯度恒为 0"）。这里钉住命令装配与"标线不冒充测量"。
     """
     a = _frames(tmp_path, "coll_a")
     b = _frames(tmp_path, "coll_b")
     dev = _frames(tmp_path, "coll_dev")
-    p = _proposal(tmp_path, {"add_runs": [str(b)]})   # 因子本身可用
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})
     r = _run(["rounds", "--run-id", "rw_ro", "--rounds", "1", "--runs", str(a),
               "--eval-runs", str(dev), "--allow-road-only",
-              "--proposals", str(p), "--seeds", "42"], tmp_path)
-    assert r.returncode == 3, r.stdout[-600:]
-    assert "road_only_not_implemented" in r.stdout
-    d = tmp_path / "logs" / "experiments" / "rw_ro"
-    assert (d / "rounds_dataset.json").exists(), "审计报告仍要落盘"
-    assert not (d / "round0").exists()
-    phases = [json.loads(ln)["phase"] for ln in
-              (d / "events.jsonl").read_text(encoding="utf-8")
-              .splitlines() if ln.strip()]
-    assert "needs_evidence" in phases
+              "--proposals", str(p), "--seeds", "42", "--plan-only"],
+             tmp_path, expect=0)
+    base = [l for l in r.stdout.splitlines() if l.startswith("[plan] baseline")]
+    cand = [l for l in r.stdout.splitlines() if l.startswith("[plan] candidate")]
+    assert base and cand
+    for line in (base[0], cand[0]):
+        assert "--ignore-line-class" in line, "两臂都要屏蔽 line 通道"
+        assert "--line-tversky-weight 0" in line.replace("  ", " ")
+    # 屏蔽配方是共享的，不是因子差异：两臂的 seed/epochs/lr 仍逐字相同
+    bt, ct = base[0].split(), cand[0].split()
+    for flag in ("--epochs", "--lr", "--batch", "--seed", "--split"):
+        assert bt[bt.index(flag) + 1] == ct[ct.index(flag) + 1]
 
 
 # --------------------------------------------------------------- 证明 2
