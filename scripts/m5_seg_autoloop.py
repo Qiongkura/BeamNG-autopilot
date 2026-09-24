@@ -446,9 +446,25 @@ def cmd_rounds(args) -> int:
             ident = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
             if ident is not None:
                 idents.append(ident)
-        if len(champ) < len(cand):
-            champ = champ * len(cand)
-        paired = {name: paired_compare(name, champ, cand)
+        # 冠军必须**跨轮持久化**：只在第 0 轮就地取自己的值，会让第 1 轮起
+        # 的"净收益"判据拿不到对照（实测：round1/round2 的 champ 为空，于是
+        # 只有硬门槛在拦，配对比较形同虚设）。
+        champ_file = exp_dir(args.run_id) / "champion.json"
+        if rnd == 0:
+            champ_file.write_text(json.dumps({"champ_iou": champ,
+                                              "candidate": cand_id},
+                                             ensure_ascii=False), encoding="utf-8")
+        elif champ_file.exists():
+            champ = json.loads(champ_file.read_text(encoding="utf-8")).get(
+                "champ_iou") or []
+        if len(champ) != len(cand):
+            print(f"[rounds] 警告：冠军 {len(champ)} 个 seed vs 本轮 "
+                  f"{len(cand)} 个，配对数取较小者（对照不完整要如实报告）")
+            n = min(len(champ), len(cand))
+            champ, cand_for_pair = champ[:n], cand[:n]
+        else:
+            cand_for_pair = cand
+        paired = {name: paired_compare(name, champ, cand_for_pair)
                   for name in ("line_iou",)}
         hard = {"line_recall": args.hard_recall,
                 "line_precision": args.hard_precision,
