@@ -495,6 +495,54 @@ def _events_state(path: Path | None) -> dict:
     return state
 
 
+def merge_event_streams(run_dir: Path) -> dict:
+    """把 `rounds` 运行的多条事件流合并成看板要的形状。
+
+    `rounds` 按设计写"每候选一条流 + run 级一条流"（共用一条流时第一个候选的
+    rejected 是终态，第二个候选就进不了 evaluating）。看板此前只读单条流，
+    于是要么只看到 queued/auditing/training、要么看不到淘汰理由。这里按
+    `Event.key`（phase/status/epoch/step/candidate_id/seed）去重、按 (ts, seq)
+    排序——**不能直接拼接**：每条流的 seq 都从 0 开始。
+    """
+    run_dir = Path(run_dir)
+    streams: list[Path] = []
+    top = run_dir / "events.jsonl"
+    if top.exists():
+        streams.append(top)
+    streams += sorted(run_dir.glob("candidates/*/events.jsonl"))
+    state = {"path": str(run_dir), "readable": False, "error": "",
+             "events": [], "problems": [], "dropped": 0, "n_events": 0,
+             "by_phase": {}, "last": None, "phases": [],
+             "streams": [str(x) for x in streams]}
+    if not streams:
+        state["error"] = f"{run_dir} 下没有 events.jsonl"
+        return state
+    events, problems, dropped, seen = [], [], 0, set()
+    for path in streams:
+        try:
+            rep_ = EventLog(path.parent).replay()
+        except Exception as exc:                          # noqa: BLE001
+            problems.append(f"{path.name}: {type(exc).__name__}: {exc}")
+            continue
+        for ev in rep_["events"]:
+            if ev.key in seen:
+                dropped += 1
+                continue
+            seen.add(ev.key)
+            events.append(ev)
+        problems += [f"{path.parent.name}/{x}" for x in rep_["problems"]]
+        dropped += int(rep_["dropped_duplicates"])
+    events.sort(key=lambda e: (str(e.ts), int(e.seq)))
+    by_phase: dict = {}
+    for ev in events:
+        by_phase[ev.phase] = by_phase.get(ev.phase, 0) + 1
+    state.update(readable=True, events=events, problems=problems,
+                 dropped=dropped, n_events=len(events), by_phase=by_phase,
+                 last=events[-1] if events else None,
+                 phases=sorted({e.phase for e in events}))
+    return state
+
+
 def _event_series(state: dict) -> list[Series]:
     """训练事件 → 曲线序列；level 只按指标名前缀分（train*/val*）。"""
     by_seed_metric: dict[tuple, dict] = {}
@@ -529,7 +577,8 @@ def _event_series(state: dict) -> list[Series]:
     return series
 
 
-def _t13_state(arg: str | None, hints: list[Path]) -> dict:
+def _t13_state(arg: str | None, hints: list[Path], *,
+               recursive: bool = False) -> dict:
     """导入 T13 六个 ``train_hist.json``（方案验收案例 1 的历史样例）。"""
     state = {"root": "", "readable": False, "error": "",
              "series": [], "runs": [], "loaded": 0}
@@ -551,8 +600,12 @@ def _t13_state(arg: str | None, hints: list[Path]) -> dict:
         else:
             # 优先六个 arm*_seed* 目录；没有才退回任意子目录，避免把
             # smoke/ 这类中间产物当成 T13 的历史 run。
-            found = sorted(root.glob("arm*_seed*/train_hist.json")) or \
-                sorted(root.glob("*/train_hist.json"))
+            if recursive:
+                # rounds 运行的历史在 baseline/seed*/ 与 round0/seed*/ 里
+                found = sorted(root.rglob("train_hist.json"))
+            else:
+                found = sorted(root.glob("arm*_seed*/train_hist.json")) or \
+                    sorted(root.glob("*/train_hist.json"))
         if found:
             state["root"] = str(root)
             break
@@ -1380,6 +1433,117 @@ def _promotion(ctx: dict) -> dict:
     return data
 
 
+def _decisions_state(path: Path | None) -> dict:
+    """读运行目录里的 `decision_*.json`（成对比较 + 硬门 + 判定理由）。
+
+    为什么单独读它：`rounds` 的判定不在评估矩阵里，而看板的"实验对比"节
+    只吃评估矩阵——于是自治循环的"淘汰理由/成对差值/硬门 UNKNOWN"在页面上
+    根本看不到。这里把它作为独立证据源喂进来（缺文件就报未测，不猜）。
+    """
+    state = {"path": str(path) if path else "", "readable": False, "error": "",
+             "items": []}
+    if path is None:
+        state["error"] = "no --decisions/--run-dir given"
+        return state
+    root = Path(path)
+    files = sorted(root.glob("decision_*.json"))
+    if not files:
+        state["error"] = f"{root} 下没有 decision_*.json"
+        return state
+    for fp in files:
+        try:
+            blob = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:                          # noqa: BLE001
+            state["items"].append({"file": fp.name, "error":
+                                   f"{type(exc).__name__}: {exc}"})
+            continue
+        pairs = blob.get("pairings") or {}
+        hard = blob.get("hard_gate") or {}
+        dec = blob.get("decision") or {}
+        state["items"].append({
+            "file": fp.name,
+            "candidate_id": blob.get("candidate_id") or blob.get("candidate") or "",
+            "metric": ", ".join(sorted(pairs)) or "",
+            "pairings": pairs,
+            "hard_gate": hard,
+            "hard_unknown": sorted(k for k, v in hard.items() if v is None),
+            "decision": dec.get("decision") or "",
+            "reasons": list(dec.get("reasons") or []),
+            "steps_by_arm": blob.get("steps_by_arm"),
+            "max_train_frames": blob.get("max_train_frames"),
+            "equal_steps": blob.get("equal_steps_requested"),
+            "factor": blob.get("factor"),
+        })
+    state["readable"] = bool([i for i in state["items"] if not i.get("error")])
+    return state
+
+
+def _decisions_view(ctx: dict) -> str:
+    """决策与成对比较：逐 seed 值、差值、ci95、硬门 UNKNOWN、淘汰理由。"""
+    st = ctx.get("decisions") or {}
+    out = ['<section id="decisions"><h2>判定与成对比较（决策文件）</h2>',
+           '<p class="hint">数据来自运行目录的 <code>decision_*.json</code>：'
+           "逐 seed 实测值、配对差、置信区间、硬门输入与判定理由。"
+           "硬门里为 null 的项＝未测（渲染成「未测」，不写 0）。</p>"]
+    if not st.get("readable"):
+        out.append(f'<p class="hint">{_not_readable(st.get("error") or "无决策文件")}'
+                   "</p></section>")
+        return "".join(out)
+    for it in st["items"]:
+        if it.get("error"):
+            out.append(f'<p class="hint">{_esc(it["file"])}: '
+                       f'{_esc(it["error"])}</p>')
+            continue
+        out.append(f'<h3>{_esc(it["candidate_id"] or it["file"])}'
+                   f' → {_esc(it["decision"] or "未写")}</h3>')
+        if it.get("factor"):
+            out.append(f'<p class="hint">因子: <code>{_esc(json.dumps(it["factor"], ensure_ascii=False))}'
+                       "</code>"
+                       + (f' · 等步数对照: 已请求 · 训练帧上限 '
+                          f'{_esc(str(it["max_train_frames"]))}'
+                          if it.get("equal_steps") else "")
+                       + "</p>")
+        rows = ['<table><tr><th>指标</th><th>champion 每 seed</th>'
+                "<th>candidate 每 seed</th><th>deltas</th>"
+                "<th>mean delta</th><th>ci95 半宽</th><th>verdict</th></tr>"]
+        for name, sp in sorted((it.get("pairings") or {}).items()):
+            rows.append(
+                f"<tr><td>{_esc(name)}</td>"
+                f'<td>{_esc(_fmt_list(sp.get("champion")))}</td>'
+                f'<td>{_esc(_fmt_list(sp.get("candidate")))}</td>'
+                f'<td>{_esc(_fmt_list(sp.get("deltas")))}</td>'
+                f'<td>{_esc(_fmt_num(sp.get("mean_delta")))}</td>'
+                f'<td>{_esc(_fmt_num(sp.get("ci95_halfwidth")))}</td>'
+                f'<td>{_esc(str(sp.get("verdict") or ""))}</td></tr>')
+        rows.append("</table>")
+        out.append("".join(rows))
+        if it.get("reasons"):
+            out.append("<p class=\"hint\">判定理由:</p><ul>"
+                       + "".join(f"<li>{_esc(r)}</li>" for r in it["reasons"])
+                       + "</ul>")
+        if it.get("hard_unknown"):
+            out.append('<p class="hint">硬门未测（UNKNOWN）: '
+                       f'{_esc(", ".join(it["hard_unknown"]))}'
+                       "——这些项没有测量，既不算通过也不算违反。</p>")
+    out.append("</section>")
+    return "".join(out)
+
+
+def _fmt_list(v) -> str:
+    if not v:
+        return "—"
+    return "[" + ", ".join(_fmt_num(x) for x in v) + "]"
+
+
+def _fmt_num(v) -> str:
+    if v is None:
+        return "未测"
+    try:
+        return f"{float(v):.4f}"
+    except (TypeError, ValueError):
+        return str(v)
+
+
 def _compare_view(ctx: dict) -> str:
     ev = ctx["eval"]
     out = ['<section id="compare"><h2>实验对比</h2>',
@@ -1869,20 +2033,33 @@ def _resources_view(ctx: dict) -> str:
 def build_context(args: argparse.Namespace) -> dict:
     out_path = Path(args.out)
     out_dir = out_path.parent if str(out_path.parent) else Path(".")
+    run_dir = Path(args.run_dir) if getattr(args, "run_dir", None) else None
     events_path = Path(args.events) if getattr(args, "events", None) else None
+    if run_dir is not None and events_path is None:
+        events_path = (run_dir / "events.jsonl"
+                       if (run_dir / "events.jsonl").exists()
+                       else (sorted(run_dir.glob("candidates/*/events.jsonl"))
+                             or [None])[0])
     eval_path = Path(args.eval) if getattr(args, "eval", None) else None
     hints = [p.parent for p in (events_path, eval_path) if p is not None]
     ctx = {
         "generated_at": _utc_now(),
         "out_path": out_path,
         "champion": getattr(args, "champion", None),
-        "events": _events_state(events_path),
+        "events": (merge_event_streams(run_dir) if run_dir is not None
+                   else _events_state(events_path)),
+        "decisions": _decisions_state(
+            run_dir if run_dir is not None
+            else (Path(args.decisions) if getattr(args, "decisions", None)
+                  else None)),
         "manifest": _manifest_state(
             Path(args.manifest) if getattr(args, "manifest", None) else None),
         "eval": _eval_state(eval_path),
         "ident": _ident_state(
             Path(args.ident) if getattr(args, "ident", None) else None),
-        "t13": _t13_state(getattr(args, "t13_import", None), hints),
+        "t13": _t13_state(
+            getattr(args, "t13_import", None) or (str(run_dir) if run_dir else None),
+            hints, recursive=run_dir is not None),
         "probes": _probe_state(
             Path(args.probes) if getattr(args, "probes", None) else None,
             out_dir),
@@ -1916,6 +2093,7 @@ def render_html(ctx: dict) -> str:
         _probes_view(ctx),
         _tasks_view(ctx),
         _compare_view(ctx),
+        _decisions_view(ctx),
         _final_view(ctx),
         _data_view(ctx),
         _resources_view(ctx),
@@ -2103,6 +2281,13 @@ def write_pack(ctx: dict, pack_path: Path, html_text: str) -> str:
 def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--out", required=True,
                         help="生成的 HTML（自包含，内联 CSS，无外部资源）")
+    parser.add_argument("--decisions", default=None,
+                        help="decision_*.json 所在目录（成对比较/硬门/"
+                             "淘汰理由；--run-dir 会自动带上它）")
+    parser.add_argument("--run-dir", default=None,
+                        help="一次喂完整运行目录：自动合并 run 级与 "
+                             "candidates/*/events.jsonl，并递归发现本 run 的 "
+                             "train_hist.json（rounds 运行推荐这样用）")
     parser.add_argument("--events", default=None,
                         help="logs/experiments/<run_id>/events.jsonl")
     parser.add_argument("--manifest", default=None,
@@ -2135,7 +2320,7 @@ def _render_once(args: argparse.Namespace) -> int:
     n_series = len(list(_event_series(ctx["events"]))) + \
         len(ctx["t13"].get("series") or [])
     print(f"[dashboard] {time.strftime('%Y-%m-%d %H:%M:%S')} wrote {out_path} "
-          f"({len(html_text)} bytes, 8 sections, {n_series} curve series)")
+          f"({len(html_text)} bytes, {html_text.count(chr(60) + 'section ')} sections, {n_series} curve series)")
     if not ctx["events"].get("readable"):
         print(f"[dashboard] events: 未测 — {ctx['events'].get('error')}")
     else:

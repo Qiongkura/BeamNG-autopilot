@@ -602,3 +602,63 @@ def test_watch_once_renders_and_exits(tmp_path):
                       "--every", "1", "--once"]) == 0
     assert out.exists()
     assert "运行总览" in out.read_text(encoding="utf-8")
+
+
+def test_run_dir_merges_event_streams_and_decisions(tmp_path):
+    """`--run-dir`：合并 run 级 + 每候选事件流，并读 decision_*.json。
+
+    `rounds` 按设计写多条事件流（共用一条流时第一个候选的 rejected 是终态，
+    第二个候选就进不了 evaluating）；看板此前只读单条流，于是自治循环的
+    "成对差值 / 硬门 UNKNOWN / 淘汰理由"在页面上根本看不到。
+    """
+    from beamng_autopilot.experiments.gates import Thresholds
+
+    run = tmp_path / "run"
+    (run / "candidates" / "cand-r0").mkdir(parents=True)
+
+    def mk(phase, status, cand):
+        return Event(run_id="r", candidate_id=cand, dataset_id="",
+                     config_hash=Thresholds().config_hash, seed=0,
+                     phase=phase, status=status)
+
+    log = EventLog(run)
+    log.append(mk("queued", "start", "loop"))
+    log.append(mk("auditing", "started", "loop"))
+    clog = EventLog(run / "candidates" / "cand-r0")
+    for ph, st in (("queued", "start"), ("auditing", "ok"),
+                   ("training", "done"), ("evaluating", "evaluated"),
+                   ("rejected", "decided")):
+        clog.append(mk(ph, st, "cand-r0"))
+    (run / "decision_cand-r0.json").write_text(json.dumps({
+        "candidate_id": "cand-r0",
+        "pairings": {"road_iou": {"metric": "road_iou", "n": 3,
+                                 "champion": [0.42, 0.42, 0.42],
+                                 "candidate": [0.50, 0.43, 0.55],
+                                 "deltas": [0.08, 0.01, 0.13],
+                                 "mean_delta": 0.0733, "ci95_halfwidth": 0.09,
+                                 "verdict": "inconclusive"}},
+        "hard_gate": {"line_recall": None, "inference_ms_p95": 18.5},
+        "decision": {"decision": "rejected",
+                     "reasons": ["line_recall: UNKNOWN (hard gate needs a "
+                                 "measurement)", "road_iou: inconclusive"]},
+        "steps_by_arm": {"baseline": {"42": 15}, "candidate": {"42": 15}},
+        "equal_steps_requested": True, "max_train_frames": 20,
+    }, ensure_ascii=False), encoding="utf-8")
+
+    st = dash.merge_event_streams(run)
+    assert st["readable"] and st["n_events"] == 7, st
+    assert st["last"].phase == "rejected"
+    assert len(st["streams"]) == 2, "run 级 + 候选各一条"
+
+    ctx = dash.build_context(type("A", (), {
+        "out": str(tmp_path / "d.html"), "run_dir": str(run),
+        "events": None, "manifest": None, "eval": None, "ident": None,
+        "t13_import": None, "probes": None, "tasks": None,
+        "champion": "baseline", "pack": None, "decisions": None})())
+    html = dash.render_html(ctx)
+    assert "判定与成对比较" in html
+    assert "road_iou" in html and "0.0733" in html
+    assert "未测" in html, "硬门里的 null 必须渲染成未测"
+    assert "inconclusive" in html and "rejected" in html and "cand-r0" in html
+    # 外部资源禁令在看板上仍然成立
+    assert "http://" not in html and "https://" not in html
