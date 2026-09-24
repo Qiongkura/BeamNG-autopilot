@@ -264,3 +264,94 @@ class TestCheckpointDiff:
         rep = tool.compare(legacy, self._save(tmp_path / "b.pt", 0.0))
         assert "torch_rng" in rep["a_missing_extras"]
         assert "dataset_id" in rep["a_missing_extras"]
+
+
+class TestResumeTolerance:
+    """GPU 续训容差的统计是纯函数，先把它钉死，再谈实测数字。"""
+
+    def _tool(self):
+        import importlib.util
+        import sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "m5_seg_resume_tolerance",
+            root / "scripts" / "m5_seg_resume_tolerance.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["m5_seg_resume_tolerance"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_summary_reports_the_distribution_and_the_ratio(self):
+        tool = self._tool()
+        pairs = {
+            "control": [{"max_abs_diff": 0.039, "n_diff": 92, "n_compared": 106,
+                         "max_rel_diff": 0.0033},
+                        {"max_abs_diff": 0.0014, "n_diff": 92,
+                         "n_compared": 106, "max_rel_diff": 0.0001}],
+            "resume": [{"max_abs_diff": 0.034, "n_diff": 92, "n_compared": 106,
+                        "max_rel_diff": 0.0029},
+                       {"max_abs_diff": 0.016, "n_diff": 92, "n_compared": 106,
+                        "max_rel_diff": 0.0014}],
+        }
+        s = tool.summarize(pairs)
+        assert s["control"]["max_abs_diff_max"] == 0.039
+        assert s["control"]["max_abs_diff_median"] == (0.039 + 0.0014) / 2
+        assert s["resume"]["max_abs_diff_max"] == 0.034
+        assert s["tolerance"]["ratio"] == pytest.approx(0.034 / 0.039, rel=1e-6)
+        assert s["control"]["n_diff_frac_max"] == pytest.approx(92 / 106)
+
+    def test_an_unmeasured_group_is_missing_not_zero(self):
+        tool = self._tool()
+        s = tool.summarize({"control": [], "resume": []})
+        assert s["control"]["n"] == 0 and "missing" in s["control"]
+        assert "tolerance" not in s, "没有两组数据就不能给比值"
+
+
+class TestThresholdProtocol:
+    """冻结阈值：哈希对不上就是被改过；续训容差要有判据方法。"""
+
+    def test_the_newest_version_wins_and_tampering_is_refused(self, tmp_path):
+        import importlib.util
+        import json as _json
+        import sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "m5_seg_autoloop_t", root / "scripts" / "m5_seg_autoloop.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["m5_seg_autoloop_t"] = mod
+        spec.loader.exec_module(mod)
+        from beamng_autopilot.experiments.gates import Thresholds
+
+        # 新版本号优先
+        (tmp_path / "t14_thresholds.json").write_text("{}", encoding="utf-8")
+        v2 = tmp_path / "t14_thresholds_v2.json"
+        t = Thresholds()
+        v2.write_text(_json.dumps({
+            "thresholds": {**{k: v for k, v in
+                              __import__("dataclasses").asdict(t).items()}},
+            "config_hash": t.config_hash}), encoding="utf-8")
+        mod.THRESHOLDS_DIR = tmp_path
+        assert mod.newest_thresholds_file().name == "t14_thresholds_v2.json"
+        assert mod.thresholds().config_hash == t.config_hash
+
+        # 手改一个阈值 -> 哈希不符 -> 拒绝
+        blob = _json.loads(v2.read_text(encoding="utf-8"))
+        blob["thresholds"]["line_recall_min"] = 0.1
+        bad = tmp_path / "t14_thresholds_v3.json"
+        bad.write_text(_json.dumps(blob), encoding="utf-8")
+        with pytest.raises(ValueError) as err:
+            mod.thresholds(bad)
+        assert "改过" in str(err.value)
+
+    def test_the_resume_tolerance_has_a_verdict_helper(self):
+        from beamng_autopilot.experiments.gates import Thresholds
+        t = Thresholds()
+        assert t.resume_max_rel_diff >= t.resume_control_max_rel_diff, \
+            "容差必须不小于实测噪声，否则判据自相矛盾"
+        ok = t.resume_within_tolerance(t.resume_control_max_rel_diff)
+        assert ok["within_tolerance"] is True
+        assert "measured" in ok["basis"]
+        assert t.resume_within_tolerance(t.resume_max_rel_diff * 5)[
+            "within_tolerance"] is False
