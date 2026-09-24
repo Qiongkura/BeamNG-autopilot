@@ -454,19 +454,77 @@ def _train_once(cmd: list, timeout_s: int):
                           timeout=max(600, timeout_s))
 
 
-def _log_give_up(log, run_id: str, cand_id: str, status: str, note: str) -> None:
+def _log_give_up(log, run_id: str, cand_id: str, status: str, note: str,
+                 *, phase: str = "needs_evidence") -> None:
     """记一次"不训练/不判定"的终止，走状态机允许的路径。
 
-    状态机里 ``training`` 只能到 ``evaluating|failed|paused``，
-    ``needs_evidence`` 要从 ``evaluating`` 进——所以先记一次输入检查事件。
-    这次检查确实发生了（检查的是"能不能算出证据"），不是为过状态机造事件。
+    ``auditing`` 只能到 ``needs_review|training|rejected|paused|failed``，
+    到了 ``training`` 则必须经 ``evaluating`` 才能到 ``needs_evidence``
+    （状态机规则，实测踩过两次）。
     """
     last = log.last()
-    if last is not None and last.phase == "training":
+    if last is not None and last.phase == "training" and \
+            phase == "needs_evidence":
         log.append(_ev(run_id, "evaluating", "input_check", candidate=cand_id,
                        note=note[:120]))
-    log.append(_ev(run_id, "needs_evidence", status, candidate=cand_id,
-                   note=note[:200]))
+    log.append(_ev(run_id, phase, status, candidate=cand_id, note=note[:200]))
+
+
+def _rounds_audit(args, train_runs, log) -> tuple:
+    """训练前的数据准入门（方案步骤 5 的"审计"那一步）。
+
+    返回 ``(report, rc)``；``rc != 0`` 时调用方必须停下，不训练。检查项：
+    训练侧逐通道可用真值、被拒帧（身份/格式）、训练组与开发组的**整组隔离**、
+    以及"标线真值不可用"（除非显式 ``--allow-road-only``）。
+    """
+    mf_tr = DatasetManifest.build([Path(r) for r in train_runs], root=ROOT)
+    mf_dev = DatasetManifest.build([Path(r) for r in args.eval_runs], root=ROOT)
+    cov = mf_tr.coverage().get("train", {})
+    trainable = int(cov.get("trainable_frames") or 0)
+    paint_ok = int(cov.get("paint_valid_frames") or 0)
+    train_groups = sorted({r.group for r in mf_tr.records if not r.reject_reason})
+    dev_groups = sorted({r.group for r in mf_dev.records if not r.reject_reason})
+    overlap = sorted(set(train_groups) & set(dev_groups))
+    rejected = [{"path": r.path, "reason": r.reject_reason}
+                for r in mf_tr.records if r.reject_reason]
+    report = {"dataset_id": mf_tr.dataset_id,
+              "dev_dataset_id": mf_dev.dataset_id,
+              "train_groups": train_groups, "dev_groups": dev_groups,
+              "group_overlap": overlap, "coverage": cov,
+              "rejected": rejected, "notes": mf_tr.notes + mf_dev.notes}
+    out = exp_dir(args.run_id)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "rounds_dataset.json").write_text(
+        json.dumps(report, indent=1, ensure_ascii=False), encoding="utf-8")
+    print(f"[rounds] 审计：train groups={train_groups} dev groups={dev_groups} "
+          f"trainable={trainable} paint_ok={paint_ok} rejected={len(rejected)}")
+    for n in report["notes"]:
+        print(f"[rounds]   审计提示：{n}")
+    if rejected:
+        _log_give_up(log, args.run_id, "audit", "data_rejected",
+                     f"{len(rejected)} 帧被准入门拒绝（身份/格式）",
+                     phase="needs_review")
+        print("[rounds] 审计不通过：训练数据里有被拒帧，先修数据（不训练）")
+        return report, 3
+    if not trainable:
+        log.append(_ev(args.run_id, "auditing", "no_trainable_data",
+                       note="没有任何通道有可用真值：停止，不训练"))
+        print("[rounds] 审计不通过：没有可用真值，停止")
+        return report, 2
+    if overlap:
+        _log_give_up(log, args.run_id, "audit", "group_overlap",
+                     f"训练/开发共用组 {overlap}：泄漏风险，先整组重划",
+                     phase="needs_review")
+        print(f"[rounds] 审计不通过：训练与开发共用组 {overlap}（泄漏），不训练")
+        return report, 3
+    if not paint_ok and not getattr(args, "allow_road_only", False):
+        _log_give_up(log, args.run_id, "audit", "paint_truth_missing",
+                     "有 Tech annotation 但无可靠标线真值：只做路面通道需 "
+                     "--allow-road-only", phase="needs_review")
+        print("[rounds] 审计：标线真值不可用 -> needs_review（未训练）；"
+              "只做路面通道实验请加 --allow-road-only")
+        return report, 3
+    return report, 0
 
 
 def cmd_rounds(args) -> int:
@@ -489,15 +547,29 @@ def cmd_rounds(args) -> int:
     if log.last() is None:
         log.append(_ev(args.run_id, "queued", "start",
                        note=f"rounds={args.rounds} seeds={args.seeds}"))
-        log.append(_ev(args.run_id, "auditing", "ok",
-                       note="离线多轮循环（collect=off）"))
-        log.append(_ev(args.run_id, "training", "running", note="候选逐轮训练"))
+        log.append(_ev(args.run_id, "auditing", "started",
+                       note="训练前数据准入门（逐通道真值/身份/整组隔离）"))
     props = []
     if args.proposals:
         props = json.loads(Path(args.proposals).read_text(
             encoding="utf-8")).get("proposals", [])
     t = thresholds(Path(args.thresholds) if args.thresholds else None)
     base_runs = _as_path_list(args.baseline_runs or args.runs)
+    # 训练前先审计：所有会被训练用到的目录（基线臂 + 各轮候选臂）+ 开发集
+    all_train: list = [Path(r) for r in base_runs]
+    for i in range(int(args.rounds)):
+        factor_i = (props[i % len(props)] if props else {}).get("factor", {})
+        for r in arm_runs(args.runs, factor_i)[0]:
+            if Path(r) not in all_train:
+                all_train.append(Path(r))
+    for r in _as_path_list(args.runs):
+        if Path(r) not in all_train:
+            all_train.append(Path(r))
+    if not args.plan_only:
+        _report, rc = _rounds_audit(args, all_train, log)
+        if rc:
+            return rc
+        log.append(_ev(args.run_id, "training", "running", note="候选逐轮训练"))
     champ_file = exp_dir(args.run_id) / "champion.json"
     history: list = []
     for rnd in range(int(args.rounds)):
@@ -521,6 +593,21 @@ def cmd_rounds(args) -> int:
         if data_note["not_applied"]:
             print(f"[rounds] 第 {rnd + 1} 轮部分因子未生效（已记账）："
                   f"{data_note['not_applied']}")
+        # road-only 目前**只能在审计层使用**：方案 §1 要求"缺真值时整条标线通道
+        # 忽略"，而训练器只有 mask_line_for_loss（把**已标注**的 line 像素改
+        # ignore）+ 类别权重，没有类屏蔽。把 line 权重置零不是屏蔽：CE 的分母
+        # 仍含 line 类，等于教模型"未标注的可见漆线=背景"，正是方案禁止的错误
+        # 监督。所以这里拒绝训练，而不是让 --allow-road-only 变成"改个字符串让
+        # 审计通过、然后照训"。
+        if getattr(args, "allow_road_only", False) and not args.plan_only:
+            note = ("road_only_not_implemented: 训练器没有'整条标线通道忽略'的"
+                    "实现（只有已标注像素 ignore + 类别权重）；置零 line 权重"
+                    "等于把未标注漆线当负例。需要类屏蔽 CE + 指标侧同样屏蔽，"
+                    "并在小数据上验证后才可开路面通道实验")
+            _log_give_up(log, args.run_id, "audit",
+                         "road_only_not_implemented", note)
+            print(f"[rounds] 第 {rnd + 1} 轮拒绝训练：{note}")
+            return 3
         if args.plan_only:
             print(f"[plan] 第 {rnd + 1} 轮 {cand_id} factor={factor}")
             for seed in args.seeds:
@@ -732,6 +819,9 @@ def main(argv=None) -> int:
                    help="训练入口（默认 scripts/m5_train_seg.py；测试用桩）")
     s.add_argument("--plan-only", action="store_true",
                    help="只列出两臂命令并退出（不训练、不写判定）——用于逐项 diff")
+    s.add_argument("--allow-road-only", action="store_true",
+                   help="标线真值不可用时只做路面通道实验（否则审计判 "
+                        "needs_review 并停止）")
     s.add_argument("--eval-runs", nargs="+", required=True,
                    help="开发集目录（最终集不参与搜索）")
     s.add_argument("--proposals", default=None, help="propose 产出的 JSON")

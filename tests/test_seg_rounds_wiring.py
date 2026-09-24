@@ -48,10 +48,12 @@ def _run(argv, tmp_path, *, expect=None):
 
 
 def _frames(tmp_path, name: str) -> Path:
+    """合成一组帧；内容**按目录名偏移**（不同组不得是字节复制，否则审计判重复）。"""
+    base = 10 + (sum(map(ord, name)) % 120)
     d = tmp_path / "runs" / name / "front_main"
     d.mkdir(parents=True, exist_ok=True)
     for i in range(3):
-        colour = np.full((30, 40, 3), 50 + i * 5, np.uint8)
+        colour = np.full((30, 40, 3), base + i * 5, np.uint8)
         label = np.zeros((30, 40), np.uint8)
         label[6:26, :] = 1
         label[15, :6] = 2
@@ -77,6 +79,38 @@ def test_new_rounds_options_are_documented_in_help(tmp_path):
     r = _run(["rounds", "--help"], tmp_path, expect=0)
     for opt in ("--baseline-runs", "--trainer-script", "--plan-only"):
         assert opt in r.stdout, f"{opt} 没进 --help"
+
+
+# --------------------------------------------------------------- 审计门
+
+def test_the_audit_gate_runs_inside_rounds_and_blocks_bad_data(tmp_path):
+    """一条命令里先审计：训练/开发共用组（泄漏）→ 不训练、退出 3。"""
+    a = _frames(tmp_path, "coll_a")
+    p = _proposal(tmp_path, {"add_runs": [str(a)]})
+    r = _run(["rounds", "--run-id", "rw_leak", "--rounds", "1", "--runs", str(a),
+              "--eval-runs", str(a),            # 与训练同组 = 泄漏
+              "--proposals", str(p), "--seeds", "42", "--allow-road-only"],
+             tmp_path)
+    assert r.returncode == 3, r.stdout[-600:]
+    assert "共用组" in r.stdout
+    d = tmp_path / "logs" / "experiments" / "rw_leak"
+    assert (d / "rounds_dataset.json").exists(), "审计报告要落盘"
+    assert not (d / "round0").exists()
+
+
+def test_the_audit_gate_needs_the_road_only_opt_in(tmp_path):
+    """标线真值不可用：没显式 --allow-road-only 就判 needs_review，不训练。"""
+    a = _frames(tmp_path, "coll_a")
+    b = _frames(tmp_path, "coll_b")            # 候选臂新增的数据（不同组）
+    dev = _frames(tmp_path, "coll_dev")        # 开发集必须是第三个组
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})
+    r = _run(["rounds", "--run-id", "rw_paint", "--rounds", "1", "--runs", str(a),
+              "--eval-runs", str(dev), "--proposals", str(p), "--seeds", "42"],
+             tmp_path)
+    assert r.returncode == 3, r.stdout[-600:]
+    assert "标线真值不可用" in r.stdout
+    assert not (tmp_path / "logs" / "experiments" / "rw_paint"
+                / "round0").exists()
 
 
 # --------------------------------------------------------------- 证明 1
@@ -117,6 +151,53 @@ def test_drop_runs_changes_the_input_and_an_empty_drop_is_no_change(tmp_path):
     assert note["applied"]
     _runs2, note2 = loop.arm_runs([str(a)], {"drop_runs": [str(b)]})
     assert not note2["applied"], "没匹配到就如实记未生效（随后拒绝训练）"
+
+
+def test_an_unapplicable_factor_refuses_to_train(tmp_path):
+    """训练器没实现的因子（group_weights）：拒绝训练并记需要证据。
+
+    这是方案点名的原缺陷：此前只打印 skipped_factors 就照训，候选臂与基线臂
+    输入逐字相同，跑出来的"净收益"没有意义。
+    """
+    a = _frames(tmp_path, "coll_a")
+    dev = _frames(tmp_path, "coll_dev")
+    p = _proposal(tmp_path, {"group_weights": {"front_main": 3.0}})
+    r = _run(["rounds", "--run-id", "rw_gw", "--rounds", "1", "--runs", str(a),
+              "--eval-runs", str(dev), "--allow-road-only",
+              "--proposals", str(p), "--seeds", "42"], tmp_path, expect=3)
+    assert "factor_not_applied" in r.stdout
+    d = tmp_path / "logs" / "experiments" / "rw_gw"
+    assert not (d / "round0").exists(), "拒绝训练后不得留下候选产物"
+    assert not list(d.glob("decision_*.json"))
+    phases = [json.loads(ln)["phase"] for ln in
+              (d / "events.jsonl").read_text(encoding="utf-8")
+              .splitlines() if ln.strip()]
+    assert "needs_evidence" in phases
+
+
+def test_road_only_cannot_train_without_channel_masking(tmp_path):
+    """--allow-road-only 现在只能过审计：训练侧没有"整通道忽略"实现就拒绝。
+
+    方案 §1 要求缺标线真值时"整个标线通道忽略"；训练器只有已标注像素 ignore
+    + 类别权重，置零权重会把未标注漆线当负例（方案禁止的错误监督），所以这里
+    必须拒绝，而不是让审计通过后照训。
+    """
+    a = _frames(tmp_path, "coll_a")
+    b = _frames(tmp_path, "coll_b")
+    dev = _frames(tmp_path, "coll_dev")
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})   # 因子本身可用
+    r = _run(["rounds", "--run-id", "rw_ro", "--rounds", "1", "--runs", str(a),
+              "--eval-runs", str(dev), "--allow-road-only",
+              "--proposals", str(p), "--seeds", "42"], tmp_path)
+    assert r.returncode == 3, r.stdout[-600:]
+    assert "road_only_not_implemented" in r.stdout
+    d = tmp_path / "logs" / "experiments" / "rw_ro"
+    assert (d / "rounds_dataset.json").exists(), "审计报告仍要落盘"
+    assert not (d / "round0").exists()
+    phases = [json.loads(ln)["phase"] for ln in
+              (d / "events.jsonl").read_text(encoding="utf-8")
+              .splitlines() if ln.strip()]
+    assert "needs_evidence" in phases
 
 
 # --------------------------------------------------------------- 证明 2
@@ -206,13 +287,15 @@ def test_seed_sets_are_paired_by_seed_not_by_position(tmp_path):
 
     _load()
     a = _frames(tmp_path, "coll_a")
+    dev = _frames(tmp_path, "coll_dev")
     p = _proposal(tmp_path, {"add_runs": []})      # 空数据因子 = 未生效
     d = tmp_path / "logs" / "experiments" / "rw_seed"
     d.mkdir(parents=True, exist_ok=True)
     (d / "champion.json").write_text(json.dumps(
         {"by_seed": {"42": 0.4}, "source": "baseline_arm"}), encoding="utf-8")
     r = _run(["rounds", "--run-id", "rw_seed", "--rounds", "1", "--runs", str(a),
-              "--eval-runs", str(a), "--proposals", str(p), "--seeds", "42",
+              "--eval-runs", str(dev), "--allow-road-only",
+              "--proposals", str(p), "--seeds", "42",
               "43"], tmp_path, expect=3)
     assert "factor_not_applied" in r.stdout, \
         "空因子先被拦下（顺序上早于 seed 检查），两者都算未生效"
