@@ -1474,6 +1474,9 @@ def _decisions_state(path: Path | None) -> dict:
             "equal_steps": blob.get("equal_steps_requested"),
             "factor": blob.get("factor"),
             "worst_frames_by_seed": blob.get("worst_frames_by_seed") or {},
+            "trivial_all_road": blob.get("road_iou_trivial_all_road"),
+            "eval_checkpoint": blob.get("eval_checkpoint"),
+            "epochs": blob.get("epochs"),
         })
     state["readable"] = bool([i for i in state["items"] if not i.get("error")])
     return state
@@ -1522,6 +1525,13 @@ def _decisions_view(ctx: dict) -> str:
             out.append("<p class=\"hint\">判定理由:</p><ul>"
                        + "".join(f"<li>{_esc(r)}</li>" for r in it["reasons"])
                        + "</ul>")
+        if it.get("trivial_all_road") is not None:
+            out.append('<p class="hint">评测口径: checkpoint='
+                       f'{_esc(it.get("eval_checkpoint"))} · epochs='
+                       f'{_esc(str(it.get("epochs")))} · <b>平凡基线</b>'
+                       '（把全部像素预测成路面）= '
+                       f'{_esc(_fmt_num(it.get("trivial_all_road")))}'
+                       '——读数必须与它比，否则 0.42 会被读成"学会了路面"。</p>')
         worst = it.get("worst_frames_by_seed") or {}
         if worst:
             out.append('<p class="hint">最差帧（点进具体帧：判定→帧路径→IoU→'
