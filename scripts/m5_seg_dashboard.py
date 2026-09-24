@@ -1651,7 +1651,10 @@ def _train_dynamics(run_root: Path, *, limit: int = 8) -> list:
                     continue
                 rec = json.loads(line)
                 if rec.get("kind") == "task":
-                    hdr = rec
+                    # 一个 run 可能有多条 task 记录（启动/收尾）：合并，非空优先
+                    for k, v in rec.items():
+                        if v is not None and (k not in hdr or hdr[k] is None):
+                            hdr[k] = v
                 elif rec.get("kind") == "train":
                     steps.append(rec)
         except Exception as exc:                          # noqa: BLE001
@@ -1682,6 +1685,17 @@ def _train_dynamics(run_root: Path, *, limit: int = 8) -> list:
             "amp": hdr.get("amp"),
         })
     return out
+
+
+def _val_or_missing(v) -> str:
+    """把值渲染成字符串；**0 / 0.0 是真实值**，只有 None 与空串才是未测。
+
+    实测踩到：`eta_min=0.0`、`weight_decay=0.0` 被 `or "未测"` 吃成"未测"，
+    等于把"余弦退火到 0"这个关键事实从看板上抹掉。
+    """
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return "未测"
+    return str(v)
 
 
 def _dl_params_view(ctx: dict) -> str:
@@ -1741,11 +1755,11 @@ def _dl_params_view(ctx: dict) -> str:
                 f'{_esc(str(ta.get("epochs") or "未测"))}</td>',
                 f'<td>{_esc(str(ta.get("lr") or "未测"))} → '
                 f'{_esc(str(sch.get("name") or "未测"))}'
-                f'(T_max={_esc(str(sch.get("T_max") or "未测"))}, '
-                f'eta_min={_esc(str(sch.get("eta_min") or "未测"))})</td>',
+                f'(T_max={_esc(_val_or_missing(sch.get("T_max")))}, '
+                f'eta_min={_esc(_val_or_missing(sch.get("eta_min")))})</td>',
                 f'<td>{_esc(str(opt.get("name") or "未测"))} '
                 f'betas={_esc(str(opt.get("betas") or "未测"))} '
-                f'wd={_esc(str(opt.get("weight_decay") or "未测"))}</td>',
+                f'wd={_esc(_val_or_missing(opt.get("weight_decay")))}</td>',
                 f'<td>amp={_esc(str(ta.get("amp")))} / '
                 f'det={_esc(str(ta.get("deterministic")))}</td>',
                 f'<td>{_esc(str(cw) if cw else "未测")}</td>',

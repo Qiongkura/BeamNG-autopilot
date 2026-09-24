@@ -722,6 +722,9 @@ def test_dl_params_section_reads_checkpoint_and_metrics(tmp_path):
                    "[0.71543, 1.0, 40.0]", "line 通道屏蔽",
                    "cuda-test", "ds_test", "abcdef12"):
         assert needle in html, needle
+    # 0 / 0.0 是真实值，不能被当成缺测（实测踩到：eta_min=0.0、weight_decay=0.0
+    # 被 `or "未测"` 吃掉，等于把"余弦退火到 0"这个关键事实从看板上抹掉）
+    assert "eta_min=0.0" in html and "wd=0.0" in html
     # 老 checkpoint 的缺失字段必须写"未测"，不能编
     assert html.count("未测") >= 1
     # 动力学位移：lr 首末与梯度范数
