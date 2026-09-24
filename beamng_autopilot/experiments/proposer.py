@@ -132,10 +132,14 @@ def propose(*, buckets: list[ErrorBucket], dataset: dict, champion: dict,
     for fam in order:
         if fam in trials:
             continue
+        # 路外候选占比过高同样是"场景配比"问题：模型在无铺装/土肩处画线，
+        # 该加的是那些场景的数据，而不是先动训练轮次（实测：top 桶若是
+        # candidate_off_road，旧写法会一路掉到最后的 epochs 族）。
         if fam == "scene_mix" and top in ("offroad_false_line",
-                                          "candidates_not_on_paint"):
-            factor = {"add_runs": [], "drop_runs": [],
-                      "group_weights": {"unsealed_or_offpavement": 2.0}}
+                                          "candidates_not_on_paint",
+                                          "candidate_off_road"):
+            # 只写真正改动的键：带空占位会让"一次只改一个因子"变成空话
+            factor = {"group_weights": {"unsealed_or_offpavement": 2.0}}
             hyp = ("路外假线/候选不在漆线上占主导：提高'无铺装/土肩'场景权重，"
                    "其余不变")
         elif fam == "hard_negative_sampling" and top == "offroad_false_line":

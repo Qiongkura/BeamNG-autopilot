@@ -252,8 +252,12 @@ def plan_once(cfg: LoopConfig, *, run_id: str, candidate_id: str,
         name="evaluate_candidate", phase="evaluating", gpu_minutes=1.0,
         cmd=[py, str(Path(script_dir) / "m5_seg_autoloop.py"),
              "evaluate", "--run-id", run_id, "--candidate-id", candidate_id,
-             "--checkpoint", str(out_dir / "checkpoint_last.pt")],
-        reason="四层评估：像素/候选/几何(UNKNOWN)/性能，与 champion 成对"))
+             "--pairings", str(Path(cfg.experiments_root) / run_id
+                               / f"pairings_{candidate_id}.json"),
+             "--hard-gate", str(Path(cfg.experiments_root) / run_id
+                                / f"hard_gate_{candidate_id}.json")],
+        reason=("四层评估：像素/候选/几何(UNKNOWN)/性能；成对输入与硬门槛值由"
+                "评估前的产物文件提供，评估本身不猜数")))
     if cfg.collect == "tech":
         acts.append(PlanAction(
             name="collect_tech", phase="auditing", gpu_minutes=5.0,

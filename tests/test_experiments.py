@@ -477,3 +477,39 @@ def test_the_digest_index_finds_copies_by_content_not_by_path(tmp_path) -> None:
     # 抽样模式必须如实标注抽样过，否则"没有重复"会被误读成"全量检查过"
     rep_s = content_digest_index([a, b], sample=2)
     assert rep_s["sampled"] is True and rep_s["n_frames"] <= 6
+
+
+def test_the_printed_plan_uses_flags_the_cli_actually_accepts() -> None:
+    """计划里打印的命令必须能真的跑起来。
+
+    实测漂移过一次：plan_once 给评估步骤写了 ``--checkpoint``，而
+    ``m5_seg_autoloop.py evaluate`` 收的是 ``--pairings/--hard-gate``——打印
+    出来的"可执行计划"其实跑不通。这里把两边钉在一起。
+    """
+    import subprocess
+    from pathlib import Path as _P
+
+    from beamng_autopilot.experiments.controller import LoopConfig, plan_once
+
+    ROOT = _P(__file__).resolve().parents[1]
+    cfg = LoopConfig(dry_run=True, collect="off")
+    plan = plan_once(cfg, run_id="r1", candidate_id="c1", dataset_id="ds1",
+                     python="py", script_dir=ROOT / "scripts", seed=42)
+    root = _P(__file__).resolve().parents[1]
+    helps = {}
+    for action in plan.actions:
+        cmd = [str(c) for c in action.cmd]
+        idx = next((i for i, c in enumerate(cmd)
+                    if c.endswith("m5_seg_autoloop.py")), None)
+        if idx is None:
+            continue
+        sub = cmd[idx + 1]
+        if sub not in helps:
+            out = subprocess.run(
+                [sys.executable, cmd[idx], sub, "--help"],
+                capture_output=True, text=True, timeout=120)
+            helps[sub] = out.stdout
+        flags = [c for c in cmd[idx + 2:] if c.startswith("--")]
+        for f in flags:
+            assert f in helps[sub], (
+                f"计划里的 {f} 不在 `{sub} --help` 里：计划与 CLI 契约漂移了")

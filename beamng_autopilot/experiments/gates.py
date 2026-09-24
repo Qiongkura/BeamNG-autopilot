@@ -149,8 +149,15 @@ def decide(*, pairings: dict, thresholds: Thresholds,
         return {"decision": "rejected", "reasons": [
             "metric definitions drifted within the round"]}
     if hard_gate_violations:
+        # 硬门槛失败时也要把成对比较的结论一起给出：否则读者只看到"缺测/越界"，
+        # 看不到主指标到底有没有改善（两者是不同的问题）。
+        also = []
+        for name, p in (pairings or {}).items():
+            if p.get("verdict"):
+                also.append(f"{name}: {p['verdict']} "
+                            f"(mean {p.get('mean_delta')})")
         return {"decision": "rejected",
-                "reasons": list(hard_gate_violations)}
+                "reasons": list(hard_gate_violations) + also}
     if missing_metrics:
         return {"decision": "needs_evidence", "reasons": [
             f"{m}: not measured" for m in missing_metrics]}
@@ -162,32 +169,75 @@ def decide(*, pairings: dict, thresholds: Thresholds,
             f"only {n_seeds} paired seeds < required "
             f"{thresholds.min_seeds}: a single best seed must not promote"]}
 
+    # 逐项证据照实写进理由（读者要能看到"不显著"与"明显变差"的区别）。
+    # 拦截规则：
+    #   * 主指标（身份/漏线/精度/路外假线/延迟）：至少一项**可信改善**，
+    #     且不得有**可信变差**；inconclusive 只算"分不出来"，不拦。
+    #   * 辅助指标（IoU 等）：只要求**非劣**（不超出余量）。
+    improved, primary_worse, inconclusive = [], [], []
+    for name in PRIMARY_ORDER:
+        p = pairings.get(name)
+        if not p:
+            continue
+        worse = _worse_delta(p)
+        if p.get("verdict") == "candidate_better":
+            improved.append(name)
+        elif p.get("verdict") == "champion_better":
+            primary_worse.append(
+                f"{name}: champion_better - worse than the champion by "
+                f"{worse:.4g} (ci95 ±{p.get('ci95_halfwidth')})")
+        else:
+            inconclusive.append(name)
+    reasons += primary_worse
+    reasons += [f"{name}: inconclusive (mean {pairings[name].get('mean_delta')}"
+                f", ci95 ±{pairings[name].get('ci95_halfwidth')})"
+                for name in inconclusive]
+    blockers = []
     for name, p in pairings.items():
-        if p.get("verdict") == "champion_better":
-            reasons.append(f"{name}: champion_better "
-                           f"(mean {p.get('mean_delta')}, "
-                           f"ci95 ±{p.get('ci95_halfwidth')})")
-        elif p.get("verdict") == "inconclusive":
-            reasons.append(f"{name}: inconclusive (mean "
-                           f"{p.get('mean_delta')}, ci95 "
-                           f"±{p.get('ci95_halfwidth')})")
-    # 主指标里必须至少有一项"可信改善"，且其余非劣
-    primary = [pairings[k] for k in PRIMARY_ORDER if k in pairings]
-    improved = [p["metric"] for p in primary
-                if p.get("verdict") == "candidate_better"]
+        if name in PRIMARY_ORDER:
+            continue
+        worse = _worse_delta(p)
+        margin = _noninferior_margin(p, thresholds)
+        if worse is not None and worse > margin:
+            blockers.append(f"{name}: worse than the champion by {worse:.4g} "
+                            f"(non-inferiority margin {margin:.4g})")
     if not improved:
         return {"decision": "rejected",
                 "reasons": reasons + ["no primary metric shows a credible "
                                       "improvement over the champion"]}
-    if reasons:
-        return {"decision": "needs_evidence", "reasons": reasons + [
-            f"improved: {improved} - but the above are not non-inferior"]}
+    if primary_worse or blockers:
+        return {"decision": "needs_evidence",
+                "reasons": reasons + blockers + [
+                    f"improved: {improved} - but the above are not "
+                    f"non-inferior / not separable from seed noise"]}
     return {"decision": "shadow_candidate",
-            "reasons": [f"improved: {improved}",
-                        "all compared metrics non-inferior",
-                        "shadow only: the production model is NOT replaced"],
+            "reasons": reasons + [f"improved: {improved}",
+                                  "all compared metrics non-inferior",
+                                  "shadow only: the production model is "
+                                  "NOT replaced"],
             "note": "requires an independent Tech closed-loop before any "
                     "deployment decision"}
+
+
+def _worse_delta(p: dict) -> float | None:
+    """正值 = 候选比 champion 差多少（按指标方向归一）。"""
+    d = p.get("mean_delta")
+    if d is None:
+        return None
+    return float(d) if p.get("lower_is_better") else -float(d)
+
+
+def _noninferior_margin(p: dict, thresholds: Thresholds) -> float:
+    """非劣余量：按 champion 均值的相对比例换算成该指标的绝对量。
+
+    champion 均值为 0（例如"本来就没错"的计数）时用 0——此时任何正的变差
+    都算超出余量，因为相对比例没有意义。
+    """
+    champ = [float(x) for x in (p.get("champion") or []) if x is not None]
+    if not champ:
+        return 0.0
+    mean = sum(champ) / len(champ)
+    return abs(mean) * float(thresholds.noninferior_margin)
 
 
 def threshold_violations(measured: dict, thresholds: Thresholds) -> list:
