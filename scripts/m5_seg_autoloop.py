@@ -775,6 +775,7 @@ def cmd_rounds(args) -> int:
             return 3
         # ---- 候选臂 ------------------------------------------------
         cand_by_seed: dict = {}
+        trivial: dict = {}
         timing_notes: list = []
         offroads: list = []
         idents: list = []
@@ -810,6 +811,9 @@ def cmd_rounds(args) -> int:
                     float(metrics["inference_ms_p95"]))
             hard_measured.setdefault("inference_ms_p50", []).append(
                 metrics.get("inference_ms_p50"))
+            if metrics.get("road_iou_trivial_all_road") is not None:
+                trivial = {"all_road": metrics["road_iou_trivial_all_road"],
+                           "all_bg": metrics.get("road_iou_trivial_all_background")}
             if timing_suspect(metrics.get("inference_ms_p50"),
                               metrics.get("inference_ms_p95")):
                 timing_notes.append(
@@ -899,6 +903,14 @@ def cmd_rounds(args) -> int:
                             args.batch) * int(cand_epochs))
                         for s in args.seeds}},
                 "timing_suspect": timing_notes,
+                # 评估的是哪个阶段的权重 + 平凡基线参照（见 eval matrix）：
+                # 没有这两项，"0.42 的 road_iou"看不出是不是"全预测成路面"白送的
+                "eval_checkpoint": "checkpoint_last.pt",
+                "epochs": int(args.epochs),
+                "road_iou_trivial_all_road": (trivial.get("all_road")
+                                              if trivial else None),
+                "road_iou_trivial_all_background": (trivial.get("all_bg")
+                                                    if trivial else None),
                 "equal_steps_requested": bool(args.equal_steps),
                 "candidate_epochs": int(cand_epochs),
                 "max_train_frames": int(equal_cap)}
@@ -939,6 +951,14 @@ def cmd_rounds(args) -> int:
         clog.append(_ev(args.run_id, dec["decision"], "decided",
                         candidate=cand_id,
                         note="; ".join(dec["reasons"])[:200]))
+        if trivial and road_only:
+            _tr = trivial.get("all_road")
+            _gap = (None if _tr is None or not cand
+                    else round(sum(cand) / len(cand) - float(_tr), 4))
+            print(f"[rounds] road_iou 平凡基线（全预测成路面）= {_tr}"
+                  f"，候选领先 {_gap}"
+                  + ("（差距很小：这不是『学会了路面』的证据）"
+                     if (_gap is not None and abs(_gap) < 0.05) else ""))
         print(f"[rounds] 第 {rnd + 1}/{args.rounds} 轮 {cand_id} -> "
               f"{dec['decision']}（{pair_metric} "
               f"{[round(x, 4) for x in cand]} vs 基线 "

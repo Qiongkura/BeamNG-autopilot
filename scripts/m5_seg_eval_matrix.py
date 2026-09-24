@@ -81,7 +81,10 @@ def road_pixel_metrics(pred_road: np.ndarray, label: np.ndarray) -> dict:
     fp = int((pr & ~gt).sum())
     fn = int((gt & ~pr & known).sum())
     return {"r_tp_px": tp, "r_fp_px": fp, "r_fn_px": fn,
-            "pred_road_px": int(pred.sum()), "gt_road_px": int(gt.sum())}
+            "pred_road_px": int(pred.sum()), "gt_road_px": int(gt.sum()),
+            # 名字必须与 line 通道的 known_px 区分：accumulate 是按 key 相加的，
+            # 同名会把两个通道的"已知像素"叠加（实测把 0.4025 算成 0.2012）
+            "r_known_px": int(known.sum())}
 
 
 def accumulate(acc: dict, frame: dict) -> None:
@@ -119,6 +122,15 @@ def totals_to_metrics(acc: dict, *, n_frames: int, ms: list) -> dict:
                      else round(rtp / (rtp + rfp + rfn), 4)),
         "road_tp_px": rtp, "road_fp_px": rfp, "road_fn_px": rfn,
         "gt_road_px": acc.get("gt_road_px", 0),
+        # 平凡基线参照：这一类指标在类别不平衡下会"白送"一个高分——
+        # 把**全部**像素预测成路面就能拿到 路面像素/已知像素 的 IoU
+        # （实测：开发集 0.4025，而"看起来稳定"的模型读数是 0.4239）。
+        # 不给出这个参照，0.42 会被读成"模型学会了路面"。
+        "road_iou_trivial_all_road": (None if not acc.get("r_known_px")
+                                      else round(acc.get("gt_road_px", 0)
+                                                 / acc["r_known_px"], 5)),
+        "road_iou_trivial_all_background": (None if not acc.get("gt_road_px")
+                                            else 0.0),
         "offroad_false_frac_of_pred": (None if pred == 0
                                        else round(acc.get(
                                            "offroad_false_line_px", 0) / pred,
