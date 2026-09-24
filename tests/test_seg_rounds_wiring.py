@@ -299,3 +299,38 @@ def test_seed_sets_are_paired_by_seed_not_by_position(tmp_path):
               "43"], tmp_path, expect=3)
     assert "factor_not_applied" in r.stdout, \
         "空因子先被拦下（顺序上早于 seed 检查），两者都算未生效"
+
+
+# -------------------------------------------------- 轮次判定可被 replay 重放
+
+def test_a_round_decision_replays_byte_for_byte(tmp_path):
+    """`rounds` 的判定文件必须是 `replay` 找得到的形状与名字，且逐字可重放。
+
+    此前轮次判定叫 `round0_decision.json`，而 replay 只 glob `decision_*.json`：
+    多轮循环的判定**根本重放不到**。夹具用真的 `decide()` 生成（手写一份"看起来
+    对"的 blob 会被 replay 判为不一致——这正是重放要抓的东西）。
+    """
+    loop = _load()
+    env = dict(os.environ)
+    env["BEAMNG_LOGS_DIR"] = str(tmp_path / "logs")
+    d = tmp_path / "logs" / "experiments" / "rw_replay"
+    d.mkdir(parents=True, exist_ok=True)
+    t = loop.Thresholds()
+    compared = {"line_iou": loop.paired_compare(
+        "line_iou", [0.10, 0.11, 0.12], [0.10, 0.11, 0.12])}
+    dec = loop.decide(pairings=compared, thresholds=t,
+                      missing_metrics=[k for k, v in compared.items()
+                                       if not v.get("n")],
+                      hard_gate_violations=[])
+    (d / "decision_addstraight-r0.json").write_text(json.dumps({
+        "candidate_id": "addstraight-r0",
+        "thresholds": {"config_hash": t.config_hash,
+                       "source": "code defaults"},
+        "pairings": compared, "hard_gate_violations": [],
+        "decision": dec}, ensure_ascii=False), encoding="utf-8")
+    r = subprocess.run([sys.executable,
+                        str(ROOT / "scripts" / "m5_seg_autoloop.py"),
+                        "replay", "--run-id", "rw_replay"],
+                       capture_output=True, text=True, env=env, timeout=600)
+    assert r.returncode == 0, r.stdout[-500:] + r.stderr[-300:]
+    assert "相同 1" in r.stdout and "不同 0" in r.stdout
