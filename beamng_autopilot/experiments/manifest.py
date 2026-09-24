@@ -111,6 +111,17 @@ class DatasetManifest:
             view = rd.name
             map_name = str((meta or {}).get("map_name") or "")
             source_id = str((meta or {}).get("source_id") or "")
+            if map_name and not str((meta or {}).get("map_name_source") or ""):
+                # Measured defect: a legacy collector wrote the literal
+                # "italy" while east_coast_usa / gridmap_v2 were loaded, so a
+                # map name without a recorded provenance cannot be trusted in
+                # a decision.  This is a note, not a rejection: the record is
+                # still grouped and counted.
+                notes.append(
+                    f"{rd}: map identity {map_name!r} has no provenance "
+                    f"(meta lacks map_name_source) - a legacy collector may "
+                    f"have written its argument as the map name; confirm with "
+                    f"independent evidence before a decision")
             src = paint_sources.get(rd.name) or paint_sources.get(str(rd)) \
                 or "engine_annotation"
             for f in files:
