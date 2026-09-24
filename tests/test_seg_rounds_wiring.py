@@ -417,3 +417,16 @@ def test_plateau_check_flags_a_still_moving_metric(tmp_path):
     assert loop.plateau_check({})["at_plateau"] is None
     assert loop.plateau_check({"val_miou": []})["at_plateau"] is None
     assert loop.plateau_check({"val_line_iou": [None, None]})["at_plateau"] is None
+
+
+def test_repeated_timing_keeps_the_least_contaminated_measurement(tmp_path):
+    """本机时延有间歇性负载：同 seed 测两次取较小值，两次都留档。
+
+    实测：同一 checkpoint 的 p50 在 9.95 与 21.67 ms 之间、p95 在 11.4 与 63.8 ms
+    之间跳（并发跑 pytest 时最坏 158 ms），所以单次测量不能进硬门。
+    """
+    loop = _load()
+    assert loop.min_positive(63.8, 11.4) == 11.4
+    assert loop.min_positive(None, 11.4) == 11.4
+    assert loop.min_positive(None, None) is None
+    assert loop.min_positive(11.4) == 11.4

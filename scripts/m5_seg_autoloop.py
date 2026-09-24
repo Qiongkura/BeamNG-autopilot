@@ -671,6 +671,17 @@ def _ckpt_train_args(path: Path) -> dict:
 TIMING_SUSPECT_RATIO = 4.0
 
 
+def min_positive(*vals):
+    """重复测量取较小值（None 忽略）；全为 None 时返回 None。
+
+    本机实测时延有**间歇性**负载污染（同一 checkpoint：p50 21.7 vs 9.95 ms、
+    p95 63.8 vs 11.4 ms），单次测量会把"机器在忙"记成模型很慢。取重复测量的
+    较小值是最少受污染的一方，两次都记进判定供人复核。
+    """
+    got = [float(v) for v in vals if v is not None]
+    return None if not got else min(got)
+
+
 def timing_suspect(p50: float | None, p95: float | None) -> bool:
     """这次 p95 是否"不可信"（同 seed 的 p50 与它差一个量级）。
 
@@ -963,6 +974,7 @@ def cmd_rounds(args) -> int:
             return 3
         # ---- 候选臂 ------------------------------------------------
         cand_by_seed: dict = {}
+        timing_repeats: list = []
         plateau_by_seed: dict = {}
         worst_by_seed: dict = {}
         trivial: dict = {}
@@ -1008,9 +1020,22 @@ def cmd_rounds(args) -> int:
                 metrics.get("line_recall"))
             hard_measured.setdefault("line_precision", []).append(
                 metrics.get("line_precision"))
-            if metrics.get("inference_ms_p95") is not None:
+            # 计时按方案做"受控复测"：同 seed 立即再测一次，取较小值进硬门，
+            # 两次都留下来（本机时延有间歇性负载，单次不可信）
+            _m2 = _pixel_eval(out / "checkpoint_last.pt", args.eval_runs,
+                              args.device)
+            _p95 = min_positive(metrics.get("inference_ms_p95"),
+                                _m2.get("inference_ms_p95"))
+            timing_repeats.append({
+                "seed": int(seed),
+                "p95": [metrics.get("inference_ms_p95"),
+                        _m2.get("inference_ms_p95")],
+                "p50": [metrics.get("inference_ms_p50"),
+                        _m2.get("inference_ms_p50")],
+                "used": _p95})
+            if _p95 is not None:
                 hard_measured.setdefault("inference_ms_p95", []).append(
-                    float(metrics["inference_ms_p95"]))
+                    float(_p95))
             hard_measured.setdefault("inference_ms_p50", []).append(
                 metrics.get("inference_ms_p50"))
             if metrics.get("road_iou_trivial_all_road") is not None:
@@ -1105,6 +1130,7 @@ def cmd_rounds(args) -> int:
                             args.batch) * int(cand_epochs))
                         for s in args.seeds}},
                 "timing_suspect": timing_notes,
+                "timing_repeats": timing_repeats,
                 # 评估的是哪个阶段的权重 + 平凡基线参照（见 eval matrix）：
                 # 没有这两项，"0.42 的 road_iou"看不出是不是"全预测成路面"白送的
                 "eval_checkpoint": "checkpoint_last.pt",

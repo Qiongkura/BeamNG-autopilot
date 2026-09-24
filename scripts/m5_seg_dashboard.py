@@ -1441,11 +1441,18 @@ def _decisions_state(path: Path | None) -> dict:
     根本看不到。这里把它作为独立证据源喂进来（缺文件就报未测，不猜）。
     """
     state = {"path": str(path) if path else "", "readable": False, "error": "",
-             "items": []}
+             "items": [], "gpu_minutes": {}}
     if path is None:
         state["error"] = "no --decisions/--run-dir given"
         return state
     root = Path(path)
+    ledger = {}
+    lp = root / "gpu_minutes.json"
+    if lp.exists():
+        try:
+            ledger = json.loads(lp.read_text(encoding="utf-8"))
+        except Exception:                                 # noqa: BLE001
+            ledger = {}
     files = sorted(root.glob("decision_*.json"))
     if not files:
         state["error"] = f"{root} 下没有 decision_*.json"
@@ -1478,6 +1485,7 @@ def _decisions_state(path: Path | None) -> dict:
             "eval_checkpoint": blob.get("eval_checkpoint"),
             "epochs": blob.get("epochs"),
         })
+    state["gpu_minutes"] = ledger
     state["readable"] = bool([i for i in state["items"] if not i.get("error")])
     return state
 
@@ -1547,7 +1555,13 @@ def _decisions_view(ctx: dict) -> str:
             out.append('<p class="hint">硬门未测（UNKNOWN）: '
                        f'{_esc(", ".join(it["hard_unknown"]))}'
                        "——这些项没有测量，既不算通过也不算违反。</p>")
-            run_dir = Path(st.get("path") or "")
+            ledger = st.get("gpu_minutes") or {}
+        if ledger:
+            days = ", ".join(f"{d}: {v.get('minutes')} min"
+                             for d, v in sorted(ledger.items()))
+            out.append(f'<p class="hint">GPU 墙钟账本（跨进程累计，供每日上限）: '
+                       f'{_esc(days)}</p>')
+        run_dir = Path(st.get("path") or "")
         if run_dir.exists():
             shots = (sorted(run_dir.glob("review_overlays/*.png"))[:6]
                      + sorted(run_dir.glob("probes/**/*.png"))[:6])
