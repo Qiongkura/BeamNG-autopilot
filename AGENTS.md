@@ -111,10 +111,11 @@
 8. 工作区已有未提交改动时，把它们当作用户工作：先读再改，不还原、不覆盖无关修改。
 9. **shell 约定（用户 2026-09-24 指定）：本项目用 PowerShell 7 工作**。`pwsh` 装在本机用户目录
    `C:\Users\Administrator\AppData\Local\Programs\PowerShell\7.6.6\pwsh.exe`（免管理员、zip 版，删目录即卸载；
-   未加入 PATH，用绝对路径调用）。调用方式：多行命令一律写成 `.ps1` 后用
-   `pwsh -NoProfile -ExecutionPolicy Bypass -File <脚本>`（避免嵌套引号），单行才用 `-Command`；
-   每次调用先设 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`，否则中文输出乱码。
-   不再手写 bash 管道做项目工作。
+   已加入用户级 PATH，所以 `pwsh` 可直接解析；旧 PATH 备份见 `.workbuddy-ai/add_pwsh_path.ps1` 的运行输出）。
+   调用方式：多行命令一律写成 `.ps1` 后用 `pwsh -NoProfile -ExecutionPolicy Bypass -File <脚本>`（避免嵌套引号），
+   单行才用 `-Command`；每次调用先设 `[Console]::OutputEncoding = [Text.Encoding]::UTF8`，否则中文输出乱码。
+   不再手写 bash 管道做项目工作。**markdown 代码块一律用 ```pwsh 标签**（2026-09-24 已全仓替换，
+   只改标签不动命令原文）。
 10. **命令范围纪律（2026-09-24 事件后新增）**：不做宽范围递归扫描——`du`/`grep -r` 的根不得是仓库根、
     `logs/` 或用户主目录；需要大小时只量点名的单个目录，或改用 `robocopy /l /nfl /ndl /njh /bytes /e` 枚举。
    长命令被取消或中断后，**立即枚举并结束孤儿子进程**（Windows 下取消只杀外层 shell，`du.exe` 之类会继续跑）。
