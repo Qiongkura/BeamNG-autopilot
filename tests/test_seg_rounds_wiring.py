@@ -353,3 +353,20 @@ def test_hard_gates_come_from_measurements_not_from_thresholds(tmp_path):
     for opt in ("--hard-recall", "--hard-precision", "--hard-p95"):
         assert opt in help_text
     assert help_text.count("已废弃") >= 3, "废弃说明必须写在 --help 里"
+
+
+def test_equal_steps_scales_the_candidate_epochs(tmp_path):
+    """等步数对照：帧数翻倍时候选臂的 epochs 减半，且**真实步数**要落盘。
+
+    方案步骤 3：数据臂加帧必须做等步数对照，否则"训练更久"会被读成"数据更好"。
+    """
+    loop = _load()
+    assert loop.steps_per_epoch(20, 4) == 5 and loop.steps_per_epoch(1, 4) == 1
+    assert loop.equal_steps_epochs(target_steps=15, n_train=20, batch=4) == 3
+    # 候选帧数翻倍（40 训练帧 → 10 步/epoch）：目标 15 步 → 取最接近的 2 轮
+    assert loop.equal_steps_epochs(target_steps=15, n_train=40, batch=4) == 2
+    # 至少 1 轮，不出现 0
+    assert loop.equal_steps_epochs(target_steps=1, n_train=400, batch=4) == 1
+    # 开关必须出现在 --help 里
+    assert "--equal-steps" in _run(["rounds", "--help"], tmp_path,
+                                   expect=0).stdout

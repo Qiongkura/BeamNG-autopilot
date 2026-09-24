@@ -473,6 +473,38 @@ def train_cmd(args, runs, out: Path, seed: int, extra: list) -> list:
             "--out", str(out), *road_only, *extra]
 
 
+def steps_per_epoch(n_train: int, batch: int) -> int:
+    """每个 epoch 的优化步数（与训练器一致：按批向上取整）。"""
+    return max(1, -(-int(n_train) // max(1, int(batch))))
+
+
+def equal_steps_epochs(*, target_steps: int, n_train: int, batch: int) -> int:
+    """把某一臂的 epoch 数定成"总步数最接近 target_steps"（至少 1 轮）。
+
+    方案步骤 3：数据臂增加帧数时必须做**等步数对照**，否则"训练更久"会被读成
+    "数据更好"。帧数不是整数倍时无法精确相等，取最接近的整数轮，并以训练器
+    落盘的实际步数为准（不精确就在判定里注明，不假装相等）。
+    """
+    spe = steps_per_epoch(n_train, batch)
+    return max(1, int(round(float(target_steps) / spe)))
+
+
+def count_frames(runs) -> int:
+    """候选臂的帧数（用于**事前**估步数；真实步数仍以训练器落盘为准）。"""
+    import glob as _glob
+    return sum(len(_glob.glob(str(Path(r) / "frame_*.npz"))) for r in runs)
+
+
+def _ckpt_train_args(path: Path) -> dict:
+    """从 checkpoint 读训练参数（拿**实测**的 n_train/epochs 算真实步数）。"""
+    try:
+        import torch
+        ck = torch.load(str(path), map_location="cpu", weights_only=True)
+        return dict(ck.get("train_args") or {})
+    except Exception:                                     # noqa: BLE001
+        return {}
+
+
 def _mean_or_none(values) -> float | None:
     """实测值求均值；**没有测量**时返回 None（UNKNOWN），绝不回落到命令行阈值。
 
@@ -646,6 +678,8 @@ def cmd_rounds(args) -> int:
                     seed, extra)))
             continue
         # ---- 基线臂：第 0 轮训练一次并落盘，跨轮沿用 ----------------
+        base_steps: dict = {}
+        cand_epochs = int(args.epochs)
         if rnd == 0:
             champ_by_seed: dict = {}
             for seed in args.seeds:
@@ -664,14 +698,35 @@ def cmd_rounds(args) -> int:
                 champ_by_seed[str(seed)] = float(
                     m[_key] if m.get(_key) is not None
                     else m.get("line_iou") or 0.0)
+                ta_b = _ckpt_train_args(out / "checkpoint_last.pt")
+                if ta_b.get("n_train"):
+                    base_steps[str(seed)] = steps_per_epoch(
+                        ta_b["n_train"], ta_b.get("batch") or args.batch)                         * int(ta_b.get("epochs") or args.epochs)
+            # 等步数对照：候选臂帧数变了，就按基线臂**实测**步数缩放它的 epochs
+            if args.equal_steps and base_steps:
+                tgt = max(base_steps.values())
+                n_cand = count_frames(cand_runs)
+                n_train_c = max(1, int(round(n_cand * (1.0 - 0.2))))
+                cand_epochs = equal_steps_epochs(target_steps=tgt,
+                                                 n_train=n_train_c,
+                                                 batch=args.batch)
+                print(f"[rounds] --equal-steps：基线 {tgt} 步 → 候选 "
+                      f"{n_train_c} 训练帧/epoch × {cand_epochs} 轮，"
+                      f"实际步数将以 checkpoint 记录为准")
             champ_file.write_text(json.dumps({
                 "by_seed": champ_by_seed, "source": "baseline_arm",
                 "arm_runs": [str(r) for r in base_runs],
-                "epochs": args.epochs, "seeds": list(args.seeds)},
+                "epochs": args.epochs, "seeds": list(args.seeds),
+                "steps_by_seed": base_steps,
+                "candidate_epochs": (cand_epochs if args.equal_steps
+                                     else args.epochs),
+                "equal_steps": bool(args.equal_steps)},
                 indent=1, ensure_ascii=False), encoding="utf-8")
         elif champ_file.exists():
             champ_by_seed = json.loads(champ_file.read_text(
                 encoding="utf-8")).get("by_seed") or {}
+            base_steps = json.loads(champ_file.read_text(
+                encoding="utf-8")).get("steps_by_seed") or {}
         else:
             print("[rounds] 没有基线记录（champion.json 缺失）：拒绝用本轮"
                   "候选自己的值当对照")
@@ -685,8 +740,12 @@ def cmd_rounds(args) -> int:
         hard_measured: dict = {}
         for seed in args.seeds:
             out = exp_dir(args.run_id) / f"round{rnd}" / f"seed{seed}"
-            run = _train_once(train_cmd(args, cand_runs, out, seed, extra),
-                              args.timeout_s)
+            _cmd = train_cmd(args, cand_runs, out, seed, extra)
+            if cand_epochs != int(args.epochs):
+                # 只改 epochs 这一个量：其它开关与基线臂逐字相同
+                _i = _cmd.index("--epochs")
+                _cmd[_i + 1] = str(int(cand_epochs))
+            run = _train_once(_cmd, args.timeout_s)
             if run.returncode != 0:
                 log.append(_ev(args.run_id, "failed", "train_error",
                                candidate=cand_id, seed=seed,
@@ -766,7 +825,20 @@ def cmd_rounds(args) -> int:
                 "baseline_runs": [str(r) for r in base_runs],
                 "candidate_runs": [str(r) for r in cand_runs],
                 "champ_by_seed": champ_by_seed, "cand_by_seed": cand_by_seed,
-                "hard_gate": hard}
+                "hard_gate": hard,
+                # 等步数对照的证据：两臂**实测**总步数（来自 checkpoint）
+                "steps_by_arm": {
+                    "baseline": base_steps or None,
+                    "candidate": {
+                        str(s): (steps_per_epoch(
+                            (_ckpt_train_args(exp_dir(args.run_id) / f"round{rnd}"
+                                              / f"seed{s}"
+                                              / "checkpoint_last.pt")
+                             .get("n_train") or 0),
+                            args.batch) * int(cand_epochs))
+                        for s in args.seeds}},
+                "equal_steps_requested": bool(args.equal_steps),
+                "candidate_epochs": int(cand_epochs)}
         (exp_dir(args.run_id) / f"decision_{cand_id}.json").write_text(
             json.dumps(blob, indent=1, ensure_ascii=False), encoding="utf-8")
         # 两臂命令落盘：逐项 diff 的证据（输入真的变了）
@@ -878,6 +950,10 @@ def main(argv=None) -> int:
                    help="训练入口（默认 scripts/m5_train_seg.py；测试用桩）")
     s.add_argument("--plan-only", action="store_true",
                    help="只列出两臂命令并退出（不训练、不写判定）——用于逐项 diff")
+    s.add_argument("--equal-steps", action="store_true",
+                   help="等步数对照：按基线臂的实测总步数缩放候选臂的 epochs"
+                        "（数据臂加帧时避免把\"训练更久\"读成\"数据更好\"）；"
+                        "真实步数仍以两臂 checkpoint 记录为准")
     s.add_argument("--allow-road-only", action="store_true",
                    help="标线真值不可用时只做路面通道实验（否则审计判 "
                         "needs_review 并停止）")
