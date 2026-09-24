@@ -259,3 +259,32 @@ def test_capping_train_frames_keeps_every_run_represented(tmp_path) -> None:
     ta = ck["train_args"]
     assert ta["n_train"] == 20 and ta["max_train_frames"] == 20
     assert _steps_per_epoch(ta["n_train"], ta["batch"]) == 5
+
+
+def test_run_weights_resample_without_changing_the_epoch_size() -> None:
+    """困难样本采样：按 run 加权（超额有放回），但**每轮样本数不变**。
+
+    为什么总样本数必须不变：数据因子不能顺带改变优化步数，否则"训练更久"会混进
+    结论（3h 计划点名的纪律）。为什么超额要有放回：不重复就只能各 run 采满自己的
+    帧，权重完全失效（实测：3 个 10 帧 run 权重 2/1/0.5 得到配额 [10,10,10]）。
+    """
+    import numpy as np
+
+    from scripts import m5_train_seg as tr
+    bounds = [(0, 10), (10, 20), (20, 30)]
+    idx, note = tr.weighted_run_indices(bounds, {"0": 2.0, "1": 1.0, "2": 0.5},
+                                        np.random.default_rng(0))
+    assert note["quota"] == [17, 9, 4]
+    assert sum(note["quota"]) == 30 == len(set(bounds[i][0] for i in range(3))
+                                           ) * 10
+    assert len(idx) == 30, "每轮样本数必须与未加权时相同"
+    assert note["per_run"][0]["repeats"] == 7, "超额部分靠重复采样补齐"
+    assert note["per_run"][2]["quota"] == 4, "降权的 run 少采"
+    # 下标落在正确的 run 段里
+    assert all(0 <= i < 10 for i in idx[:12])
+    assert all(20 <= i < 30 for i in idx[-4:])
+    # 等权时退化为"每 run 采满自己的帧"（与旧行为一致）
+    idx_eq, note_eq = tr.weighted_run_indices(bounds, {},
+                                              np.random.default_rng(0))
+    assert note_eq["quota"] == [10, 10, 10] and len(idx_eq) == 30
+    assert sorted(int(i) for i in idx_eq) == list(range(30))

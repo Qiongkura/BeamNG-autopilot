@@ -359,6 +359,54 @@ def cap_train_frames(train_frames: list, bounds: list[tuple[int, int]],
     return out, new_bounds, note
 
 
+def weighted_run_indices(run_bounds: list[tuple[int, int]],
+                         weights: dict, rng: np.random.Generator):
+    """按 run 权重采样**每轮总帧数不变**的训练帧（标准 oversampling）。
+
+    用途是"困难样本采样"这一类数据因子：某个场景组太弱就把它的配额加权上去，
+    **有放回**重复它的帧；被降权的 run 少采（无放回）。总样本数不变 ⇒ 批数与
+    优化步数与对照臂一致，避免把"训练更久"混进结论。
+
+    为什么不能"每 run 只采不重复的帧"：那样在总帧数固定时，每个 run 最终都会
+    被采满自己的全部帧，权重完全不起作用（实测踩到：3 个 10 帧的 run 权重
+    2/1/0.5 得到配额 [10,10,10]）。
+    """
+    spans = [(s, e) for s, e in run_bounds if e > s]
+    if not spans:
+        return np.array([], dtype=np.int64), {"applied": False}
+    total = sum(e - s for s, e in spans)
+    w = [max(0.0, float(weights.get(str(i), weights.get(i, 1.0))))
+         for i in range(len(spans))]
+    if sum(w) <= 0:
+        w = [1.0] * len(spans)
+    # 配额按权重比例分配，余数给小数部分最大的（确定性），和恰为 total
+    exact = [total * wi / sum(w) for wi in w]
+    quota = [int(x) for x in exact]
+    left = total - sum(quota)
+    order = sorted(range(len(spans)), key=lambda i: (-(exact[i] - quota[i]), i))
+    for i in order[:left]:
+        quota[i] += 1
+    out: list = []
+    per_run: list = []
+    for i, (s, e) in enumerate(spans):
+        room = e - s
+        want = quota[i]
+        idx = np.arange(s, e)
+        if want <= 0:
+            per_run.append({"run": i, "frames": room, "quota": 0,
+                            "repeats": 0})
+            continue
+        replace = want > room                     # 超额 -> 有放回（重复采样）
+        pick = rng.choice(room, size=want, replace=replace)
+        out.extend(int(idx[j]) for j in pick)
+        per_run.append({"run": i, "frames": room, "quota": int(want),
+                        "repeats": int(max(0, want - room))})
+    note = {"applied": True, "total": total, "quota": quota,
+            "weights": {str(i): w[i] for i in range(len(w))},
+            "per_run": per_run}
+    return np.array(out, dtype=np.int64), note
+
+
 def balanced_indices(run_bounds: list[tuple[int, int]],
                      rng: np.random.Generator) -> np.ndarray:
     """多 run 等量采样：每个 run 每 epoch 贡献相同帧数（小 run 循环补齐）。
@@ -497,6 +545,10 @@ def main() -> None:
                          "梯度（v9 教训：稀疏 run 淹没密集 run）")
     ap.add_argument("--line-weight", type=float, default=2.0,
                     help="extra multiplier on the line class loss weight")
+    ap.add_argument("--run-weights", default="",
+                    help="按 run 的采样权重，如 \"0=2.0,1=0.5\"（下标按 "
+                         "训练目录顺序）。总帧数/批数不变 ⇒ 步数与对照臂相同；"
+                         "用于困难样本/场景配比这类数据因子")
     ap.add_argument("--max-train-frames", type=int, default=0,
                     help="把训练帧按各 run 配额截到 N 帧（等步数对照用；0=不截）。"
                          "验证集不受影响")
@@ -886,6 +938,21 @@ def main() -> None:
                       "lr": float(lr_v), "step_s": float(step_s),
                       "run_id": args.metrics_run})
 
+    run_weights: dict = {}
+    for _part in str(args.run_weights or "").split(","):
+        _part = _part.strip()
+        if not _part or "=" not in _part:
+            continue
+        _k, _v = _part.split("=", 1)
+        try:
+            run_weights[_k.strip()] = float(_v)
+        except ValueError:
+            raise SystemExit(f"--run-weights 解析失败: {_part!r}")
+    if run_weights:
+        print(f"[train] run 采样权重: {run_weights}"
+              + ("（balance_runs 先按等量采样，权重不再叠加）"
+                 if args.balance_runs else "（总帧数不变）"), flush=True)
+
     def run_epoch(fr, train: bool, ep: int = 0, balance_runs: bool = False,
                   run_bounds: list[tuple[int, int]] | None = None):
         model.train(train)
@@ -897,6 +964,11 @@ def main() -> None:
         rng = np.random.default_rng(args.seed + ep * 1000003 + len(fr))
         if train and balance_runs and run_bounds:
             order = balanced_indices(run_bounds, rng)
+        elif train and run_weights and run_bounds:
+            order, _w_note = weighted_run_indices(run_bounds, run_weights, rng)
+            if ep == 0:
+                print(f"[train] 加权采样配额/run: {_w_note['quota']} "
+                      f"(总 {_w_note['total']} 帧)", flush=True)
         elif train:
             order = rng.permutation(len(fr))
         else:
@@ -1207,6 +1279,7 @@ def main() -> None:
                 "n_train": len(train_frames),
                 "n_val": len(val_frames),
                 "max_train_frames": int(args.max_train_frames),
+                "run_weights": dict(run_weights),
             },
             # T14：恢复所需的随机状态/数据版本/git/环境，缺一项就不能声称
             # "中断续训 = 未中断"。旧 checkpoint 读起来仍然兼容。
