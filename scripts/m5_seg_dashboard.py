@@ -116,37 +116,53 @@ CSS = """
   --line:#e3e6ec; --accent:#2f6df6; --raw:#b8c2d6;
   --ok:#2e9e6b; --warn:#c2410c; --bad:#b91c1c; }
 * { box-sizing: border-box; }
-body { margin: 0; padding: 0 0 40px; background: var(--bg); color: var(--ink);
-  font: 13px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
-header { padding: 16px 22px 4px; }
-h1 { font-size: 19px; margin: 0 0 4px; }
-h2 { font-size: 15px; margin: 0 0 10px; padding: 4px 0 4px 9px;
-  border-left: 3px solid var(--accent); color: var(--ink); }
-h3 { font-size: 13px; margin: 14px 0 6px; color: #384152; }
-p.sub { color: var(--muted); margin: 3px 0; font-size: 12px; }
-/* 顶部状态栏：与监控页的 statusbar 同一套观感 */
-.statusbar { position: sticky; top: 0; z-index: 5; display: flex;
-  flex-wrap: wrap; gap: 6px 14px; align-items: center;
-  padding: 8px 22px; background: var(--card);
-  border-bottom: 1px solid var(--line); font-size: 12px; }
-.statusbar .k { color: var(--muted); }
-.statusbar .v { font-weight: 600; }
-.statusbar .sep { color: var(--line); }
-.badge { display: inline-block; padding: 1px 7px; border-radius: 10px;
-  font-size: 11px; border: 1px solid var(--line); background: #fafbfd; }
-.badge.ok { color: var(--ok); border-color: #b7e0c9; background: #f1faf4; }
-.badge.bad { color: var(--bad); border-color: #f0c2c2; background: #fdf3f3; }
-.badge.warn { color: var(--warn); border-color: #f3d5bd; background: #fdf6f1; }
-section { margin: 14px 22px; padding: 12px 14px; background: var(--card);
-  border: 1px solid var(--line); border-radius: 8px;
-  box-shadow: 0 1px 2px rgba(31,36,48,.04); }
-section.sub { background: #fafbfd; border-style: dashed; margin: 12px 0; }
-table { border-collapse: collapse; width: 100%; margin: 6px 0 10px; }
-th, td { border-bottom: 1px solid var(--line); padding: 5px 8px;
+body { margin: 0; background: var(--bg); color: var(--ink);
+  font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+header { position: sticky; top: 0; z-index: 5; background: var(--card);
+  border-bottom: 1px solid var(--line); padding: 10px 16px; }
+h1 { font-size: 16px; margin: 0 0 2px; }
+p.sub { color: var(--muted); font-size: 12px; margin: 2px 0; }
+.statusbar { display: flex; flex-wrap: wrap; gap: 6px 22px;
+  align-items: baseline; margin-top: 6px; }
+.item { white-space: nowrap; }
+.item .k { color: var(--muted); margin-right: 6px; }
+.item .v { font-variant-numeric: tabular-nums; font-weight: 600; }
+.pill { padding: 1px 9px; border-radius: 10px; font-size: 12px;
+  font-weight: 600; background: #eef1f6; color: #374151; }
+.pill.running { background: #e6f0ff; color: #1d4ed8; }
+.pill.completed { background: #e7f7ee; color: #1d7a4d; }
+.pill.failed, .pill.rejected { background: #fdeaea; color: #b91c1c; }
+.pill.paused, .pill.needs_evidence, .pill.needs_review {
+  background: #f4efe3; color: #8a6d1f; }
+.pill.shadow_candidate { background: #e6f0ff; color: #1d4ed8; }
+.banner { margin: 8px 16px 0; padding: 8px 12px; border-radius: 8px;
+  font-size: 13px; }
+.banner.demo { background: #fff7e6; border: 1px solid #f3d9a4; color: #8a6d1f; }
+.banner.err { background: #fdeaea; border: 1px solid #f0b4b4; color: #8c1c1c; }
+.banner.note { background: #eef4ff; border: 1px solid #cfe0ff; color: #26406f; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 10px 18px;
+  align-items: center; padding: 8px 16px 0; color: var(--muted); }
+.toolbar a, .toolbar .btn { padding: 3px 10px; border: 1px solid var(--line);
+  background: #fff; border-radius: 6px; color: var(--ink);
+  text-decoration: none; font-size: 12px; }
+.toolbar a.on { background: #e6f0ff; border-color: #9dbdf7; color: #1d4ed8; }
+main { display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
+  padding: 12px 16px 28px; }
+@media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+.card { background: var(--card); border: 1px solid var(--line);
+  border-radius: 10px; padding: 8px 10px 6px; min-width: 0; }
+.card.wide { grid-column: 1 / -1; }
+.card h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
+.card .sub { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+.cv { position: relative; width: 100%; min-height: 150px; }
+.cv svg { display: block; width: 100%; height: auto; border: 0; }
+.stats { color: var(--muted); font-size: 12px; padding-top: 2px; }
+table { border-collapse: collapse; width: 100%; margin: 2px 0 2px; }
+th, td { border-bottom: 1px solid var(--line); padding: 3px 6px;
   text-align: left; vertical-align: top; font-size: 12px; }
 th { background: #fafbfd; color: #4b5563; font-weight: 600; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-.lvl { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 3px;
+.lvl, .badge { display: inline-block; padding: 0 6px; border-radius: 3px;
   font-size: 11px; border: 1px solid var(--line); color: #4b5563;
   background: #fafbfd; white-space: nowrap; }
 .lvl.training { background: #eef4ff; border-color: #c7d9fb; color: #2b56b8; }
@@ -158,9 +174,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .ok { color: var(--ok); }
 .hint { color: var(--muted); font-size: 12px; }
 .mono { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; }
-figure { display: inline-block; margin: 8px 14px 8px 0; vertical-align: top; }
-figcaption { color: var(--muted); font-size: 12px; margin-top: 2px; }
-svg { background: #fbfcfe; border: 1px solid var(--line); border-radius: 4px; }
+svg { background: transparent; }
 svg text.ax { fill: var(--muted); font-size: 10px; text-anchor: end; }
 svg text.axlbl { fill: #4b5563; font-size: 10px; text-anchor: middle; }
 svg text.legend { fill: #4b5563; font-size: 11px; }
@@ -169,7 +183,9 @@ svg text.misspt { fill: var(--bad); font-size: 9px; text-anchor: middle; }
 svg text.xtick { fill: var(--muted); font-size: 10px; text-anchor: middle; }
 ul.reasons { margin: 4px 0 4px 18px; padding: 0; }
 img.probe { max-width: 420px; border: 1px solid var(--line); border-radius: 4px; }
-footer { margin: 18px 22px; color: var(--muted); font-size: 12px; }
+figure { display: inline-block; margin: 8px 14px 8px 0; vertical-align: top; }
+figcaption { color: var(--muted); font-size: 12px; margin-top: 2px; }
+footer { margin: 0 16px 24px; color: var(--muted); font-size: 12px; }
 """
 
 
@@ -345,7 +361,8 @@ def _fmt_point(value: float) -> str:
     return f"{value:.4g}"
 
 
-def _svg_series(series: Series, *, width: int = 470, height: int = 205) -> str:
+def _svg_series(series: Series, *, width: int = 470, height: int = 205,
+                fluid: bool = False) -> str:
     """一条序列一张图：只有自己的纵轴刻度与单位，缺测处断线并写"未测"。"""
     pad_l, pad_r, pad_t, pad_b = 62, 76, 26, 32
     xs = [float(e) for e, _ in series.points] or [0.0]
@@ -372,8 +389,9 @@ def _svg_series(series: Series, *, width: int = 470, height: int = 205) -> str:
         return height - pad_b - (y - lo) / (hi - lo) * plot_h
 
     colour = _series_colour(series.name + series.metric)
-    out = [f'<svg viewBox="0 0 {width} {height}" width="{width}" '
-           f'height="{height}" role="img">',
+    size_attr = ('width="100%" height="auto" style="max-height:230px"'
+                 if fluid else f'width="{width}" height="{height}"')
+    out = [f'<svg viewBox="0 0 {width} {height}" {size_attr} role="img">',
            f"<title>{_esc(series.name)} · {_esc(series.metric)}</title>",
            f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" '
            f'fill="#fbfcfe" stroke="#e3e6ec"/>']
@@ -694,7 +712,13 @@ def _t13_state(arg: str | None, hints: list[Path], *,
         if not isinstance(blob, dict):
             state["error"] = f"{path}: train_hist.json is not an object"
             continue
-        tag = path.parent.name
+        # tag 必须**路径唯一**：baseline/seed42 与 round0/seed42 同名会撞在一起
+        # （实测：10 份历史塌成 5 个 seed × 4 指标，卡片重复一遍且臂名丢失）
+        try:
+            tag = str(path.parent.relative_to(state["root"] or path.parent)
+                      ).replace("\\", "/")
+        except Exception:                                 # noqa: BLE001
+            tag = path.parent.name
         epochs = blob.get("epoch") or []
         state["runs"].append({"run": tag, "path": str(path),
                               "epochs": len(epochs)})
@@ -1892,6 +1916,45 @@ def _dl_params_view(ctx: dict) -> str:
     return "".join(out)
 
 
+def _status_items(ctx: dict) -> str:
+    """header 里的状态栏：与监控页同款 .item(.k/.v) + 状态 Pill。"""
+    root = _run_root(ctx)
+    ev = ctx.get("events") or {}
+    last = ev.get("last") if ev.get("readable") else None
+    dec = (ctx.get("decisions") or {})
+    mf = ctx.get("manifest") or {}
+    items = [('<span class="item"><span class="k">运行</span>'
+              f'<span class="v">{_esc(root.name if root else "未指定")}</span></span>')]
+    if last is not None:
+        items.append('<span class="item"><span class="k">阶段</span>'
+                     f'<span class="pill {_esc(last.phase)}">'
+                     f'{_esc(last.phase)}/{_esc(last.status)}</span></span>')
+    if mf.get("readable"):
+        items.append('<span class="item"><span class="k">数据集</span>'
+                     f'<span class="v">{_esc(str(mf.get("dataset_id") or "未测")[:16])}'
+                     "</span></span>")
+    first = ((dec.get("items") or [{}])[0] if dec.get("items") else {})
+    if first.get("decision"):
+        items.append('<span class="item"><span class="k">判定</span>'
+                     f'<span class="pill {_esc(str(first["decision"]))}">'
+                     f'{_esc(str(first["decision"]))}</span></span>')
+    led = (dec.get("gpu_minutes") or {})
+    if led:
+        today = sorted(led)[-1]
+        items.append('<span class="item"><span class="k">今日 GPU</span>'
+                     f'<span class="v">{_esc(str(led[today].get("minutes")))} min'
+                     "</span></span>")
+    items.append('<span class="item"><span class="k">生成</span>'
+                 f'<span class="v">{_esc(ctx.get("generated_at", ""))}</span></span>')
+    return '<div class="statusbar">' + "".join(items) + "</div>"
+
+
+def _toolbar(ctx: dict) -> str:
+    return ('<div class="toolbar">'
+            '<a class="btn on" href="#">一页卡片</a>'
+            '<span>表格可横向滚动；缺测写「未测」，不画 0</span></div>')
+
+
 def _statusbar(ctx: dict) -> str:
     """顶部状态栏：与监控页同一套观感——一眼看到"这是哪一轮、到哪了、判定如何"。"""
     root = _run_root(ctx)
@@ -1924,6 +1987,97 @@ def _statusbar(ctx: dict) -> str:
         cells.append(f'<span class="k">{_esc(k)}</span>'
                      f'<span class="v{" badge" + cls.split("badge")[1] if cls else ""}">{_esc(str(v))}</span>')
     return '<div class="statusbar">' + " ".join(cells) + "</div>"
+
+
+def _series_stats(se) -> str:
+    """卡片下方的统计行：当前 / 均值 / 峰值 / 中位 / n（与监控页同格式）。"""
+    got = [float(v) for _x, v in (se.points if se else []) if v is not None]
+    if not got:
+        return '<span class="miss">未测</span>'
+    cur = got[-1]
+    mean = sum(got) / len(got)
+    vmax = max(got)
+    med = sorted(got)[len(got) // 2]
+    def f(v):
+        return f"{v:.4g}"
+    return (f"当前 {f(cur)} · 均值 {f(mean)} · 峰值 {f(vmax)} · 中位 {f(med)}"
+            f" · n={len(got)}")
+
+
+def _card(title: str, sub: str, body: str, *, stats: str = "",
+          wide: bool = False) -> str:
+    cls = "card wide" if wide else "card"
+    return (f'<div class="{cls}"><h3>{_esc(title)}</h3>'
+            f'<div class="sub">{_esc(sub)}</div>'
+            f'<div class="cv">{body}</div>'
+            + (f'<div class="stats">{stats}</div>' if stats else "")
+            + "</div>")
+
+
+def _cards_view(ctx: dict) -> str:
+    """main 里的两列卡片网格：每 (seed, 指标) 一张图卡 + 若干表卡。"""
+    t13 = ctx.get("t13") or {}
+    series = list(t13.get("series") or [])
+    cards: list[str] = []
+    if t13.get("readable") and series:
+        # 先按"指标"分组再按臂/seed 交织，保证两种臂、多个 seed 都能露脸
+        # （按名字排序会把 8 张卡全给了 baseline/*）
+        want = ("train_loss", "val_miou", "val_line_iou", "val_acc")
+        names = sorted({se.name for se in series})
+        ordered: list = []
+        for metric in want:
+            key = "val_miou" if metric == "val_miou" else metric
+            for name in names:
+                se = next((x for x in series
+                           if x.name == name and x.metric == key), None)
+                if se is not None:
+                    ordered.append(se)
+        picked = [se for se in series if se.metric in want]
+        shown = 0
+        if True:
+            for se in ordered:
+                if shown >= 8:
+                    break
+                unit = {"train_loss": "loss 值", "val_miou": "mIoU",
+                        "val_line_iou": "line IoU", "val_acc": "acc"}.get(
+                            se.metric, se.metric)
+                cards.append(_card(
+                    f"{se.metric} · {se.name}",
+                    f"单位：{unit}　横轴：epoch（{'开发集' if se.metric.startswith('val') else '训练'}）",
+                    _svg_series(se, fluid=True),
+                    stats=_series_stats(se)))
+                shown += 1
+        if shown < len(picked):
+            cards.append(_card(
+                "更多曲线未显示",
+                f"共 {len(picked)} 条，本页最多 8 条",
+                '<div class="hint">用 --view full 看全部序列（每个指标一张大图）。</div>'))
+    else:
+        cards.append(_card(
+            "训练曲线", "没有训练历史（train_hist.json）",
+            f'<div class="hint">missing data：{_esc(str(t13.get("error") or "无"))}'
+            "。缺训练历史时不画任何数。</div>"))
+    # 表类卡片：复用既有分区的表格（它们本身就是 table 结构）
+    for sec in (_decisions_view(ctx), _dl_params_view(ctx), _data_view(ctx),
+                _resources_view(ctx), _final_view(ctx), _paths_view(ctx)):
+        cards.append(_card_wide_from_section(sec))
+    return "<main>" + "".join(cards) + "</main>"
+
+
+def _card_wide_from_section(html: str) -> str:
+    """把既有 `<section><h2>标题</h2>…</section>` 转成一张宽卡（标题/副标题/内容）。"""
+    import re as _re
+    m = _re.match(r'<section[^>]*><h2>(.*?)</h2>(.*?)</section>$', html, _re.S)
+    if not m:
+        return f'<div class="card wide">{html}</div>'
+    title, body = m.group(1), m.group(2)
+    sub = ""
+    m2 = _re.match(r'\s*<p class="hint">(.*?)</p>(.*)$', body, _re.S)
+    if m2:
+        sub, body = m2.group(1), m2.group(2)
+    return (f'<div class="card wide"><h3>{title}</h3>'
+            + (f'<div class="sub">{sub}</div>' if sub else "")
+            + f'<div>{body}</div></div>')
 
 
 def _compact_rows(ctx: dict) -> list:
@@ -2578,13 +2732,7 @@ def build_context(args: argparse.Namespace) -> dict:
 def render_html(ctx: dict) -> str:
     legend = " ".join(f"{_badge(l)}" for l in LEVELS)
     compact = bool(ctx.get("compact"))
-    body_views = ([_compact_view(ctx),
-                   _decisions_view(ctx),
-                   _dl_params_view(ctx),
-                   _data_view(ctx),
-                   _resources_view(ctx),
-                   _final_view(ctx),
-                   _paths_view(ctx)] if compact else [
+    body_views = ([_cards_view(ctx)] if compact else [
         _overview_view(ctx),
         _curves_view(ctx),
         _dl_params_view(ctx),
@@ -2615,7 +2763,7 @@ def render_html(ctx: dict) -> str:
         '<p class="sub">只读：不训练、不连接游戏、不调用 ControlBridge、'
         "不写候选目录。缺测与 UNKNOWN 一律渲染成文字，从不当作 0。</p>",
         "</header>",
-        _statusbar(ctx),
+        (_status_items(ctx) + _toolbar(ctx)) if compact else _statusbar(ctx),
         *body_views,
         "<footer><p>本页由 scripts/m5_seg_dashboard.py 生成；关闭它不影响"
         "训练。缺少测量时本页只写未测，不写安全通过。</p></footer>",

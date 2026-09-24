@@ -608,8 +608,9 @@ def test_watch_once_renders_and_exits(tmp_path):
     assert dash.main(["watch", "--events", str(log.path), "--out", str(out),
                       "--every", "1", "--once"]) == 0
     assert out.exists()
-    # 默认视图是 compact（一页总览）；--view full 才是原来的 10 分区文档视图
-    assert "一页总览" in out.read_text(encoding="utf-8")
+    # 默认视图是监控页那样的卡片网格；--view full 才是 10 分区文档视图
+    text = out.read_text(encoding="utf-8")
+    assert 'class="card' in text and "<main>" in text
     assert dash.main(["watch", "--events", str(log.path), "--out", str(out),
                       "--every", "1", "--once", "--view", "full"]) == 0
     assert "运行总览" in out.read_text(encoding="utf-8")
@@ -760,14 +761,16 @@ def test_compact_view_is_the_default_and_fits_one_page(tmp_path):
     assert dash.main(["render", "--events", str(log.path),
                       "--t13-import", str(hists), "--out", str(out)]) == 0
     html = out.read_text(encoding="utf-8")
-    assert "一页总览" in html
-    assert "<svg" in html and "迷你曲线" in html, "表格里应有迷你曲线"
-    # 紧凑页把**表类分区**都放在同一页（可上下滚动看全），但不铺大图
+    # 默认 = 监控页同款画面：header 状态栏 + 两列卡片网格；表也在卡片里
+    assert "<main>" in html and 'class="card' in html
+    assert "grid-template-columns: 1fr 1fr" in html, "两列卡片网格"
+    assert 'class="statusbar"' in html and 'class="item"' in html
+    assert "<svg" in html, "卡片里应有曲线"
     for table_section in ("判定与成对比较", "训练超参与训练动力学",
                           "数据与标签", "资源与闭环", "图像与可复核帧"):
         assert table_section in html, table_section
-    assert "<figure>" not in html, "紧凑页不铺 470×205 的大图（那是 full 视图）"
-    assert "<img" not in html, "紧凑页不嵌探针大图"
+    assert "<figure>" not in html, "卡片页不铺 470×205 的大图（那是 full 视图）"
+    assert "<img" not in html, "卡片页不嵌探针大图"
     assert dash.main(["render", "--events", str(log.path),
                       "--t13-import", str(hists), "--out", str(out),
                       "--view", "full"]) == 0
