@@ -1070,3 +1070,35 @@ class TestCandidateReviewOverlay:
         assert "n_overlays < int(overlay_limit)" in src, "写图数量单独限制"
         opts = inspect.getsource(tool.main)
         assert "--overlay-out" in opts and "--overlay-limit" in opts
+
+    def test_match_rate_with_reference_reports_its_denominator(self):
+        """按侧判定：该侧没有参考的候选进"未测"，不进匹配率的分母。"""
+        tool = self._tool()
+        rows = [
+            {"frame": 0, "engine_px_left": 0, "engine_px_right": 3000,
+             "candidates": [
+                 {"lat_m": -1.0, "matched": True},      # 右侧有参考 -> 计入
+                 {"lat_m": -2.0, "matched": False},     # 右侧有参考 -> 计入
+                 {"lat_m": +2.0, "matched": False}]},   # 左侧零参考 -> 未测
+            {"frame": 1, "engine_px_left": 800, "engine_px_right": 0,
+             "candidates": [{"lat_m": +1.0, "matched": True}]},
+        ]
+        r = tool.match_rate_with_reference(rows)
+        assert r["n_candidates"] == 4
+        assert r["n_candidates_with_reference"] == 3
+        assert r["n_candidates_no_reference"] == 1
+        assert r["match_rate_with_reference"] == pytest.approx(2 / 3, abs=1e-4)
+        # 逐候选能回查：所在侧与参考像素数
+        side, ref, ok = tool.candidate_side_reference(rows[0], +2.0)
+        assert side == "left" and ref == 0 and ok is False
+        side2, ref2, ok2 = tool.candidate_side_reference(rows[1], +1.0)
+        assert side2 == "left" and ref2 == 800 and ok2 is True
+
+    def test_the_reference_minimum_is_an_explicit_number(self):
+        tool = self._tool()
+        assert tool.MIN_REF_PX >= 1
+        rows = [{"engine_px_left": 40, "engine_px_right": 0,
+                 "candidates": [{"lat_m": +1.0, "matched": False}]}]
+        assert tool.match_rate_with_reference(rows)["n_candidates_no_reference"] == 1
+        assert tool.match_rate_with_reference(
+            rows, min_px=10)["n_candidates_with_reference"] == 1

@@ -271,6 +271,46 @@ def candidate_label_breakdown(pixels, label) -> dict:
             "off_road_frac": round(float((vals == 0).mean()), 4)}
 
 
+#: 一"侧"至少要有这么多引擎线像素，才算这一侧存在参考。低于它的时候，
+#: 候选"没配上"只说明**没得比**，不说明候选是错的（实测：三条开发路的引擎
+#: line 类≈中央线+右边缘，左边缘漆线常常一个像素都没有）。
+MIN_REF_PX = 50
+
+
+def candidate_side_reference(row: dict, lat_m: float,
+                            *, min_px: int = MIN_REF_PX) -> tuple:
+    """``(side, ref_px, available)``：候选所在侧的引擎参考像素与是否可用。"""
+    side = "left" if float(lat_m) > 0 else "right"
+    ref = int(row.get(f"engine_px_{side}") or 0)
+    return side, ref, ref >= int(min_px)
+
+
+def match_rate_with_reference(rows: list, *, min_px: int = MIN_REF_PX) -> dict:
+    """只在"候选所在侧有参考"的候选上算匹配率，并把覆盖一起报出来。
+
+    为什么另起一个数而不是改 ``match_rate``：旧数已被多处引用，直接改会让
+    历史结论不可比；但旧数的分母里混着"该侧没有参考"的候选（实测 38%），
+    把它当"未确认/假线"是错的口径。所以两个数并排给，分母都写清楚。
+    """
+    n_ref = n_noref = n_match_ref = 0
+    for r in rows:
+        for c in (r.get("candidates") or []):
+            _side, _px, ok = candidate_side_reference(r, c.get("lat_m") or 0.0,
+                                                      min_px=min_px)
+            if not ok:
+                n_noref += 1
+                continue
+            n_ref += 1
+            if c.get("matched"):
+                n_match_ref += 1
+    return {"n_candidates": n_ref + n_noref,
+            "n_candidates_with_reference": n_ref,
+            "n_candidates_no_reference": n_noref,
+            "min_ref_px": int(min_px),
+            "match_rate_with_reference": (None if not n_ref
+                                          else round(n_match_ref / n_ref, 4))}
+
+
 def match_candidate(cand_lat: float, engine: list, *,
                     tol_m: float = MATCH_M):
     """The engine line a candidate would be the SAME marking as."""
@@ -434,6 +474,10 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
                 c["engine_lat_m"] = None if ln is None else ln["lat_m"]
                 c["engine_role"] = None if ln is None else ln["role"]
                 c["matched"] = ln is not None
+                _side, _ref, _ok = candidate_side_reference(stats, c["lat_m"])
+                c["side"] = _side
+                c["side_ref_px"] = _ref
+                c["reference_available"] = bool(_ok)
                 if ln is not None:
                     matched += 1
                     if ln["role"] == c["role"]:
@@ -543,6 +587,8 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
         "engine_lines_total": total_len("engine_lines"),
         # the three-valued statement per candidate, against the engine's
         # own classes: confirmed paint / on the road but unpainted / off it
+        # 按侧判定：分母只含"该侧有参考"的候选（见 match_rate_with_reference）
+        **match_rate_with_reference(rows),
         "candidates_on_engine_line": total("candidates_on_line"),
         "candidates_on_road_only": total("candidates_on_road_only"),
         "candidates_off_road": total("candidates_off_road"),
@@ -568,6 +614,11 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
             "A candidate with no engine line nearby is 'unconfirmed', not "
             "'false': the engine renders known materials only, so faded or "
             "worn paint can be unlabelled.",
+            "match_rate_with_reference conditions on the candidate's own "
+            "side having >=50 engine px: the raw match_rate also counts "
+            "candidates whose side has no reference at all, and those are "
+            "UNKNOWN rather than wrong (measured: the engine's line class "
+            "here is roughly centre+right edge, left edge often unlabelled).",
         ],
     }
     summary["model"] = str(model_path) if model_path else "default_model_path"
