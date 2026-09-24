@@ -399,3 +399,21 @@ def test_a_load_polluted_timing_is_flagged_not_reported(tmp_path):
     assert loop.timing_suspect(None, 158.0) is False
     assert loop.timing_suspect(12.4, None) is False
     assert loop.timing_suspect(0.0, 158.0) is False
+
+
+def test_plateau_check_flags_a_still_moving_metric(tmp_path):
+    """没到平台期的判定只能算暂行：读数还在动就要说出来。
+
+    实测：3 epoch 时 road_iou 摆 ±0.26、12 epoch 时收敛到 ±0.03，所以"最后 k 轮
+    验证指标还在动"是把瞬态读数当结论的信号。缺列时如实 UNKNOWN，不猜。
+    """
+    loop = _load()
+    moving = {"val_miou": [0.40, 0.42, 0.55, 0.70, 0.88]}
+    r = loop.plateau_check(moving, k=3, tol=0.02)
+    assert r["at_plateau"] is False and r["spread"] > 0.3
+    flat = {"val_miou": [0.86, 0.876, 0.878, 0.877, 0.879]}
+    assert loop.plateau_check(flat, k=3, tol=0.02)["at_plateau"] is True
+    # 缺列：UNKNOWN 而不是 False（不能把"没测"当"没到"）
+    assert loop.plateau_check({})["at_plateau"] is None
+    assert loop.plateau_check({"val_miou": []})["at_plateau"] is None
+    assert loop.plateau_check({"val_line_iou": [None, None]})["at_plateau"] is None

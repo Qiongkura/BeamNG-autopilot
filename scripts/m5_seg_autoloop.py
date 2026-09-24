@@ -689,6 +689,32 @@ def timing_suspect(p50: float | None, p95: float | None) -> bool:
     return (p95 / p50) > float(TIMING_SUSPECT_RATIO)
 
 
+#: 平台期判据：最后 k 轮验证指标的最大变化不超过它就认为"已到平台期"。
+#: 实测依据：3 epoch 时同一配方的读数摆 ±0.26，12 epoch 时收敛到 ±0.03 并单调上升。
+PLATEAU_TOL = 0.02
+
+
+def plateau_check(hist: dict, *, k: int = 3, tol: float = PLATEAU_TOL) -> dict:
+    """用训练历史判断"是否到平台期"（缺列时如实报 UNKNOWN，不猜）。
+
+    ``hist`` 是训练器落的 `train_hist.json`。看最后 k 个 epoch 的验证指标
+    （`val_miou` 优先，其次 `val_line_iou`）：变化幅度 > tol 就是**还没稳**，
+    此时的判定只能算"暂行"，不能当结论引用。
+    """
+    for key in ("val_miou", "val_line_iou"):
+        vals = [v for v in (hist.get(key) or []) if v is not None]
+        if len(vals) >= 2:
+            tail = vals[-int(k):]
+            spread = max(tail) - min(tail)
+            return {"key": key, "n_epochs": len(vals), "tail": tail,
+                    "spread": round(spread, 5),
+                    "at_plateau": bool(spread <= float(tol)),
+                    "tol": float(tol)}
+    return {"key": "", "n_epochs": 0, "tail": [], "spread": None,
+            "at_plateau": None, "tol": float(tol),
+            "missing": "训练历史里没有可用的验证指标列"}
+
+
 def _mean_or_none(values) -> float | None:
     """实测值求均值；**没有测量**时返回 None（UNKNOWN），绝不回落到命令行阈值。
 
@@ -937,6 +963,7 @@ def cmd_rounds(args) -> int:
             return 3
         # ---- 候选臂 ------------------------------------------------
         cand_by_seed: dict = {}
+        plateau_by_seed: dict = {}
         worst_by_seed: dict = {}
         trivial: dict = {}
         timing_notes: list = []
@@ -965,6 +992,14 @@ def cmd_rounds(args) -> int:
             # 硬门输入一律取自**本轮实测**（方案点名：--hard-* 是命令行输入，
             # 不能把阈值本身当测量结果；缺测就是 None=UNKNOWN）
             offroads.append(metrics.get("offroad_false_frac_of_pred"))
+            _hist_p = out / "train_hist.json"
+            if _hist_p.exists():
+                try:
+                    plateau_by_seed[str(seed)] = plateau_check(json.loads(
+                        _hist_p.read_text(encoding="utf-8")))
+                except Exception:                     # noqa: BLE001
+                    plateau_by_seed[str(seed)] = {"at_plateau": None,
+                                                  "missing": "hist 读取失败"}
             if metrics.get("mask_compare"):
                 # "点进具体帧"：判定文件带上该 seed 最差的几帧（路径+IoU+真值像素），
                 # 人可以从一次失败判定直接看到是哪张图、差在哪
@@ -1074,6 +1109,11 @@ def cmd_rounds(args) -> int:
                 # 没有这两项，"0.42 的 road_iou"看不出是不是"全预测成路面"白送的
                 "eval_checkpoint": "checkpoint_last.pt",
                 "worst_frames_by_seed": worst_by_seed,
+                # 到没到平台期：没到就是"暂行判定"，防止把瞬态读数当结论
+                "plateau_by_seed": plateau_by_seed,
+                "all_at_plateau": (None if not plateau_by_seed else
+                                   all(bool(v.get("at_plateau"))
+                                       for v in plateau_by_seed.values())),
                 "epochs": int(args.epochs),
                 "road_iou_trivial_all_road": (trivial.get("all_road")
                                               if trivial else None),
@@ -1127,6 +1167,12 @@ def cmd_rounds(args) -> int:
                   f"，候选领先 {_gap}"
                   + ("（差距很小：这不是『学会了路面』的证据）"
                      if (_gap is not None and abs(_gap) < 0.05) else ""))
+        if plateau_by_seed and not all(
+                bool(v.get("at_plateau")) for v in plateau_by_seed.values()):
+            _bad = {s_: v.get("spread") for s_, v in plateau_by_seed.items()
+                    if not v.get("at_plateau")}
+            print(f"[rounds] 警告：未到平台期（最后 {3} 轮验证指标仍在动: {_bad}）"
+                  f"——本轮判定按方案只能算暂行，不能当结论引用")
         print(f"[rounds] 第 {rnd + 1}/{args.rounds} 轮 {cand_id} -> "
               f"{dec['decision']}（{pair_metric} "
               f"{[round(x, 4) for x in cand]} vs 基线 "
