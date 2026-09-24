@@ -383,3 +383,19 @@ def test_the_event_metric_is_named_after_the_paired_metric(tmp_path):
     src = inspect.getsource(loop.cmd_rounds)
     assert "metrics={pair_metric:" in src, "事件流的指标名要跟着 pair_metric"
     assert '"line_iou": metric(' not in src, "不能把指标名写死成 line_iou"
+
+
+def test_a_load_polluted_timing_is_flagged_not_reported(tmp_path):
+    """计时被并发负载污染时，不能把它当"模型很慢"。
+
+    实测：并发跑回归测试时同一 checkpoint 测出 p95=158 ms，安静时 16.7 ms
+    （比值 12.8×）；正常范围 p95/p50≈1.3–1.6。判据只用内部一致性，不需要知道
+    机器上还跑着什么。
+    """
+    loop = _load()
+    assert loop.timing_suspect(12.4, 16.7) is False      # 安静
+    assert loop.timing_suspect(12.6, 19.7) is False      # 正常波动
+    assert loop.timing_suspect(12.4, 158.26) is True     # 被污染
+    assert loop.timing_suspect(None, 158.0) is False
+    assert loop.timing_suspect(12.4, None) is False
+    assert loop.timing_suspect(0.0, 158.0) is False

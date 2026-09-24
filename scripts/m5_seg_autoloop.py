@@ -383,8 +383,10 @@ def _identity_rate(model_path: Path, eval_runs: list) -> float | None:
 #: 提议里的因子 -> 训练器开关的白名单。数据组成类键（add_runs/drop_runs/
 #: group_weights）改的是 `--runs` 列表本身，不是训练器参数；把它们的字面值当
 #: 开关传过去会被 argparse 拒（实测踩到），所以这里显式跳过并记账。
+#: 训练器开关型因子（值是标量）。``run_weights`` 是字典型，单独格式化。
 TRAINER_FLAG_FACTORS = ("epochs", "lr", "line_weight", "line_tversky_weight",
-                        "line_cldice_weight", "line_tversky_beta")
+                        "line_cldice_weight", "line_tversky_beta",
+                        "run_weights")
 
 
 def factor_to_flags(factor: dict) -> tuple:
@@ -392,10 +394,15 @@ def factor_to_flags(factor: dict) -> tuple:
     flags: list = []
     skipped: dict = {}
     for key, value in (factor or {}).items():
-        if key in TRAINER_FLAG_FACTORS:
-            flags += ["--" + key.replace("_", "-"), str(value)]
-        else:
+        if key not in TRAINER_FLAG_FACTORS:
             skipped[key] = value
+            continue
+        if isinstance(value, dict):
+            # 字典型开关（run_weights）：序列化成 "0=2.0,1=0.5"
+            flags += ["--" + key.replace("_", "-"),
+                      ",".join(f"{k}={v}" for k, v in sorted(value.items()))]
+        else:
+            flags += ["--" + key.replace("_", "-"), str(value)]
     return flags, skipped
 
 
@@ -503,6 +510,30 @@ def _ckpt_train_args(path: Path) -> dict:
         return dict(ck.get("train_args") or {})
     except Exception:                                     # noqa: BLE001
         return {}
+
+
+#: p95 与同 seed p50 的比值超过它，就认为这次计时被机器负载污染
+#: （实测：并发跑 pytest 时同一 checkpoint 测出 p95=158 ms，安静时 16.7 ms，
+#:  比值 12.8；正常时 p95/p50 ≈ 1.3–1.6）。
+TIMING_SUSPECT_RATIO = 4.0
+
+
+def timing_suspect(p50: float | None, p95: float | None) -> bool:
+    """这次 p95 是否"不可信"（同 seed 的 p50 与它差一个量级）。
+
+    只做**内部一致性**检查，不需要知道机器上还有什么在跑：延迟的 p50 与 p95
+    不可能差到几倍以上（除非负载在测量期间变化）。可疑时不把它当"模型很慢"，
+    而是在判定里标出来，避免把并发负载记成模型缺陷。
+    """
+    try:
+        if p50 is None or p95 is None:
+            return False
+        p50, p95 = float(p50), float(p95)
+    except (TypeError, ValueError):
+        return False
+    if p50 <= 0:
+        return False
+    return (p95 / p50) > float(TIMING_SUSPECT_RATIO)
 
 
 def _mean_or_none(values) -> float | None:
@@ -744,6 +775,7 @@ def cmd_rounds(args) -> int:
             return 3
         # ---- 候选臂 ------------------------------------------------
         cand_by_seed: dict = {}
+        timing_notes: list = []
         offroads: list = []
         idents: list = []
         hard_measured: dict = {}
@@ -776,6 +808,17 @@ def cmd_rounds(args) -> int:
             if metrics.get("inference_ms_p95") is not None:
                 hard_measured.setdefault("inference_ms_p95", []).append(
                     float(metrics["inference_ms_p95"]))
+            hard_measured.setdefault("inference_ms_p50", []).append(
+                metrics.get("inference_ms_p50"))
+            if timing_suspect(metrics.get("inference_ms_p50"),
+                              metrics.get("inference_ms_p95")):
+                timing_notes.append(
+                    {str(seed): {"p50": metrics.get("inference_ms_p50"),
+                                 "p95": metrics.get("inference_ms_p95"),
+                                 "why": "p95/p50 超过 "
+                                        f"{TIMING_SUSPECT_RATIO:g}×：计时很可能"
+                                        "被并发负载污染（实测 158ms vs 安静时 "
+                                        "16.7ms）。该 p95 不作为模型属性引用"}})
             ident = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
             if ident is not None:
                 idents.append(ident)
@@ -818,6 +861,12 @@ def cmd_rounds(args) -> int:
         if args.equal_steps and _need:
             print(f"[rounds] 该效应按当前 sd 需要约 {_need} 个 seed 才判得出"
                   f"（现在 {len(args.seeds)} 个）——先算规模再决定加不加 GPU")
+        if timing_notes:
+            print(f"[rounds] 警告：{len(timing_notes)} 个 seed 的 p95/p50 超过 "
+                  f"{TIMING_SUSPECT_RATIO:g}×，计时疑似受并发负载污染"
+                  f"——已记录，不作为模型延迟引用")
+            hard["inference_ms_p95"] = None
+            hard["timing_suspect"] = timing_notes
         dec = decide(pairings=paired, thresholds=t,
                      missing_metrics=[k for k, v in paired.items()
                                       if not v.get("n")],
@@ -849,6 +898,7 @@ def cmd_rounds(args) -> int:
                              .get("n_train") or 0),
                             args.batch) * int(cand_epochs))
                         for s in args.seeds}},
+                "timing_suspect": timing_notes,
                 "equal_steps_requested": bool(args.equal_steps),
                 "candidate_epochs": int(cand_epochs),
                 "max_train_frames": int(equal_cap)}
