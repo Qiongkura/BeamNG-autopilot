@@ -422,19 +422,70 @@ def test_proposals_change_one_factor_and_queue_unverifiable_errors() -> None:
     q = needs_review(buckets)
     assert any("candidates_not_on_paint" in item["name"] for item in q), \
         "缺可信漆线真值的错误必须进复核队列"
+    # 场景配比族的输入是"可用的未入训数据组"：给了才产出可执行因子
     props = propose(buckets=buckets,
                     dataset={"n_train_frames": 173},
-                    champion={"steps": 129, "epochs": 3})
+                    champion={"steps": 129, "epochs": 3},
+                    available_runs=["logs/m5_seg/diverse_curve_20260924/front_main"])
     assert props and all(p.family in FAMILIES for p in props)
     for p in props:
         assert len(p.factor) == 1, "一次实验只改一个因子"
+    assert props[0].family == "scene_mix"
+    assert list(props[0].factor) == ["add_runs"],         "场景配比族要改的是训练输入本身（可执行），不是没人实现的 group_weights"
     fams = [p.family for p in props]
     assert fams == sorted(fams, key=FAMILIES.index), "提议按方案给定优先级排序"
     # 已经试过的族不再重复提议
     again = propose(buckets=buckets, dataset={"n_train_frames": 173},
                     champion={"steps": 129, "epochs": 3},
-                    history=[{"family": props[0].family}])
+                    available_runs=["x"], history=[{"family": props[0].family}])
     assert props[0].family not in [p.family for p in again]
+
+
+def test_the_proposer_only_emits_keys_the_trainer_can_apply() -> None:
+    """提议器与训练器不能"各说各话"：发出的键必须是 rounds 能应用的键。
+
+    实测来源：旧 scene_mix 族发 `group_weights`、困难采样族发
+    `hard_neg_manifest`，训练器都没有实现；`rounds` 现在的纪律是"因子未生效
+    就拒绝训练"，于是循环会停在"因子未应用"上。这里把两张表钉在一起防漂移。
+    """
+    import importlib.util
+    from pathlib import Path as _P
+    from beamng_autopilot.experiments.proposer import (
+        APPLICABLE_KEYS, ALLOWED_KEYS, FAMILIES, bucket_errors, propose)
+
+    root = _P(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "m5_seg_autoloop_for_keys", root / "scripts" / "m5_seg_autoloop.py")
+    loop = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loop)
+    assert set(APPLICABLE_KEYS) == (set(loop.DATA_FACTORS)
+                                   | set(loop.TRAINER_FLAG_FACTORS)),         "提议器的可应用表和 rounds 的白名单漂移了"
+    for fam, keys in ALLOWED_KEYS.items():
+        assert fam in FAMILIES and keys, fam
+
+    buckets = bucket_errors(pixel={
+        "offroad_false_line_px": 9000, "pred_line_px": 30000,
+        "missed_true_line_px": 1000, "gt_line_px": 20000, "model": "m"},
+        identity={"candidates_total": 100, "candidates_off_road": 70,
+                  "role_agreement_rate": 0.5,
+                  "candidate_paint_recall_p50": 0.001, "run": "r"})
+    blocked: list = []
+    props = propose(buckets=buckets, dataset={"n_train_frames": 173},
+                    champion={"steps": 129, "epochs": 3},
+                    available_runs=[], blocked=blocked)
+    assert blocked, "没有可用数据时必须报告原因，而不是静默不提议"
+    assert all(k in APPLICABLE_KEYS for p in props for k in p.factor),         f"提议里出现了没有人实现的键：{[p.factor for p in props]}"
+    assert not props, "数据/场景类错误 + 没有新数据 -> 不应退到'多训几轮'"
+
+    # 旧调用方式（没有数据因子入口 available_runs=None）保留回退：发 epochs，
+    # 并把"这一族想要数据"记进 blocked，供调用方看见
+    legacy_blocked: list = []
+    legacy = propose(buckets=buckets, dataset={"n_train_frames": 173},
+                     champion={"steps": 129, "epochs": 3},
+                     blocked=legacy_blocked)
+    assert [p.family for p in legacy] == ["epochs"]
+    assert any(b["family"] == "scene_mix" for b in legacy_blocked)
+    assert all(k in APPLICABLE_KEYS for p in legacy for k in p.factor)
 
 
 def test_inference_latency_regression_is_a_hard_gate() -> None:

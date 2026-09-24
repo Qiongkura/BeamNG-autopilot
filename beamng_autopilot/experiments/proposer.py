@@ -20,7 +20,7 @@ from pathlib import Path
 #: 提议族按方案给定的优先级排列（先试前面的）。
 FAMILIES = ("scene_mix", "hard_negative_sampling", "loss_weights", "epochs")
 
-#: 每个族允许改的参数；不在表里的键由 ``Proposal.rejects`` 拒绝。
+#: 每个族**允许**改的参数。
 ALLOWED_KEYS = {
     "scene_mix": ("add_runs", "drop_runs", "group_weights"),
     "hard_negative_sampling": ("oversample_runs", "hard_neg_manifest"),
@@ -28,6 +28,20 @@ ALLOWED_KEYS = {
                      "line_cldice_weight", "line_tversky_beta"),
     "epochs": ("epochs", "lr"),
 }
+
+#: 训练器/``rounds`` 真正能**应用**的键（`add_runs`/`drop_runs` 改训练输入，
+#: 其余是训练器开关）。提议器只产出这里的键：产出一个没人实现的键，会让
+#: `rounds` 拒绝训练（实测：旧 scene_mix 族发 `group_weights`，而训练器只有
+#: 已标注像素 ignore + 类别权重），循环就在"因子未生效"上停止。
+#: 与 ``scripts/m5_seg_autoloop.py`` 的 DATA_FACTORS|TRAINER_FLAG_FACTORS
+#: 必须一致（有测试钉住两边不漂移）。
+APPLICABLE_KEYS = ("add_runs", "drop_runs", "epochs", "lr", "line_weight",
+                   "line_tversky_weight", "line_cldice_weight",
+                   "line_tversky_beta")
+
+#: 这些桶说明问题在数据/场景，不该退到"训练更久"。
+_DATA_SIDE_BUCKETS = ("offroad_false_line", "candidates_not_on_paint",
+                      "candidate_off_road")
 
 
 @dataclass
@@ -115,11 +129,15 @@ def needs_review(buckets: list[ErrorBucket]) -> list[dict]:
 
 def propose(*, buckets: list[ErrorBucket], dataset: dict, champion: dict,
             family_order: list | None = None, max_proposals: int = 3,
-            history: list | None = None) -> list[Proposal]:
+            history: list | None = None, available_runs: list | None = None,
+            blocked: list | None = None) -> list[Proposal]:
     """按优先级给出**有限**个单因子提议。
 
     ``dataset`` 给出当前版本的组与帧数（用于场景配比提议），``champion``
-    给出它的配方与总优化步数（等步数对照的依据）。
+    给出它的配方与总优化步数（等步数对照的依据）。``available_runs`` 是
+    **可用的、尚未入训的数据组**（场景配比族的输入；空 = 没有新数据可加）；
+    ``blocked`` 是调用方传入的列表，用来收集"这个族为什么没产出提议"——
+    数据不足时循环必须停下并说明原因，而不是退到"多训几轮"。
     """
     order = list(family_order or FAMILIES)
     ranked = sorted([b for b in buckets if b.labels_verified and b.rate],
@@ -127,6 +145,7 @@ def propose(*, buckets: list[ErrorBucket], dataset: dict, champion: dict,
     top = ranked[0].name if ranked else ""
     trials = {h.get("family") for h in (history or [])}
     out: list[Proposal] = []
+    notes_extra: list = []
     steps_base = champion.get("steps")
     n_frames = int(dataset.get("n_train_frames") or 0)
     for fam in order:
@@ -135,32 +154,71 @@ def propose(*, buckets: list[ErrorBucket], dataset: dict, champion: dict,
         # 路外候选占比过高同样是"场景配比"问题：模型在无铺装/土肩处画线，
         # 该加的是那些场景的数据，而不是先动训练轮次（实测：top 桶若是
         # candidate_off_road，旧写法会一路掉到最后的 epochs 族）。
-        if fam == "scene_mix" and top in ("offroad_false_line",
-                                          "candidates_not_on_paint",
-                                          "candidate_off_road"):
-            # 只写真正改动的键：带空占位会让"一次只改一个因子"变成空话
-            factor = {"group_weights": {"unsealed_or_offpavement": 2.0}}
-            hyp = ("路外假线/候选不在漆线上占主导：提高'无铺装/土肩'场景权重，"
-                   "其余不变")
-        elif fam == "hard_negative_sampling" and top == "offroad_false_line":
-            factor = {"hard_neg_manifest": "<from m5_eval_seg --hard-neg-out>"}
-            hyp = "把已排序的路外假线帧加入采样（仍然是既有真值，不是伪标签）"
-        elif fam == "loss_weights":
-            if top != "missed_true_line":
+        if fam == "scene_mix" and top in _DATA_SIDE_BUCKETS:
+            # 只写真正改动的键：带空占位会让"一次只改一个因子"变成空话。
+            # 场景配比族改的是**训练输入本身**（追加一组未入训的数据），
+            # 这是训练器真能应用的键。
+            dirs = [str(d) for d in (available_runs or [])]
+            if not dirs:
+                why = ("路外假线/候选不在漆线上占主导，该加的是那些场景的"
+                       "数据；但没有任何可用的未入训数据组（--available-runs "
+                       "为空）——需要先采集/复核新数据，不是改训练超参"
+                       if available_runs is not None else
+                       "路外假线/候选不在漆线上占主导，该族要加的是那些场景的"
+                       "数据；调用方没有提供数据因子入口，本轮回退到训练轮次")
+                if blocked is not None:
+                    blocked.append({"family": fam, "why": why,
+                                    "top_bucket": top})
                 continue
+            factor = {"add_runs": dirs[:1]}
+            hyp = (f"路外假线/候选不在漆线上占主导：把未入训的场景组 "
+                   f"{Path(dirs[0]).name} 加入训练输入（其余不变，等步数对照）")
+        elif fam == "hard_negative_sampling" and top == "offroad_false_line":
+            if blocked is not None:
+                blocked.append({
+                    "family": fam,
+                    "why": ("困难采样需要训练器实现按帧/按组采样权重"
+                            "（oversample_runs / hard_neg_manifest 目前只在"
+                            "ALLOWED_KEYS 里，训练器没有对应开关）"),
+                    "top_bucket": top})
+            continue
+        elif fam == "loss_weights" and top == "missed_true_line":
+            # 每族独立判断：旧写法在这里 continue 会连带跳过后面的 epochs 族
             factor = {"line_tversky_weight": 1.5}
             hyp = "漏真线为主：提高 line 通道 Tversky 权重（一次只改这一项）"
         elif fam == "epochs":
+            if top in _DATA_SIDE_BUCKETS and available_runs is not None:
+                if blocked is not None:
+                    blocked.append({
+                        "family": fam,
+                        "why": ("错误集中在数据/场景（路外假线、候选不在漆线上），"
+                                "延长训练不会解决；需要新数据或候选门改动"),
+                        "top_bucket": top})
+                continue
             factor = {"epochs": int((champion.get("epochs") or 3)) + 3}
             hyp = "以上因子都试过且仍有改善空间时，才延长训练轮次"
+            if top in _DATA_SIDE_BUCKETS:
+                notes_extra.append(
+                    "错误集中在数据/场景：这是回退提议（调用方接上 "
+                    "--available-runs 后可产出可执行的 add_runs）")
         else:
+            continue
+        not_applicable = [k for k in factor if k not in APPLICABLE_KEYS]
+        if not_applicable:
+            if blocked is not None:
+                blocked.append({
+                    "family": fam,
+                    "why": (f"因子 {not_applicable} 训练器没有实现：产出一个"
+                            f"应用不了的因子会让 rounds 拒绝整轮训练"),
+                    "top_bucket": top})
             continue
         cid = _candidate_id(fam, factor)
         out.append(Proposal(
             candidate_id=cid, family=fam, factor=factor, hypothesis=hyp,
             expected_steps=_steps(steps_base, n_frames, factor),
             evidence=[b.name for b in ranked[:3]],
-            notes=["single factor: every other setting is the champion's"]))
+            notes=["single factor: every other setting is the champion's",
+                   *notes_extra]))
         if len(out) >= int(max_proposals):
             break
     return out
