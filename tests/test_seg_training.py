@@ -199,3 +199,63 @@ def test_ignore_line_class_really_masks_the_paint_channel(tmp_path) -> None:
     assert all(v is None for v in hist.get("val_line_iou", [])),         f"line 通道被屏蔽时 val_line_iou 必须是 None，得到 {hist.get('val_line_iou')}"
     assert any(reason and "屏蔽" in str(reason)
                for reason in ck.get("not_applicable", {}).values()) or         ck.get("hist", {}).get("val_line_iou") == [None]
+
+
+def _steps_per_epoch(n: int, b: int) -> int:
+    return max(1, -(-int(n) // max(1, int(b))))
+
+
+def test_capping_train_frames_keeps_every_run_represented(tmp_path) -> None:
+    """等步数对照的截帧必须**按 run 配额**：直接砍前 N 帧会把新增场景全切掉。
+
+    实测背景：候选臂"多了一组场景"时，若截帧只看位置，被保留的正好是原来那组，
+    因子等于没生效。这里用一个 3 run 的合成划分钉住配额行为。
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import numpy as np
+
+    from scripts import m5_train_seg as tr
+    root = Path(__file__).resolve().parents[1]
+    frames = [(np.zeros((2, 2, 3), np.uint8), np.zeros((2, 2), np.uint8))
+              for _ in range(30)]
+    bounds = [(0, 10), (10, 20), (20, 30)]        # 3 个 run 各 10 帧
+    out, nb, note = tr.cap_train_frames(frames, bounds, 15, seed=42)
+    assert note["applied"] and len(out) == 15
+    assert len(nb) == 3, "每个 run 都要留边界"
+    kept = [e - s for s, e in nb]
+    assert all(k == 5 for k in kept), f"配额应均分到 3 个 run，得到 {kept}"
+    # 同一 seed 可复现；不同 seed 抽样不同（但配额相同）
+    out2, nb2, _ = tr.cap_train_frames(frames, bounds, 15, seed=42)
+    assert [id(a) for a in out] == [id(b) for b in out2]
+    out3, nb3, _ = tr.cap_train_frames(frames, bounds, 15, seed=7)
+    assert [e - s for s, e in nb3] == kept
+    # 不截的情形原样返回
+    same, sb, note2 = tr.cap_train_frames(frames, bounds, 30, seed=1)
+    assert note2["applied"] is False and same is frames
+
+    # 端到端：截到 20 训练帧后，每 epoch 步数与基线一致（等步数的实现基础）
+    d = tmp_path / "runs" / "front_main"
+    d.mkdir(parents=True)
+    for i in range(30):
+        colour = np.full((16, 20, 3), 30 + i, np.uint8)
+        label = np.zeros((16, 20), np.uint8)
+        label[4:12, :] = 1
+        label[8, :4] = 2
+        np.savez(d / f"frame_{i:05d}.npz", colour=colour, label=label)
+    out_dir = tmp_path / "out_cap"
+    r = subprocess.run(
+        [sys.executable, str(root / "scripts" / "m5_train_seg.py"),
+         "--runs", str(d), "--split", "tail", "--val-frac", "0.2",
+         "--epochs", "1", "--batch", "4", "--device", "cpu",
+         "--max-train-frames", "20", "--out", str(out_dir)],
+        capture_output=True, text=True, timeout=900)
+    assert r.returncode == 0, r.stdout[-1000:]
+    import torch
+    ck = torch.load(out_dir / "checkpoint_last.pt", map_location="cpu",
+                    weights_only=True)
+    ta = ck["train_args"]
+    assert ta["n_train"] == 20 and ta["max_train_frames"] == 20
+    assert _steps_per_epoch(ta["n_train"], ta["batch"]) == 5

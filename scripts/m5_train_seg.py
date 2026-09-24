@@ -316,6 +316,49 @@ def train_run_bounds(
     return bounds
 
 
+def cap_train_frames(train_frames: list, bounds: list[tuple[int, int]],
+                     n_max: int, *, seed: int = 0):
+    """把训练帧**按各 run 的帧数配额**截到 ``n_max`` 帧（等步数对照用）。
+
+    为什么不能直接取前 n_max 帧：等步数对照的候选臂通常是"多了一组场景"，
+    取前面那一段切掉的正好是新增的那一组，因子等于没生效。按 run 配额取，
+    每个 run 都有代表；run 内用固定种子抽样（可复现）。
+    返回 ``(frames, bounds, note)``；``n_max<=0`` 或本来就够少时原样返回。
+    """
+    if n_max <= 0:
+        return train_frames, bounds, {"applied": False, "why": "n_max<=0"}
+    spans = [(s, e, max(0, e - s)) for s, e in bounds]
+    total = sum(k for _s, _e, k in spans)
+    if total <= n_max:
+        return train_frames, bounds, {"applied": False,
+                                      "why": f"训练帧 {total} <= {n_max}"}
+    # 按长度比例分配配额，余数给小数部分最大的（并列时按下标，确定性）
+    quota = []
+    for i, (_s, _e, k) in enumerate(spans):
+        exact = n_max * k / total
+        quota.append([i, int(exact), exact - int(exact)])
+    left = n_max - sum(q[1] for q in quota)
+    for i, _q, _frac in sorted(quota, key=lambda x: (-x[2], x[0]))[:left]:
+        quota[i][1] += 1
+    rng = np.random.default_rng(int(seed))
+    out: list = []
+    new_bounds: list[tuple[int, int]] = []
+    per_run: dict = {}
+    off = 0
+    for (s, e, k), (i, want, _frac) in zip(spans, quota):
+        idx = list(range(s, e))
+        if want < k:
+            pick = np.sort(rng.choice(k, size=want, replace=False))
+            idx = [idx[int(j)] for j in pick]
+        out.extend(train_frames[j] for j in idx)
+        new_bounds.append((off, off + len(idx)))
+        off += len(idx)
+        per_run[i] = [k, len(idx)]
+    note = {"applied": True, "n_max": int(n_max), "kept": off, "total": total,
+            "per_run": per_run}
+    return out, new_bounds, note
+
+
 def balanced_indices(run_bounds: list[tuple[int, int]],
                      rng: np.random.Generator) -> np.ndarray:
     """多 run 等量采样：每个 run 每 epoch 贡献相同帧数（小 run 循环补齐）。
@@ -454,6 +497,9 @@ def main() -> None:
                          "梯度（v9 教训：稀疏 run 淹没密集 run）")
     ap.add_argument("--line-weight", type=float, default=2.0,
                     help="extra multiplier on the line class loss weight")
+    ap.add_argument("--max-train-frames", type=int, default=0,
+                    help="把训练帧按各 run 配额截到 N 帧（等步数对照用；0=不截）。"
+                         "验证集不受影响")
     ap.add_argument("--ignore-line-class", action="store_true",
                     help="缺可信标线真值的帧：把 line 类从 softmax 分母里去掉"
                          "（既无正样本也无负样本），只训练路面/背景通道；"
@@ -747,6 +793,14 @@ def main() -> None:
     train_bounds = train_run_bounds(
         frames, per_run, args.split, args.val_frac,
         train_only_runs=train_only_runs)
+    if args.max_train_frames:
+        before = len(train_frames)
+        train_frames, train_bounds, cap_note = cap_train_frames(
+            train_frames, train_bounds, int(args.max_train_frames),
+            seed=args.seed)
+        print(f"[train] --max-train-frames={args.max_train_frames}: "
+              f"训练帧 {before} -> {len(train_frames)}（按 run 配额，"
+              f"验证集不变）", flush=True)
     print(f"[train] 共 {n} 帧: 训练 {len(train_frames)} / 验证 {len(val_frames)}",
           flush=True)
     if args.balance_runs:
@@ -1152,6 +1206,7 @@ def main() -> None:
                 "balance_runs": args.balance_runs,
                 "n_train": len(train_frames),
                 "n_val": len(val_frames),
+                "max_train_frames": int(args.max_train_frames),
             },
             # T14：恢复所需的随机状态/数据版本/git/环境，缺一项就不能声称
             # "中断续训 = 未中断"。旧 checkpoint 读起来仍然兼容。
