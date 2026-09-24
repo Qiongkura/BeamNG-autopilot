@@ -125,6 +125,8 @@ IoU 0.0–0.68，会出现整条路失效）、候选身份率 6–19% 远低于
 | 17 | **手工标注导出丢身份** | 48 帧人工修订全部被判 `no map identity` → 标签无法分组/定位/划分 | 导出写 `map_name/source_id/pos/heading` 进 npz + `<out>/meta.json` 边车；缺什么记 `identity_missing`，**不默认地图名**（提交 `204a94e`） |
 | 18 | **旧 meta 的地图身份无来源** | 28 个采集目录只有 8 个有 `map_name_source`；20 个（2508 帧）值无来源，其中 5 个（`gm_*`/`ecrev_*`/`holdout_eastcoast`）目录名与 `italy` 矛盾 | 审计对"有值无来源"点名（提示不改判）；旧值在独立证据前不得用于决策（提交 `4532cb7`） |
 | 19 | **`rounds` 三处接线缺陷** | ① 数据因子只打印 `skipped_factors` 就照训（候选臂=基线臂）；② 第 0 轮拿候选自己的 IoU 当 champion；③ 按位置配对 seed、数量不一致就截断；④ 判定文件命名让 `replay` 重放不到 | `add_runs/drop_runs` 真改 `--runs`，未生效即拒绝训练；第 0 轮训练**基线臂**并落 `champion.json`；按 seed 键控配对，不一致拒绝；判定改名 `decision_{cand}.json` 并带 replay 四字段（提交 `b7e687c`） |
+| 22 | **"忽略某类"被实现成"权重置零"** | 权重置零只取消正样本拉力，未标注像素仍在 softmax 分母里当负样本 → 教"未标注的可见漆线=背景"（方案 §1 禁止） | `masked_cross_entropy`：被屏蔽类移出分母，梯度恒为 0；训练器 `--ignore-line-class`（判据来自标签审计）；评估补 `road_iou`；`rounds` road-only 配方与主指标（提交 `6bc1f37`/`081f047`/`2ce6483`/`41ea53d`） |
+| 23 | **硬门输入用命令行阈值冒充测量** | `hard_gate.inference_ms_p95 = 45.0`（是阈值不是测量） | 四项硬门输入改取本轮实测，缺测记 UNKNOWN；`--hard-*` 标注废弃 |
 | 21 | **提议器发训练器没实现的因子** | `scene_mix` 发 `group_weights`、困难采样发 `hard_neg_manifest`；`loss_weights` 的 `continue` 连带跳过 `epochs` 族 | `APPLICABLE_KEYS` 只放可执行键；场景配比族改发 `add_runs`（`--available-runs` 的真实目录）；无数据时记 blocked 并停下；每族独立判断（提交 `60512f1`、`d5d5722`） |
 | 20 | **`--allow-road-only` 只是"审计层许可"，训练侧不成立** | `mask_line_for_loss` 只改**已标注**的 line 像素；训练器是带类别权重的 CE，无类屏蔽 → 置零 line 权重 = 把未标注漆线当负例（方案 §1 禁止） | 审计门内建进 `rounds`（真实数据实测：不带开关判 `needs_review`、带开关判 `road_only_not_implemented`，均退出 3 且不训练）；整通道忽略列为下一步能力项 |
 
@@ -154,7 +156,7 @@ CUDA 上无法逐位：`nll_loss2d`（本项目交叉熵）**没有确定性实�
 | T10 标注 GUI 与"分钟/有效标签" | **未做** | 需人工点击 |
 | 手工标注集的**可信身份** | **缺口（已定量）** | 28 个带 `map_name` 的目录只有 8 个有来源；20 个（2508 帧）无来源、5 个目录名与 `italy` 矛盾；48 帧人工修订因无身份被拒且**不可恢复**（见 3h 轮 `report.md` 结论 1–4） |
 | 3h 轮的训练臂（步骤 3/5） | **未开始（停止门）** | 数据准入门不通过：无"带身份 + 可信漆线真值"的数据；按纪律不开训练 |
-| 训练器"整条标线通道忽略" | **未实现** | 只有已标注像素 ignore + 类别权重；置零权重≠屏蔽（CE 分母仍含 line 类）。实现类屏蔽 CE + 指标屏蔽才能开路面通道实验 |
+| 训练器"整条标线通道忽略" | **已实现** | `masked_cross_entropy`（移出 softmax 分母、梯度恒为 0）+ `--ignore-line-class`（审计驱动）+ 评估补 `road_iou`；真实两臂 3 seed 已跑（机制测试，因果结论 needs_evidence：非等步数） |
 | 引擎 line 类作为漆线真值 | **不可用（已量化）** | 三条开发路引擎线像素左/右 = 0.021/0.234/0.193；`diverse_wide` 19/30 帧左侧为 0；放大图里**沥青上的白色左边缘线没有引擎标注**。→ 身份率/假线比在"无参考侧"一律 UNKNOWN（268 个未匹配候选中 102 个属此类），列 `review_queue_candidates.json` |
 
 ---
