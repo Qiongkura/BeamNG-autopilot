@@ -111,46 +111,65 @@ SPLIT_LABEL = {"dev": "开发集", "frozen": "冻结集", "final": "最终集",
 ARM_RE = re.compile(r"^(arm[A-Za-z]*?)[_-]?seed(\d+)$")
 
 CSS = """
-:root { color-scheme: dark; }
-body { margin: 0; padding: 0 0 40px; background: #0b0d12; color: #e6e8ee;
-  font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
-header { padding: 18px 22px 6px; }
-h1 { font-size: 20px; margin: 0 0 6px; }
-h2 { font-size: 16px; margin: 0 0 10px; padding: 6px 0 6px 8px;
-  border-left: 4px solid #4c8dff; background: #11141c; }
-h3 { font-size: 14px; margin: 16px 0 6px; color: #cdd3e0; }
-p.sub { color: #8b93a7; margin: 3px 0; font-size: 12px; }
-section { margin: 16px 22px; padding: 12px 14px; background: #0f1219;
-  border: 1px solid #232838; border-radius: 6px; }
-section.sub { background: #0c0f15; border-style: dashed; margin: 12px 0; }
+:root { color-scheme: light;
+  --bg:#f5f6f8; --card:#ffffff; --ink:#1f2430; --muted:#6b7280;
+  --line:#e3e6ec; --accent:#2f6df6; --raw:#b8c2d6;
+  --ok:#2e9e6b; --warn:#c2410c; --bad:#b91c1c; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 0 0 40px; background: var(--bg); color: var(--ink);
+  font: 13px/1.55 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; }
+header { padding: 16px 22px 4px; }
+h1 { font-size: 19px; margin: 0 0 4px; }
+h2 { font-size: 15px; margin: 0 0 10px; padding: 4px 0 4px 9px;
+  border-left: 3px solid var(--accent); color: var(--ink); }
+h3 { font-size: 13px; margin: 14px 0 6px; color: #384152; }
+p.sub { color: var(--muted); margin: 3px 0; font-size: 12px; }
+/* 顶部状态栏：与监控页的 statusbar 同一套观感 */
+.statusbar { position: sticky; top: 0; z-index: 5; display: flex;
+  flex-wrap: wrap; gap: 6px 14px; align-items: center;
+  padding: 8px 22px; background: var(--card);
+  border-bottom: 1px solid var(--line); font-size: 12px; }
+.statusbar .k { color: var(--muted); }
+.statusbar .v { font-weight: 600; }
+.statusbar .sep { color: var(--line); }
+.badge { display: inline-block; padding: 1px 7px; border-radius: 10px;
+  font-size: 11px; border: 1px solid var(--line); background: #fafbfd; }
+.badge.ok { color: var(--ok); border-color: #b7e0c9; background: #f1faf4; }
+.badge.bad { color: var(--bad); border-color: #f0c2c2; background: #fdf3f3; }
+.badge.warn { color: var(--warn); border-color: #f3d5bd; background: #fdf6f1; }
+section { margin: 14px 22px; padding: 12px 14px; background: var(--card);
+  border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(31,36,48,.04); }
+section.sub { background: #fafbfd; border-style: dashed; margin: 12px 0; }
 table { border-collapse: collapse; width: 100%; margin: 6px 0 10px; }
-th, td { border: 1px solid #232838; padding: 4px 7px; text-align: left;
-  vertical-align: top; font-size: 12px; }
-th { background: #161a24; color: #aab2c5; font-weight: 600; }
+th, td { border-bottom: 1px solid var(--line); padding: 5px 8px;
+  text-align: left; vertical-align: top; font-size: 12px; }
+th { background: #fafbfd; color: #4b5563; font-weight: 600; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-.lvl { display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 3px;
-  font-size: 11px; border: 1px solid #3a4156; color: #c8cede; white-space: nowrap; }
-.lvl.training { background: #1d2a44; border-color: #35507f; }
-.lvl.dev { background: #24301c; border-color: #4a6b2f; }
-.lvl.final { background: #3a2418; border-color: #8a5527; }
-.lvl.unmeasured { background: #2c1a1e; border-color: #7d3742; }
-.miss { color: #ff9b9b; }
-.unknown { color: #ffd479; }
-.ok { color: #7bd88f; }
-.hint { color: #8b93a7; font-size: 12px; }
+.lvl { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 3px;
+  font-size: 11px; border: 1px solid var(--line); color: #4b5563;
+  background: #fafbfd; white-space: nowrap; }
+.lvl.training { background: #eef4ff; border-color: #c7d9fb; color: #2b56b8; }
+.lvl.dev { background: #f2f9f0; border-color: #cfe6c6; color: #2e6b3a; }
+.lvl.final { background: #fdf5ef; border-color: #f0d8c4; color: #9a5216; }
+.lvl.unmeasured { background: #fdf3f3; border-color: #f0c2c2; color: var(--bad); }
+.miss { color: var(--bad); }
+.unknown { color: var(--warn); }
+.ok { color: var(--ok); }
+.hint { color: var(--muted); font-size: 12px; }
 .mono { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; }
 figure { display: inline-block; margin: 8px 14px 8px 0; vertical-align: top; }
-figcaption { color: #9aa3b8; font-size: 12px; margin-top: 2px; }
-svg { background: #0d1117; border: 1px solid #232838; border-radius: 4px; }
-svg text.ax { fill: #8b93a7; font-size: 10px; text-anchor: end; }
-svg text.axlbl { fill: #aab2c5; font-size: 10px; text-anchor: middle; }
-svg text.legend { fill: #c8cede; font-size: 11px; }
-svg text.val { fill: #dfe4f0; font-size: 10px; }
-svg text.misspt { fill: #ff9b9b; font-size: 9px; text-anchor: middle; }
-svg text.xtick { fill: #8b93a7; font-size: 10px; text-anchor: middle; }
+figcaption { color: var(--muted); font-size: 12px; margin-top: 2px; }
+svg { background: #fbfcfe; border: 1px solid var(--line); border-radius: 4px; }
+svg text.ax { fill: var(--muted); font-size: 10px; text-anchor: end; }
+svg text.axlbl { fill: #4b5563; font-size: 10px; text-anchor: middle; }
+svg text.legend { fill: #4b5563; font-size: 11px; }
+svg text.val { fill: var(--ink); font-size: 10px; }
+svg text.misspt { fill: var(--bad); font-size: 9px; text-anchor: middle; }
+svg text.xtick { fill: var(--muted); font-size: 10px; text-anchor: middle; }
 ul.reasons { margin: 4px 0 4px 18px; padding: 0; }
-img.probe { max-width: 420px; border: 1px solid #232838; border-radius: 4px; }
-footer { margin: 18px 22px; color: #7d859a; font-size: 12px; }
+img.probe { max-width: 420px; border: 1px solid var(--line); border-radius: 4px; }
+footer { margin: 18px 22px; color: var(--muted); font-size: 12px; }
 """
 
 
@@ -259,8 +278,8 @@ class Series:
         return sum(1 for _, v in self.points if v is not None)
 
 
-_PALETTE = ("#4c8dff", "#7bd88f", "#ffb454", "#ff7b9c", "#c792ea", "#4dd0e1",
-            "#f2f56b", "#9aa3b8")
+_PALETTE = ("#2f6df6", "#2e9e6b", "#c2410c", "#7c3aed", "#0891b2",
+            "#b45309", "#b91c1c", "#4b5563")
 
 
 def _series_colour(name: str) -> str:
@@ -304,12 +323,12 @@ def _svg_series(series: Series, *, width: int = 470, height: int = 205) -> str:
            f'height="{height}" role="img">',
            f"<title>{_esc(series.name)} · {_esc(series.metric)}</title>",
            f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" '
-           f'fill="#0d1117" stroke="#30363d"/>']
+           f'fill="#fbfcfe" stroke="#e3e6ec"/>']
     for i in range(5):
         v = lo + (hi - lo) * i / 4.0
         y = sy(v)
         out.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{pad_l + plot_w}" '
-                   f'y2="{y:.1f}" stroke="#1c212c"/>')
+                   f'y2="{y:.1f}" stroke="#eef1f5"/>')
         out.append(f'<text x="{pad_l - 5}" y="{y + 3.5:.1f}" class="ax">'
                    f'{_esc(_fmt_point(v))}</text>')
     head = series.unit or series.metric
@@ -628,7 +647,10 @@ def _t13_state(arg: str | None, hints: list[Path], *,
                               "epochs": len(epochs)})
         state["loaded"] += 1
         for metric, values in blob.items():
-            if metric in ("epoch", "lr") or not isinstance(values, list):
+            # epoch/lr 是横轴与调度量；line_ignored_frames 是**累计计数器**——
+            # 画成曲线看起来像"某个指标在涨"（实测在页面上就是一条 0→360 的线），
+            # 它已经在"训练超参"节里作为数据因子显示。
+            if metric in ("epoch", "lr", "line_ignored_frames")                     or not isinstance(values, list):
                 continue
             level = LEVEL_DEV if str(metric).startswith("val") else LEVEL_TRAIN
             pts, miss = [], []
@@ -878,11 +900,19 @@ def _probe_state(path: Path | None, out_dir: Path) -> dict:
 # 视图 1：运行总览
 # ---------------------------------------------------------------------------
 def _run_label(ctx: dict) -> str:
+    """标题/页眉用的运行标签：优先事件流，其次 --run-dir 的目录名。
+
+    实测：只给 `--run-dir` 时（没有 events.jsonl 的单臂训练）标题会写成
+    "no run"——浏览器的标签页上就挂着这四个字，等于把"这是哪一轮"丢了。
+    """
     last = (ctx["events"].get("last") if ctx["events"].get("readable")
             else None)
-    if last is None:
-        return "no run"
-    return f'{last.run_id} / {last.candidate_id or "candidate: missing data"}'
+    if last is not None:
+        return f'{last.run_id} / {last.candidate_id or "candidate"}'
+    root = _run_root(ctx)
+    if root is not None:
+        return root.name
+    return "no run"
 
 
 def _overview_view(ctx: dict) -> str:
@@ -1809,6 +1839,40 @@ def _dl_params_view(ctx: dict) -> str:
     return "".join(out)
 
 
+def _statusbar(ctx: dict) -> str:
+    """顶部状态栏：与监控页同一套观感——一眼看到"这是哪一轮、到哪了、判定如何"。"""
+    root = _run_root(ctx)
+    ev = ctx.get("events") or {}
+    last = ev.get("last") if ev.get("readable") else None
+    dec = (ctx.get("decisions") or {})
+    items = [("运行", root.name if root else "未指定")]
+    if last is not None:
+        items.append(("阶段", f"{last.phase}/{last.status}"))
+    mf = ctx.get("manifest") or {}
+    if mf.get("readable"):
+        items.append(("数据集", str(mf.get("dataset_id") or "未测")[:16]))
+    led = (dec.get("gpu_minutes") or {})
+    if led:
+        today = sorted(led)[-1]
+        items.append(("今日 GPU", f"{led[today].get('minutes')} min"))
+    first = (dec.get("items") or [{}])[0] if dec.get("items") else {}
+    if first.get("decision"):
+        items.append(("判定", str(first["decision"])))
+    items.append(("生成", ctx.get("generated_at", "")))
+    cells = []
+    for i, (k, v) in enumerate(items):
+        if i:
+            cells.append('<span class="sep">|</span>')
+        cls = ""
+        if k == "判定":
+            cls = (" badge ok" if v in ("shadow_candidate", "approved_for_review")
+                   else " badge bad" if v in ("rejected", "failed")
+                   else " badge warn")
+        cells.append(f'<span class="k">{_esc(k)}</span>'
+                     f'<span class="v{" badge" + cls.split("badge")[1] if cls else ""}">{_esc(str(v))}</span>')
+    return '<div class="statusbar">' + " ".join(cells) + "</div>"
+
+
 def _compare_view(ctx: dict) -> str:
     ev = ctx["eval"]
     out = ['<section id="compare"><h2>实验对比</h2>',
@@ -2309,6 +2373,7 @@ def build_context(args: argparse.Namespace) -> dict:
     hints = [p.parent for p in (events_path, eval_path) if p is not None]
     ctx = {
         "generated_at": _utc_now(),
+        "refresh_sec": float(getattr(args, "refresh_sec", 0) or 0),
         "out_path": out_path,
         "champion": getattr(args, "champion", None),
         "events": (merge_event_streams(run_dir) if run_dir is not None
@@ -2343,6 +2408,8 @@ def render_html(ctx: dict) -> str:
         '<meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         f"<title>M5/T14 只读学习看板 — {_esc(_run_label(ctx))}</title>",
+        (f'<meta http-equiv="refresh" content="{int(ctx["refresh_sec"])}">'
+         if int(ctx.get("refresh_sec") or 0) > 0 else ""),
         f"<style>{CSS}</style>",
         "</head>",
         "<body>",
@@ -2353,6 +2420,7 @@ def render_html(ctx: dict) -> str:
         '<p class="sub">只读：不训练、不连接游戏、不调用 ControlBridge、'
         "不写候选目录。缺测与 UNKNOWN 一律渲染成文字，从不当作 0。</p>",
         "</header>",
+        _statusbar(ctx),
         _overview_view(ctx),
         _curves_view(ctx),
         _dl_params_view(ctx),
@@ -2605,9 +2673,13 @@ def main(argv: list[str] | None = None) -> int:
         description="M5/T14 只读学习看板（不训练、不接触游戏、不写候选目录）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     render = sub.add_parser("render", help="渲染一次到 --out")
+    render.add_argument("--refresh-sec", type=float, default=0.0,
+                        help="给页面加自动刷新（秒）；默认 0=静态快照")
     _add_common(render)
     watch = sub.add_parser("watch", help="按 --every 秒反复渲染；Ctrl-C 退出")
     _add_common(watch)
+    watch.add_argument("--refresh-sec", type=float, default=10.0,
+                       help="页面自带自动刷新间隔（秒）；0=不刷新")
     watch.add_argument("--every", type=float, default=15.0,
                        help="重渲染间隔秒数（默认 15）")
     watch.add_argument("--once", action="store_true",
