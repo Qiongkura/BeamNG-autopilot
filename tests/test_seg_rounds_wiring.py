@@ -370,3 +370,16 @@ def test_equal_steps_scales_the_candidate_epochs(tmp_path):
     # 开关必须出现在 --help 里
     assert "--equal-steps" in _run(["rounds", "--help"], tmp_path,
                                    expect=0).stdout
+
+
+def test_the_event_metric_is_named_after_the_paired_metric(tmp_path):
+    """事件流里的指标名必须跟着实际配对的那个（road-only 是 road_iou）。
+
+    实测缺陷：road-only 运行的候选事件流写死 `line_iou`，而那次运行根本没有 line
+    监督——看板于是显示了一个并不存在的量。
+    """
+    import inspect
+    loop = _load()
+    src = inspect.getsource(loop.cmd_rounds)
+    assert "metrics={pair_metric:" in src, "事件流的指标名要跟着 pair_metric"
+    assert '"line_iou": metric(' not in src, "不能把指标名写死成 line_iou"

@@ -865,16 +865,20 @@ def cmd_rounds(args) -> int:
             clog.append(_ev(args.run_id, "training", "done", candidate=cand_id,
                             note=f"seeds={list(args.seeds)} epochs="
                                  f"{args.epochs}"))
+        # 指标名必须跟着**实际配对的那个指标**：road-only 时它是 road_iou。
+        # 写死 line_iou 会让看板/事件流显示一个并不存在的量（实测：road-only 运行的
+        # 曲线被标成 line_iou，而模型那一路根本没有 line 监督）。
         clog.append(_ev(args.run_id, "evaluating", "evaluated",
                         candidate=cand_id,
-                        metrics={"line_iou": metric(sum(cand) / len(cand),
-                                                    "iou")},
+                        metrics={pair_metric: metric(sum(cand) / len(cand),
+                                                     "iou")},
                         note="; ".join(dec["reasons"])[:200]))
         clog.append(_ev(args.run_id, dec["decision"], "decided",
                         candidate=cand_id,
                         note="; ".join(dec["reasons"])[:200]))
         print(f"[rounds] 第 {rnd + 1}/{args.rounds} 轮 {cand_id} -> "
-              f"{dec['decision']}（IoU {[round(x, 4) for x in cand]} vs 基线 "
+              f"{dec['decision']}（{pair_metric} "
+              f"{[round(x, 4) for x in cand]} vs 基线 "
               f"{[round(x, 4) for x in champ]}，"
               f"identity {hard['candidate_identity_rate']}）")
         history.append(RoundRecord(round_index=rnd, candidate_id=cand_id,
