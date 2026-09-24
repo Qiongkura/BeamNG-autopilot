@@ -624,12 +624,16 @@ def train_cmd(args, runs, out: Path, seed: int, extra: list) -> list:
     road_only = (["--ignore-line-class", "--line-tversky-weight", "0",
                   "--line-cldice-weight", "0"]
                  if getattr(args, "allow_road_only", False) else [])
+    # 逐 step 指标：每臂每 seed 一个 run id（监控器/看板按"最新有指标的 run"服务）。
+    # 不传的话训练不写 metrics.jsonl，看板就没有实时曲线（实测踩到）。
+    metrics_run = f"{args.run_id}-{Path(out).parent.name}-s{seed}"
     return [sys.executable, str(script),
             "--runs", *[str(r) for r in runs],
             "--split", args.split, "--val-frac", "0.2",
             "--epochs", str(args.epochs), "--batch", str(args.batch),
             "--lr", str(args.lr), "--seed", str(seed),
             "--device", args.device, "--save-every-epoch",
+            "--metrics-run", metrics_run,
             "--out", str(out), *road_only, *extra]
 
 

@@ -430,3 +430,29 @@ def test_repeated_timing_keeps_the_least_contaminated_measurement(tmp_path):
     assert loop.min_positive(None, 11.4) == 11.4
     assert loop.min_positive(None, None) is None
     assert loop.min_positive(11.4) == 11.4
+
+
+def test_every_arm_and_seed_streams_per_step_metrics(tmp_path):
+    """每臂每 seed 都要写逐 step 指标——否则监控器/看板没有实时曲线。
+
+    实测：`rounds` 一直没传 `--metrics-run`，最近 5 场运行都没有
+    `logs/experiments/<run>/metrics.jsonl`，工作区的训练监控器因此只能找到老 demo。
+    """
+    loop = _load()
+    a = _frames(tmp_path, "coll_a")
+    b = _frames(tmp_path, "coll_b")
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})
+    r = _run(["rounds", "--run-id", "rw_m", "--rounds", "1", "--runs", str(a),
+              "--eval-runs", str(a), "--proposals", str(p), "--seeds", "42",
+              "43", "--plan-only"], tmp_path, expect=0)
+    base = [l for l in r.stdout.splitlines() if l.startswith("[plan] baseline")]
+    cand = [l for l in r.stdout.splitlines() if l.startswith("[plan] candidate")]
+    for line in base + cand:
+        toks = line.split()
+        assert "--metrics-run" in toks, line[:200]
+        rid = toks[toks.index("--metrics-run") + 1]
+        assert "rw_m" in rid and "-s4" in rid, rid
+    # 两臂的 run id 必须不同（否则两条曲线会写到同一个文件里互相覆盖）
+    base_ids = {l.split()[l.split().index("--metrics-run") + 1] for l in base}
+    cand_ids = {l.split()[l.split().index("--metrics-run") + 1] for l in cand}
+    assert not (base_ids & cand_ids), (base_ids, cand_ids)
