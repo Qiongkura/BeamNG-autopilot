@@ -42,6 +42,16 @@ class Thresholds:
     noninferior_margin: float = 0.05
     #: 成对 seed 结论所需的最小 seed 数与差值/不确定度规则
     min_seeds: int = 3
+    #: --- 续训等价性容差（GPU）-----------------------------------------
+    #: CUDA 上没有 `nll_loss2d` 的确定性实现（本项目交叉熵就用它），所以
+    #: "中断续训 = 未中断"在 GPU 上只能按容差判。实测（3 seed、AMP、CUDA、
+    #: 2 轮中断→3 轮、`scripts/m5_seg_resume_tolerance.py`）：
+    #:   控制组（同配置两次未中断）最大相对差 = 3.26e-3
+    #:   续训组最大相对差 = 2.87e-3，比值 0.88 ⇒ 落在噪声带内
+    #: 判据取"相对差 ≤ 控制组噪声的 factor 倍"，即下面的派生阈值。
+    resume_tolerance_factor: float = 3.0
+    resume_control_max_rel_diff: float = 0.0033
+    resume_max_rel_diff: float = 0.01
     frozen_at: str = "2026-09-24"
     source: str = ("T13 measured baselines (docs/T13_LOCAL_TRAINING_20260924.md) "
                    "+ plan T14 §5; frozen before the T14 search starts")
@@ -52,6 +62,17 @@ class Thresholds:
                            if k not in ("frozen_at", "source")},
                           sort_keys=True)
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
+
+    def resume_within_tolerance(self, max_rel_diff: float) -> dict:
+        """GPU 上"续训≈未中断"的判据：相对差是否落在噪声带内。"""
+        ok = float(max_rel_diff) <= float(self.resume_max_rel_diff)
+        return {"max_rel_diff": float(max_rel_diff),
+                "limit": float(self.resume_max_rel_diff),
+                "control_noise": float(self.resume_control_max_rel_diff),
+                "factor": float(self.resume_tolerance_factor),
+                "within_tolerance": bool(ok),
+                "basis": ("measured on CUDA+AMP, 3 seeds, "
+                          "scripts/m5_seg_resume_tolerance.py")}
 
     def save(self, path, *, force: bool = False):
         import pathlib
