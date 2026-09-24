@@ -286,6 +286,59 @@ def _series_colour(name: str) -> str:
     return _PALETTE[sum(ord(c) for c in name) % len(_PALETTE)]
 
 
+def _sparkline(points, *, w: int = 130, h: int = 30, colour: str = "#2f6df6",
+               invert: bool = False) -> str:
+    """迷你曲线（无坐标轴），嵌在表格单元格里——一页能看很多条。
+
+    缺测处断线（与主图同一纪律：不跨过没测的点连线）。
+    """
+    vals = [(float(x), float(v)) for x, v in (points or []) if v is not None]
+    if not vals:
+        return '<span class="miss">未测</span>'
+    xs = [x for x, _ in vals]
+    x0, x1 = (min(xs), max(xs)) if len(xs) > 1 else (xs[0] - 1, xs[0] + 1)
+    lo, hi = min(v for _, v in vals), max(v for _, v in vals)
+    if lo == hi:
+        span = max(abs(lo) * 0.1, 1e-6)
+        lo, hi = lo - span, hi + span
+    pad = 2.0
+
+    def sx(x):
+        return pad + (x - x0) / (x1 - x0 or 1) * (w - 2 * pad)
+
+    def sy(v):
+        t = (v - lo) / (hi - lo or 1)
+        if invert:
+            t = 1 - t
+        return h - pad - t * (h - 2 * pad)
+
+    segs, seg, last_x = [], [], None
+    for x, v in (points or []):
+        if v is None:
+            if seg:
+                segs.append(seg)
+                seg = []
+            last_x = None
+            continue
+        if last_x is not None and abs(float(x) - last_x) > 1.5 and seg:
+            segs.append(seg)
+            seg = []
+        seg.append((float(x), float(v)))
+        last_x = float(x)
+    if seg:
+        segs.append(seg)
+    paths = []
+    for sg in segs:
+        d = " ".join(("M" if i == 0 else "L") + f"{sx(x):.1f} {sy(v):.1f}"
+                     for i, (x, v) in enumerate(sg))
+        paths.append(f'<path d="{d}" fill="none" stroke="{colour}" '
+                     f'stroke-width="1.4"/>')
+    dot = (f'<circle cx="{sx(vals[-1][0]):.1f}" cy="{sy(vals[-1][1]):.1f}" '
+           f'r="1.9" fill="{colour}"/>')
+    return (f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img">'
+            f'{"".join(paths)}{dot}</svg>')
+
+
 def _fmt_point(value: float) -> str:
     if abs(value) >= 100.0:
         return f"{value:.0f}"
@@ -1873,6 +1926,126 @@ def _statusbar(ctx: dict) -> str:
     return '<div class="statusbar">' + " ".join(cells) + "</div>"
 
 
+def _compact_rows(ctx: dict) -> list:
+    """每 (臂, seed) 一行：曲线首末值 + 训练动力学（按 run 名匹配）。"""
+    series = list((ctx.get("t13") or {}).get("series") or [])
+    by_key = {(se.name, se.metric): se for se in series}
+    names = sorted({se.name for se in series})
+    dyn = {d.get("run"): d for d in (ctx.get("dyn") or [])}
+    root = _run_root(ctx)
+    rows = []
+    for name in names:
+
+        def _ends(se):
+            if se is None:
+                return None, None
+            got = [(x, v) for x, v in se.points if v is not None]
+            return (got[0][1], got[-1][1]) if got else (None, None)
+
+        loss = by_key.get((name, "train_loss"))
+        val = next((by_key.get((name, m)) for m in
+                    ("val_miou", "val_line_iou", "val_acc")
+                    if by_key.get((name, m))), None)
+        l0, l1 = _ends(loss)
+        v0, v1 = _ends(val)
+        d = (dyn.get(f"{root.name}-{name}") if root is not None else None) \
+            or dyn.get(name) or {}
+        rows.append({
+            "name": name, "loss_series": loss, "val_series": val,
+            "loss_first": l0, "loss_last": l1,
+            "val_metric": (val.metric if val else ""),
+            "val_first": v0, "val_last": v1,
+            "lr_first": d.get("lr_first"), "lr_last": d.get("lr_last"),
+            "grad_p50": d.get("grad_p50"), "grad_p95": d.get("grad_p95"),
+            "steps_per_s": d.get("steps_per_s"), "n_steps": d.get("n_steps"),
+            "total_steps": d.get("total_steps"),
+        })
+    return rows
+
+
+def _paths_view(ctx: dict) -> str:
+    """探针图与可打开的复核图：紧凑视图里只列路径，不铺大图。
+
+    （大图留给 `--view full`；这里保证"存在什么、在哪"不被静默丢掉。）
+    """
+    st = ctx.get("probes") or {}
+    rows = []
+    if st.get("readable"):
+        for rec in st.get("probes", [])[:12]:
+            rows.append((rec.get("image") or rec.get("name") or "?",
+                         "sidecar 齐全" if not rec.get("sidecar_error")
+                         else f"无法验证：{rec['sidecar_error']}"))
+    root = _run_root(ctx)
+    extra = []
+    if root is not None:
+        extra = [str(p.relative_to(root)) for p in
+                 sorted(root.glob("review_overlays/*.png"))[:6]]
+    out = ['<section><h2>图像与可复核帧</h2>']
+    if rows:
+        out.append("<table><tr><th>探针图</th><th>sidecar</th></tr>"
+                   + "".join(f'<tr><td class="mono">{_esc(a)}</td><td>{_esc(b)}</td></tr>'
+                             for a, b in rows) + "</table>")
+    else:
+        out.append('<p class="hint">探针图：未测（没有 --probes 目录或目录为空）。'
+                   '用 --view full 看图像本身。</p>')
+    if extra:
+        out.append('<p class="hint">可打开的复核图（相对运行目录）：'
+                   + "、".join(f'<code>{_esc(x)}</code>' for x in extra) + "</p>")
+    out.append("</section>")
+    return "".join(out)
+
+
+def _compact_view(ctx: dict) -> str:
+    """一页看完：每 seed 一行（迷你曲线）+ 判定表 + 摘要 + 事件流。"""
+    t13 = ctx.get("t13") or {}
+    if not t13.get("readable"):
+        return ('<section><h2>一页总览</h2><p class="hint">missing data: '
+                + _esc(str(t13.get("error") or "没有训练历史"))
+                + "。缺训练历史时不画任何数，只说明缺什么。</p></section>")
+    rows = _compact_rows(ctx)
+    out = ['<section><h2>一页总览</h2>']
+    if rows:
+        out.append("<table><tr><th>臂 / seed</th>"
+                   "<th>train loss（迷你曲线 · 首→末）</th>"
+                   "<th>开发指标（迷你曲线 · 首→末）</th>"
+                   "<th>lr 首→末</th><th>|grad| p50/p95</th><th>步/s</th>"
+                   "<th>步数</th></tr>")
+        for r in rows:
+            loss_spark = _sparkline(r["loss_series"].points
+                                    if r["loss_series"] else None)
+            val_spark = _sparkline(r["val_series"].points
+                                   if r["val_series"] else None,
+                                   colour="#2e9e6b")
+            out.append(
+                f'<tr><td class="mono">{_esc(r["name"])}</td>'
+                f'<td>{loss_spark} <span class="mono">'
+                f'{_esc(_fmt_point(r["loss_first"]) if r["loss_first"] is not None else "未测")}'
+                f' → {_esc(_fmt_point(r["loss_last"]) if r["loss_last"] is not None else "未测")}'
+                "</span></td>"
+                f'<td>{val_spark} <span class="mono">{_esc(r["val_metric"])} '
+                f'{_esc(_fmt_point(r["val_first"]) if r["val_first"] is not None else "未测")}'
+                f' → {_esc(_fmt_point(r["val_last"]) if r["val_last"] is not None else "未测")}'
+                "</span></td>"
+                f'<td class="mono">{_esc(_val_or_missing(r["lr_first"]))} → '
+                f'{_esc(_val_or_missing(r["lr_last"]))}</td>'
+                f'<td class="mono">'
+                f'{_esc(_fmt_point(r["grad_p50"]) if r["grad_p50"] is not None else "未测")}'
+                f' / {_esc(_fmt_point(r["grad_p95"]) if r["grad_p95"] is not None else "未测")}</td>'
+                f'<td class="mono">{_esc(_val_or_missing(r["steps_per_s"]))}</td>'
+                f'<td class="mono">{_esc(_val_or_missing(r["n_steps"]))}'
+                + (f'/{_esc(str(r["total_steps"]))}' if r.get("total_steps")
+                   else "") + "</td></tr>")
+        out.append("</table>")
+        out.append('<p class="hint">迷你曲线：蓝=train loss（越低越好）、'
+                   '绿=开发指标（越高越好），缺测处断线。lr/梯度/吞吐来自逐 step '
+                   '指标文件，没有就是"未测"（不画 0）。</p>')
+    out.append('<p class="hint">判定、超参、数据、资源与图像分别在下面各节；'
+               '这一页按顺序往下滚就能看全（隐藏项在 --view full 里有大图与逐帧细节）。'
+               '</p>')
+    out.append("</section>")
+    return "".join(out)
+
+
 def _compare_view(ctx: dict) -> str:
     ev = ctx["eval"]
     out = ['<section id="compare"><h2>实验对比</h2>',
@@ -2374,6 +2547,9 @@ def build_context(args: argparse.Namespace) -> dict:
     ctx = {
         "generated_at": _utc_now(),
         "refresh_sec": float(getattr(args, "refresh_sec", 0) or 0),
+        "compact": (getattr(args, "view", "compact") or "compact") == "compact",
+        "dyn": _train_dynamics(Path(args.run_dir)
+                              if getattr(args, "run_dir", None) else None),
         "out_path": out_path,
         "champion": getattr(args, "champion", None),
         "events": (merge_event_streams(run_dir) if run_dir is not None
@@ -2401,6 +2577,25 @@ def build_context(args: argparse.Namespace) -> dict:
 
 def render_html(ctx: dict) -> str:
     legend = " ".join(f"{_badge(l)}" for l in LEVELS)
+    compact = bool(ctx.get("compact"))
+    body_views = ([_compact_view(ctx),
+                   _decisions_view(ctx),
+                   _dl_params_view(ctx),
+                   _data_view(ctx),
+                   _resources_view(ctx),
+                   _final_view(ctx),
+                   _paths_view(ctx)] if compact else [
+        _overview_view(ctx),
+        _curves_view(ctx),
+        _dl_params_view(ctx),
+        _probes_view(ctx),
+        _tasks_view(ctx),
+        _compare_view(ctx),
+        _decisions_view(ctx),
+        _final_view(ctx),
+        _data_view(ctx),
+        _resources_view(ctx),
+    ])
     parts = [
         "<!DOCTYPE html>",
         '<html lang="zh-CN">',
@@ -2421,16 +2616,7 @@ def render_html(ctx: dict) -> str:
         "不写候选目录。缺测与 UNKNOWN 一律渲染成文字，从不当作 0。</p>",
         "</header>",
         _statusbar(ctx),
-        _overview_view(ctx),
-        _curves_view(ctx),
-        _dl_params_view(ctx),
-        _probes_view(ctx),
-        _tasks_view(ctx),
-        _compare_view(ctx),
-        _decisions_view(ctx),
-        _final_view(ctx),
-        _data_view(ctx),
-        _resources_view(ctx),
+        *body_views,
         "<footer><p>本页由 scripts/m5_seg_dashboard.py 生成；关闭它不影响"
         "训练。缺少测量时本页只写未测，不写安全通过。</p></footer>",
         "</body>",
@@ -2673,11 +2859,15 @@ def main(argv: list[str] | None = None) -> int:
         description="M5/T14 只读学习看板（不训练、不接触游戏、不写候选目录）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     render = sub.add_parser("render", help="渲染一次到 --out")
+    render.add_argument("--view", choices=("compact", "full"), default="compact",
+                        help="compact=一页总览（默认）；full=原来 10 个分区的文档视图")
     render.add_argument("--refresh-sec", type=float, default=0.0,
                         help="给页面加自动刷新（秒）；默认 0=静态快照")
     _add_common(render)
     watch = sub.add_parser("watch", help="按 --every 秒反复渲染；Ctrl-C 退出")
     _add_common(watch)
+    watch.add_argument("--view", choices=("compact", "full"), default="compact",
+                       help="compact=一页总览（默认）；full=10 分区文档视图")
     watch.add_argument("--refresh-sec", type=float, default=10.0,
                        help="页面自带自动刷新间隔（秒）；0=不刷新")
     watch.add_argument("--every", type=float, default=15.0,

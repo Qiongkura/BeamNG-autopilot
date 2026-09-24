@@ -303,8 +303,15 @@ def _write_tasks(dirpath: Path) -> Path:
 
 
 def _render(tmp_path: Path, *args: str, out_name: str = "dash.html") -> str:
+    """默认用**文档视图**渲染（这些用例测的是 10 个分区的内容）。
+
+    看板的默认视图是 compact（一页总览）；想测它对每个用例单独调用
+    `dash.main(["render", ...])` 即可。
+    """
     out = tmp_path / out_name
     argv = ["render", "--out", str(out), *args]
+    if "--view" not in argv:
+        argv += ["--view", "full"]
     assert dash.main(argv) == 0
     return out.read_text(encoding="utf-8")
 
@@ -601,6 +608,10 @@ def test_watch_once_renders_and_exits(tmp_path):
     assert dash.main(["watch", "--events", str(log.path), "--out", str(out),
                       "--every", "1", "--once"]) == 0
     assert out.exists()
+    # 默认视图是 compact（一页总览）；--view full 才是原来的 10 分区文档视图
+    assert "一页总览" in out.read_text(encoding="utf-8")
+    assert dash.main(["watch", "--events", str(log.path), "--out", str(out),
+                      "--every", "1", "--once", "--view", "full"]) == 0
     assert "运行总览" in out.read_text(encoding="utf-8")
 
 
@@ -654,7 +665,8 @@ def test_run_dir_merges_event_streams_and_decisions(tmp_path):
         "out": str(tmp_path / "d.html"), "run_dir": str(run),
         "events": None, "manifest": None, "eval": None, "ident": None,
         "t13_import": None, "probes": None, "tasks": None,
-        "champion": "baseline", "pack": None, "decisions": None})())
+        "champion": "baseline", "pack": None, "decisions": None,
+        "view": "full"})())
     html = dash.render_html(ctx)
     assert "判定与成对比较" in html
     assert "road_iou" in html and "0.0733" in html
@@ -715,7 +727,8 @@ def test_dl_params_section_reads_checkpoint_and_metrics(tmp_path):
         "out": str(tmp_path / "d.html"), "run_dir": str(run),
         "events": None, "manifest": None, "eval": None, "ident": None,
         "t13_import": None, "probes": None, "tasks": None,
-        "champion": "baseline", "pack": None, "decisions": None})())
+        "champion": "baseline", "pack": None, "decisions": None,
+        "view": "full"})())
     html = dash.render_html(ctx)
     assert "训练超参与训练动力学" in html
     for needle in ("CosineAnnealingLR", "Adam", "[0.9, 0.999]", "834931",
@@ -730,3 +743,34 @@ def test_dl_params_section_reads_checkpoint_and_metrics(tmp_path):
     # 动力学位移：lr 首末与梯度范数
     assert "0.001 → 0.0002" in html
     assert "grad" in html and "steps/s" in html
+
+
+def test_compact_view_is_the_default_and_fits_one_page(tmp_path):
+    """默认视图是"一页总览"：表 + 迷你曲线 + 摘要，不做成长文档。
+
+    用户要求"像原来的监控一样只有表和一些信息然后全在一页"。钉住：默认含
+    "一页总览"与迷你曲线（inline svg），**不含**原 10 分区的长文档节；
+    `--view full` 才回到文档视图。
+    """
+    hists = _write_t13_hists(tmp_path / "hists")
+    log = EventLog(tmp_path / "run_c")
+    log.append(Event(run_id="run_c", candidate_id="c", dataset_id="d",
+                     config_hash="h", seed=42, phase="queued", status="ok"))
+    out = tmp_path / "c.html"
+    assert dash.main(["render", "--events", str(log.path),
+                      "--t13-import", str(hists), "--out", str(out)]) == 0
+    html = out.read_text(encoding="utf-8")
+    assert "一页总览" in html
+    assert "<svg" in html and "迷你曲线" in html, "表格里应有迷你曲线"
+    # 紧凑页把**表类分区**都放在同一页（可上下滚动看全），但不铺大图
+    for table_section in ("判定与成对比较", "训练超参与训练动力学",
+                          "数据与标签", "资源与闭环", "图像与可复核帧"):
+        assert table_section in html, table_section
+    assert "<figure>" not in html, "紧凑页不铺 470×205 的大图（那是 full 视图）"
+    assert "<img" not in html, "紧凑页不嵌探针大图"
+    assert dash.main(["render", "--events", str(log.path),
+                      "--t13-import", str(hists), "--out", str(out),
+                      "--view", "full"]) == 0
+    full = out.read_text(encoding="utf-8")
+    assert "<figure>" in full or "<img" in full, "full 视图才有大图/探针图"
+    assert len(full) > len(html), "full 视图更长（含曲线大图与逐帧细节）"
