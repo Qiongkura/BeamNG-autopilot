@@ -363,13 +363,13 @@ def test_equal_steps_scales_the_candidate_epochs(tmp_path):
     loop = _load()
     assert loop.steps_per_epoch(20, 4) == 5 and loop.steps_per_epoch(1, 4) == 1
     assert loop.equal_steps_epochs(target_steps=15, n_train=20, batch=4) == 3
-    # 候选帧数翻倍（40 训练帧 → 10 步/epoch）：目标 15 步 → 取最接近的 2 轮
-    assert loop.equal_steps_epochs(target_steps=15, n_train=40, batch=4) == 2
     # 至少 1 轮，不出现 0
     assert loop.equal_steps_epochs(target_steps=1, n_train=400, batch=4) == 1
+    # 精确等步数的实现基础：截到同样多的训练帧 ⇒ 同样的每 epoch 步数
+    assert loop.steps_per_epoch(40, 4) == 10 != loop.steps_per_epoch(20, 4)
     # 开关必须出现在 --help 里
-    assert "--equal-steps" in _run(["rounds", "--help"], tmp_path,
-                                   expect=0).stdout
+    help_text = _run(["rounds", "--help"], tmp_path, expect=0).stdout
+    assert "--equal-steps" in help_text
 
 
 def test_the_event_metric_is_named_after_the_paired_metric(tmp_path):

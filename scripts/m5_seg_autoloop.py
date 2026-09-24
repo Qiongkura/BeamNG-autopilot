@@ -679,6 +679,8 @@ def cmd_rounds(args) -> int:
             continue
         # ---- 基线臂：第 0 轮训练一次并落盘，跨轮沿用 ----------------
         base_steps: dict = {}
+        base_n_train: int = 0
+        equal_cap: int = 0
         cand_epochs = int(args.epochs)
         if rnd == 0:
             champ_by_seed: dict = {}
@@ -700,26 +702,31 @@ def cmd_rounds(args) -> int:
                     else m.get("line_iou") or 0.0)
                 ta_b = _ckpt_train_args(out / "checkpoint_last.pt")
                 if ta_b.get("n_train"):
+                    base_n_train = max(base_n_train, int(ta_b["n_train"]))
                     base_steps[str(seed)] = steps_per_epoch(
                         ta_b["n_train"], ta_b.get("batch") or args.batch)                         * int(ta_b.get("epochs") or args.epochs)
-            # 等步数对照：候选臂帧数变了，就按基线臂**实测**步数缩放它的 epochs
-            if args.equal_steps and base_steps:
-                tgt = max(base_steps.values())
+            # 等步数对照（精确版）：两臂 **epochs 不变**，把帧多的一臂按
+            # run 配额截到与基线相同的训练帧数 —— 步数因此逐位相等，
+            # 不需要用"最接近的整数轮"去凑（那会留下 +33% 的残余差）。
+            if args.equal_steps and base_steps and base_n_train:
                 n_cand = count_frames(cand_runs)
-                n_train_c = max(1, int(round(n_cand * (1.0 - 0.2))))
-                cand_epochs = equal_steps_epochs(target_steps=tgt,
-                                                 n_train=n_train_c,
-                                                 batch=args.batch)
-                print(f"[rounds] --equal-steps：基线 {tgt} 步 → 候选 "
-                      f"{n_train_c} 训练帧/epoch × {cand_epochs} 轮，"
-                      f"实际步数将以 checkpoint 记录为准")
+                n_val_c = max(1, int(n_cand * 0.2))
+                n_train_c = max(1, n_cand - n_val_c)
+                if n_train_c > base_n_train:
+                    equal_cap = base_n_train
+                    print(f"[rounds] --equal-steps：候选训练帧 {n_train_c} "
+                          f"→ 截到 {base_n_train}（按 run 配额，epochs 不变）")
+                else:
+                    print(f"[rounds] --equal-steps：候选训练帧 {n_train_c} "
+                          f"≤ 基线 {base_n_train}，无需截帧")
             champ_file.write_text(json.dumps({
                 "by_seed": champ_by_seed, "source": "baseline_arm",
                 "arm_runs": [str(r) for r in base_runs],
                 "epochs": args.epochs, "seeds": list(args.seeds),
                 "steps_by_seed": base_steps,
-                "candidate_epochs": (cand_epochs if args.equal_steps
-                                     else args.epochs),
+                "candidate_epochs": int(cand_epochs),
+                "base_n_train": int(base_n_train),
+                "max_train_frames": int(equal_cap),
                 "equal_steps": bool(args.equal_steps)},
                 indent=1, ensure_ascii=False), encoding="utf-8")
         elif champ_file.exists():
@@ -727,6 +734,8 @@ def cmd_rounds(args) -> int:
                 encoding="utf-8")).get("by_seed") or {}
             base_steps = json.loads(champ_file.read_text(
                 encoding="utf-8")).get("steps_by_seed") or {}
+            equal_cap = int(json.loads(champ_file.read_text(
+                encoding="utf-8")).get("max_train_frames") or 0)
         else:
             print("[rounds] 没有基线记录（champion.json 缺失）：拒绝用本轮"
                   "候选自己的值当对照")
@@ -741,10 +750,9 @@ def cmd_rounds(args) -> int:
         for seed in args.seeds:
             out = exp_dir(args.run_id) / f"round{rnd}" / f"seed{seed}"
             _cmd = train_cmd(args, cand_runs, out, seed, extra)
-            if cand_epochs != int(args.epochs):
-                # 只改 epochs 这一个量：其它开关与基线臂逐字相同
-                _i = _cmd.index("--epochs")
-                _cmd[_i + 1] = str(int(cand_epochs))
+            if equal_cap:
+                # 只加这一个量：epochs/其它开关与基线臂逐字相同
+                _cmd += ["--max-train-frames", str(int(equal_cap))]
             run = _train_once(_cmd, args.timeout_s)
             if run.returncode != 0:
                 log.append(_ev(args.run_id, "failed", "train_error",
@@ -838,7 +846,8 @@ def cmd_rounds(args) -> int:
                             args.batch) * int(cand_epochs))
                         for s in args.seeds}},
                 "equal_steps_requested": bool(args.equal_steps),
-                "candidate_epochs": int(cand_epochs)}
+                "candidate_epochs": int(cand_epochs),
+                "max_train_frames": int(equal_cap)}
         (exp_dir(args.run_id) / f"decision_{cand_id}.json").write_text(
             json.dumps(blob, indent=1, ensure_ascii=False), encoding="utf-8")
         # 两臂命令落盘：逐项 diff 的证据（输入真的变了）
