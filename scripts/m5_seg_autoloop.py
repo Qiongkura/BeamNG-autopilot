@@ -381,12 +381,106 @@ def factor_to_flags(factor: dict) -> tuple:
     return flags, skipped
 
 
+#: 数据组成类因子：改的是训练输入（`--runs` 列表）本身，不是训练器开关。
+DATA_FACTORS = ("add_runs", "drop_runs")
+
+
+def _as_path_list(value) -> list:
+    if value is None:
+        return []
+    if isinstance(value, (str, Path)):
+        return [Path(value)]
+    return [Path(v) for v in value]
+
+
+def arm_runs(base_runs, factor) -> tuple:
+    """``(runs, note)``：把数据因子作用到训练输入上，并逐键记账。
+
+    ``note["applied"]`` 是真被应用的键，``note["not_applied"]`` 是无效键或
+    训练器没有实现的键。一个键都没生效时调用方必须**拒绝训练**：那种情况下
+    候选臂与基线臂的训练输入逐字相同，跑出来的只是一场"看起来成功"的实验
+    （方案步骤 3 点名过这个缺陷：只打印 skipped_factors 就照训）。
+    """
+    runs = [Path(r) for r in base_runs]
+    note: dict = {"applied": [], "not_applied": []}
+    fac = dict(factor or {})
+    if "add_runs" in fac:
+        added = _as_path_list(fac.get("add_runs"))
+        if not added:
+            note["not_applied"].append("add_runs 是空列表")
+        for r in added:
+            if r in runs:
+                note["not_applied"].append(f"add_runs {r}: 已在训练列表里")
+                continue
+            runs.append(r)
+            note["applied"].append(f"add_runs {r}")
+    if "drop_runs" in fac:
+        drops = _as_path_list(fac.get("drop_runs"))
+        hit = [r for r in runs if r in drops]
+        if not hit:
+            note["not_applied"].append("drop_runs 没匹配到任何目录")
+        elif len(hit) == len(runs):
+            note["not_applied"].append("drop_runs 会清空训练列表（拒绝）")
+        else:
+            runs = [r for r in runs if r not in drops]
+            note["applied"].append(f"drop_runs 去掉 {len(hit)} 个目录")
+    for key in sorted(fac):
+        if key in DATA_FACTORS or key in TRAINER_FLAG_FACTORS:
+            continue
+        note["not_applied"].append(f"{key}={fac[key]!r}: 训练器没有对应实现")
+    return runs, note
+
+
+def train_cmd(args, runs, out: Path, seed: int, extra: list) -> list:
+    """两臂共用同一条训练命令构造。
+
+    允许的差异只有数据列表、输出路径、seed（方案步骤 4 要求逐项 diff：
+    除这三项外两臂命令必须一致）。
+    """
+    script = Path(args.trainer_script)
+    if not script.is_absolute():
+        script = ROOT / "scripts" / script
+    return [sys.executable, str(script),
+            "--runs", *[str(r) for r in runs],
+            "--split", args.split, "--val-frac", "0.2",
+            "--epochs", str(args.epochs), "--batch", str(args.batch),
+            "--lr", str(args.lr), "--seed", str(seed),
+            "--device", args.device, "--save-every-epoch",
+            "--out", str(out), *extra]
+
+
+def _train_once(cmd: list, timeout_s: int):
+    return subprocess.run(cmd, capture_output=True, text=True,
+                          timeout=max(600, timeout_s))
+
+
+def _log_give_up(log, run_id: str, cand_id: str, status: str, note: str) -> None:
+    """记一次"不训练/不判定"的终止，走状态机允许的路径。
+
+    状态机里 ``training`` 只能到 ``evaluating|failed|paused``，
+    ``needs_evidence`` 要从 ``evaluating`` 进——所以先记一次输入检查事件。
+    这次检查确实发生了（检查的是"能不能算出证据"），不是为过状态机造事件。
+    """
+    last = log.last()
+    if last is not None and last.phase == "training":
+        log.append(_ev(run_id, "evaluating", "input_check", candidate=cand_id,
+                       note=note[:120]))
+    log.append(_ev(run_id, "needs_evidence", status, candidate=cand_id,
+                   note=note[:200]))
+
+
 def cmd_rounds(args) -> int:
     """连续跑 N 轮离线循环：提议 → 训练（多 seed）→ 成对评估 → 判定 → 停止条件。
 
     方案阶段 D 的验收动作：多轮无人值守、至少一次净负收益淘汰、相同输入重放
     一致。它**不启动游戏、不常驻**：每轮训练都是前台子进程，跑完即退出，
     停止条件交给 ``should_stop`` 判定。评估只用开发集，最终集不参与搜索。
+
+    三处纪律（方案步骤 3 的接口现状 1/3）：
+    * 数据因子必须**真的改变训练输入**，一个键都没生效就拒绝训练；
+    * champion 来自**基线臂**（第 0 轮用同一配方/seed/开发集训练一次并落盘），
+      绝不用本轮候选自己的值当对照；
+    * 成对比较**按 seed 配对**，seed 集合对不上就拒绝，不做截断错配。
     """
     cfg_path = Path(args.config)
     cfg = (LoopConfig.load(cfg_path) if cfg_path.exists()
@@ -403,6 +497,8 @@ def cmd_rounds(args) -> int:
         props = json.loads(Path(args.proposals).read_text(
             encoding="utf-8")).get("proposals", [])
     t = thresholds(Path(args.thresholds) if args.thresholds else None)
+    base_runs = _as_path_list(args.baseline_runs or args.runs)
+    champ_file = exp_dir(args.run_id) / "champion.json"
     history: list = []
     for rnd in range(int(args.rounds)):
         prop = props[rnd % len(props)] if props else {}
@@ -412,24 +508,69 @@ def cmd_rounds(args) -> int:
         # 已终结的事件流（实测：rejected -> evaluating 被状态机拒绝）。
         cand_id = f"{prop.get('candidate_id', 'cand')}-r{rnd}"
         extra, skipped = factor_to_flags(factor)
-        if skipped:
-            print(f"[rounds] 第 {rnd + 1} 轮跳过非训练器因子（需数据侧改动）："
-                  f"{skipped}")
-        champ: list = []
-        cand: list = []
+        cand_runs, data_note = arm_runs(args.runs, factor)
+        # 因子未生效就拒绝训练：候选臂与基线臂输入相同，跑不出证据
+        if not extra and not data_note["applied"]:
+            note = ("factor_not_applied: " + "; ".join(
+                data_note["not_applied"] or ["提议没有可用因子"]))
+            _log_give_up(log, args.run_id, cand_id, "factor_not_applied", note)
+            print(f"[rounds] 第 {rnd + 1} 轮拒绝训练：{note}")
+            print("  候选与基线的训练输入会完全相同。要么让训练器支持该因子"
+                  "（例如样本采样权重），要么换一个真能生效的因子。")
+            return 3
+        if data_note["not_applied"]:
+            print(f"[rounds] 第 {rnd + 1} 轮部分因子未生效（已记账）："
+                  f"{data_note['not_applied']}")
+        if args.plan_only:
+            print(f"[plan] 第 {rnd + 1} 轮 {cand_id} factor={factor}")
+            for seed in args.seeds:
+                print("[plan] baseline " + " ".join(train_cmd(
+                    args, base_runs,
+                    exp_dir(args.run_id) / "baseline" / f"seed{seed}",
+                    seed, [])))
+                print("[plan] candidate " + " ".join(train_cmd(
+                    args, cand_runs,
+                    exp_dir(args.run_id) / f"round{rnd}" / f"seed{seed}",
+                    seed, extra)))
+            continue
+        # ---- 基线臂：第 0 轮训练一次并落盘，跨轮沿用 ----------------
+        if rnd == 0:
+            champ_by_seed: dict = {}
+            for seed in args.seeds:
+                out = exp_dir(args.run_id) / "baseline" / f"seed{seed}"
+                cmd = train_cmd(args, base_runs, out, seed, [])
+                run = _train_once(cmd, args.timeout_s)
+                if run.returncode != 0:
+                    log.append(_ev(args.run_id, "failed", "baseline_train_error",
+                                   candidate=cand_id, seed=seed,
+                                   note=(run.stdout[-200:] + run.stderr[-200:])))
+                    print(f"[rounds] 基线臂训练失败（seed {seed}），停止")
+                    return 1
+                m = _pixel_eval(out / "checkpoint_last.pt", args.eval_runs,
+                                args.device)
+                champ_by_seed[str(seed)] = float(m["line_iou"])
+            champ_file.write_text(json.dumps({
+                "by_seed": champ_by_seed, "source": "baseline_arm",
+                "arm_runs": [str(r) for r in base_runs],
+                "epochs": args.epochs, "seeds": list(args.seeds)},
+                indent=1, ensure_ascii=False), encoding="utf-8")
+        elif champ_file.exists():
+            champ_by_seed = json.loads(champ_file.read_text(
+                encoding="utf-8")).get("by_seed") or {}
+        else:
+            print("[rounds] 没有基线记录（champion.json 缺失）：拒绝用本轮"
+                  "候选自己的值当对照")
+            _log_give_up(log, args.run_id, cand_id, "no_baseline",
+                         "champion.json 缺失，无法做非自我比较")
+            return 3
+        # ---- 候选臂 ------------------------------------------------
+        cand_by_seed: dict = {}
         offroads: list = []
         idents: list = []
         for seed in args.seeds:
             out = exp_dir(args.run_id) / f"round{rnd}" / f"seed{seed}"
-            cmd = [sys.executable, str(ROOT / "scripts" / "m5_train_seg.py"),
-                   "--runs", *[str(r) for r in args.runs],
-                   "--split", args.split, "--val-frac", "0.2",
-                   "--epochs", str(args.epochs), "--batch", str(args.batch),
-                   "--lr", str(args.lr), "--seed", str(seed),
-                   "--device", args.device, "--save-every-epoch",
-                   "--out", str(out), *extra]
-            run = subprocess.run(cmd, capture_output=True, text=True,
-                                 timeout=max(600, args.timeout_s))
+            run = _train_once(train_cmd(args, cand_runs, out, seed, extra),
+                              args.timeout_s)
             if run.returncode != 0:
                 log.append(_ev(args.run_id, "failed", "train_error",
                                candidate=cand_id, seed=seed,
@@ -437,34 +578,24 @@ def cmd_rounds(args) -> int:
                 print(f"[rounds] 第 {rnd + 1} 轮训练失败（seed {seed}），停止")
                 return 1
             metrics = _pixel_eval(out / "checkpoint_last.pt", args.eval_runs,
-                                 args.device)
-            cand.append(float(metrics["line_iou"]))
+                                  args.device)
+            cand_by_seed[str(seed)] = float(metrics["line_iou"])
             offroads.append((metrics.get("offroad_false_line_px") or 0)
                             / max(1, metrics.get("pred_line_px") or 1))
-            if rnd == 0:
-                champ.append(float(metrics["line_iou"]))
             ident = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
             if ident is not None:
                 idents.append(ident)
-        # 冠军必须**跨轮持久化**：只在第 0 轮就地取自己的值，会让第 1 轮起
-        # 的"净收益"判据拿不到对照（实测：round1/round2 的 champ 为空，于是
-        # 只有硬门槛在拦，配对比较形同虚设）。
-        champ_file = exp_dir(args.run_id) / "champion.json"
-        if rnd == 0:
-            champ_file.write_text(json.dumps({"champ_iou": champ,
-                                              "candidate": cand_id},
-                                             ensure_ascii=False), encoding="utf-8")
-        elif champ_file.exists():
-            champ = json.loads(champ_file.read_text(encoding="utf-8")).get(
-                "champ_iou") or []
-        if len(champ) != len(cand):
-            print(f"[rounds] 警告：冠军 {len(champ)} 个 seed vs 本轮 "
-                  f"{len(cand)} 个，配对数取较小者（对照不完整要如实报告）")
-            n = min(len(champ), len(cand))
-            champ, cand_for_pair = champ[:n], cand[:n]
-        else:
-            cand_for_pair = cand
-        paired = {name: paired_compare(name, champ, cand_for_pair)
+        # 按 **seed** 配对：顺序/数量不一致说明对照不完整，拒绝而不是截断
+        missing = [str(s) for s in args.seeds if str(s) not in champ_by_seed]
+        if missing:
+            note = (f"seed 不匹配：基线缺 {missing}（基线 seeds="
+                    f"{sorted(champ_by_seed)}）—— 错配的比较不是证据")
+            _log_give_up(log, args.run_id, cand_id, "seed_mismatch", note)
+            print(f"[rounds] 第 {rnd + 1} 轮拒绝判定：{note}")
+            return 3
+        champ = [champ_by_seed[str(s)] for s in args.seeds]
+        cand = [cand_by_seed[str(s)] for s in args.seeds]
+        paired = {name: paired_compare(name, champ, cand)
                   for name in ("line_iou",)}
         hard = {"line_recall": args.hard_recall,
                 "line_precision": args.hard_precision,
@@ -474,13 +605,39 @@ def cmd_rounds(args) -> int:
                 "candidate_identity_rate": (round(sum(idents) / len(idents), 4)
                                             if idents else None)}
         dec = decide(pairings=paired, thresholds=t,
+                     missing_metrics=[k for k, v in paired.items()
+                                      if not v.get("n")],
                      hard_gate_violations=threshold_violations(hard, t))
-        (exp_dir(args.run_id) / f"round{rnd}_decision.json").write_text(
-            json.dumps({"candidate": cand_id, "factor": factor,
-                        "applied_flags": extra, "skipped_factors": skipped,
-                        "hard_gate": hard, "decision": dec,
-                        "cand_iou": cand, "champ_iou": champ},
-                       indent=1, ensure_ascii=False), encoding="utf-8")
+        blob = {"candidate_id": cand_id,
+                "thresholds": {"config_hash": t.config_hash,
+                               "source": str(Path(args.thresholds)
+                                             if args.thresholds
+                                             else newest_thresholds_file()
+                                             or "code defaults")},
+                "pairings": paired,
+                "hard_gate_violations": threshold_violations(hard, t),
+                "decision": dec,
+                # 循环特有：证据与两臂清单（replay 只读上面四项）
+                "factor": factor, "applied_flags": extra,
+                "skipped_factors": skipped, "data_factor_note": data_note,
+                "baseline_runs": [str(r) for r in base_runs],
+                "candidate_runs": [str(r) for r in cand_runs],
+                "champ_by_seed": champ_by_seed, "cand_by_seed": cand_by_seed,
+                "hard_gate": hard}
+        (exp_dir(args.run_id) / f"decision_{cand_id}.json").write_text(
+            json.dumps(blob, indent=1, ensure_ascii=False), encoding="utf-8")
+        # 两臂命令落盘：逐项 diff 的证据（输入真的变了）
+        (exp_dir(args.run_id) / f"round{rnd}_commands.json").write_text(
+            json.dumps({"baseline": {str(s): train_cmd(
+                args, base_runs,
+                exp_dir(args.run_id) / "baseline" / f"seed{s}", s, [])
+                for s in args.seeds},
+                "candidate": {str(s): train_cmd(
+                    args, cand_runs,
+                    exp_dir(args.run_id) / f"round{rnd}" / f"seed{s}", s,
+                    extra) for s in args.seeds},
+                "data_factor_note": data_note}, indent=1,
+                ensure_ascii=False), encoding="utf-8")
         # 每个候选一份**独立的事件流**：阶段机描述的是"一个候选的一生"，
         # 而"轮"是循环的迭代。共用一个流时，第一轮 rejected 是终态，第二轮
         # 就无法再进 evaluating（实测被状态机拦下）——分开才对。
@@ -502,7 +659,8 @@ def cmd_rounds(args) -> int:
                         candidate=cand_id,
                         note="; ".join(dec["reasons"])[:200]))
         print(f"[rounds] 第 {rnd + 1}/{args.rounds} 轮 {cand_id} -> "
-              f"{dec['decision']}（IoU {[round(x, 4) for x in cand]}，"
+              f"{dec['decision']}（IoU {[round(x, 4) for x in cand]} vs 基线 "
+              f"{[round(x, 4) for x in champ]}，"
               f"identity {hard['candidate_identity_rate']}）")
         history.append(RoundRecord(round_index=rnd, candidate_id=cand_id,
                                    decision=dec["decision"],
@@ -514,6 +672,9 @@ def cmd_rounds(args) -> int:
                            note="; ".join(stop["reasons"])[:200]))
             print(f"[rounds] 自动停止：{stop['reasons']}")
             break
+    if args.plan_only:
+        print("[plan] --plan-only：只列两臂命令，未训练、未写判定")
+        return 0
     print(f"[rounds] 完成 {len(history)} 轮；判定文件在 {exp_dir(args.run_id)}")
     return 0
 
@@ -563,6 +724,14 @@ def main(argv=None) -> int:
     s.add_argument("--run-id", required=True)
     s.add_argument("--rounds", type=int, default=3)
     s.add_argument("--runs", nargs="+", required=True, help="训练数据目录")
+    s.add_argument("--baseline-runs", nargs="+", default=None,
+                   help="基线臂的数据列表（默认同 --runs）。第 0 轮用同一配方、"
+                        "同一 seed、同一开发集训练基线臂并落盘 champion.json；"
+                        "绝不用本轮候选自己的值当对照")
+    s.add_argument("--trainer-script", default="m5_train_seg.py",
+                   help="训练入口（默认 scripts/m5_train_seg.py；测试用桩）")
+    s.add_argument("--plan-only", action="store_true",
+                   help="只列出两臂命令并退出（不训练、不写判定）——用于逐项 diff")
     s.add_argument("--eval-runs", nargs="+", required=True,
                    help="开发集目录（最终集不参与搜索）")
     s.add_argument("--proposals", default=None, help="propose 产出的 JSON")

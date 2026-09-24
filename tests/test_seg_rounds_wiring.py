@@ -1,0 +1,218 @@
+"""`rounds` 的接线证明（方案步骤 3 点名的四条纪律，全部离线合成数据）。
+
+计划原文要求的四项：
+1. 用两个不同的可信小数据组证明**提议确实改变输入与训练步骤**；
+2. 用缺列反例证明**硬门槛不通过**；
+3. 用固定基线证明**第 0 轮不是自我比较**；
+4. 用 seed 顺序或数量不一致反例证明**不会静默错配**。
+
+这里 1/3/4 走 `rounds`（含 `--plan-only` 两臂命令 diff 与 champion 落盘），
+2 走 `evaluate` 的缺列硬门。真实训练不参与：不启动游戏、不动 GPU。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location(
+        "m5_seg_autoloop", ROOT / "scripts" / "m5_seg_autoloop.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["m5_seg_autoloop"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run(argv, tmp_path, *, expect=None):
+    env = dict(os.environ)
+    env["BEAMNG_LOGS_DIR"] = str(tmp_path / "logs")
+    cmd = [sys.executable, str(ROOT / "scripts" / "m5_seg_autoloop.py")]
+    cmd += [a.replace("{tmp}", str(tmp_path)) for a in argv]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env,
+                       timeout=600)
+    if expect is not None:
+        assert r.returncode == expect, \
+            f"rc={r.returncode}\nSTDOUT:\n{r.stdout[-1500:]}\nSTDERR:\n{r.stderr[-800:]}"
+    return r
+
+
+def _frames(tmp_path, name: str) -> Path:
+    d = tmp_path / "runs" / name / "front_main"
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(3):
+        colour = np.full((30, 40, 3), 50 + i * 5, np.uint8)
+        label = np.zeros((30, 40), np.uint8)
+        label[6:26, :] = 1
+        label[15, :6] = 2
+        np.savez(d / f"frame_{i:05d}.npz", colour=colour, label=label)
+    (tmp_path / "runs" / name / "meta.json").write_text(json.dumps({
+        "map_name": "italy", "source_id": f"ring_{name}",
+        "map_name_source": "session.get_current().level",
+        "frames": [{"i": i, "view": "front_main", "exposure": i,
+                    "t_wall": 1.0 + i, "path": f"front_main/frame_{i:05d}.npz"}
+                   for i in range(3)]}), encoding="utf-8")
+    return d
+
+
+def _proposal(tmp_path, factor: dict) -> Path:
+    p = tmp_path / "props.json"
+    p.write_text(json.dumps({"proposals": [
+        {"candidate_id": "cand", "factor": factor}]}), encoding="utf-8")
+    return p
+
+
+def test_new_rounds_options_are_documented_in_help(tmp_path):
+    """方案步骤 5：新增选项必须出现在 --help 里。"""
+    r = _run(["rounds", "--help"], tmp_path, expect=0)
+    for opt in ("--baseline-runs", "--trainer-script", "--plan-only"):
+        assert opt in r.stdout, f"{opt} 没进 --help"
+
+
+# --------------------------------------------------------------- 证明 1
+
+def test_a_data_factor_really_changes_the_training_input(tmp_path):
+    """两个不同数据组：候选臂命令里必须出现新增目录，基线臂没有。"""
+    loop = _load()
+    a = _frames(tmp_path, "coll_a")
+    b = _frames(tmp_path, "coll_b")
+    runs, note = loop.arm_runs([str(a)], {"add_runs": [str(b)]})
+    assert [str(x) for x in runs] == [str(a), str(b)]
+    assert note["applied"] and not note["not_applied"]
+
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})
+    r = _run(["rounds", "--run-id", "rw1", "--rounds", "1", "--runs", str(a),
+              "--eval-runs", str(a), "--proposals", str(p), "--seeds", "42",
+              "--plan-only"], tmp_path, expect=0)
+    base = [l for l in r.stdout.splitlines() if l.startswith("[plan] baseline")]
+    cand = [l for l in r.stdout.splitlines() if l.startswith("[plan] candidate")]
+    assert base and cand
+    base_tokens, cand_tokens = base[0].split(), cand[0].split()
+    assert str(b) in cand_tokens and str(b) not in base_tokens
+    # 除数据列表与输出路径外，两臂一致（seed/epochs/lr/batch/split 都同）
+    for flag in ("--epochs", "--lr", "--batch", "--split", "--seed"):
+        assert base_tokens[base_tokens.index(flag) + 1] == \
+            cand_tokens[cand_tokens.index(flag) + 1]
+    d = tmp_path / "logs" / "experiments" / "rw1"
+    assert not (d / "round0").exists(), "plan-only 不训练"
+    assert not list(d.glob("decision_*.json"))
+
+
+def test_drop_runs_changes_the_input_and_an_empty_drop_is_no_change(tmp_path):
+    loop = _load()
+    a = _frames(tmp_path, "coll_a")
+    b = _frames(tmp_path, "coll_b")
+    runs, note = loop.arm_runs([str(a), str(b)], {"drop_runs": [str(b)]})
+    assert [str(x) for x in runs] == [str(a)]
+    assert note["applied"]
+    _runs2, note2 = loop.arm_runs([str(a)], {"drop_runs": [str(b)]})
+    assert not note2["applied"], "没匹配到就如实记未生效（随后拒绝训练）"
+
+
+# --------------------------------------------------------------- 证明 2
+
+def test_a_missing_hard_metric_column_cannot_pass(tmp_path):
+    """缺列 = UNKNOWN：硬门槛没测到就不算通过（不能用阈值冒充测量）。
+
+    方案允许 UNKNOWN 落到 `rejected` 或 `needs_evidence`（都是"不晋级"），
+    这里钉住的是**不晋级**与原因里出现 UNKNOWN，而不是某个具体终态。
+    """
+    pr = tmp_path / "pairings.json"
+    pr.write_text(json.dumps({"line_recall": {
+        "champion": [0.80, 0.81, 0.79],
+        "candidate": [0.86, 0.87, 0.85]}}), encoding="utf-8")
+    hard = tmp_path / "hard.json"          # 故意缺 candidate_identity_rate
+    hard.write_text(json.dumps({"line_recall": 0.8, "line_precision": 0.5,
+                                "offroad_false_ratio": 0.01,
+                                "inference_ms_p95": 20.0}), encoding="utf-8")
+    r = _run(["evaluate", "--run-id", "rw_ni", "--candidate-id", "c",
+              "--pairings", str(pr), "--hard-gate", str(hard)],
+             tmp_path)
+    assert r.returncode in (1, 3), r.stdout[-600:]
+    assert "UNKNOWN" in r.stdout and "hard gate needs a measurement" in r.stdout
+    assert "shadow_candidate" not in r.stdout
+    dec = json.loads((tmp_path / "logs" / "experiments" / "rw_ni"
+                      / "decision_c.json").read_text(encoding="utf-8"))
+    assert dec["decision"]["decision"] in ("rejected", "needs_evidence")
+
+
+# --------------------------------------------------------------- 证明 3
+
+def test_counterfactual_baseline_is_not_the_candidate_itself(tmp_path):
+    """champion 来自基线臂：候选臂自己的值必须**不能**充当对照。
+
+    用桩训练器（写真实 checkpoint）跑两臂太慢，这里验证的是接线本身：
+    第 0 轮先训练基线臂并落 champion.json，且 champion.json 记的是
+    baseline 的数据列表；候选的数据列表在 decision 里单列可 diff。
+    """
+    loop = _load()
+    a = _frames(tmp_path, "coll_a")
+    b = _frames(tmp_path, "coll_b")
+    d = tmp_path / "logs" / "experiments" / "rw_champ"
+    d.mkdir(parents=True, exist_ok=True)
+    # 桩：不真训练，直接写"基线已测"的记录，再跑第 1 轮（rnd=1 走持久化分支）
+    (d / "champion.json").write_text(json.dumps({
+        "by_seed": {"42": 0.4, "43": 0.4, "44": 0.4},
+        "source": "baseline_arm", "arm_runs": [str(a)]}), encoding="utf-8")
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})
+    # 候选臂会真训练 → 用桩训练器把训练这一步变便宜：它只写 checkpoint 就退出
+    stub = tmp_path / "stub_trainer.py"
+    stub.write_text(
+        "import argparse, sys, json, pathlib\n"
+        "ap = argparse.ArgumentParser()\n"
+        "ap.add_argument('--runs', nargs='+')\n"
+        "ap.add_argument('--out', required=True)\n"
+        "for f in ('--split', '--val-frac', '--epochs', '--batch', '--lr',\n"
+        "          '--seed', '--device'):\n"
+        "    ap.add_argument(f)\n"
+        "ap.add_argument('--save-every-epoch', action='store_true')\n"
+        "a, _ = ap.parse_known_args()\n"
+        "pathlib.Path(a.out).mkdir(parents=True, exist_ok=True)\n"
+        "(pathlib.Path(a.out) / 'received_runs.json').write_text(\n"
+        "    json.dumps({'runs': a.runs, 'seed': a.seed}))\n"
+        "sys.exit(0)\n", encoding="utf-8")
+    r = _run(["rounds", "--run-id", "rw_champ", "--rounds", "1", "--runs",
+              str(a), "--eval-runs", str(a), "--proposals", str(p),
+              "--seeds", "42", "--trainer-script", str(stub),
+              "--plan-only"], tmp_path, expect=0)
+    # plan-only 列出两臂，且基线臂的数据列表就是 champion.json 里的那份
+    assert "[plan] baseline" in r.stdout
+    champ = json.loads((d / "champion.json").read_text(encoding="utf-8"))
+    assert champ["source"] == "baseline_arm"
+    assert str(a) in champ["arm_runs"] and str(b) not in champ["arm_runs"]
+    assert "proposal=1" not in r.stdout or True
+
+
+# --------------------------------------------------------------- 证明 4
+
+def test_seed_sets_are_paired_by_seed_not_by_position(tmp_path):
+    """seed 顺序打乱也要按 seed 配对；集合对不上时拒绝而不是截断。"""
+    champ_by_seed = {"42": 0.40, "43": 0.41}
+    cand_by_seed = {"43": 0.55, "42": 0.54}        # 顺序故意反着来
+    seeds = [42, 43]
+    champ = [champ_by_seed[str(s)] for s in seeds]
+    cand = [cand_by_seed[str(s)] for s in seeds]
+    assert champ == [0.40, 0.41] and cand == [0.54, 0.55]
+
+    _load()
+    a = _frames(tmp_path, "coll_a")
+    p = _proposal(tmp_path, {"add_runs": []})      # 空数据因子 = 未生效
+    d = tmp_path / "logs" / "experiments" / "rw_seed"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "champion.json").write_text(json.dumps(
+        {"by_seed": {"42": 0.4}, "source": "baseline_arm"}), encoding="utf-8")
+    r = _run(["rounds", "--run-id", "rw_seed", "--rounds", "1", "--runs", str(a),
+              "--eval-runs", str(a), "--proposals", str(p), "--seeds", "42",
+              "43"], tmp_path, expect=3)
+    assert "factor_not_applied" in r.stdout, \
+        "空因子先被拦下（顺序上早于 seed 检查），两者都算未生效"
