@@ -45,6 +45,7 @@ from beamng_autopilot import config
 from beamng_autopilot.vision.segmentation import (
     SegUNet, N_CLASSES, CLASS_NAMES, iou_from_accum,
 )
+from beamng_autopilot.experiments.checkpoint import checkpoint_extras
 from beamng_autopilot.vision.dataset_split import (
     FrameRef, coverage_digest, cross_view_leak, frame_refs_from_meta,
     leak_check, select_weak_lines, split_audit, split_by_group,
@@ -431,6 +432,18 @@ def main() -> None:
     ap.add_argument("--init", default=None, metavar="CHECKPOINT",
                     help="只加载模型权重作为初始化；优化器/学习率/epoch 从头开始")
     ap.add_argument("--seed", type=int, default=42)
+    # --- T14 实验台账（全部可选：不传时行为与以前完全一致）--------------
+    ap.add_argument("--dataset-id", default="", metavar="ID",
+                    help="数据版本 id（由 experiments.manifest 生成），写进 "
+                         "checkpoint 与事件，保证权重能追溯到一个不可变版本")
+    ap.add_argument("--dataset-manifest", default=None, metavar="JSON",
+                    help="清单文件：只用于记录与校验，不改变读取的 run 列表")
+    ap.add_argument("--run-id", default="", metavar="ID",
+                    help="实验 run id（事件流的第一个字段）")
+    ap.add_argument("--candidate-id", default="", metavar="ID",
+                    help="候选 id（一个因子一个候选）")
+    ap.add_argument("--events", default=None, metavar="JSONL",
+                    help="往该事件文件追加 epoch_end 事件（T14 事件协议）")
     ap.add_argument("--vram-frac", type=float, default=0.6,
                     help="max fraction of GPU VRAM training may use; keeps "
                          "headroom for the running game so its rendering "
@@ -445,6 +458,36 @@ def main() -> None:
     torch.manual_seed(args.seed)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     print(f"[train] device={device}", flush=True)
+
+    # --- T14 台账：事件流 + 候选身份（不传 --events 时全为空操作）---------
+    events = None
+    _event = None
+    if args.events:
+        from beamng_autopilot.experiments.events import Event, EventLog
+        _log = EventLog(Path(args.events).parent)
+        _log.path = Path(args.events)
+        events = _log
+
+        def _event(phase, status, **kw):            # noqa: ANN001
+            return Event(run_id=args.run_id or Path(args.events).parent.name,
+                         candidate_id=args.candidate_id or "adhoc",
+                         dataset_id=args.dataset_id or "unversioned",
+                         config_hash=f"{args.lr:g}/{args.batch}/"
+                                     f"{args.line_tversky_weight:g}",
+                         seed=int(args.seed), phase=phase, status=status,
+                         **kw)
+
+        # 断电重启后回到 training 阶段：上一次的事件里没有终态就补一条
+        last = events.last()
+        if last is None or last.phase != "training":
+            events.append(_event("queued", "start",
+                                 note=f"runs={len(args.runs)} "
+                                      f"epochs={args.epochs}"))
+            events.append(_event("auditing", "ok",
+                                 note=f"dataset_id={args.dataset_id or '-'} "
+                                      f"manifest={args.dataset_manifest or '-'}"))
+            events.append(_event("training", "started",
+                                 note=f"batch={args.batch} lr={args.lr:g}"))
     if device == "cuda":
         # Cap training VRAM so a concurrently running game keeps enough
         # memory to render.  Without this, batch 16 training filled the
@@ -713,6 +756,18 @@ def main() -> None:
         start_ep = int(ckpt.get("next_epoch", args.epochs))
         best_miou = float(ckpt.get("best_miou", -1.0))
         hist = ckpt.get("hist", hist)
+        # T14：随机状态与数据版本必须一起恢复，否则"续训"与"未中断"不等价
+        from beamng_autopilot.experiments.checkpoint import (
+            missing_extras, restore_rng)
+        _missing = missing_extras(ckpt)
+        if _missing:
+            print(f"[train] 注意：该 checkpoint 缺恢复字段 {_missing}；"
+                  f"续训将按当前进程状态继续（不声称与未中断逐位一致）",
+                  flush=True)
+        else:
+            _ok = restore_rng(ckpt)
+            print(f"[train] 随机状态与数据版本已恢复（dataset_id="
+                  f"{ckpt.get('dataset_id')}, rng_ok={_ok}）", flush=True)
         print(f"[train] 从 {args.resume} 续训, 从 epoch {start_ep} 继续 "
               f"(共 {args.epochs})", flush=True)
 
@@ -761,6 +816,23 @@ def main() -> None:
               f"val_acc={va_acc:.3f} val_mIoU={m_iou:.4f} "
               f"val_lineIoU={'n/a' if line_iou_ep is None else round(line_iou_ep, 4)} "
               f"({time.time() - t0:.0f}s)", flush=True)
+        if events is not None:
+            # T14 事件协议：每个 epoch 一条 epoch_end，指标带单位与分子/分母；
+            # 缺测写 missing 而不是 0（看板据此画断点而不是假 0）。
+            from beamng_autopilot.experiments.events import metric as _metric
+            events.append(_event(
+                phase="training", status="epoch_end", epoch=ep,
+                step=(ep + 1) * max(1, len(train_frames) // max(1, args.batch)),
+                metrics={
+                    "train_loss": _metric(tr_loss, "loss"),
+                    "val_miou": _metric(m_iou, "miou"),
+                    "val_acc": _metric(va_acc, "acc"),
+                    "val_line_iou": _metric(
+                        None if line_iou_ep is None else line_iou_ep, "iou",
+                        missing="" if line_iou_ep is not None else
+                        "line class absent from the validation slice"),
+                    "lr": _metric(sched.get_last_lr()[-1], "1"),
+                }))
         if m_iou > best_miou:
             best_miou = m_iou
             torch.save({
@@ -824,6 +896,11 @@ def main() -> None:
                 "n_train": len(train_frames),
                 "n_val": len(val_frames),
             },
+            # T14：恢复所需的随机状态/数据版本/git/环境，缺一项就不能声称
+            # "中断续训 = 未中断"。旧 checkpoint 读起来仍然兼容。
+            **checkpoint_extras(dataset_id=args.dataset_id or "unversioned",
+                                candidate_id=args.candidate_id,
+                                run_id=args.run_id),
         }
         torch.save(ckpt, out_dir / "checkpoint_last.pt")
 
