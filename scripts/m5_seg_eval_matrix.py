@@ -87,6 +87,24 @@ def road_pixel_metrics(pred_road: np.ndarray, label: np.ndarray) -> dict:
             "r_known_px": int(known.sum())}
 
 
+def worst_frames(per_frame: list, *, k: int = 5) -> dict:
+    """按 road_iou 排序给出最差/最好的若干帧（纯函数，供"点进具体帧"用）。
+
+    分母为 0 的帧（该帧没有路面真值）单独计数，不参与排序——它们不是"差"，
+    是"没得比"。
+    """
+    got = [f for f in (per_frame or []) if f.get("iou") is not None]
+    none_n = len([f for f in (per_frame or []) if f.get("iou") is None])
+    got.sort(key=lambda f: float(f["iou"]))
+    return {"n": len(got), "n_no_denominator": none_n,
+            "worst": [{"frame": str(f.get("frame")), "iou": float(f["iou"]),
+                       "gt_px": int(f.get("gt_px") or 0)}
+                      for f in got[:int(k)]],
+            "best": [{"frame": str(f.get("frame")), "iou": float(f["iou"]),
+                      "gt_px": int(f.get("gt_px") or 0)}
+                     for f in got[-int(k):][::-1]]}
+
+
 def accumulate(acc: dict, frame: dict) -> None:
     """把一帧的统计累加进总计（全局累加，不做逐帧平均）。"""
     for k, v in frame.items():
@@ -171,12 +189,20 @@ def evaluate_model(model_path: Path, frames: list, *, device: str = "cuda"
     seg = Segmenter(model_path=str(model_path))
     acc: dict = {}
     ms: list = []
+    per_frame: list = []
     for _name, colour, label in frames:
         road, line, _probs = seg.predict_with_probs(colour)
         ms.append(float((seg.last_timing_ms or {}).get("total") or 0.0))
         accumulate(acc, line_pixel_metrics(np.asarray(line) > 0, label))
-        accumulate(acc, road_pixel_metrics(np.asarray(road) > 0, label))
+        rm = road_pixel_metrics(np.asarray(road) > 0, label)
+        accumulate(acc, rm)
+        denom = rm["r_tp_px"] + rm["r_fp_px"] + rm["r_fn_px"]
+        per_frame.append({"frame": str(_name),
+                          "iou": (None if denom == 0
+                                  else rm["r_tp_px"] / denom),
+                          "gt_px": rm["gt_road_px"]})
     out = totals_to_metrics(acc, n_frames=len(frames), ms=ms)
+    out["mask_compare"] = worst_frames(per_frame)
     out["model"] = str(model_path)
     out["sha256_16"] = file_sha16(model_path)
     return out

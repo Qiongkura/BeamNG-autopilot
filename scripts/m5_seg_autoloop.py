@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import time
 import subprocess
 import sys
 from pathlib import Path
@@ -30,6 +31,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from dataclasses import asdict  # noqa: E402
 
 from beamng_autopilot import config  # noqa: E402
 from beamng_autopilot.experiments.controller import (  # noqa: E402
@@ -297,10 +300,20 @@ def cmd_run(args) -> int:
     cfg_path = Path(args.config)
     cfg = (LoopConfig.load(cfg_path) if cfg_path.exists()
            else LoopConfig(dry_run=True))
-    if args.dry_run:
-        cfg = LoopConfig(**{**cfg.__dict__, "dry_run": True})
+    # 命令行优先：`--no-dry-run` 必须能覆盖配置里的 dry_run=true（实测踩到：
+    # 配置样例写的 dry_run=true 会让入口一直只打印计划，什么都不做）
+    cfg = LoopConfig(**{**cfg.__dict__, "dry_run": bool(args.dry_run)})
+    # GPU 预算：以本 run 的账本为准（跨进程累计），命令行只作外部补充，
+    # 取两者较大者——否则配置里的每日上限形同虚设（实测踩到：账本写了 999
+    # 分钟，资源门还是按命令行默认的 0 放行）
+    # 上次被杀留下的 pending 先结算（否则那段时间不进预算）
+    _recovered = settle_gpu_minutes(args.run_id)
+    if _recovered > 0:
+        print(f"[autoloop] 补记上次未结算的 GPU 时间 {_recovered:.1f} min")
+    used_today = max(float(args.gpu_minutes_today or 0.0),
+                     gpu_minutes_today(args.run_id))
     st = probe_resources(disk_path=ROOT,
-                         gpu_minutes_today=args.gpu_minutes_today,
+                         gpu_minutes_today=used_today,
                          user_active=args.user_active)
     gate = resource_gate(cfg, st)
     print(f"[autoloop] 资源门：allowed={gate['allowed']}")
@@ -308,6 +321,7 @@ def cmd_run(args) -> int:
         print(f"  - 阻止：{r}")
     for w in gate["warnings"]:
         print(f"  - 提示：{w}")
+    log = _log(args.run_id)
     lock = InstanceLock(exp_dir(args.run_id) / "controller.lock")
     held = lock.acquire()
     if not held["acquired"]:
@@ -333,22 +347,161 @@ def cmd_run(args) -> int:
                 round_index=len(hist), candidate_id=blob["candidate_id"],
                 decision=blob["decision"]["decision"],
                 reasons=blob["decision"]["reasons"]))
-        stop = should_stop(cfg, hist, gpu_minutes_today=args.gpu_minutes_today,
+        stop = should_stop(cfg, hist, gpu_minutes_today=used_today,
                            candidates_used=len(hist))
         print(f"[autoloop] 停止条件：stop={stop['stop']} "
               f"连续无收益={stop['no_gain_streak']}")
         for r in stop["reasons"]:
             print(f"  - {r}")
         if not gate["allowed"]:
-            print("[autoloop] 资源门未通过：本轮不执行（dry-run 只打印计划）")
+            print("[autoloop] 资源门未通过：本轮不执行")
+            if not cfg.dry_run:
+                log.append(_ev(args.run_id, "paused", "resource_blocked",
+                               note="; ".join(gate["reasons"])[:200]))
+                return 5
         if cfg.dry_run:
             print("[autoloop] dry-run：未执行任何训练/采集命令")
             return 0
-        print("[autoloop] 非 dry-run 模式本版本不自动执行：常驻运行需要用户"
-              "先确定是否允许无人值守启动游戏采集与空闲窗口/GPU 预算")
-        return 5
+        # ---- 非 dry-run：复用 rounds 同一条流程 -------------------------
+        if cfg.collect != "off":
+            print(f"[autoloop] collect={cfg.collect}：后台采集尚未授权，"
+                  f"本轮仍只用现有数据（方案 §136）")
+        if not cfg.runs or not cfg.eval_runs:
+            print("[autoloop] 配置缺 runs/eval_runs：后台入口无事可做（不猜路径）")
+            log.append(_ev(args.run_id, "paused", "no_data_configured",
+                           note="配置里没有 runs/eval_runs"))
+            return 5
+        try:                      # torch 在本脚本里是惰性导入的
+            import torch as _torch
+            _dev = "cuda" if _torch.cuda.is_available() else "cpu"
+        except Exception:                                 # noqa: BLE001
+            _dev = "cpu"
+        r_args = rounds_args_from(cfg, args.run_id, device=_dev)
+        mark_gpu_start(args.run_id)
+        _t0 = time.time()
+        log.append(_ev(args.run_id, "training", "running",
+                       note=f"后台入口启动 rounds={r_args.rounds} "
+                            f"config_hash={cfg.hash()}"))
+        rc = cmd_rounds(r_args)
+        used = (time.time() - _t0) / 60.0
+        settle_gpu_minutes(args.run_id)      # 结算（含被中断时的补记）
+        total_today = gpu_minutes_today(args.run_id)
+        if total_today <= 0:
+            total_today = add_gpu_minutes(args.run_id, used)
+        print(f"[autoloop] 本轮 GPU 墙钟 {used:.1f} min（今日累计 {total_today:.1f}"
+              f" / 上限 {cfg.daily_gpu_minutes:.0f} min）")
+        hist2 = []
+        for p_ in sorted(exp_dir(args.run_id).glob("decision_*.json")):
+            blob = json.loads(p_.read_text(encoding="utf-8"))
+            hist2.append(RoundRecord(
+                round_index=len(hist2), candidate_id=blob["candidate_id"],
+                decision=blob["decision"]["decision"],
+                reasons=blob["decision"]["reasons"]))
+        stop2 = should_stop(cfg, hist2, gpu_minutes_today=total_today,
+                            candidates_used=len(hist2))
+        note = (f"rounds rc={rc}; 停因: " + "; ".join(stop2["reasons"])
+                if stop2["stop"] else f"rounds rc={rc}; 未触发停止条件")
+        log.append(_ev(args.run_id, "paused" if stop2["stop"] else "training",
+                       "stopped" if stop2["stop"] else "idle", note=note[:200]))
+        print(f"[autoloop] 后台入口结束：{note}")
+        return int(rc)
     finally:
         lock.release()
+
+
+def gpu_minutes_path(run_id: str) -> Path:
+    return exp_dir(run_id) / "gpu_minutes.json"
+
+
+def gpu_minutes_today(run_id: str, *, today: str | None = None) -> float:
+    """今天这个 run 已用掉的 GPU 分钟（跨进程累计；缺文件按 0）。"""
+    today = today or time.strftime("%Y-%m-%d")
+    p = gpu_minutes_path(run_id)
+    if not p.exists():
+        return 0.0
+    try:
+        blob = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:                                     # noqa: BLE001
+        return 0.0
+    return float(blob.get(today, {}).get("minutes") or 0.0)
+
+
+def gpu_pending_path(run_id: str) -> Path:
+    return exp_dir(run_id) / "gpu_minutes.pending.json"
+
+
+def mark_gpu_start(run_id: str) -> None:
+    """记下开始时间（崩溃/被杀时下次启动仍能把这段时间算进预算）。"""
+    p = gpu_pending_path(run_id)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"started": time.time(),
+                             "started_iso": time.strftime(
+                                 "%Y-%m-%dT%H:%M:%S")}),
+                 encoding="utf-8")
+
+
+def settle_gpu_minutes(run_id: str) -> float:
+    """把 pending 的时间结算进账本并清掉 pending；没有 pending 就返回 0。"""
+    p = gpu_pending_path(run_id)
+    if not p.exists():
+        return 0.0
+    try:
+        started = float(json.loads(p.read_text(encoding="utf-8"))["started"])
+    except Exception:                                     # noqa: BLE001
+        p.unlink(missing_ok=True)
+        return 0.0
+    p.unlink(missing_ok=True)
+    return add_gpu_minutes(run_id, (time.time() - started) / 60.0)
+
+
+def add_gpu_minutes(run_id: str, minutes: float, *,
+                    today: str | None = None) -> float:
+    """累加并写回；返回今天的新累计值。"""
+    today = today or time.strftime("%Y-%m-%d")
+    p = gpu_minutes_path(run_id)
+    blob = {}
+    if p.exists():
+        try:
+            blob = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:                                 # noqa: BLE001
+            blob = {}
+    slot = dict(blob.get(today) or {})
+    slot["minutes"] = round(float(slot.get("minutes") or 0.0)
+                            + max(0.0, float(minutes)), 2)
+    blob[today] = slot
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(blob, indent=1, ensure_ascii=False),
+                 encoding="utf-8")
+    return float(slot["minutes"])
+
+
+def rounds_args_from(cfg, run_id: str, *, device: str = "cuda",
+                     thresholds: str | None = None,
+                     timeout_s: int = 3600) -> argparse.Namespace:
+    """把 ``LoopConfig`` 变成 `rounds` 的参数——`run` 复用的就是同一条流程。
+
+    这样"后台入口"与手工 `rounds` **共用**审计门/因子应用/基线臂/按 seed 配对/
+    判定落盘，不存在第二套实现（方案要求"复用现有 rounds 流程"）。
+    """
+    # 关键：把这份配置写进 run 目录，并让 rounds 读它。否则 rounds 拿到一个
+    # 不存在的路径会退回默认阈值（实测踩到：入口配 max_rounds_without_gain=2，
+    # rounds 却按默认 3 在跑，第三轮才停）。
+    cfg_path = exp_dir(run_id) / "loop_config.json"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path.write_text(json.dumps(asdict(cfg), indent=1, ensure_ascii=False,
+                                    default=str), encoding="utf-8")
+
+    return argparse.Namespace(
+        run_id=run_id, rounds=int(cfg.rounds),
+        runs=list(cfg.runs), baseline_runs=list(cfg.baseline_runs) or None,
+        eval_runs=list(cfg.eval_runs), proposals=(cfg.proposals or None),
+        seeds=list(cfg.seeds), epochs=int(cfg.epochs), batch=int(cfg.batch),
+        lr=float(cfg.lr), split="tail", device=device,
+        thresholds=thresholds, config=str(cfg_path),
+        hard_recall=0.70, hard_precision=0.40, hard_p95=45.0,
+        timeout_s=int(timeout_s), trainer_script=str(cfg.trainer_script),
+        plan_only=False, allow_road_only=bool(cfg.allow_road_only),
+        equal_steps=bool(cfg.equal_steps), resume=True)
 
 
 def _pixel_eval(model_path: Path, eval_runs: list, device: str) -> dict:
@@ -676,6 +829,15 @@ def cmd_rounds(args) -> int:
         # （方案：candidate_id 固定配置/数据/seed/命令）。复用旧 id 会撞上上一轮
         # 已终结的事件流（实测：rejected -> evaluating 被状态机拒绝）。
         cand_id = f"{prop.get('candidate_id', 'cand')}-r{rnd}"
+        if getattr(args, "resume", False) and                 (exp_dir(args.run_id) / f"decision_{cand_id}.json").exists():
+            print(f"[rounds] 第 {rnd + 1} 轮 {cand_id} 已有判定：resume 跳过")
+            hist_done = json.loads(
+                (exp_dir(args.run_id) / f"decision_{cand_id}.json")
+                .read_text(encoding="utf-8"))["decision"]
+            history.append(RoundRecord(round_index=rnd, candidate_id=cand_id,
+                                       decision=hist_done["decision"],
+                                       reasons=hist_done["reasons"]))
+            continue
         extra, skipped = factor_to_flags(factor)
         cand_runs, data_note = arm_runs(args.runs, factor)
         # 因子未生效就拒绝训练：候选臂与基线臂输入相同，跑不出证据
@@ -775,6 +937,7 @@ def cmd_rounds(args) -> int:
             return 3
         # ---- 候选臂 ------------------------------------------------
         cand_by_seed: dict = {}
+        worst_by_seed: dict = {}
         trivial: dict = {}
         timing_notes: list = []
         offroads: list = []
@@ -802,6 +965,10 @@ def cmd_rounds(args) -> int:
             # 硬门输入一律取自**本轮实测**（方案点名：--hard-* 是命令行输入，
             # 不能把阈值本身当测量结果；缺测就是 None=UNKNOWN）
             offroads.append(metrics.get("offroad_false_frac_of_pred"))
+            if metrics.get("mask_compare"):
+                # "点进具体帧"：判定文件带上该 seed 最差的几帧（路径+IoU+真值像素），
+                # 人可以从一次失败判定直接看到是哪张图、差在哪
+                worst_by_seed[str(seed)] = metrics["mask_compare"]["worst"]
             hard_measured.setdefault("line_recall", []).append(
                 metrics.get("line_recall"))
             hard_measured.setdefault("line_precision", []).append(
@@ -906,6 +1073,7 @@ def cmd_rounds(args) -> int:
                 # 评估的是哪个阶段的权重 + 平凡基线参照（见 eval matrix）：
                 # 没有这两项，"0.42 的 road_iou"看不出是不是"全预测成路面"白送的
                 "eval_checkpoint": "checkpoint_last.pt",
+                "worst_frames_by_seed": worst_by_seed,
                 "epochs": int(args.epochs),
                 "road_iou_trivial_all_road": (trivial.get("all_road")
                                               if trivial else None),
@@ -1037,6 +1205,9 @@ def main(argv=None) -> int:
                    help="训练入口（默认 scripts/m5_train_seg.py；测试用桩）")
     s.add_argument("--plan-only", action="store_true",
                    help="只列出两臂命令并退出（不训练、不写判定）——用于逐项 diff")
+    s.add_argument("--resume", action="store_true",
+                   help="断点恢复：已有 decision_*.json 的轮次不重跑，"
+                        "champion.json 直接复用（中断后接着跑）")
     s.add_argument("--equal-steps", action="store_true",
                    help="等步数对照：按基线臂的实测总步数缩放候选臂的 epochs"
                         "（数据臂加帧时避免把\"训练更久\"读成\"数据更好\"）；"

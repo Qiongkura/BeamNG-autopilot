@@ -1473,6 +1473,7 @@ def _decisions_state(path: Path | None) -> dict:
             "max_train_frames": blob.get("max_train_frames"),
             "equal_steps": blob.get("equal_steps_requested"),
             "factor": blob.get("factor"),
+            "worst_frames_by_seed": blob.get("worst_frames_by_seed") or {},
         })
     state["readable"] = bool([i for i in state["items"] if not i.get("error")])
     return state
@@ -1521,11 +1522,30 @@ def _decisions_view(ctx: dict) -> str:
             out.append("<p class=\"hint\">判定理由:</p><ul>"
                        + "".join(f"<li>{_esc(r)}</li>" for r in it["reasons"])
                        + "</ul>")
+        worst = it.get("worst_frames_by_seed") or {}
+        if worst:
+            out.append('<p class="hint">最差帧（点进具体帧：判定→帧路径→IoU→'
+                       '该帧路面真值像素）:</p><ul class="mono">')
+            for seed, frames in sorted(worst.items(),
+                                       key=lambda kv: int(kv[0])):
+                cells = "; ".join(
+                    f"{_esc(f.get('frame'))} (iou={_esc(_fmt_num(f.get('iou')))}, "
+                    f"gt={_esc(str(f.get('gt_px')))})" for f in frames)
+                out.append(f"<li>seed {_esc(seed)}: {cells}</li>")
+            out.append("</ul>")
         if it.get("hard_unknown"):
             out.append('<p class="hint">硬门未测（UNKNOWN）: '
                        f'{_esc(", ".join(it["hard_unknown"]))}'
                        "——这些项没有测量，既不算通过也不算违反。</p>")
-    out.append("</section>")
+            run_dir = Path(st.get("path") or "")
+        if run_dir.exists():
+            shots = (sorted(run_dir.glob("review_overlays/*.png"))[:6]
+                     + sorted(run_dir.glob("probes/**/*.png"))[:6])
+            if shots:
+                out.append('<p class="hint">可打开的复核图（相对运行目录）: '
+                           + ", ".join(f'<code>{_esc(str(p.relative_to(run_dir)))}</code>'
+                                       for p in shots) + "</p>")
+        out.append("</section>")
     return "".join(out)
 
 
