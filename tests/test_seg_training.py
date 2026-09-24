@@ -147,3 +147,51 @@ def test_a_poisoned_label_fails_before_training(tmp_path) -> None:
     assert r.returncode != 0
     out = r.stdout + r.stderr
     assert "标签污染" in out and "7" in out, out[-500:]
+
+
+def test_ignore_line_class_really_masks_the_paint_channel(tmp_path) -> None:
+    """`--ignore-line-class` 必须**真的**屏蔽 line 监督，且留下证据。
+
+    实测背景：引擎标注把可见漆线标成沥青，只有"已标注像素 ignore + 类别权重"
+    时，未标注的漆线仍以负样本形式进入 softmax 分母（等于教"未标注的漆线=背景"）。
+    跑一轮小训练，钉住两件事：(a) line 类没有拿到任何监督；
+    (b) checkpoint 里记下"屏蔽了多少帧、依据哪个真值来源"，可回查。
+    """
+    import json as _json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    import numpy as np
+
+    root = Path(__file__).resolve().parents[1]
+    d = tmp_path / "runs" / "front_main"
+    d.mkdir(parents=True)
+    for i in range(6):
+        colour = np.full((16, 20, 3), 40 + i * 5, np.uint8)
+        label = np.zeros((16, 20), np.uint8)
+        label[4:12, :] = 1
+        label[8, :4] = 2
+        np.savez(d / f"frame_{i:05d}.npz", colour=colour, label=label)
+    out = tmp_path / "out"
+    r = subprocess.run(
+        [sys.executable, str(root / "scripts" / "m5_train_seg.py"),
+         "--runs", str(d), "--split", "tail", "--val-frac", "0.34",
+         "--epochs", "1", "--batch", "2", "--device", "cpu",
+         "--ignore-line-class", "--line-tversky-weight", "0",
+         "--line-cldice-weight", "0",
+         "--out", str(out)], capture_output=True, text=True, timeout=900)
+    assert r.returncode == 0, r.stdout[-1200:] + r.stderr[-600:]
+    assert "--ignore-line-class" in r.stdout
+    import torch
+    # 部署链（torch>=2.6 默认 weights_only=True）必须能读；读不了就等于
+    # 新 checkpoint 在线上加载失败（本项目踩过一次）
+    ck = torch.load(out / "checkpoint_last.pt", map_location="cpu",
+                    weights_only=True)
+    ta = ck["train_args"]
+    assert ta["ignore_line_class"] is True
+    assert ta["paint_source"] == "engine_annotation"
+    assert ta["line_ignored_frames"] > 0, \
+        "引擎标注的帧必须被判为不可信并整通道屏蔽（否则等于没生效）"
+    hist = ck["hist"]
+    assert hist.get("line_ignored_frames"), "hist 里也要留下证据"

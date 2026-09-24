@@ -104,6 +104,26 @@ def _run_key(rd: Path) -> str:
         return p.as_posix()
 
 
+def line_supervision_flags(ys, paint_source: str) -> list:
+    """逐样本判断：这一帧的 **line 通道**有没有可信真值。
+
+    返回 False 的帧，其 line 类会被整通道屏蔽：既不做正样本也不做负样本。
+    判据来自仓库统一的标签审计 ``audit_label``，不是命令行声明——引擎标注的
+    paint 类在这批地图上不可用（可见漆线常被标成沥青），所以会被判 False 并
+    **不再产生错误监督**。审计抛异常时按"不可信"处理（拒绝监督是保守方向）。
+    """
+    from beamng_autopilot.experiments.labels import audit_label
+    arr = np.asarray(ys.detach().cpu().numpy(), dtype=np.uint8)
+    out = []
+    for b in range(arr.shape[0]):
+        try:
+            out.append(bool(audit_label(arr[b],
+                                        paint_source=paint_source).paint.valid))
+        except Exception:                                 # noqa: BLE001
+            out.append(False)
+    return out
+
+
 def load_frames(
     run_dirs: list[Path], min_line_frac: float = 0.0,
     line_only_dirs: set[str] | None = None,
@@ -434,6 +454,13 @@ def main() -> None:
                          "梯度（v9 教训：稀疏 run 淹没密集 run）")
     ap.add_argument("--line-weight", type=float, default=2.0,
                     help="extra multiplier on the line class loss weight")
+    ap.add_argument("--ignore-line-class", action="store_true",
+                    help="缺可信标线真值的帧：把 line 类从 softmax 分母里去掉"
+                         "（既无正样本也无负样本），只训练路面/背景通道；"
+                         "判据来自标签审计，不是命令行声明")
+    ap.add_argument("--paint-source", default="engine_annotation",
+                    choices=("engine_annotation", "human_revision", "pseudo"),
+                    help="标记真值来源；只有审计判为可用时才监督 line 通道")
     ap.add_argument("--line-tversky-weight", type=float, default=1.0,
                     help="line-channel Tversky term weight (FN>FP, thin-line "
                          "recall); 0 disables and falls back to pure "
@@ -758,6 +785,10 @@ def main() -> None:
     if args.line_tversky_weight > 0 or args.line_cldice_weight > 0:
         print(f"[train] line region loss: tversky={args.line_tversky_weight} "
               f"cldice={args.line_cldice_weight}", flush=True)
+    if args.ignore_line_class:
+        print(f"[train] --ignore-line-class：paint_source={args.paint_source}；"
+              f"审计判为不可信的帧其 line 类被整通道屏蔽（整批屏蔽时区域项"
+              f"自动跳过，混批会报错要求拆批）", flush=True)
     use_amp = (device == "cuda") and not args.no_amp
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
@@ -783,6 +814,8 @@ def main() -> None:
     # 训练过程可视化：逐 step 指标与硬件采样（mon["store"] 为 None 时全为空操作）
     mon: dict = {"store": None, "sampler": None, "step": 0,
                  "steps_per_epoch": 0}
+    # 被整通道屏蔽的帧数（证据：这一轮到底有没有真的屏蔽掉 line 监督）
+    _IGN = {"frames": 0}
 
     def monitor_step(batch_i: int, ep: int, *, loss_v: float, acc_v: float,
                      lr_v: float, step_s: float) -> None:
@@ -829,7 +862,23 @@ def main() -> None:
             with torch.set_grad_enabled(train), \
                     torch.autocast("cuda", enabled=use_amp):
                 logits = model(xs)
-                loss = crit(logits, ys)
+                ys_eval = ys
+                cmask = None
+                if args.ignore_line_class:
+                    flags = line_supervision_flags(ys, args.paint_source)
+                    if not all(flags):
+                        ys_eval = ys.clone()
+                        cmask = torch.ones((ys.shape[0], N_CLASSES),
+                                           dtype=torch.bool, device=device)
+                        for _b, _ok in enumerate(flags):
+                            if _ok:
+                                continue
+                            # 没有可信 line 真值：目标里的 line 像素去掉（否则
+                            # 损失里出现"被屏蔽的类当目标"），并把该类移出分母
+                            ys_eval[_b][ys[_b] == 2] = 255
+                            cmask[_b, 2] = False
+                        _IGN["frames"] += sum(1 for _ok in flags if not _ok)
+                loss = crit(logits, ys_eval, class_mask=cmask)
             if train:
                 scaler.scale(loss).backward()
                 # 梯度范数要在 unscale 之后算：AMP 下 .backward() 的梯度带了
@@ -849,9 +898,9 @@ def main() -> None:
                 scaler.step(opt)
                 scaler.update()
                 monitor_step(i, ep, loss_v=float(loss.item()),
-                             acc_v=(float(((logits.argmax(dim=1) == ys)
-                                           & (ys != 255)).sum())
-                                    / max(1, int((ys != 255).sum()))),
+                             acc_v=(float(((logits.argmax(dim=1) == ys_eval)
+                                           & (ys_eval != 255)).sum())
+                                    / max(1, int((ys_eval != 255).sum()))),
                              lr_v=float(sched.get_last_lr()[-1]),
                              step_s=time.perf_counter() - _t_step0)
             _loss_v = float(loss.item())
@@ -864,12 +913,13 @@ def main() -> None:
                     f"：按 T14 §4 立即失败，已保留此前日志")
             total_loss += _loss_v * len(batch)
             pred = logits.argmax(dim=1)
-            valid = ys != 255
-            correct += int(((pred == ys) & valid).sum())
+            ys_eval = ys_eval if isinstance(ys_eval, torch.Tensor) else ys
+            valid = ys_eval != 255
+            correct += int(((pred == ys_eval) & valid).sum())
             n_pix += int(valid.sum())
             for c in range(N_CLASSES):
                 p = (pred == c) & valid
-                t = (ys == c) & valid
+                t = (ys_eval == c) & valid
                 inter[c] += int((p & t).sum())
                 union[c] += int((p | t).sum())
         ious = iou_from_accum(inter, union)
@@ -974,6 +1024,9 @@ def main() -> None:
         hist["train_loss"].append(round(tr_loss, 4))
         hist["val_miou"].append(round(m_iou, 4))
         hist["val_acc"].append(round(va_acc, 4))
+        if args.ignore_line_class:
+            hist.setdefault("line_ignored_frames", []).append(
+                int(_IGN["frames"]))
         hist.setdefault("val_line_iou", []).append(
             None if line_iou_ep is None else round(line_iou_ep, 4))
         if mon["store"] is not None:
@@ -1074,6 +1127,10 @@ def main() -> None:
                 "line_tversky_alpha": args.line_tversky_alpha,
                 "line_tversky_beta": args.line_tversky_beta,
                 "line_morph": args.line_morph,
+                # 证据：这一轮是否真的屏蔽了 line 监督、依据哪个真值来源
+                "ignore_line_class": bool(args.ignore_line_class),
+                "paint_source": args.paint_source,
+                "line_ignored_frames": int(_IGN["frames"]),
                 "amp": use_amp,
                 "epochs": args.epochs,
                 "batch": args.batch,
