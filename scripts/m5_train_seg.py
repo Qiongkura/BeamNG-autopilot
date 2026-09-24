@@ -1020,6 +1020,12 @@ def main() -> None:
         # 目标指标单独入史：line 类 IoU 是本训练真正要抬的量,mIoU 被路面
         # 类主导,看不出 line 的起落。
         line_iou_ep = float(va_ious[2]) if va_present[2] else None
+        if args.ignore_line_class and _IGN["frames"]:
+            # 指标侧同样屏蔽：line 通道被整通道屏蔽时，这轮的"标线 IoU"是拿
+            # 引擎参考算的（这批地图上引擎 line 类不可信，且左侧漆线常常没有
+            # 标注）——按方案 §1"缺真值时标线指标必须停止或屏蔽"记为 None，
+            # 不做成数字（否则"未测"会被读成"测到很差"）。
+            line_iou_ep = None
         hist["epoch"].append(ep)
         hist["train_loss"].append(round(tr_loss, 4))
         hist["val_miou"].append(round(m_iou, 4))
@@ -1038,8 +1044,11 @@ def main() -> None:
                 "val_miou": float(m_iou),
                 "val_line_iou": (None if line_iou_ep is None
                                  else float(line_iou_ep)),
-                "not_applicable": ({"val_line_iou": "验证集没有 line 类像素"}
-                                   if line_iou_ep is None else None)})
+                "not_applicable": ({"val_line_iou": (
+                    "line 通道被整通道屏蔽（缺可信漆线真值），标线指标未测"
+                    if (args.ignore_line_class and _IGN["frames"])
+                    else "验证集没有 line 类像素")}
+                    if line_iou_ep is None else None)})
         print(f"[train] ep {ep:02d}  loss={tr_loss:.4f} "
               f"val_acc={va_acc:.3f} val_mIoU={m_iou:.4f} "
               f"val_lineIoU={'n/a' if line_iou_ep is None else round(line_iou_ep, 4)} "

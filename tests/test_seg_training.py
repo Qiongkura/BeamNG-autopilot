@@ -195,3 +195,7 @@ def test_ignore_line_class_really_masks_the_paint_channel(tmp_path) -> None:
         "引擎标注的帧必须被判为不可信并整通道屏蔽（否则等于没生效）"
     hist = ck["hist"]
     assert hist.get("line_ignored_frames"), "hist 里也要留下证据"
+    # 指标侧同样屏蔽：屏蔽了 line 通道，就不能把"拿引擎参考算的标线 IoU"当测量
+    assert all(v is None for v in hist.get("val_line_iou", [])),         f"line 通道被屏蔽时 val_line_iou 必须是 None，得到 {hist.get('val_line_iou')}"
+    assert any(reason and "屏蔽" in str(reason)
+               for reason in ck.get("not_applicable", {}).values()) or         ck.get("hist", {}).get("val_line_iou") == [None]
