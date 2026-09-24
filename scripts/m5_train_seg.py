@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import glob
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -50,6 +51,38 @@ from beamng_autopilot.vision.dataset_split import (
     FrameRef, coverage_digest, cross_view_leak, frame_refs_from_meta,
     leak_check, select_weak_lines, split_audit, split_by_group,
 )
+
+
+#: 训练过程可视化的进程内状态（供异常处理器写"失败"任务记录）
+_MON: dict = {}
+
+
+def record_training_failure(exc: BaseException) -> None:
+    """训练异常退出时补一条 ``failed`` 任务记录（图表保留失败前的记录）。
+
+    方案要求"训练失败时保留此前图表，并显示错误摘要"；失败不写的话，看板
+    只会停在最后一条 running 记录上，看起来像"还在跑"。
+    """
+    store = _MON.get("store")
+    if store is None:
+        return
+    try:
+        sampler = _MON.get("sampler")
+        if sampler is not None:
+            sampler.stop()
+        from beamng_autopilot.experiments.metrics import task_record
+        args = _MON.get("args")
+        run_id = getattr(args, "metrics_run", "") or ""
+        steps = _MON.get("step", 0)
+        store.append(task_record(
+            run_id, getattr(args, "task_name", "") or run_id, "failed",
+            total_steps=_MON.get("total_steps"),
+            current_step=steps, epoch=_MON.get("epoch"),
+            started_at=(store.task() or {}).get("started_at"),
+            error=f"{type(exc).__name__}: {exc}"[:400]))
+        print(f"[train] 已记录失败状态 -> {store.path}", flush=True)
+    except Exception:                        # noqa: BLE001
+        pass                                 # 留痕失败不能掩盖原始异常
 
 
 def _run_key(rd: Path) -> str:
@@ -444,6 +477,15 @@ def main() -> None:
                     help="候选 id（一个因子一个候选）")
     ap.add_argument("--events", default=None, metavar="JSONL",
                     help="往该事件文件追加 epoch_end 事件（T14 事件协议）")
+    # --- 训练过程可视化（可选；不传 --metrics-run 时不写任何指标）--------
+    ap.add_argument("--metrics-run", default=None, metavar="RUN_ID",
+                    help="逐 step 指标写进 logs/experiments/<RUN_ID>/metrics.jsonl，"
+                         "供 scripts/m5_train_monitor.py 实时查看")
+    ap.add_argument("--task-name", default="", metavar="NAME",
+                    help="看板状态栏显示的任务名（默认用 run id）")
+    ap.add_argument("--monitor-interval", type=float, default=2.0, metavar="S",
+                    help="硬件采样周期（秒），默认 2 s：GPU 功耗/利用率/显存、"
+                         "CPU 利用率、系统内存")
     ap.add_argument("--vram-frac", type=float, default=0.6,
                     help="max fraction of GPU VRAM training may use; keeps "
                          "headroom for the running game so its rendering "
@@ -692,6 +734,25 @@ def main() -> None:
         y = torch.from_numpy(label).long()
         return x.to(dev), y.to(dev)
 
+    # 训练过程可视化：逐 step 指标与硬件采样（mon["store"] 为 None 时全为空操作）
+    mon: dict = {"store": None, "sampler": None, "step": 0,
+                 "steps_per_epoch": 0}
+
+    def monitor_step(batch_i: int, ep: int, *, loss_v: float, acc_v: float,
+                     lr_v: float, step_s: float) -> None:
+        """写一条 train 记录；梯度范数在 backward 之后单独算（见调用处）。"""
+        store = mon["store"]
+        if store is None:
+            return
+        mon["step"] += 1
+        _MON["step"] = mon["step"]
+        _MON["epoch"] = ep
+        store.append({"kind": "train", "step": mon["step"], "epoch": ep,
+                      "loss": float(loss_v), "acc": float(acc_v),
+                      "grad_norm": mon.pop("pending_grad_norm", None),
+                      "lr": float(lr_v), "step_s": float(step_s),
+                      "run_id": args.metrics_run})
+
     def run_epoch(fr, train: bool, ep: int = 0, balance_runs: bool = False,
                   run_bounds: list[tuple[int, int]] | None = None):
         model.train(train)
@@ -708,6 +769,7 @@ def main() -> None:
         else:
             order = np.arange(len(fr))
         for i in range(0, len(order), args.batch):
+            _t_step0 = time.perf_counter()
             batch = [fr[int(j)] for j in order[i:i + args.batch]]
             if train:
                 batch = [_augment(f, rng, line_morph=args.line_morph)
@@ -724,8 +786,28 @@ def main() -> None:
                 loss = crit(logits, ys)
             if train:
                 scaler.scale(loss).backward()
+                # 梯度范数要在 unscale 之后算：AMP 下 .backward() 的梯度带了
+                # scaler 缩放因子，直接统计会得到一个随缩放漂移的假数。
+                if mon["store"] is not None:
+                    if use_amp:
+                        scaler.unscale_(opt)
+                    _tot = 0.0
+                    for _p in model.parameters():
+                        if _p.grad is not None:
+                            # float64 累计：fp32 下平方可能溢出成 inf，而
+                            # 非有限值既不能进 JSON 也不是有效观测
+                            _tot += float(
+                                _p.grad.detach().double().pow(2).sum())
+                    _gn = math.sqrt(_tot) if math.isfinite(_tot) else None
+                    mon["pending_grad_norm"] = _gn
                 scaler.step(opt)
                 scaler.update()
+                monitor_step(i, ep, loss_v=float(loss.item()),
+                             acc_v=(float(((logits.argmax(dim=1) == ys)
+                                           & (ys != 255)).sum())
+                                    / max(1, int((ys != 255).sum()))),
+                             lr_v=float(sched.get_last_lr()[-1]),
+                             step_s=time.perf_counter() - _t_step0)
             total_loss += float(loss.item()) * len(batch)
             pred = logits.argmax(dim=1)
             valid = ys != 255
@@ -793,6 +875,34 @@ def main() -> None:
               f"{'（固定）' if args.task_episode_names else '（最新 N）'}",
               flush=True)
 
+    # --- 训练过程可视化：任务记录 + 硬件采样线程（未启用时全为空操作）-----
+    if args.metrics_run:
+        from beamng_autopilot.experiments.metrics import (
+            MetricsStore, SystemSampler, task_record)
+        _mstore = MetricsStore(config.LOGS_DIR / "experiments"
+                               / args.metrics_run)
+        mon["store"] = _mstore
+        mon["steps_per_epoch"] = max(1, int(math.ceil(
+            len(train_frames) / max(1, args.batch))))
+        _total_steps = mon["steps_per_epoch"] * int(args.epochs)
+        _name = args.task_name or args.metrics_run
+        _mstore.append(task_record(
+            args.metrics_run, _name, "running", total_steps=_total_steps,
+            current_step=mon["steps_per_epoch"] * int(start_ep),
+            epoch=start_ep, started_at=time.time(),
+            extra={"batch": args.batch, "lr": args.lr, "seed": args.seed,
+                   "epochs": args.epochs, "resume_from": bool(args.resume),
+                   "steps_per_epoch": mon["steps_per_epoch"],
+                   "n_train": len(train_frames), "n_val": len(val_frames)}))
+        mon["sampler"] = SystemSampler(
+            _mstore, interval_s=args.monitor_interval,
+            run_id=args.metrics_run).start()
+        _MON.update({"store": _mstore, "sampler": mon["sampler"],
+                     "args": args, "step": 0,
+                     "total_steps": _total_steps})
+        print(f"[train] 指标 -> {_mstore.path}（逐 step；硬件每 "
+              f"{args.monitor_interval:g}s 采样）", flush=True)
+
     for ep in range(start_ep, args.epochs):
         t0 = time.time()
         tr_loss, tr_acc, _, _ = run_epoch(
@@ -812,6 +922,17 @@ def main() -> None:
         hist["val_acc"].append(round(va_acc, 4))
         hist.setdefault("val_line_iou", []).append(
             None if line_iou_ep is None else round(line_iou_ep, 4))
+        if mon["store"] is not None:
+            mon["store"].append({
+                "kind": "epoch", "epoch": ep, "step": mon["step"],
+                "run_id": args.metrics_run,
+                "train_loss": float(tr_loss), "train_acc": float(tr_acc),
+                "val_loss": float(va_loss), "val_acc": float(va_acc),
+                "val_miou": float(m_iou),
+                "val_line_iou": (None if line_iou_ep is None
+                                 else float(line_iou_ep)),
+                "not_applicable": ({"val_line_iou": "验证集没有 line 类像素"}
+                                   if line_iou_ep is None else None)})
         print(f"[train] ep {ep:02d}  loss={tr_loss:.4f} "
               f"val_acc={va_acc:.3f} val_mIoU={m_iou:.4f} "
               f"val_lineIoU={'n/a' if line_iou_ep is None else round(line_iou_ep, 4)} "
@@ -1001,9 +1122,24 @@ def main() -> None:
         }, out_dir / "best.pt")
         print(f"[train] 无验证集，best.pt 使用最终 epoch 权重 -> "
               f"{out_dir / 'best.pt'}", flush=True)
+    if mon["store"] is not None:
+        mon["sampler"].stop()
+        mon["store"].append(task_record(
+            args.metrics_run, args.task_name or args.metrics_run, "completed",
+            total_steps=mon["steps_per_epoch"] * int(args.epochs),
+            current_step=mon["step"], epoch=int(args.epochs),
+            started_at=(mon["store"].task() or {}).get("started_at"),
+            extra={"best_val_miou": round(float(best_miou), 4),
+                   "best_pt": str(out_dir / "best.pt")}))
+        print(f"[train] 指标收尾：{mon['step']} 个优化步已记录 -> "
+              f"{mon['store'].path}", flush=True)
     print(f"[train] 完成: 最优验证 mIoU={best_miou:.4f} "
           f"-> {out_dir / 'best.pt'}", flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BaseException as exc:             # 含 KeyboardInterrupt
+        record_training_failure(exc)
+        raise
