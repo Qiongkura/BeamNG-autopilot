@@ -513,3 +513,25 @@ def test_the_printed_plan_uses_flags_the_cli_actually_accepts() -> None:
         for f in flags:
             assert f in helps[sub], (
                 f"计划里的 {f} 不在 `{sub} --help` 里：计划与 CLI 契约漂移了")
+
+
+def test_our_checkpoint_extras_stay_loadable_by_a_weights_only_loader(tmp_path):
+    """部署链用 torch.load(weights_only=True)（torch 2.6+ 默认）读权重。
+
+    实测缺陷：`torch.__version__` 是 ``TorchVersion``（str 子类）对象，pickle 会
+    把它存成全局类，于是**新写出的 checkpoint 在部署链上加载失败**。这条测试把
+    "我们的扩展字段必须能被 weights_only 加载器读"钉死。
+    """
+    import torch
+
+    from beamng_autopilot.experiments.checkpoint import checkpoint_extras
+
+    ckpt = {"state_dict": {"w": torch.zeros(3)}, "next_epoch": 1,
+            **checkpoint_extras(dataset_id="ds1", candidate_id="c1",
+                                run_id="r1")}
+    path = tmp_path / "ckpt.pt"
+    torch.save(ckpt, path)
+    loaded = torch.load(path, map_location="cpu", weights_only=True)
+    assert loaded["dataset_id"] == "ds1"
+    assert isinstance(loaded["env"]["torch"], str)
+    assert "TorchVersion" not in str(type(loaded["env"]["torch"]))

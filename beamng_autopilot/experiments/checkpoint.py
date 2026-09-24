@@ -20,10 +20,34 @@ import torch
 RNG_KEYS = ("torch_rng", "torch_cuda_rng", "numpy_rng", "python_rng")
 
 
+def _numpy_state_plain() -> dict:
+    """numpy 全局 RNG 状态的**纯数字**表示。
+
+    ``np.random.get_state()`` 返回的元组里含 ndarray；在 ``torch.load(
+    weights_only=True)``（torch 2.6+ 默认，部署链就是这么读的）下 numpy 全局不在
+    白名单里，**含它的 checkpoint 会加载失败**（实测）。状态本身就是整数数组，
+    拆成 list 后既小又能安全加载。
+    """
+    kind, keys, pos, has_gauss, cached = np.random.get_state()
+    return {"kind": str(kind), "keys": [int(k) for k in keys],
+            "pos": int(pos), "has_gauss": int(has_gauss),
+            "cached_gaussian": float(cached)}
+
+
+def _numpy_state_from(state) -> tuple:
+    """把自己写的 dict 或 numpy 原生的元组还原成 ``set_state`` 能吃的形式。"""
+    if isinstance(state, dict):
+        return (state.get("kind", "MT19937"),
+                np.array(state["keys"], dtype=np.uint32),
+                int(state.get("pos", 0)), int(state.get("has_gauss", 0)),
+                float(state.get("cached_gaussian", 0.0)))
+    return state                            # 旧 checkpoint：原生元组
+
+
 def rng_state() -> dict:
     """当前进程的全部随机状态（CPU/CUDA/numpy/python）。"""
     st = {"torch_rng": torch.get_rng_state(),
-          "numpy_rng": np.random.get_state(),
+          "numpy_rng": _numpy_state_plain(),
           "python_rng": random.getstate()}
     if torch.cuda.is_available():
         st["torch_cuda_rng"] = torch.cuda.get_rng_state_all()
@@ -55,7 +79,7 @@ def restore_rng(state: dict | None) -> bool:
     else:
         ok = False
     if state.get("numpy_rng") is not None:
-        np.random.set_state(state["numpy_rng"])
+        np.random.set_state(_numpy_state_from(state["numpy_rng"]))
     else:
         ok = False
     if state.get("python_rng") is not None:
@@ -69,12 +93,20 @@ def restore_rng(state: dict | None) -> bool:
 
 
 def env_fingerprint() -> dict:
-    return {"torch": torch.__version__,
-            "cuda": torch.version.cuda,
-            "cudnn": (torch.backends.cudnn.version()
+    """环境指纹。**全部字段必须是纯字符串/数字**。
+
+    实测缺陷：``torch.__version__`` 在新版 torch 里是 ``TorchVersion``（str 的
+    子类）对象，pickle 会把它当全局类存下来；torch 2.6+ 的 ``torch.load`` 默认
+    ``weights_only=True`` 于是拒绝加载——**新写出的 checkpoint 部署链读不了**。
+    修在数据侧（存纯字符串），而不是去放宽加载器的安全默认。
+    """
+    return {"torch": str(torch.__version__),
+            "cuda": (None if torch.version.cuda is None
+                     else str(torch.version.cuda)),
+            "cudnn": (int(torch.backends.cudnn.version())
                       if torch.backends.cudnn.is_available() else None),
-            "device": (torch.cuda.get_device_name(0)
-                       if torch.cuda.is_available() else "cpu"),
+            "device": str(torch.cuda.get_device_name(0)
+                          if torch.cuda.is_available() else "cpu"),
             "python": _py_version()}
 
 
