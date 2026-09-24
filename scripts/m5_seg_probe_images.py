@@ -5,6 +5,11 @@
 * 每 N epoch 或每个 checkpoint 生成一次，**图像与标签的哈希固定**，
   所以两次结果可比、能回查；
 * 一张图里同时给出 RGB、可信标签、预测掩码、FP/FN 误差图；
+* **同一帧的四阶段后处理对照**（raw → morph_close → road_constraint →
+  full_predict），阶段函数与 `scripts/m5_seg_stage_eval.py` **共用同一套实现**
+  （`Segmenter._morph_close_line`、`constrain_line_to_road`、`filter_line_shape`、
+  `Segmenter.predict`），并逐帧交叉检查 `full_predict` 与 `after_shape_filter`
+  是否一致（不一致要报出来，而不是当作同一个东西）；
 * **无真值区域灰显 UNKNOWN**，不能画成"预测正确"；
 * 预测**不覆盖原图细节**（只描边界，不铺色块）；
 * 产物放在 ``logs/experiments/<run_id>/probes/<checkpoint_id>/``，每个
@@ -31,6 +36,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from beamng_autopilot import config  # noqa: E402
+from beamng_autopilot.vision.segmentation import (  # noqa: E402
+    constrain_line_to_road, filter_line_shape, strip_soil_from_road,
+)
+
+#: 后处理阶段顺序（与 m5_seg_stage_eval.STAGES 对齐；这里少一个"旧像素约束"
+#: 的对照臂，那是调试臂不是生产路径）
+POSTPROCESS_STAGES = ("raw_argmax", "after_morph_close",
+                      "after_road_constraint", "after_shape_filter",
+                      "full_predict")
 
 CLS_LINE = 2
 IGNORE = 255
@@ -59,6 +73,43 @@ def frame_sha16(colour: np.ndarray) -> str:
     return hashlib.sha256(a.tobytes()).hexdigest()[:16]
 
 
+def stage_masks(seg, colour: np.ndarray) -> tuple:
+    """四阶段（含 full_predict）的掩码，与 `m5_seg_stage_eval` 同一条路径。
+
+    返回 ``(stages, full_matches_shape_filter)``：后者是逐帧交叉检查——
+    `Segmenter.predict()` 是部署链，`after_shape_filter` 是手工搭的同一条链；
+    两者不一致说明有一条已经漂移，必须报出来而不是当成同一个东西。
+    """
+    road, line = seg._argmax_masks(seg._infer_logits(colour), colour)
+    road = strip_soil_from_road(road, colour,
+                               route_is_dirt=getattr(seg, "route_is_dirt",
+                                                     False))
+    stages = {"raw_argmax": np.asarray(line, dtype=bool)}
+    stages["after_morph_close"] = np.asarray(
+        seg._morph_close_line(stages["raw_argmax"]), dtype=bool)
+    c = constrain_line_to_road(stages["after_morph_close"], road)
+    stages["after_road_constraint"] = np.asarray(c, dtype=bool)
+    stages["after_shape_filter"] = np.asarray(filter_line_shape(c), bool)
+    _prod_road, prod_line = seg.predict(colour)
+    stages["full_predict"] = np.asarray(prod_line, dtype=bool)
+    ok = bool(np.array_equal(stages["full_predict"],
+                             stages["after_shape_filter"]))
+    return stages, ok
+
+
+def stage_diffs(stages: dict) -> dict:
+    """相邻阶段的像素差异，以及 raw→full 的总差异（都是像素计数）。"""
+    order = list(POSTPROCESS_STAGES)
+    out = {}
+    for a, b in zip(order, order[1:]):
+        if a in stages and b in stages:
+            out[f"{a}->{b}"] = int(np.count_nonzero(stages[a] != stages[b]))
+    if "raw_argmax" in stages and "full_predict" in stages:
+        out["raw_argmax->full_predict"] = int(np.count_nonzero(
+            stages["raw_argmax"] != stages["full_predict"]))
+    return out
+
+
 def frame_metrics(pred_line: np.ndarray, label: np.ndarray) -> dict:
     """单帧 line 像素统计（与评估矩阵同一套口径）。"""
     pred = np.asarray(pred_line).astype(bool)
@@ -82,7 +133,7 @@ def frame_metrics(pred_line: np.ndarray, label: np.ndarray) -> dict:
 
 
 def panel(rgb: np.ndarray, label: np.ndarray, pred_line: np.ndarray,
-          *, title: str, max_side: int = 420):
+          *, title: str, stages: dict | None = None, max_side: int = 420):
     """四联图：RGB+预测描边 / 误差图 / 可信标签 / 预测掩码。
 
     预测在 RGB 上**只描边界**（sobel 式梯度），不铺半透明色块——否则细节
@@ -123,7 +174,11 @@ def panel(rgb: np.ndarray, label: np.ndarray, pred_line: np.ndarray,
     pred_vis = np.full((*pred.shape, 3), 255, np.uint8)
     pred_vis[pred] = [200, 0, 0]
 
-    fig, axes = plt.subplots(1, 4, figsize=(13, 4.0), dpi=100)
+    nrow = 2 if stages else 1
+    fig, grid = plt.subplots(nrow, 4, figsize=(13, 4.0 * nrow), dpi=100,
+                             squeeze=False)
+    # squeeze=False 永远给二维数组：单行时也必须摊平，否则把整行当成一个轴
+    axes = [ax for row in grid for ax in row]
     zh = ((overlay, "RGB + 预测描边（红）"),
           (err, "误差图：绿=命中 红=路外假线 橙=漏检 灰=UNKNOWN"),
           (lab_vis, "可信标签（灰=UNKNOWN，不计入指标）"),
@@ -135,6 +190,23 @@ def panel(rgb: np.ndarray, label: np.ndarray, pred_line: np.ndarray,
         ax.set_title(sub, fontsize=8)
         ax.set_xticks([])
         ax.set_yticks([])
+    if stages:
+        # 第二行：同一帧的四个后处理阶段，一眼看出哪一步吃掉了什么
+        labels = (("raw_argmax", "raw argmax"),
+                  ("after_morph_close", "after morph close"),
+                  ("after_road_constraint", "after road constraint"),
+                  ("after_shape_filter", "after shape filter (= full predict)"))
+        for ax, (key, sub) in zip(axes[4:], labels):
+            m = stages.get(key)
+            if m is None:
+                ax.set_title(f"{sub}（缺）", fontsize=8)
+            else:
+                vis = np.full((*np.asarray(m).shape, 3), 255, np.uint8)
+                vis[np.asarray(m, dtype=bool)] = [200, 0, 0]
+                ax.imshow(vis)
+                ax.set_title(f"{sub}  px={int(np.count_nonzero(m))}", fontsize=8)
+            ax.set_xticks([])
+            ax.set_yticks([])
     fig.suptitle(title, fontsize=10)
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     return fig
@@ -241,7 +313,7 @@ def _predict(seg, colour: np.ndarray) -> np.ndarray:
 
 
 def build(run_dir: Path, model_path: Path, *, runs: list, max_frames: int = 8,
-          seg=None) -> dict:
+          seg=None, stages: bool = True) -> dict:
     """生成一个 checkpoint 的探针目录 + 清单；返回清单 dict。"""
     out = Path(run_dir) / "probes" / checkpoint_id(model_path)
     out.mkdir(parents=True, exist_ok=True)
@@ -260,12 +332,25 @@ def build(run_dir: Path, model_path: Path, *, runs: list, max_frames: int = 8,
     entries = []
     for i, item in enumerate(frames):
         colour, label = item["colour"], item["label"]
-        pred = _predict(seg, colour)
+        stage_masks_d = None
+        full_ok = None
+        if stages:
+            stage_masks_d, full_ok = stage_masks(seg, colour)
+        pred = (stage_masks_d["full_predict"] if stage_masks_d
+                else _predict(seg, colour))
         metres = frame_metrics(pred, label)
-        fig = panel(colour, label, pred,
+        stage_metres = ({name: frame_metrics(mask, label)
+                         for name, mask in stage_masks_d.items()}
+                        if stage_masks_d else {})
+        diffs = stage_diffs(stage_masks_d) if stage_masks_d else {}
+        fig = panel(colour, label, pred, stages=stage_masks_d,
                     title=(f"{Path(item['path']).parent.name}/"
                            f"{Path(item['path']).name} · 场景={item['scene']}"
-                           f" · IoU={metres['iou']}"))
+                           f" · IoU={metres['iou']}"
+                           + (f" · 阶段 IoU: "
+                              f"raw={stage_metres['raw_argmax']['iou']}"
+                              f" → full={stage_metres['full_predict']['iou']}"
+                              if stage_metres else "")))
         png = out / f"probe_{i:02d}_{item['scene']}.png"
         fig.savefig(str(png), bbox_inches="tight")
         import matplotlib.pyplot as plt
@@ -280,6 +365,10 @@ def build(run_dir: Path, model_path: Path, *, runs: list, max_frames: int = 8,
             "label_source": item["label_source"],
             "line_frac": item["line_frac"],
             "metrics": metres,
+            "stages": {name: m for name, m in stage_metres.items()},
+            "stage_diffs": diffs,
+            "full_predict_matches_shape_filter": full_ok,
+            **({} if stages else {"stages_skipped": "build(stages=False)"}),
         })
     manifest = {
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -287,9 +376,12 @@ def build(run_dir: Path, model_path: Path, *, runs: list, max_frames: int = 8,
         "checkpoint_id": checkpoint_id(model_path),
         "model": str(model_path),
         "model_sha16": checkpoint_id(model_path).split("_")[-1],
-        "postprocess": {"line_source": "Segmenter.predict_with_probs",
+        "postprocess": {"line_source": "Segmenter.predict (deployed path)",
                         "resolution": "as stored in the frames",
-                        "smoothing": "temporal_smooth disabled (single frame)"},
+                        "smoothing": "temporal_smooth disabled (single frame)",
+                        "stages_compared": list(POSTPROCESS_STAGES),
+                        "shared_with": "scripts/m5_seg_stage_eval.py "
+                                       "(same stage functions)"},
         "scene_bands": [{"name": n, "lo": lo, "hi": hi, "why": w}
                         for n, lo, hi, w in SCENE_BANDS],
         "max_frames": int(max_frames),
@@ -297,7 +389,9 @@ def build(run_dir: Path, model_path: Path, *, runs: list, max_frames: int = 8,
         "n_frames": len(entries),
         "frames": entries,
         "note": ("探针帧由内容哈希锁定：换帧或换权重都会产生新的 checkpoint_id 目录，"
-                 "两次结果因此可比。原始数据不复制到这里。"),
+                 "两次结果因此可比。原始数据不复制到这里。"
+                 "同一帧额外给出四阶段后处理对照（与 m5_seg_stage_eval 共用实现），"
+                 "每帧带 full_predict 与 after_shape_filter 的一致性交叉检查。"),
     }
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -314,12 +408,14 @@ def main(argv=None) -> int:
                     help="日志目录名（logs/experiments/<run_id>/probes/...）")
     ap.add_argument("--max-frames", type=int, default=8,
                     help="每个 checkpoint 最多保存多少帧（方案要求有上限）")
+    ap.add_argument("--no-stages", action="store_true",
+                    help="跳过同帧四阶段后处理对照（只出 RGB/误差/标签/预测四联）")
     ap.add_argument("--json", default=None, help="清单输出路径（默认在探针目录内）")
     args = ap.parse_args(argv)
 
     run_dir = Path(config.LOGS_DIR) / "experiments" / args.run_id
     manifest = build(run_dir, Path(args.model), runs=args.runs,
-                     max_frames=args.max_frames)
+                     max_frames=args.max_frames, stages=not args.no_stages)
     print(f"[probes] {manifest['n_frames']} 帧 -> "
           f"{run_dir / 'probes' / manifest['checkpoint_id']}")
     for e in manifest["frames"]:

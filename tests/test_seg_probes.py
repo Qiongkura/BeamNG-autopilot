@@ -145,7 +145,7 @@ class TestSelectionAndManifest:
         mf = tool.build(run, Path("logs/m5_seg/seg_model/best.pt"),
                         runs=[tmp_path / "coll_a" / "front_main",
                               tmp_path / "coll_b" / "front_main"],
-                        max_frames=2, seg=_FakeSeg())
+                        max_frames=2, seg=_FakeSeg(), stages=False)
         d = run / "probes" / mf["checkpoint_id"]
         files = sorted(p.name for p in d.glob("probe_*.png"))
         assert files == [e["probe"] for e in mf["frames"]], \
@@ -167,20 +167,128 @@ class TestSelectionAndManifest:
                 tmp_path / "coll_b" / "front_main"]
         model = Path("logs/m5_seg/seg_model/best.pt")
         first = tool.build(run, model, runs=runs, max_frames=2,
-                           seg=_FakeSeg())
+                           seg=_FakeSeg(), stages=False)
         d = run / "probes" / first["checkpoint_id"]
         assert len(list(d.glob("probe_*.png"))) >= 2
         again = tool.build(run, model, runs=[runs[1]], max_frames=1,
-                           seg=_FakeSeg())
+                           seg=_FakeSeg(), stages=False)
         files = sorted(p.name for p in d.glob("probe_*.png"))
         assert files == [e["probe"] for e in again["frames"]], \
             "重写同一 checkpoint 目录后不得留下清单没记录的旧图"
 
 
 class _FakeSeg:
-    """假推理：把"真值是标线"的像素预测成标线（用于验证管线而不是模型）。"""
+    """假推理：把"真值是标线"的像素预测成标线（用于验证管线而不是模型）。
+
+    只实现 ``predict_with_probs``：这些用例用 ``build(stages=False)``，因为
+    它们验证的是哈希清单与目录一致性，不是阶段对照。
+    """
 
     def predict_with_probs(self, colour):
         lab = np.zeros(colour.shape[:2], bool)
         lab[10:15, :] = True
         return lab, lab, None
+
+
+class _StageSeg:
+    """假 segmenter：按固定规则产出四个阶段的掩码，用于验证管线而非模型。
+
+    ``break_shape_filter`` 让 ``predict()`` 与 ``after_shape_filter`` 不一致，
+    用来验证"两条链漂移必须报出来"。
+    """
+
+    route_is_dirt = False
+
+    def __init__(self, *, break_shape_filter: bool = False, px: int = 6):
+        self.break_shape_filter = break_shape_filter
+        self.px = px
+
+    def _infer_logits(self, colour):
+        return np.zeros(colour.shape[:2], np.float32)
+
+    def _argmax_masks(self, logits, colour):
+        road = np.zeros(colour.shape[:2], bool)
+        road[2:8, :] = True
+        line = np.zeros(colour.shape[:2], bool)
+        line[4, : self.px] = True
+        return road, line
+
+    def _morph_close_line(self, mask):
+        m = np.asarray(mask, bool).copy()
+        m[5, : self.px] = m[4, : self.px]        # 模拟闭运算加粗
+        return m
+
+    def predict(self, colour):
+        """部署链：raw → morph → filter（与手工链相同），可选故意漂移。
+
+        漂移要**确定性地**构造：早期版本只是加了一段孤立像素，结果被真实的
+        ``filter_line_shape`` 当成碎块滤掉，两条链又一致了，于是交叉检查没抓到
+        ——现在直接返回空掩码，保证与手工链不同。
+        """
+        from beamng_autopilot.vision.segmentation import filter_line_shape
+        road, line = self._argmax_masks(None, colour)
+        if self.break_shape_filter:
+            # 漂移要用"过滤链不可能产出"的掩码：全 1 不可能是 12 px 细线的过滤
+            # 结果。（先前用全零，结果与过滤后的空掩码相等 —— 断言反而失败。）
+            return road, np.ones_like(line)
+        return road, filter_line_shape(self._morph_close_line(line))
+
+
+class TestPostprocessStages:
+    """同一帧的四阶段对照：复用 stage_eval 的实现，并带一致性交叉检查。"""
+
+    def test_stage_masks_follow_the_evaluator_path(self):
+        tool = _tool()
+        colour = np.full((10, 12, 3), 70, np.uint8)
+        stages, ok = tool.stage_masks(_StageSeg(), colour)
+        assert list(stages) == list(tool.POSTPROCESS_STAGES)
+        assert ok is True, "两条链一致时交叉检查应为 True"
+        # morph 比 raw 多一行：阶段差异必须能看出来
+        d = tool.stage_diffs(stages)
+        assert d["raw_argmax->after_morph_close"] == 6
+        assert d["raw_argmax->full_predict"] >= 6
+
+    def test_a_drifting_full_predict_is_reported_not_hidden(self):
+        tool = _tool()
+        colour = np.full((10, 12, 3), 70, np.uint8)
+        stages, ok = tool.stage_masks(_StageSeg(break_shape_filter=True), colour)
+        assert ok is False, "full_predict 与 after_shape_filter 不一致必须报 False"
+        assert tool.stage_diffs(stages)["after_shape_filter->full_predict"] > 0
+        # 反向：两条链一致时必须报 True（否则这个交叉检查只会永远报警）
+        stages_ok, ok2 = tool.stage_masks(_StageSeg(), colour)
+        assert ok2 is True and tool.stage_diffs(stages_ok)[
+            "after_shape_filter->full_predict"] == 0
+
+    def test_the_manifest_carries_stages_diffs_and_the_cross_check(self, tmp_path):
+        tool = _tool()
+        run = tmp_path / "exp"
+        _frame(tmp_path, "coll_a", line_px=8)
+        mf = tool.build(run, Path("logs/m5_seg/seg_model/best.pt"),
+                        runs=[tmp_path / "coll_a" / "front_main"],
+                        max_frames=1, seg=_StageSeg())
+        entry = mf["frames"][0]
+        assert set(entry["stages"]) == set(tool.POSTPROCESS_STAGES)
+        for name, m in entry["stages"].items():
+            assert "iou" in m, f"{name} 缺指标"
+        assert entry["full_predict_matches_shape_filter"] is True
+        assert entry["stage_diffs"]["raw_argmax->full_predict"] >= 0
+        pp = mf["postprocess"]
+        assert pp["stages_compared"] == list(tool.POSTPROCESS_STAGES)
+        assert "m5_seg_stage_eval" in pp["shared_with"], \
+            "清单要写明阶段函数与阶段评估器共用"
+
+    def test_the_panel_draws_both_rows_when_stages_are_given(self):
+        tool = _tool()
+        colour = np.full((20, 30, 3), 80, np.uint8)
+        label = np.zeros((20, 30), np.uint8)
+        label[5:15, :] = 1
+        label[10, :8] = 2
+        pred = np.zeros((20, 30), bool)
+        pred[10, :8] = True
+        stages = {name: pred.copy() for name in tool.POSTPROCESS_STAGES}
+        fig = tool.panel(colour, label, pred, title="t", stages=stages)
+        assert len(fig.axes) == 8, "上排四张 + 下排四个阶段"
+        titles = [ax.get_title() for ax in fig.axes]
+        assert any("raw argmax" in t and "px=" in t for t in titles)
+        import matplotlib.pyplot as plt
+        plt.close(fig)
