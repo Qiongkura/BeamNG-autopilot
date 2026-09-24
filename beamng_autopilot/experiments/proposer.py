@@ -35,9 +35,9 @@ ALLOWED_KEYS = {
 #: 已标注像素 ignore + 类别权重），循环就在"因子未生效"上停止。
 #: 与 ``scripts/m5_seg_autoloop.py`` 的 DATA_FACTORS|TRAINER_FLAG_FACTORS
 #: 必须一致（有测试钉住两边不漂移）。
-APPLICABLE_KEYS = ("add_runs", "drop_runs", "epochs", "lr", "line_weight",
-                   "line_tversky_weight", "line_cldice_weight",
-                   "line_tversky_beta")
+APPLICABLE_KEYS = ("add_runs", "drop_runs", "run_weights", "epochs", "lr",
+                   "line_weight", "line_tversky_weight",
+                   "line_cldice_weight", "line_tversky_beta")
 
 #: 这些桶说明问题在数据/场景，不该退到"训练更久"。
 _DATA_SIDE_BUCKETS = ("offroad_false_line", "candidates_not_on_paint",
@@ -177,9 +177,10 @@ def propose(*, buckets: list[ErrorBucket], dataset: dict, champion: dict,
             if blocked is not None:
                 blocked.append({
                     "family": fam,
-                    "why": ("困难采样需要训练器实现按帧/按组采样权重"
-                            "（oversample_runs / hard_neg_manifest 目前只在"
-                            "ALLOWED_KEYS 里，训练器没有对应开关）"),
+                    "why": ("按组采样权重（run_weights）训练器已实现，但提议器"
+                            "还没有**按 run 的错误归因**来决定给哪个组加权："
+                            "需要先有每开发路段的实测指标（下一步），再自动提议。"
+                            "当前可由执行者显式给出 run_weights 因子"),
                     "top_bucket": top})
             continue
         elif fam == "loss_weights" and top == "missed_true_line":
