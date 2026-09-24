@@ -389,3 +389,46 @@ def _count(items) -> dict:
         key = i[:70]
         out[key] = out.get(key, 0) + 1
     return out
+
+
+def content_digest_index(dirs, *, sample: int | None = None) -> dict:
+    """按**内容**（不是路径）建索引，返回重复组。
+
+    为什么不能只看路径：采集器写的是"采集内相对路径"
+    （``front_main/frame_00000.npz``），两组的同名帧路径完全一样；而真正的
+    复制样本往往换了名字或换了采集。内容哈希是唯一能同时抓住这两种情况的
+    证据。``sample`` 限制每组抽样帧数（大集合上更快），抽样时如实报告。
+    """
+    index: dict[str, list] = {}
+    per_dir: dict[str, int] = {}
+    n_frames = 0
+    for d in [Path(x) for x in dirs]:
+        files = sorted(d.glob("frame_*.npz"))
+        if sample:
+            step = max(1, len(files) // int(sample))
+            files = files[::step][:int(sample)]
+            per_dir[str(d)] = len(files)
+        else:
+            per_dir[str(d)] = len(files)
+        for f in files:
+            try:
+                z = np.load(f)
+                a = np.ascontiguousarray(np.asarray(z["colour"], np.uint8))
+            except Exception:                # noqa: BLE001
+                continue
+            n_frames += 1
+            dig = hashlib.sha256(a.tobytes()).hexdigest()[:20]
+            try:
+                rel = str(Path(f).resolve().relative_to(ROOT_DIR))
+            except ValueError:
+                rel = str(f)
+            index.setdefault(dig, []).append(rel)
+    dups = {k: v for k, v in index.items() if len(v) > 1}
+    return {"n_frames": n_frames, "n_unique_images": len(index),
+            "n_duplicate_groups": len(dups),
+            "duplicate_groups": dict(sorted(dups.items())),
+            "per_dir_frames": per_dir, "sampled": bool(sample)}
+
+
+#: 仓库根：把相对路径写进报告时用，避免把机器绝对路径带进证据
+ROOT_DIR = Path(__file__).resolve().parents[2]

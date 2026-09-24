@@ -264,6 +264,13 @@ def test_the_checkpoint_carries_everything_resume_needs() -> None:
     assert {"torch_rng", "numpy_rng", "python_rng"} <= set(state)
     assert restore_rng(state) is True
     assert restore_rng({}) is False, "缺项要返回 False，不能假装恢复成功"
+    # 落盘/搬设备的形态都要能恢复：CUDA 上的张量、list、bytes 表示
+    assert restore_rng({"torch_rng": state["torch_rng"].cuda(),
+                        "numpy_rng": state["numpy_rng"],
+                        "python_rng": state["python_rng"]}) is         (True if torch.cuda.is_available() else True),         "map_location=cuda 读回来的 RNG 状态必须能恢复（实测这里出过 TypeError）"
+    assert restore_rng({"torch_rng": list(state["torch_rng"].tolist()),
+                        "numpy_rng": state["numpy_rng"],
+                        "python_rng": state["python_rng"]}) is True
 
     a = {"w": torch.zeros(3)}
     b = {"w": torch.zeros(3)}
@@ -439,3 +446,34 @@ def test_inference_latency_regression_is_a_hard_gate() -> None:
         "line_precision": 0.5, "offroad_false_ratio": 0.01,
         "inference_ms_p95": 90.0}, Thresholds())
     assert any("inference_ms_p95" in x for x in v)
+
+
+def test_the_digest_index_finds_copies_by_content_not_by_path(tmp_path) -> None:
+    """复制样本经常换名字/换采集，路径不可靠；内容哈希才是证据。"""
+    from beamng_autopilot.experiments.manifest import content_digest_index
+
+    a = tmp_path / "coll_a" / "front_main"
+    b = tmp_path / "coll_b" / "front_main"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    for i in range(3):
+        np.savez(a / f"frame_{i:05d}.npz",
+                 colour=np.full((8, 8, 3), 40 + i, np.uint8),
+                 label=np.zeros((8, 8), np.uint8))
+    # 第二组：两张复制自 a（但文件名不同），一张新内容
+    np.savez(b / "frame_00000.npz",
+             colour=np.full((8, 8, 3), 40, np.uint8),
+             label=np.zeros((8, 8), np.uint8))
+    np.savez(b / "frame_00001.npz",
+             colour=np.full((8, 8, 3), 42, np.uint8),
+             label=np.zeros((8, 8), np.uint8))
+    np.savez(b / "frame_00002.npz",
+             colour=np.full((8, 8, 3), 200, np.uint8),
+             label=np.zeros((8, 8), np.uint8))
+    rep = content_digest_index([a, b])
+    assert rep["n_frames"] == 6 and rep["n_unique_images"] == 4
+    assert rep["n_duplicate_groups"] == 2
+    assert rep["sampled"] is False
+    # 抽样模式必须如实标注抽样过，否则"没有重复"会被误读成"全量检查过"
+    rep_s = content_digest_index([a, b], sample=2)
+    assert rep_s["sampled"] is True and rep_s["n_frames"] <= 6

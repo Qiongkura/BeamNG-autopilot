@@ -30,25 +30,41 @@ def rng_state() -> dict:
     return st
 
 
+def _as_cpu_byte_tensor(v):
+    """把落盘后的 RNG 状态还原成 ``torch.set_rng_state`` 能吃的 CPU 张量。
+
+    实测坑：训练入口用 ``torch.load(..., map_location=device)`` 读 checkpoint，
+    会把 RNG 状态一起搬到 CUDA，而 ``set_rng_state`` 只接受 CPU 的 ByteTensor
+    —— 于是续训在第一步就抛 ``TypeError: RNG state must be a torch.ByteTensor``
+    （B2 验收因此第一次判 FAIL）。这里统一：张量先落 CPU，list/bytes 先转张量。
+    """
+    if torch.is_tensor(v):
+        return v.detach().to(device="cpu", dtype=torch.uint8)
+    if isinstance(v, (bytes, bytearray)):
+        return torch.tensor(list(v), dtype=torch.uint8)
+    return torch.tensor(list(v), dtype=torch.uint8)
+
+
 def restore_rng(state: dict | None) -> bool:
     """恢复随机状态；缺项返回 False（而不是假装恢复了）。"""
     if not state:
         return False
     ok = True
-    if "torch_rng" in state:
-        torch.set_rng_state(state["torch_rng"])
+    if state.get("torch_rng") is not None:
+        torch.set_rng_state(_as_cpu_byte_tensor(state["torch_rng"]))
     else:
         ok = False
-    if "numpy_rng" in state:
+    if state.get("numpy_rng") is not None:
         np.random.set_state(state["numpy_rng"])
     else:
         ok = False
-    if "python_rng" in state:
+    if state.get("python_rng") is not None:
         random.setstate(state["python_rng"])
     else:
         ok = False
     if state.get("torch_cuda_rng") and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["torch_cuda_rng"])
+        torch.cuda.set_rng_state_all(
+            [_as_cpu_byte_tensor(s) for s in state["torch_cuda_rng"]])
     return ok
 
 
