@@ -94,6 +94,33 @@ class Thresholds:
         return p
 
 
+def seeds_needed_for_effect(sd: float, mean_delta: float, *,
+                            alpha_half: float = 2.0,
+                            max_seeds: int = 200) -> int | None:
+    """要让"观测到的效应"脱离噪声带，还需要多少个 seed（粗估）。
+
+    为什么值得算：3 个 seed 上看到 +0.04 而 sd≈0.07 时，区间宽到覆盖 0，
+    再盲目加 seed 也可能永远判不出——先算一下所需规模，才知道这条因子
+    在这个尺度上**是否值得继续投 GPU**。用与 ``PairedResult.summary``
+    相同的粗略口径（半宽 = alpha_half * sd / sqrt(n)，n=1 时不可估）。
+
+    返回达到"半宽 < |mean_delta|"所需的最小 n；效应为 0、sd 为 0 或超过
+    ``max_seeds`` 时返回 None（=在可行规模内不可分辨，别再空转）。
+    """
+    try:
+        sd = float(sd)
+        mean_delta = abs(float(mean_delta))
+    except (TypeError, ValueError):
+        return None
+    if sd <= 0.0:
+        return None
+    if mean_delta <= 0.0:
+        return None
+    need = (alpha_half * sd / mean_delta) ** 2
+    n = int(math.ceil(need))
+    return n if n <= int(max_seeds) else None
+
+
 @dataclass
 class PairedResult:
     """成对 seed 比较：差值、分布与不确定度都要跟着结论走。"""
@@ -130,7 +157,9 @@ class PairedResult:
         else:
             verdict = ("candidate_better" if lo > 0 else
                        "champion_better" if hi < 0 else "inconclusive")
+        need = seeds_needed_for_effect(sd, mean)
         return {"metric": self.metric, "n": len(d),
+                "seeds_needed_for_effect": need,
                 "champion": [round(float(x), 5) for x in self.champion],
                 "candidate": [round(float(x), 5) for x in self.candidate],
                 "deltas": [round(x, 5) for x in d],

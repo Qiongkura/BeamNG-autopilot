@@ -586,3 +586,30 @@ def test_our_checkpoint_extras_stay_loadable_by_a_weights_only_loader(tmp_path):
     assert loaded["dataset_id"] == "ds1"
     assert isinstance(loaded["env"]["torch"], str)
     assert "TorchVersion" not in str(type(loaded["env"]["torch"]))
+
+
+def test_seeds_needed_for_effect_tells_you_when_to_stop() -> None:
+    """先算"要多少 seed 才判得出来"，再决定投不投 GPU。
+
+    实测背景：3 个 seed 上 road_iou 的配对差 +0.039、sd 0.066 —— 盲目加 seed
+    可能在可行规模内永远判不出，必须先估所需规模。
+    """
+    from beamng_autopilot.experiments.gates import (
+        paired_compare, seeds_needed_for_effect)
+
+    assert seeds_needed_for_effect(0.066, 0.039) == 12       # ceil((2*0.066/0.039)^2)
+    assert seeds_needed_for_effect(0.05, 0.20) == 1          # 效应大于噪声
+    assert seeds_needed_for_effect(0.0, 0.1) is None         # 零噪声：不可估
+    assert seeds_needed_for_effect(0.1, 0.0) is None         # 零效应：没必要
+    assert seeds_needed_for_effect(0.5, 0.001, max_seeds=200) is None
+
+    # 成对比较的输出里带上它，判定文件因此自带"还需多少 seed"
+    r = paired_compare("road_iou", [0.42, 0.42, 0.42], [0.50, 0.43, 0.55])
+    assert r["seeds_needed_for_effect"] == 3      # 效应大于噪声：几个 seed 就够
+
+    # 真实实测（t14_3h_roads3d，精确等步数）：+0.039 配 sd 0.066 → 判不出来，
+    # 且所需规模 12 个 seed，比"再多跑两三个"大一个量级——先算规模再决定投不投。
+    real = paired_compare("road_iou", [0.4239, 0.4241, 0.4231],
+                          [0.4239, 0.5396, 0.4242])
+    assert real["verdict"] == "inconclusive"
+    assert real["seeds_needed_for_effect"] == 12
