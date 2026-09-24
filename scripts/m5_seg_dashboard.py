@@ -1588,6 +1588,213 @@ def _fmt_num(v) -> str:
         return str(v)
 
 
+def _run_root(ctx: dict):
+    """本次渲染对应的运行目录（来自 --run-dir；没有就返回 None）。"""
+    st = ctx.get("decisions") or {}
+    p = Path(str(st.get("path") or ""))
+    return p if str(p) and p.exists() else None
+
+
+def _ckpt_params(run_root: Path, *, limit: int = 8) -> list:
+    """逐 (arm, seed) 读 checkpoint 里的训练超参（只读、weights_only）。"""
+    rows = []
+    if run_root is None:
+        return rows
+    try:
+        import torch
+    except Exception:                                     # noqa: BLE001
+        return rows
+    cks = sorted(run_root.glob("*/seed*/checkpoint_last.pt"))
+    if not cks:
+        cks = sorted(run_root.glob("seed*/checkpoint_last.pt"))
+    if not cks:
+        # 单臂、直接写在运行目录根下的 checkpoint（实测有这种布局）
+        cks = sorted(run_root.glob("checkpoint_last.pt"))
+    for ck in cks[:limit]:
+        try:
+            blob = torch.load(str(ck), map_location="cpu", weights_only=True)
+        except Exception as exc:                          # noqa: BLE001
+            rows.append({"arm": ck.parent.parent.name or ck.parent.name,
+                         "seed": ck.parent.name, "error":
+                         f"{type(exc).__name__}: {exc}"})
+            continue
+        ta = dict(blob.get("train_args") or {})
+        rows.append({
+            "arm": ck.parent.parent.name if ck.parent.parent != run_root
+                   else run_root.name,
+            "seed": ck.parent.name, "train_args": ta,
+            "dataset_id": blob.get("dataset_id"),
+            "git_commit": str(blob.get("git_commit") or "")[:8],
+            "env": dict(blob.get("env") or {}),
+            # 只是"有没有"，不能 bool() 一个含张量的结构（实测踩到
+            # RuntimeError: Boolean value of Tensor with more than one value）
+            "has_rng": (blob.get("rng_state") is not None
+                        or blob.get("torch_rng") is not None),
+        })
+    return rows
+
+
+def _train_dynamics(run_root: Path, *, limit: int = 8) -> list:
+    """逐 run 读 training metrics：lr 轨迹、梯度范数、吞吐（只读 jsonl）。"""
+    out = []
+    if run_root is None:
+        return out
+    cands = sorted((run_root.parent).glob(f"{run_root.name}-*/metrics.jsonl"))
+    if not cands:
+        cands = sorted(run_root.glob("*/metrics.jsonl"))
+    for fp in cands[:limit]:
+        steps, hdr = [], {}
+        try:
+            for line in fp.read_text(encoding="utf-8",
+                                     errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if rec.get("kind") == "task":
+                    hdr = rec
+                elif rec.get("kind") == "train":
+                    steps.append(rec)
+        except Exception as exc:                          # noqa: BLE001
+            out.append({"run": fp.parent.name,
+                        "error": f"{type(exc).__name__}: {exc}"})
+            continue
+        lrs = [s_["lr"] for s_ in steps if s_.get("lr") is not None]
+        gns = [s_["grad_norm"] for s_ in steps
+               if s_.get("grad_norm") is not None]
+        sts = [s_["step_s"] for s_ in steps if s_.get("step_s") is not None]
+        def _pct(vals, q):
+            if not vals:
+                return None
+            v = sorted(float(x) for x in vals)
+            i = min(len(v) - 1, max(0, int(round(q * (len(v) - 1)))))
+            return round(v[i], 4)
+        out.append({
+            "run": fp.parent.name, "n_steps": len(steps),
+            "lr_first": (round(lrs[0], 6) if lrs else None),
+            "lr_last": (round(lrs[-1], 6) if lrs else None),
+            "grad_p50": _pct(gns, 0.5), "grad_p95": _pct(gns, 0.95),
+            "grad_max": (round(max(gns), 4) if gns else None),
+            "step_s_p50": _pct(sts, 0.5),
+            "steps_per_s": (None if not sts or _pct(sts, 0.5) in (None, 0)
+                            else round(1.0 / _pct(sts, 0.5), 3)),
+            "batch": hdr.get("batch"), "epochs": hdr.get("epochs"),
+            "seed": hdr.get("seed"), "total_steps": hdr.get("total_steps"),
+            "amp": hdr.get("amp"),
+        })
+    return out
+
+
+def _dl_params_view(ctx: dict) -> str:
+    """训练超参与训练动力学：迭代深度学习要看的那组数。"""
+    root = _run_root(ctx)
+    out = ['<section id="dlparams"><h2>训练超参与训练动力学</h2>',
+           '<p class="hint">每个 (臂, seed) 一行，直接读 checkpoint 的 train_args '
+           '与训练的 metrics.jsonl。缺项写「未测」，不猜；老 checkpoint 没有这些字段'
+           '时同样写未测（字段是 2026-09-25 起才补记的）。</p>']
+    rows = _ckpt_params(root)
+    n_all = 0
+    if root is not None:
+        n_all = len(sorted(root.glob("*/seed*/checkpoint_last.pt"))
+                    or sorted(root.glob("seed*/checkpoint_last.pt"))
+                    or sorted(root.glob("checkpoint_last.pt")))
+    if rows and n_all > len(rows):
+        out.append(f'<p class="hint">只显示前 {len(rows)}/{n_all} 个 checkpoint'
+                   '（避免一次读太多权重文件）。</p>')
+    if not rows:
+        out.append('<p class="hint">missing data: 没有可读的 checkpoint'
+                   '（用 --run-dir 指定运行目录）。</p>')
+    else:
+        out.append("<table><tr><th>臂/seed</th><th>arch / 参数量</th>"
+                   "<th>输入</th><th>batch × epochs</th>"
+                   "<th>lr 初值 → 调度器</th><th>优化器</th>"
+                   "<th>AMP / 确定性</th><th>类别权重（bg/road/line）</th>"
+                   "<th>步/epoch</th><th>n_train/n_val</th>"
+                   "<th>数据因子</th><th>数据版本 / commit</th>"
+                   "<th>设备 / 环境</th></tr>")
+        for r in rows:
+            head = f'<td>{_esc(r["arm"])}/{_esc(r["seed"])}</td>'
+            if r.get("error"):
+                out.append(f'<tr>{head}<td colspan="12" class="miss">'
+                           f'未测：{_esc(r["error"])}</td></tr>')
+                continue
+            ta = dict(r["train_args"])
+            sch = dict(ta.get("scheduler") or {})
+            opt = dict(ta.get("optimizer") or {})
+            env = dict(r.get("env") or {})
+            cw = ta.get("class_weights")
+            factor = []
+            if ta.get("ignore_line_class"):
+                factor.append("line 通道屏蔽(paint_source="
+                              f"{ta.get('paint_source')}, "
+                              f"{ta.get('line_ignored_frames')} 帧)")
+            if ta.get("max_train_frames"):
+                factor.append(f"截帧 {ta['max_train_frames']}")
+            if ta.get("run_weights"):
+                factor.append(f"run 权重 {ta['run_weights']}")
+            if not factor:
+                factor.append("无（等权、全通道）")
+            cells = [
+                f'<td>{_esc(str(ta.get("arch") or "未测"))} / '
+                f'{_esc(str(ta.get("n_params") or "未测"))}</td>',
+                f'<td>{_esc(str(ta.get("input_size") or "未测"))}</td>',
+                f'<td>{_esc(str(ta.get("batch") or "未测"))} × '
+                f'{_esc(str(ta.get("epochs") or "未测"))}</td>',
+                f'<td>{_esc(str(ta.get("lr") or "未测"))} → '
+                f'{_esc(str(sch.get("name") or "未测"))}'
+                f'(T_max={_esc(str(sch.get("T_max") or "未测"))}, '
+                f'eta_min={_esc(str(sch.get("eta_min") or "未测"))})</td>',
+                f'<td>{_esc(str(opt.get("name") or "未测"))} '
+                f'betas={_esc(str(opt.get("betas") or "未测"))} '
+                f'wd={_esc(str(opt.get("weight_decay") or "未测"))}</td>',
+                f'<td>amp={_esc(str(ta.get("amp")))} / '
+                f'det={_esc(str(ta.get("deterministic")))}</td>',
+                f'<td>{_esc(str(cw) if cw else "未测")}</td>',
+                f'<td>{_esc(str(ta.get("steps_per_epoch") or "未测"))}</td>',
+                f'<td>{_esc(str(ta.get("n_train") or "未测"))}/'
+                f'{_esc(str(ta.get("n_val") or "未测"))}</td>',
+                f'<td>{_esc("；".join(factor))}</td>',
+                f'<td>{_esc(str(r.get("dataset_id") or "未测"))} / '
+                f'{_esc(str(r.get("git_commit") or "未测"))}</td>',
+                f'<td>{_esc(str(env.get("device") or ta.get("device_name") or "未测"))}'
+                f' · torch {_esc(str(env.get("torch") or "未测"))}'
+                f' · cuda {_esc(str(env.get("cuda") or "未测"))}</td>',
+            ]
+            out.append("<tr>" + head + "".join(cells) + "</tr>")
+        out.append("</table>")
+        out.append('<p class="hint">类别权重来自 median-frequency balancing，'
+                   'line 类再乘 --line-weight；权重越小说明该类在训练集里越常见。</p>')
+    dyn = _train_dynamics(root)
+    if dyn:
+        out.append("<h3>训练动力学（逐 step 记录）</h3>"
+                   "<table><tr><th>run</th><th>步数</th>"
+                   "<th>lr 首 → 末</th><th>|grad| p50 / p95 / max</th>"
+                   "<th>step 耗时 p50</th><th>steps/s</th>"
+                   "<th>batch × epochs × seed</th></tr>")
+        for d in dyn:
+            if d.get("error"):
+                out.append(f'<tr><td>{_esc(d["run"])}</td>'
+                           f'<td colspan="6" class="miss">未测：'
+                           f'{_esc(d["error"])}</td></tr>')
+                continue
+            cells = (
+                f'<td class="mono">{_esc(d["run"])}</td>'
+                f'<td>{_esc(str(d["n_steps"]))}/'
+                f'{_esc(str(d.get("total_steps") or "?"))}</td>'
+                f'<td>{_esc(str(d["lr_first"]))} → {_esc(str(d["lr_last"]))}</td>'
+                f'<td>{_esc(str(d["grad_p50"]))} / {_esc(str(d["grad_p95"]))} / '
+                f'{_esc(str(d["grad_max"]))}</td>'
+                f'<td>{_esc(str(d["step_s_p50"]))} s</td>'
+                f'<td>{_esc(str(d["steps_per_s"]))}</td>'
+                f'<td>{_esc(str(d.get("batch")))} × {_esc(str(d.get("epochs")))}'
+                f' × {_esc(str(d.get("seed")))}</td>')
+            out.append("<tr>" + cells + "</tr>")
+        out.append("</table>")
+        out.append('<p class="hint">|grad| 是 unscale 之后算的（AMP 下直接统计会随 '
+                   'scaler 漂移）；NaN/Inf 一旦出现训练立即失败并留 failed 事件。</p>')
+    out.append("</section>")
+    return "".join(out)
+
+
 def _compare_view(ctx: dict) -> str:
     ev = ctx["eval"]
     out = ['<section id="compare"><h2>实验对比</h2>',
@@ -2134,6 +2341,7 @@ def render_html(ctx: dict) -> str:
         "</header>",
         _overview_view(ctx),
         _curves_view(ctx),
+        _dl_params_view(ctx),
         _probes_view(ctx),
         _tasks_view(ctx),
         _compare_view(ctx),

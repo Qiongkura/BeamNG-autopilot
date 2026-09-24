@@ -662,3 +662,68 @@ def test_run_dir_merges_event_streams_and_decisions(tmp_path):
     assert "inconclusive" in html and "rejected" in html and "cand-r0" in html
     # 外部资源禁令在看板上仍然成立
     assert "http://" not in html and "https://" not in html
+
+
+def test_dl_params_section_reads_checkpoint_and_metrics(tmp_path):
+    """训练超参与训练动力学：看板要能读出迭代深度学习的关键参数。
+
+    新 checkpoint（有 train_args 的完整超参）→ 显示；老 checkpoint（缺字段）→ 未测；
+    逐 step 指标在 → 显示 lr 轨迹/梯度范数/吞吐。实测依据：没有这几项，别人复现时
+    "同样的 lr" 可能指完全不同的 LR 计划（T_max 跟着 --epochs 走）。
+    """
+    import torch
+
+    from beamng_autopilot.vision.segmentation import SegUNet
+    run = tmp_path / "run"
+    (run / "round0" / "seed42").mkdir(parents=True)
+    ck = {"state_dict": SegUNet().state_dict(),
+          "dataset_id": "ds_test", "git_commit": "abcdef1234",
+          "env": {"device": "cuda-test", "torch": "9.9.9", "cuda": "1.2"},
+          "train_args": {
+              "arch": "SegUNet", "n_params": 834931, "input_size": [536, 403],
+              "batch": 4, "epochs": 12, "lr": 0.001,
+              "scheduler": {"name": "CosineAnnealingLR", "T_max": 12,
+                            "eta_min": 0.0, "step_per": "epoch"},
+              "optimizer": {"name": "Adam", "betas": [0.9, 0.999],
+                            "weight_decay": 0.0},
+              "class_weights": [0.71543, 1.0, 40.0],
+              "class_names": ["background", "asphalt", "line"],
+              "amp": True, "deterministic": False,
+              "steps_per_epoch": 5, "n_train": 20, "n_val": 5,
+              "ignore_line_class": True, "paint_source": "engine_annotation",
+              "line_ignored_frames": 60,
+          }}
+    torch.save(ck, run / "round0" / "seed42" / "checkpoint_last.pt")
+    # 老式 checkpoint：只有 epochs/batch/lr/seed
+    (run / "baseline" / "seed42").mkdir(parents=True)
+    torch.save({"state_dict": SegUNet().state_dict(),
+                "train_args": {"epochs": 3, "batch": 4, "lr": 0.001,
+                               "seed": 42}},
+               run / "baseline" / "seed42" / "checkpoint_last.pt")
+    # 逐 step 指标（训练动力学）
+    mrun = tmp_path / "run-metrics-s42"
+    mrun.mkdir()
+    recs = [{"kind": "task", "batch": 4, "epochs": 1, "seed": 42,
+             "total_steps": 1, "lr": 0.001}]
+    recs += [{"kind": "train", "step": i, "epoch": 0, "lr": 1e-3 - i * 2e-4,
+              "grad_norm": 1.0 + i, "step_s": 0.05 + i * 0.01}
+             for i in range(5)]
+    (mrun / "metrics.jsonl").write_text(
+        chr(10).join(json.dumps(r) for r in recs), encoding="utf-8")
+
+    ctx = dash.build_context(type("A", (), {
+        "out": str(tmp_path / "d.html"), "run_dir": str(run),
+        "events": None, "manifest": None, "eval": None, "ident": None,
+        "t13_import": None, "probes": None, "tasks": None,
+        "champion": "baseline", "pack": None, "decisions": None})())
+    html = dash.render_html(ctx)
+    assert "训练超参与训练动力学" in html
+    for needle in ("CosineAnnealingLR", "Adam", "[0.9, 0.999]", "834931",
+                   "[0.71543, 1.0, 40.0]", "line 通道屏蔽",
+                   "cuda-test", "ds_test", "abcdef12"):
+        assert needle in html, needle
+    # 老 checkpoint 的缺失字段必须写"未测"，不能编
+    assert html.count("未测") >= 1
+    # 动力学位移：lr 首末与梯度范数
+    assert "0.001 → 0.0002" in html
+    assert "grad" in html and "steps/s" in html

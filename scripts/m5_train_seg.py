@@ -1280,6 +1280,31 @@ def main() -> None:
                 "n_val": len(val_frames),
                 "max_train_frames": int(args.max_train_frames),
                 "run_weights": dict(run_weights),
+                # ---- 迭代深度学习的关键超参（复现/解释一轮训练必需）----
+                "arch": type(model).__name__,
+                "input_size": [536, 403],
+                "n_params": int(sum(_p.numel() for _p in model.parameters())),
+                "scheduler": {
+                    "name": type(sched).__name__,
+                    "T_max": int(getattr(sched, "T_max", 0) or 0),
+                    "eta_min": float(getattr(sched, "eta_min", 0.0) or 0.0),
+                    "step_per": "epoch",
+                },
+                "optimizer": {
+                    "name": type(opt).__name__,
+                    "betas": list(opt.param_groups[0].get("betas") or ()),
+                    "weight_decay": float(
+                        opt.param_groups[0].get("weight_decay") or 0.0),
+                },
+                "class_weights": [round(float(w), 5)
+                                  for w in weights.tolist()],
+                "class_names": list(CLASS_NAMES),
+                "deterministic": bool(getattr(args, "deterministic", False)),
+                "device_name": (torch.cuda.get_device_name(0)
+                                if device == "cuda" and torch.cuda.is_available()
+                                else "cpu"),
+                "steps_per_epoch": max(1, -(-len(train_frames)
+                                            // max(1, args.batch))),
             },
             # T14：恢复所需的随机状态/数据版本/git/环境，缺一项就不能声称
             # "中断续训 = 未中断"。旧 checkpoint 读起来仍然兼容。
