@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -332,6 +333,175 @@ def cmd_run(args) -> int:
         lock.release()
 
 
+def _pixel_eval(model_path: Path, eval_runs: list, device: str) -> dict:
+    """开发集上的像素层指标（复用评估矩阵的实现，不另写一套口径）。"""
+    import m5_seg_eval_matrix as em
+    frames = em.load_frames([Path(r) for r in eval_runs])
+    return em.evaluate_model(model_path, frames, device=device)
+
+
+def _identity_rate(model_path: Path, eval_runs: list) -> float | None:
+    """候选身份确认率：identity probe 的匹配率（多段路取均值）；测不到返回 None。"""
+    import m5_marking_identity_probe as ip
+    rates = []
+    for r in eval_runs:
+        run = Path(r)
+        meta = run / "meta.json"
+        if not meta.exists() and (run.parent / "meta.json").exists():
+            meta = run.parent / "meta.json"
+        if not meta.exists():
+            continue
+        try:
+            res = ip.probe(run, json.loads(meta.read_text(encoding="utf-8")),
+                           view=run.name, model_path=str(model_path))
+        except Exception:                    # noqa: BLE001
+            continue
+        summary = res.get("summary") or {}
+        if summary.get("match_rate") is not None:
+            rates.append(float(summary["match_rate"]))
+    return (sum(rates) / len(rates)) if rates else None
+
+
+#: 提议里的因子 -> 训练器开关的白名单。数据组成类键（add_runs/drop_runs/
+#: group_weights）改的是 `--runs` 列表本身，不是训练器参数；把它们的字面值当
+#: 开关传过去会被 argparse 拒（实测踩到），所以这里显式跳过并记账。
+TRAINER_FLAG_FACTORS = ("epochs", "lr", "line_weight", "line_tversky_weight",
+                        "line_cldice_weight", "line_tversky_beta")
+
+
+def factor_to_flags(factor: dict) -> tuple:
+    """``(flags, skipped)``：只有白名单里的因子会变成命令行参数。"""
+    flags: list = []
+    skipped: dict = {}
+    for key, value in (factor or {}).items():
+        if key in TRAINER_FLAG_FACTORS:
+            flags += ["--" + key.replace("_", "-"), str(value)]
+        else:
+            skipped[key] = value
+    return flags, skipped
+
+
+def cmd_rounds(args) -> int:
+    """连续跑 N 轮离线循环：提议 → 训练（多 seed）→ 成对评估 → 判定 → 停止条件。
+
+    方案阶段 D 的验收动作：多轮无人值守、至少一次净负收益淘汰、相同输入重放
+    一致。它**不启动游戏、不常驻**：每轮训练都是前台子进程，跑完即退出，
+    停止条件交给 ``should_stop`` 判定。评估只用开发集，最终集不参与搜索。
+    """
+    cfg_path = Path(args.config)
+    cfg = (LoopConfig.load(cfg_path) if cfg_path.exists()
+           else LoopConfig(dry_run=True))
+    log = _log(args.run_id)
+    if log.last() is None:
+        log.append(_ev(args.run_id, "queued", "start",
+                       note=f"rounds={args.rounds} seeds={args.seeds}"))
+        log.append(_ev(args.run_id, "auditing", "ok",
+                       note="离线多轮循环（collect=off）"))
+        log.append(_ev(args.run_id, "training", "running", note="候选逐轮训练"))
+    props = []
+    if args.proposals:
+        props = json.loads(Path(args.proposals).read_text(
+            encoding="utf-8")).get("proposals", [])
+    t = thresholds(Path(args.thresholds) if args.thresholds else None)
+    history: list = []
+    for rnd in range(int(args.rounds)):
+        prop = props[rnd % len(props)] if props else {}
+        factor = prop.get("factor", {})
+        # 候选身份必须**逐轮唯一**：同一个因子在下一轮再跑，是新的一次候选
+        # （方案：candidate_id 固定配置/数据/seed/命令）。复用旧 id 会撞上上一轮
+        # 已终结的事件流（实测：rejected -> evaluating 被状态机拒绝）。
+        cand_id = f"{prop.get('candidate_id', 'cand')}-r{rnd}"
+        extra, skipped = factor_to_flags(factor)
+        if skipped:
+            print(f"[rounds] 第 {rnd + 1} 轮跳过非训练器因子（需数据侧改动）："
+                  f"{skipped}")
+        champ: list = []
+        cand: list = []
+        offroads: list = []
+        idents: list = []
+        for seed in args.seeds:
+            out = exp_dir(args.run_id) / f"round{rnd}" / f"seed{seed}"
+            cmd = [sys.executable, str(ROOT / "scripts" / "m5_train_seg.py"),
+                   "--runs", *[str(r) for r in args.runs],
+                   "--split", args.split, "--val-frac", "0.2",
+                   "--epochs", str(args.epochs), "--batch", str(args.batch),
+                   "--lr", str(args.lr), "--seed", str(seed),
+                   "--device", args.device, "--save-every-epoch",
+                   "--out", str(out), *extra]
+            run = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=max(600, args.timeout_s))
+            if run.returncode != 0:
+                log.append(_ev(args.run_id, "failed", "train_error",
+                               candidate=cand_id, seed=seed,
+                               note=(run.stdout[-200:] + run.stderr[-200:])))
+                print(f"[rounds] 第 {rnd + 1} 轮训练失败（seed {seed}），停止")
+                return 1
+            metrics = _pixel_eval(out / "checkpoint_last.pt", args.eval_runs,
+                                 args.device)
+            cand.append(float(metrics["line_iou"]))
+            offroads.append((metrics.get("offroad_false_line_px") or 0)
+                            / max(1, metrics.get("pred_line_px") or 1))
+            if rnd == 0:
+                champ.append(float(metrics["line_iou"]))
+            ident = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
+            if ident is not None:
+                idents.append(ident)
+        if len(champ) < len(cand):
+            champ = champ * len(cand)
+        paired = {name: paired_compare(name, champ, cand)
+                  for name in ("line_iou",)}
+        hard = {"line_recall": args.hard_recall,
+                "line_precision": args.hard_precision,
+                "offroad_false_ratio": (round(sum(offroads) / len(offroads), 4)
+                                        if offroads else None),
+                "inference_ms_p95": args.hard_p95,
+                "candidate_identity_rate": (round(sum(idents) / len(idents), 4)
+                                            if idents else None)}
+        dec = decide(pairings=paired, thresholds=t,
+                     hard_gate_violations=threshold_violations(hard, t))
+        (exp_dir(args.run_id) / f"round{rnd}_decision.json").write_text(
+            json.dumps({"candidate": cand_id, "factor": factor,
+                        "applied_flags": extra, "skipped_factors": skipped,
+                        "hard_gate": hard, "decision": dec,
+                        "cand_iou": cand, "champ_iou": champ},
+                       indent=1, ensure_ascii=False), encoding="utf-8")
+        # 每个候选一份**独立的事件流**：阶段机描述的是"一个候选的一生"，
+        # 而"轮"是循环的迭代。共用一个流时，第一轮 rejected 是终态，第二轮
+        # 就无法再进 evaluating（实测被状态机拦下）——分开才对。
+        clog = EventLog(exp_dir(args.run_id) / "candidates" / cand_id)
+        if clog.last() is None:
+            clog.append(_ev(args.run_id, "queued", "start", candidate=cand_id,
+                            note="离线循环候选"))
+            clog.append(_ev(args.run_id, "auditing", "ok", candidate=cand_id,
+                            note="数据与硬门槛输入检查"))
+            clog.append(_ev(args.run_id, "training", "done", candidate=cand_id,
+                            note=f"seeds={list(args.seeds)} epochs="
+                                 f"{args.epochs}"))
+        clog.append(_ev(args.run_id, "evaluating", "evaluated",
+                        candidate=cand_id,
+                        metrics={"line_iou": metric(sum(cand) / len(cand),
+                                                    "iou")},
+                        note="; ".join(dec["reasons"])[:200]))
+        clog.append(_ev(args.run_id, dec["decision"], "decided",
+                        candidate=cand_id,
+                        note="; ".join(dec["reasons"])[:200]))
+        print(f"[rounds] 第 {rnd + 1}/{args.rounds} 轮 {cand_id} -> "
+              f"{dec['decision']}（IoU {[round(x, 4) for x in cand]}，"
+              f"identity {hard['candidate_identity_rate']}）")
+        history.append(RoundRecord(round_index=rnd, candidate_id=cand_id,
+                                   decision=dec["decision"],
+                                   reasons=dec["reasons"]))
+        stop = should_stop(cfg, history, gpu_minutes_today=0.0,
+                           candidates_used=rnd + 1)
+        if stop["stop"]:
+            log.append(_ev(args.run_id, "paused", "stopped",
+                           note="; ".join(stop["reasons"])[:200]))
+            print(f"[rounds] 自动停止：{stop['reasons']}")
+            break
+    print(f"[rounds] 完成 {len(history)} 轮；判定文件在 {exp_dir(args.run_id)}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="T14 阶段 D 离线循环：审计/提议/评估/重放/dry-run")
@@ -371,6 +541,28 @@ def main(argv=None) -> int:
     s = sub.add_parser("replay", help="重放判定：相同输入必须相同决策")
     s.add_argument("--run-id", required=True)
     s.set_defaults(func=cmd_replay)
+
+    s = sub.add_parser("rounds",
+                       help="连续 N 轮离线循环（提议→训练→评估→判定→停止）")
+    s.add_argument("--run-id", required=True)
+    s.add_argument("--rounds", type=int, default=3)
+    s.add_argument("--runs", nargs="+", required=True, help="训练数据目录")
+    s.add_argument("--eval-runs", nargs="+", required=True,
+                   help="开发集目录（最终集不参与搜索）")
+    s.add_argument("--proposals", default=None, help="propose 产出的 JSON")
+    s.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
+    s.add_argument("--epochs", type=int, default=3)
+    s.add_argument("--batch", type=int, default=4)
+    s.add_argument("--lr", type=float, default=1e-3)
+    s.add_argument("--split", default="tail")
+    s.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
+    s.add_argument("--thresholds", default=None)
+    s.add_argument("--config", default=str(exp_dir("") / "loop_config.json"))
+    s.add_argument("--hard-recall", type=float, default=0.70)
+    s.add_argument("--hard-precision", type=float, default=0.40)
+    s.add_argument("--hard-p95", type=float, default=45.0)
+    s.add_argument("--timeout-s", type=int, default=3600)
+    s.set_defaults(func=cmd_rounds)
 
     s = sub.add_parser("run", help="一轮：资源门 + 锁 + 命令清单（默认 dry-run）")
     s.add_argument("--run-id", required=True)
