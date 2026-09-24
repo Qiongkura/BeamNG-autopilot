@@ -814,6 +814,10 @@ def cmd_rounds(args) -> int:
                         hard_measured.get("inference_ms_p95")),
                     "candidate_identity_rate": (round(sum(idents) / len(idents), 4)
                                                 if idents else None)}
+        _need = (paired.get(pair_metric) or {}).get("seeds_needed_for_effect")
+        if args.equal_steps and _need:
+            print(f"[rounds] 该效应按当前 sd 需要约 {_need} 个 seed 才判得出"
+                  f"（现在 {len(args.seeds)} 个）——先算规模再决定加不加 GPU")
         dec = decide(pairings=paired, thresholds=t,
                      missing_metrics=[k for k, v in paired.items()
                                       if not v.get("n")],
