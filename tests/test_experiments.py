@@ -20,6 +20,8 @@ import pytest
 sys.path.insert(0, os.fspath(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, os.fspath(Path(__file__).resolve().parents[1] / "scripts"))
 
+from beamng_autopilot.experiments import gates  # noqa: E402
+
 
 # ---------------------------------------------------------------------------
 # 缺标签仍有可见漆线 / 部分标签损失屏蔽
@@ -716,3 +718,107 @@ def test_the_paired_interval_uses_a_documented_t_interval():
     assert r2["mean_delta"] > r2["ci95_halfwidth_approx_2sd"], r2
     assert r2["ci95_halfwidth"] > abs(r2["mean_delta"]), r2
     assert r2["verdict"] == "inconclusive", r2
+
+
+def test_a_bad_seed_cannot_hide_behind_the_mean():
+    """A7 反例：单个坏 seed 不能被跨 seed 均值藏掉（方案 §10.2）。
+
+    实测口径：硬门原来只喂"跨 seed 均值"——4 个 seed 的 line_recall 都是 0.9、
+    第 5 个是 0.3，均值 0.78 照样过 0.70。真正待部署的是**具体 checkpoint**，
+    它必须自己满足门槛，所以逐 seed 检查必须进硬门。
+    """
+    t = gates.Thresholds()
+    good = {"line_recall": 0.90, "line_precision": 0.60,
+            "offroad_false_ratio": 0.02, "inference_ms_p95": 20.0,
+            "candidate_identity_rate": 0.80}
+    per_seed = {str(s): dict(good) for s in (42, 43, 44, 45)}
+    per_seed["46"] = {**good, "line_recall": 0.30}       # 一个坏 seed
+    mean = {k: sum(v[k] for v in per_seed.values()) / len(per_seed)
+            for k in good}
+    # 均值口径看不出问题（这就是缺口）
+    assert gates.threshold_violations(mean, t) == [], mean
+    v = gates.per_seed_gate_violations(per_seed, t)
+    assert v and "46" in v[0] and "line_recall" in v[0], v
+    # 逐 seed 违反进硬门 -> rejected（不能被均值抬成 shadow_candidate）
+    dec = gates.decide(pairings=_all_better_pairings(gates, t),
+                      thresholds=t, missing_metrics=[], hard_gate_violations=v)
+    assert dec["decision"] == "rejected", dec
+    assert any("line_recall" in r for r in dec["reasons"]), dec["reasons"]
+
+
+def test_a_bad_scene_cannot_hide_behind_the_pooled_mean():
+    """A7 反例：坏场景不能被合并均值抵消；缺测场景记 UNKNOWN（不是通过）。
+
+    方案 §10.2：关键场景不允许被总体均值抵消，覆盖不足时给 needs_evidence。
+    """
+    t = gates.Thresholds()
+    ok = {"line_recall": 0.90, "line_precision": 0.60,
+          "offroad_false_ratio": 0.02, "inference_ms_p95": 20.0,
+          "candidate_identity_rate": 0.80}
+    per_scene = {"italy/ring_a": dict(ok),
+                 "italy/ring_b": {**ok, "line_precision": 0.15},
+                 "italy/ring_c": dict(ok)}
+    rep = gates.scene_report(per_scene, t)
+    assert rep["violations"] and "ring_b" in rep["violations"][0], rep
+    assert rep["missing"] == [], rep
+    # 只有"没测到"的场景才算缺测 -> needs_evidence（不当通过）
+    per_scene["italy/ring_d"] = {}
+    rep2 = gates.scene_report(per_scene, t)
+    # 分场景只把**已标定**的口径当硬门（像素层 + 该场景耗时）；身份/候选类
+    # 指标单场景候选数可能只有几个，门槛未标定，所以只上报不进硬门。
+    assert len(rep2["missing"]) == len(gates.SCENE_HARD_FIELDS), rep2
+    assert all("ring_d" in x and "UNKNOWN" in x for x in rep2["missing"]), rep2
+    # 两个通道分开：坏场景 -> rejected（测了不达标）；缺测场景 -> needs_evidence
+    # （证据缺失，方案 §10.3 的判定顺序）。混在一起时硬门优先，所以分开断言。
+    dec_bad = gates.decide(pairings=_all_better_pairings(gates, t), thresholds=t,
+                          missing_metrics=[], hard_gate_violations=rep["violations"])
+    assert dec_bad["decision"] == "rejected", dec_bad
+    dec_gap = gates.decide(pairings=_all_better_pairings(gates, t), thresholds=t,
+                          missing_metrics=rep2["missing"],
+                          hard_gate_violations=[])
+    assert dec_gap["decision"] == "needs_evidence", dec_gap
+
+
+def _all_better_pairings(gates, t):
+    """一组"任务指标全面改善"的成对结果（用于把判定拉到只看硬门）。"""
+    seeds = [42, 43, 44, 45, 46]
+    base = {"candidate_identity_rate": 0.62, "line_recall": 0.72,
+            "line_precision": 0.42, "offroad_false_line_px": 1000.0,
+            "inference_ms_p95": 20.0}
+    cand = {"candidate_identity_rate": 0.85, "line_recall": 0.88,
+            "line_precision": 0.58, "offroad_false_line_px": 600.0,
+            "inference_ms_p95": 16.0}
+    a, b = {}, {}
+    for i, s in enumerate(seeds):
+        a[str(s)] = {k: v + (i - 2) * 0.001 for k, v in base.items()}
+        b[str(s)] = {k: v + (i - 2) * 0.001 for k, v in cand.items()}
+    lower = ("offroad_false_line_px", "inference_ms_p95")
+    return {k: gates.paired_compare(k, [a[str(s)][k] for s in seeds],
+                                    [b[str(s)][k] for s in seeds],
+                                    lower_is_better=k in lower)
+            for k in base}
+
+
+def test_an_unfrozen_gate_blocks_promotion_even_when_it_is_measured(tmp_path):
+    """G09/§10.2：门槛未标定时，**测到了也不许当通过**；replay 必须重放同一结论。
+
+    实测缺口：判定文件只落盘 pairings 与硬门违反，replay 从 pairings 重推缺测
+    ——于是"新硬门未标定"这条在线判定加进去、重放时消失，同输入不同决策。
+    """
+    t = gates.Thresholds()
+    cov = gates.paired_compare("candidate_reference_coverage",
+                              [0.80, 0.85], [0.86, 0.90])
+    assert cov["n"] == 2
+    # 未标定 -> 进缺测 -> needs_evidence
+    m = gates.missing_metrics_for({"candidate_reference_coverage": cov},
+                                coverage_gate_frozen=False)
+    assert any("unfrozen" in x for x in m), m
+    dec = gates.decide(pairings={"candidate_reference_coverage": cov}, thresholds=t,
+                      missing_metrics=m, hard_gate_violations=[])
+    assert dec["decision"] == "needs_evidence", dec
+    # 标定后（冻结）同一批数字不再被拦——门本身该由阈值管，不是永远拦住
+    assert gates.missing_metrics_for({"candidate_reference_coverage": cov},
+                                    coverage_gate_frozen=True) == []
+    # 没测到的口径任何时候都算缺测
+    none_cov = {"candidate_reference_coverage": {"metric": "x", "n": 0}}
+    assert gates.missing_metrics_for(none_cov, coverage_gate_frozen=True) ==         ["candidate_reference_coverage"]

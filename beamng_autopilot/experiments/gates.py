@@ -347,27 +347,117 @@ def _noninferior_margin(p: dict, thresholds: Thresholds) -> float:
     return abs(mean) * float(thresholds.noninferior_margin)
 
 
-def threshold_violations(measured: dict, thresholds: Thresholds) -> list:
-    """硬门槛检查：返回违反项（空列表 = 全过）。缺测不算通过。"""
-    out: list[str] = []
-    checks = (
-        ("candidate_identity_rate", thresholds.candidate_identity_rate_min,
-         False),
-        ("line_recall", thresholds.line_recall_min, False),
-        ("line_precision", thresholds.line_precision_min, False),
-        ("offroad_false_ratio", thresholds.offroad_false_ratio_max, True),
-        ("inference_ms_p95", thresholds.inference_ms_p95_max, True),
-    )
-    for name, limit, lower_is_better in checks:
-        v = measured.get(name)
+#: 硬门检查表：``(指标, 门槛, 越小越好)``。逐 seed、分场景与总体共用同一张表
+#: ——换口径只改这里一处，避免三个地方各写一份"什么算过门"。
+HARD_CHECKS = (
+    ("candidate_identity_rate", "candidate_identity_rate_min", False),
+    ("line_recall", "line_recall_min", False),
+    ("line_precision", "line_precision_min", False),
+    ("offroad_false_ratio", "offroad_false_ratio_max", True),
+    ("inference_ms_p95", "inference_ms_p95_max", True),
+)
+
+
+#: 分场景**可当硬门**的指标：像素层三项 + 该场景自己的推理耗时。
+#: 为什么身份/候选类指标不在里面：``candidate_identity_rate`` 的门槛是**总体
+#: 冻结口径**下的值，单场景候选数可能只有几个，按它逐场景卡门会把噪声当结论；
+#: 而"每场景至少多少候选才能单独判身份"这条门槛**尚未标定**——按方案 §10.2
+#: 只能先上报（进 ``per_scene`` 明细），标定后再进硬门。
+SCENE_HARD_FIELDS = ("line_recall", "line_precision", "offroad_false_ratio",
+                     "inference_ms_p95")
+
+
+def hard_split(measured: dict, thresholds: Thresholds,
+               *, fields=None) -> dict:
+    """硬门检查的**拆分**结果：``{"violations": [...], "missing": [指标名]}``。
+
+    方案 §10.3 的判定顺序要求分开："完整测量但硬门失败" → ``rejected``；
+    "证据缺失" → ``needs_evidence``。合并成一个列表就分不出这两种，
+    于是逐 seed / 分场景调用方只能用 ``threshold_violations()``（旧行为，
+    把缺测也写成违反）。
+    """
+    violations, missing = [], []
+    wanted = tuple(fields) if fields is not None else None
+    for name, limit_attr, lower_is_better in HARD_CHECKS:
+        if wanted is not None and name not in wanted:
+            continue
+        limit = getattr(thresholds, limit_attr)
+        v = (measured or {}).get(name)
         if v is None:
-            out.append(f"{name}: UNKNOWN (hard gate needs a measurement)")
+            missing.append(name)
             continue
         if lower_is_better and float(v) > float(limit):
-            out.append(f"{name}: {v} > {limit}")
+            violations.append(f"{name}: {v} > {limit}")
         if not lower_is_better and float(v) < float(limit):
-            out.append(f"{name}: {v} < {limit}")
+            violations.append(f"{name}: {v} < {limit}")
+    return {"violations": violations, "missing": missing}
+
+
+def per_seed_gate_violations(per_seed: dict, thresholds: Thresholds) -> list:
+    """逐 seed 硬门：**每个 seed 的 checkpoint 自己**必须满足门槛（方案 §10.2）。
+
+    为什么不能只看跨 seed 均值：4 个 seed 的 ``line_recall`` 都 0.9、第 5 个
+    0.3，均值 0.78 照样过 0.70——真正要部署的是具体 checkpoint，均值会把这个
+    坏模型藏掉。缺测的 seed 不在这里当违反（走 :func:`per_seed_missing`，
+    判定是 ``needs_evidence`` 而不是"测了不好"）。
+    """
+    out: list[str] = []
+    for seed in sorted(per_seed, key=str):
+        for r in hard_split(per_seed[seed] or {}, thresholds)["violations"]:
+            out.append(f"seed {seed}: {r}")
     return out
+
+
+def per_seed_missing(per_seed: dict, thresholds: Thresholds) -> list:
+    """逐 seed 缺测项（进 ``missing_metrics`` → ``needs_evidence``）。"""
+    out: list[str] = []
+    for seed in sorted(per_seed, key=str):
+        for name in hard_split(per_seed[seed] or {}, thresholds)["missing"]:
+            out.append(f"seed {seed}: {name}: UNKNOWN (hard gate needs a "
+                       f"measurement)")
+    return out
+
+
+def scene_report(per_scene: dict, thresholds: Thresholds, *, fields=None) -> dict:
+    """分场景硬门：坏场景不能被合并均值抵消，缺测场景记 UNKNOWN（§10.2/A7）。
+
+    ``per_scene``：``{场景/组键: 该场景自己的硬门度量}``。返回
+    ``{"violations": [...], "missing": [...]}``，两者分别进判定的硬门与缺测通道。
+    ``fields`` 缺省用 :data:`SCENE_HARD_FIELDS`（像素层 + 该场景耗时）。
+    """
+    wanted = SCENE_HARD_FIELDS if fields is None else tuple(fields)
+    violations, missing = [], []
+    for name in sorted(per_scene, key=str):
+        sp = hard_split(per_scene[name] or {}, thresholds, fields=wanted)
+        violations += [f"scene {name}: {r}" for r in sp["violations"]]
+        missing += [f"scene {name}: {m}: UNKNOWN (hard gate needs a "
+                    f"measurement)" for m in sp["missing"]]
+    return {"violations": violations, "missing": missing}
+
+
+def missing_metrics_for(pairings: dict, *,
+                        coverage_gate_frozen: bool = True) -> list:
+    """判定要用的缺测清单（在线判定与 replay 共用，保证逐字可复现）。
+
+    ``n == 0`` 的配对一律算缺测；另外，**可测候选覆盖率**这个新硬门的阈值尚未
+    标定（``COVERAGE_GATE_FROZEN=False``）时，即使测到了也不许当通过
+    （方案 §10.2：新硬门未完成基线标定前阻止晋级）。把它放在这个纯函数里，
+    replay 才能从判定文件里的 ``coverage_gate_frozen`` 重放出同一结论——
+    否则"在线判 needs_evidence、重放判 rejected"。
+    """
+    out = [k for k, v in (pairings or {}).items() if not (v or {}).get("n")]
+    cov = (pairings or {}).get("candidate_reference_coverage") or {}
+    if not coverage_gate_frozen and cov.get("n"):
+        out.append("candidate_reference_coverage: gate not calibrated "
+                   "(unfrozen)")
+    return out
+
+
+def threshold_violations(measured: dict, thresholds: Thresholds) -> list:
+    """硬门槛检查：返回违反项（空列表 = 全过）。缺测不算通过。"""
+    sp = hard_split(measured, thresholds)
+    return sp["violations"] + [
+        f"{n}: UNKNOWN (hard gate needs a measurement)" for n in sp["missing"]]
 
 
 def budget_report(*, gpu_minutes_used: float, gpu_minutes_limit: float,

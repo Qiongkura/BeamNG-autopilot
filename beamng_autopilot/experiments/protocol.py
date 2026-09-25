@@ -21,7 +21,7 @@ import json
 from .labels import PAINT_SOURCE_RANK
 
 #: 协议版本：定义/覆盖/资格任一处改动都要递增，并写进判定文件
-PROTOCOL_VERSION = "t14-protocol-v2"
+PROTOCOL_VERSION = "t14-protocol-v3"
 
 # ---------------------------------------------------------------------------
 # 指标字典：name -> 定义
@@ -235,9 +235,27 @@ STATISTICS: dict = {
     "raw_distribution_reported": True,
 }
 
+#: 聚合方式（方案 §10.2："分组、聚合方式…一起进哈希"）。为什么它必须进协议：
+#: 同一批数字在"跨 seed 取均值"与"每个 seed 各自过门"下是两个结论——4 个 seed
+#: 的 line_recall 都 0.9、第 5 个 0.3，均值 0.78 过 0.70，但那个 checkpoint
+#: 根本不该部署。改聚合规则就是改验收，所以要哈希。
+AGGREGATION: dict = {
+    "hard_gate": "every seed and every evaluated scene must pass on its own; "
+                 "the cross-seed mean may not rescue a bad seed or scene",
+    "per_seed": "measured per seed; missing counts as UNKNOWN -> needs_evidence",
+    "per_scene": "measured per map/source_id group; a scene with no measurement "
+                 "is UNKNOWN -> needs_evidence",
+    "reported_alongside": ["mean", "macro average", "worst scene", "each seed"],
+}
+
+#: 可测候选覆盖率（G09 新硬门的门槛）**尚未标定**：测到了也不许当通过，
+#: 标定后写进协议并把这个开关翻成 True（方案 §10.2：新硬门未完成基线标定前
+#: 阻止相应晋级，不能为让当前候选过门而调低阈值）。
+COVERAGE_GATE_FROZEN = False
+
 
 def protocol_blob(*, thresholds: dict | None = None) -> dict:
-    """协议快照：定义 + 覆盖 + 资格 + 阈值版本（判定文件里存这份）。"""
+    """协议快照：定义 + 覆盖 + 资格 + 统计 + 聚合 + 阈值版本（判定文件里存这份）。"""
     return {
         "version": PROTOCOL_VERSION,
         "metrics": METRIC_DEFINITIONS,
@@ -247,6 +265,8 @@ def protocol_blob(*, thresholds: dict | None = None) -> dict:
         "source_eligibility": SOURCE_ELIGIBILITY,
         "research_only_ranks": list(RESEARCH_ONLY_RANKS),
         "statistics": STATISTICS,
+        "aggregation": AGGREGATION,
+        "coverage_gate_frozen": bool(COVERAGE_GATE_FROZEN),
         "spatial_buffer_m": SPATIAL_BUFFER_M,
         "spatial_buffer_note": SPATIAL_BUFFER_NOTE,
         "thresholds": dict(thresholds or {}),
