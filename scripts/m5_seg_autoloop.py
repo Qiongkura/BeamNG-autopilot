@@ -36,8 +36,8 @@ from dataclasses import asdict  # noqa: E402
 
 from beamng_autopilot import config  # noqa: E402
 from beamng_autopilot.experiments.controller import (  # noqa: E402
-    InstanceLock, LoopConfig, RoundRecord, plan_once, probe_resources,
-    resource_gate, should_stop,
+    InstanceLock, LoopConfig, MachineLease, RoundRecord, plan_once,
+    probe_resources, resource_gate, should_stop,
 )
 from beamng_autopilot.experiments.events import Event, EventLog, metric  # noqa: E402
 from beamng_autopilot.experiments.gates import (  # noqa: E402
@@ -66,6 +66,15 @@ def newest_thresholds_file() -> Path | None:
         if v > best_v:
             best, best_v = f, v
     return best
+
+
+def machine_lease() -> MachineLease:
+    """机器级学习资源租约（方案 G02）：同一 GPU 上只允许一个重型实验。
+
+    单独一个函数是为了测试能指到 tmp；真实路径固定。
+    """
+    return MachineLease(Path(config.LOGS_DIR) / "experiments"
+                        / "machine_lease.json")
 
 
 def exp_dir(run_id: str) -> Path:
@@ -562,6 +571,17 @@ def cmd_run(args) -> int:
     if not held["acquired"]:
         print(f"[autoloop] 单实例锁：{held['reason']}")
         return 4
+    # 机器级租约（方案 G02）：不同 run 也不能同时做重型实验。
+    # 同进程重复获取是安全的（already_held），run -> rounds 不会自锁。
+    lease = machine_lease()
+    _force = bool(getattr(args, "force_lease", False))
+    held_lease = lease.acquire(force=_force)
+    if not held_lease["acquired"]:
+        print(f"[autoloop] 机器级租约：{held_lease['reason']}")
+        log.append(_ev(args.run_id, "paused", "lease_blocked",
+                       note=held_lease["reason"][:200]))
+        lock.release()
+        return 4
     try:
         plan = plan_once(cfg, run_id=args.run_id,
                          candidate_id=args.candidate_id or "candidate",
@@ -594,6 +614,16 @@ def cmd_run(args) -> int:
                 log.append(_ev(args.run_id, "paused", "resource_blocked",
                                note="; ".join(gate["reasons"])[:200]))
                 return 5
+        # 停止条件必须是**启动硬门**（方案 G01）：原来只打印 stop=true，
+        # 随后照样去采集/训练。采集前、训练前都过这一关（本入口采集在前，
+        # 所以挡住这里就挡住了两者；rounds 内部另有逐轮检查）。
+        if stop["stop"]:
+            print("[autoloop] 停止条件已满足：本轮不采集、不训练")
+            if not cfg.dry_run:
+                log.append(_ev(args.run_id, "paused",
+                               "stopped_before_start",
+                               note="; ".join(stop["reasons"])[:200]))
+            return 8
         if cfg.dry_run:
             print("[autoloop] dry-run：未执行任何训练/采集命令")
             return 0
@@ -659,6 +689,7 @@ def cmd_run(args) -> int:
         print(f"[autoloop] 后台入口结束：{note}")
         return int(rc)
     finally:
+        lease.release()
         lock.release()
 
 
@@ -1244,6 +1275,29 @@ def cmd_rounds(args) -> int:
     cfg = (LoopConfig.load(cfg_path) if cfg_path.exists()
            else LoopConfig(dry_run=True))
     log = _log(args.run_id)
+    # 直接调 rounds 也是重型实验：同样要持机器级租约（方案 G02；
+    # run -> rounds 是同进程，acquire 会返回 already_held，不会自锁）。
+    lease = None
+    if not args.plan_only:
+        lease = machine_lease()
+        got_lease = lease.acquire(force=bool(getattr(args, "force_lease", False)))
+        if not got_lease["acquired"]:
+            print(f"[rounds] 机器级租约：{got_lease['reason']}")
+            log.append(_ev(args.run_id, "paused", "lease_blocked",
+                           note=got_lease["reason"][:200]))
+            return 4
+        # 只有**本次调用新拿到**的租约才由本次释放；run 持有的那份由 run 释放
+        created_here = not got_lease.get("already_held")
+    else:
+        created_here = False
+    try:
+        return _cmd_rounds_inner(args, cfg, log)
+    finally:
+        if lease is not None and created_here:
+            lease.release()
+
+
+def _cmd_rounds_inner(args, cfg, log) -> int:
     if log.last() is None:
         log.append(_ev(args.run_id, "queued", "start",
                        note=f"rounds={args.rounds} seeds={args.seeds}"))
@@ -1642,7 +1696,9 @@ def cmd_rounds(args) -> int:
         history.append(RoundRecord(round_index=rnd, candidate_id=cand_id,
                                    decision=dec["decision"],
                                    reasons=dec["reasons"]))
-        stop = should_stop(cfg, history, gpu_minutes_today=0.0,
+        # 真实累计（方案 G08）：原来传 0，预算停止条件在 rounds 里永远不触发
+        stop = should_stop(cfg, history,
+                           gpu_minutes_today=machine_gpu_minutes_today(),
                            candidates_used=rnd + 1)
         if stop["stop"]:
             log.append(_ev(args.run_id, "paused", "stopped",
@@ -1779,7 +1835,10 @@ def main(argv=None) -> int:
     s.add_argument("--timeout-s", type=int, default=3600)
     s.set_defaults(func=cmd_rounds)
 
-    s = sub.add_parser("run", help="一轮：资源门 + 锁 + 命令清单（默认 dry-run）")
+    s = sub.add_parser("run",
+                       help="一轮：资源门 + 锁 + 命令清单（默认 dry-run）；"
+                            "停止条件满足时 rc=8，资源门未过 rc=5，"
+                            "采集被拦 rc=6/失败 rc=7")
     s.add_argument("--run-id", required=True)
     s.add_argument("--candidate-id", default="")
     s.add_argument("--dataset-id", default="")
@@ -1789,6 +1848,9 @@ def main(argv=None) -> int:
     s.add_argument("--gpu-minutes-today", type=float, default=0.0)
     s.add_argument("--user-active", action="store_true")
     s.add_argument("--train-args", default="")
+    s.add_argument("--force-lease", action="store_true",
+                    help="显式抢走仍存活持有者的机器级租约（长任务"
+                         "心跳过期时才需要；会记 recovery_reason）")
     _add_collect_flags(s)
 
     s.set_defaults(func=cmd_run)

@@ -191,29 +191,154 @@ def test_gpu_minutes_sum_across_run_ids(sandbox, tmp_path, monkeypatch):
     assert runs == {"runA": 10.0, "runB": 5.5}, runs
 
 
+
+
+
 def test_the_closing_event_respects_the_state_machine(sandbox, tmp_path,
+
                                                       monkeypatch):
+
     """整轮失败后的收尾事件也要合法（实测踩到：从 failed 只能到
 
+
+
     queued/paused，写 training 会抛 ValueError，整轮跑完却以 rc=1 结束）。
+
     """
+
     loop, _root, _calls = sandbox
+
     from beamng_autopilot.experiments.events import Event
 
+
+
     def failing_rounds(args):
+
         log = loop._log(args.run_id)
+
         log.append(loop._ev(args.run_id, "failed", "train_error",
+
                             note="boom"))
+
         return 1
 
+
+
     monkeypatch.setattr(loop, "cmd_rounds", failing_rounds)
+
     cfg = _config(tmp_path, rounds=1)
+
     rc = loop.main(["run", "--run-id", "e10", "--no-dry-run", "--config",
+
                     str(cfg)])
+
     assert rc == 1, "rounds 的退出码要透传"
+
     evs = [json.loads(ln) for ln in
+
            (loop.exp_dir("e10") / "events.jsonl").read_text(
+
                encoding="utf-8").splitlines() if ln.strip()]
+
     assert evs[-1]["phase"] == "paused", evs[-1]
+
     assert any(e["status"] == "train_error" for e in evs)
+
     assert Event is not None
+
+
+
+
+
+def test_a_stop_condition_blocks_starting_the_round(sandbox, tmp_path,
+
+                                                    monkeypatch):
+
+    """G01 反例：连续无收益达到上限后，入口**不得再采集/训练**。
+
+
+
+    方案 G01：原实现计算完 should_stop 只打印，随后仍可能进入采集；
+
+    止损必须是**启动硬门**（采集前、训练前都检查，恢复历史后一样）。
+
+    """
+
+    loop, _root, calls = sandbox
+
+    d = loop.exp_dir("e11")
+
+    d.mkdir(parents=True, exist_ok=True)
+
+    for i in range(2):                     # max_rounds_without_gain=2
+
+        (d / f"decision_cand{i}-r{i}.json").write_text(json.dumps({
+
+            "candidate_id": f"cand{i}", "pairings": {}, "hard_gate": {},
+
+            "decision": {"decision": "rejected",
+
+                         "reasons": ["no credible gain"]}}),
+
+            encoding="utf-8")
+
+    collected = []
+
+
+
+    def fake_collect(args, cfg, *, log):
+
+        collected.append(1)
+
+        return None, 6
+
+
+
+    monkeypatch.setattr(loop, "collect_once", fake_collect)
+
+    cfg = _config(tmp_path, max_rounds_without_gain=2, collect="tech")
+
+    rc = loop.main(["run", "--run-id", "e11", "--no-dry-run", "--config",
+
+                    str(cfg)])
+
+    assert not collected, "停止条件满足时不得启动采集"
+
+    assert not calls, "停止条件满足时不得调用 rounds"
+
+    assert rc == 8, f"停止应有专门的退出码，实际 {rc}"
+
+    evs = [json.loads(ln) for ln in
+
+           (d / "events.jsonl").read_text(encoding="utf-8").splitlines()
+
+           if ln.strip()]
+
+    assert any(e.get("status") == "stopped_before_start" for e in evs), evs
+
+
+def test_the_machine_lease_blocks_a_second_run(sandbox, tmp_path,
+                                               monkeypatch):
+    """G02：不同 run 也不能同时做重型实验（机器级租约）。
+
+    旧实现是 run 内锁 + 非原子写 + 6 小时无条件接管；现在是机器级租约，
+    活着的持有者抢不走。测试注入探测函数，不需真进程。
+    """
+    loop, _root, calls = sandbox
+    import time as _t
+    lease_path = tmp_path / "machine_lease.json"
+    monkeypatch.setattr(loop, "machine_lease", lambda: loop.MachineLease(
+        lease_path, alive_fn=lambda p: True,
+        created_fn=lambda p: "t-holder"))
+    lease_path.write_text(json.dumps({
+        "pid": 424242, "created": "t-holder", "t": _t.time(),
+        "hb": _t.time(), "host": "OTHER"}), encoding="utf-8")
+    cfg = _config(tmp_path)
+    rc = loop.main(["run", "--run-id", "e12", "--no-dry-run", "--config",
+                    str(cfg)])
+    assert rc == 4, f"租约被占时应拒绝启动，实际 {rc}"
+    assert not calls, "租约被占时不得调用 rounds"
+    evs = [json.loads(ln) for ln in
+           (loop.exp_dir("e12") / "events.jsonl").read_text(
+               encoding="utf-8").splitlines() if ln.strip()]
+    assert any(e.get("status") == "lease_blocked" for e in evs), evs
