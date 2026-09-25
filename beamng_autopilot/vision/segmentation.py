@@ -157,16 +157,22 @@ def filter_line_shape(line: np.ndarray) -> np.ndarray:
         return line
     n, labels, stats, _ = cv2.connectedComponentsWithStats(
         line.astype(np.uint8), 8)
-    keep = np.zeros_like(line)
-    for i in range(1, n):
-        x, y, cw, ch, area = stats[i]
-        long_side = max(cw, ch)
-        short_side = min(cw, ch)
-        if area >= _LINE_MIN_AREA_PX or (
-                long_side >= 20 and short_side >= 2
-                and long_side >= 2.5 * short_side):
-            keep[labels == i] = True
-    return keep
+    if n <= 1:
+        return np.zeros_like(line)
+    # 判据一个字没改，但不再"每块扫一遍全帧"（`keep[labels == i] = True`）：
+    # 掩码碎成上千块时那会从 ~2 ms 冲到 100 ms 以上——实测（2026-09-25）
+    # 后处理 p95 = 121 ms 里绝大部分就是这种全帧扫描，而驾驶 deadline 看 p95。
+    # 长短边直接取连通域包围盒（与原来的像素极值等价）。
+    area = stats[:, 4].astype(np.int64)
+    cw = stats[:, 2].astype(np.int64)
+    ch = stats[:, 3].astype(np.int64)
+    long_side = np.maximum(cw, ch)
+    short_side = np.minimum(cw, ch)
+    keep_ids = (area >= _LINE_MIN_AREA_PX) | (
+        (long_side >= 20) & (short_side >= 2)
+        & (long_side >= 2.5 * short_side))
+    keep_ids[0] = False                    # 0 号是背景，永远不保留
+    return keep_ids[labels]
 
 
 def constrain_line_to_road(line: np.ndarray, road: np.ndarray,
@@ -218,38 +224,43 @@ def constrain_line_to_road(line: np.ndarray, road: np.ndarray,
     # whole line output scored 0.43 raw and vanished entirely under a
     # plain per-component fraction).
     rows_known = rd.any(axis=1)
-    n, labels, _stats, _ = cv2.connectedComponentsWithStats(
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
         m.astype(np.uint8), 8)
-    keep = np.zeros_like(m)
-    for i in range(1, n):
-        comp = labels == i
-        judged = comp & rows_known[:, None]
-        n_judged = int(judged.sum())
-        if n_judged <= 0:
-            keep |= comp          # nothing in this component can be judged
-            continue
-        inside = float(np.count_nonzero(comp & rd)) / float(n_judged)
-        if inside >= float(keep_frac):
-            keep |= comp
-            continue
-        # Second tier: a clearly LINE-SHAPED stroke that is partly on the
-        # road survives.  Without it a checkpoint whose lines run mostly
-        # just outside the road mask loses its entire output (measured:
-        # components at 0.43 / 0.33 / 0.44 -> line IoU 0.0 where the raw
-        # mask scored 0.43), and paint is exactly the class that runs off
-        # the end of a truncated road mask.
-        if elongated_frac is None:
-            continue                       # tier disabled on purpose
-        if inside < float(elongated_frac):
-            continue
-        ys, xs = np.nonzero(comp)
-        if len(ys) == 0:
-            continue
-        long_side = max(int(xs.max() - xs.min()) + 1, int(ys.max() - ys.min()) + 1)
-        short_side = min(int(xs.max() - xs.min()) + 1, int(ys.max() - ys.min()) + 1)
-        if long_side >= 20 and short_side >= 1 and long_side >= 2.5 * short_side:
-            keep |= comp
-    return keep
+    if n <= 1:
+        return np.zeros_like(m)
+    # 判据逐块等价，但**一次直方图**就把"每块多少像素 / 其中多少在已知行内 /
+    # 多少在膨胀路面内"算完，不再每块扫全帧。实测（2026-09-25）：漆线掩码
+    # 碎掉的帧上块数上千，原来的循环把这个 stage 从 ~2 ms 推到 59 ms/帧，
+    # 整条链的 p95 = 121 ms 就是它撑起来的；驾驶 deadline 看的就是 p95。
+    on_road = np.bincount(labels[rd].ravel(), minlength=n)
+    if rows_known.all():
+        judged = np.bincount(labels.ravel(), minlength=n)
+    else:
+        judged = np.bincount(labels[rows_known].ravel(), minlength=n)
+    n_judged = judged.astype(np.float64)
+    inside = np.divide(on_road.astype(np.float64),
+                       np.maximum(n_judged, 1.0))
+    keep_ids = np.zeros(n, bool)
+    # 一行已知像素都没有的块 -> "无法判断" -> 整块保留（原实现的同一分支）
+    keep_ids[1:] = (n_judged[1:] <= 0) | (inside[1:] >= float(keep_frac))
+    # Second tier: a clearly LINE-SHAPED stroke that is partly on the
+    # road survives.  Without it a checkpoint whose lines run mostly
+    # just outside the road mask loses its entire output (measured:
+    # components at 0.43 / 0.33 / 0.44 -> line IoU 0.0 where the raw
+    # mask scored 0.43), and paint is exactly the class that runs off
+    # the end of a truncated road mask.
+    if elongated_frac is not None:
+        cw = stats[:, 2].astype(np.int64)
+        ch = stats[:, 3].astype(np.int64)
+        long_side = np.maximum(cw, ch)
+        short_side = np.minimum(cw, ch)
+        shape_ok = ((long_side >= 20) & (short_side >= 1)
+                    & (long_side >= 2.5 * short_side))
+        cand = ((~keep_ids) & (n_judged > 0)
+                & (inside >= float(elongated_frac)))
+        keep_ids |= cand & shape_ok
+    keep_ids[0] = False                # 0 号是背景，永远不保留
+    return keep_ids[labels]
 
 
 class SegUNet(nn.Module):
