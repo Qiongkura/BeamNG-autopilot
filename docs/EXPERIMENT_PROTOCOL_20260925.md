@@ -1,19 +1,23 @@
 # 实验协议 v2（2026-09-25 冻结；v1 已升版）
 
-**机器可读版本**：`docs/metric_protocol_v2.json`（定义 + 覆盖 + 来源资格 + **统计方法** +
-**空间隔离缓冲** + 阈值，含 `hash = fa1f9c9f769a6204`；无阈值调用时为 `e8f586c55f9b2ae1`）。
-v1 的 JSON 保留为历史（`docs/metric_protocol_v1.json`，hash `36b5e5181ef5fff1`）——
-旧协议路径不能消失，否则历史判定会被"悄悄改用新口径"。
+**机器可读版本**：`docs/metric_protocol_v3.json`（定义 + 覆盖 + 来源资格 + **统计方法** +
+**聚合方式** + **空间隔离缓冲** + 阈值，协议版本 `t14-protocol-v3`，含
+`hash = ed85bf8f904b3c78`；无阈值调用时为 `e1b0139051cefa9a`）。
+历史 JSON 保留：`docs/metric_protocol_v2.json`（`fa1f9c9f769a6204`）、
+`docs/metric_protocol_v1.json`（`36b5e5181ef5fff1`）——旧协议路径不能消失，
+否则历史判定会被"悄悄改用新口径"。
 本文件是人读版；两者内容必须一致，改任何一处都要递增 `PROTOCOL_VERSION` 并重新生成。
 
 **哈希变更史**（判定文件按写入时的哈希留档，不与新哈希混比）：
-`36b5e5181ef5fff1`（v1）→ `1f6fe8de6f0cae66`（v2 初版：t 区间）→ `fa1f9c9f769a6204`
-（v2 现版：加入空间隔离缓冲 50 m；**同时含阈值**，所以与同版本的无阈值哈希不同）。
-加缓冲意味着 W0 冻结快照里的旧哈希不再代表当前准入口径，凡引用"当前协议"的地方
-必须重新生成，而不是沿用旧数字。
+`36b5e5181ef5fff1`（v1）→ `1f6fe8de6f0cae66`（v2 初版：t 区间）→
+`fa1f9c9f769a6204`（v2：加空间隔离缓冲 50 m）→ `ed85bf8f904b3c78`
+（v3：加**聚合方式**与"覆盖率门槛未标定"标记；含阈值的哈希与无阈值的不同）。
+每一次变更都意味着旧判定不能与新口径混比，凡引用"当前协议"的地方必须重新生成。
 
 **冻结基线快照**：`logs/experiments/t14_w0_20260925/baseline_freeze_v2_protocol.json`
-（协议 `fa1f9c9f769a6204`、commit `f267f01983df`、Python/Torch/CUDA/OpenCV 版本、
+（协议 `fa1f9c9f769a6204`——v2；v3 的快照在 `baseline_freeze_v3_protocol.json`，
+协议 `ed85bf8f904b3c78`。两份都是只读历史，各自标注自己的协议哈希。
+旧快照的 commit `f267f01983df`、Python/Torch/CUDA/OpenCV 版本、
 GPU、相机契约 536×403、生产模型 `model:production` sha16 `b16a734d67f3c0de`、
 显式数据清单）。同目录的 `baseline_freeze.json` 是 W0 时点的旧快照
 （协议 `1f6fe8de6f0cae66`，加空间缓冲之前），**保留为历史、不覆盖**；
@@ -104,6 +108,25 @@ GPU、相机契约 536×403、生产模型 `model:production` sha16 `b16a734d67f
 用途不符**时一律拒绝，并把每次尝试（含拒绝原因）追加进只增不改的账本
 （`final_set_ledger.jsonl`）。**一次确认消耗一次访问**：失败后不得对着同一最终集调参再
 宣称独立验证，旧集降为已消费诊断集，新一轮另冻结未使用场景（方案 §7）。
+
+## 5.5 聚合方式：均值不能替 seed/场景过门（v3 新增）
+
+同一批数字在"跨 seed 取均值"与"每个 seed 各自过门"下是两个结论，所以聚合方式
+本身进协议哈希（`AGGREGATION`）。规则：
+
+* **硬门三路并查**：总体均值 + **每个 seed** + **每个场景**（`map/source_id` 组）。
+  4 个 seed 的 `line_recall` 都 0.9、第 5 个 0.3，均值 0.78 过 0.70，
+  但那个 checkpoint 不该部署——逐 seed 检查会把它挡下（A7）；
+* **分场景只把已标定的口径当硬门**（像素三项 + 该场景耗时）。候选/身份类指标
+  单场景候选数可能只有几个，"每场景至少多少候选才能单独判身份"这条门槛
+  **尚未标定**，所以只上报（`per_scene_candidates`）不进硬门；
+* **缺测分通道**：坏场景/坏 seed（测了不达标）→ `rejected`；
+  没测到 → `needs_evidence`。两者不能混成一个列表（§10.3 判定顺序）；
+* **可测候选覆盖率门槛未冻结**（`coverage_gate_frozen: false`）：即使测到了也
+  进缺测通道阻止晋级，直到在独立数据上标定出新阈值并写进协议；
+* 报告同时保留：均值、宏平均、**最差场景**、**每个 seed**（§10.2）。
+* 判定文件落盘 `hard_by_seed` / `per_scene` / `missing_metrics` 原始测量，
+  `replay` 读回同一份——"在线判 needs_evidence、重放判 rejected"是不允许的。
 
 ## 6. 比较与结论规则
 
