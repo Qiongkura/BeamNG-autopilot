@@ -48,8 +48,12 @@ if ($Champion) { $argsList += @('--champion', $Champion) }
 & $py @argsList
 if ($LASTEXITCODE -ne 0) { Write-Error "render failed (rc=$LASTEXITCODE)"; exit $LASTEXITCODE }
 
+# 根 URL 直接就是看板本身（不是运行清单）：把这一份同时写成 index.html
+Copy-Item -Force $out (Join-Path $outDir 'index.html')
+
 Write-Host ""
 Write-Host "看板已生成: $out" -ForegroundColor Green
+Write-Host "根地址即本页: http://127.0.0.1:8761/（每次渲染自动指向最新运行）"
 $url = 'file:///' + ($out -replace '\\', '/')
 Write-Host "浏览器可开: $url"
 Write-Host "（这是静态页面，关掉不影响任何训练；8760 那个是另一个实时监控程序）"

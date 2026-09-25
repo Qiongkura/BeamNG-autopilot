@@ -2061,7 +2061,55 @@ def _cards_view(ctx: dict) -> str:
     for sec in (_decisions_view(ctx), _dl_params_view(ctx), _data_view(ctx),
                 _resources_view(ctx), _final_view(ctx), _paths_view(ctx)):
         cards.append(_card_wide_from_section(sec))
+    cards.append(_runs_card(ctx))          # 一个入口页：运行 ID 配人读标签
     return "<main>" + "".join(cards) + "</main>"
+
+
+#: 运行 ID 前缀 → 人读标签（显示用；来源是 ID 本身，不是重新定义事实）。
+_RUN_LABELS = (
+    ("entry_accept", "后台入口验收（多轮/淘汰/中断恢复）"),
+    ("plateau_arm", "平台期两臂对比（主结论）"),
+    ("plateau_meta", "单臂训练（看板字段验证，含逐 step 指标）"),
+    ("plateau_live", "单臂训练（给实时监控页看的）"),
+    ("dlparams_probe", "超参字段探针（2 epoch 小实验）"),
+    ("monitor_e2e", "监控链路自测"),
+    ("monitor_check", "监控链路自测"),
+    ("roads3", "等步数/早停对照（road-only）"),
+    ("realgate", "数据准入门实测（未训练）"),
+)
+
+
+def _run_label_cn(name: str) -> str:
+    for key, label in _RUN_LABELS:
+        if key in name:
+            return label
+    return "实验运行"
+
+
+def _runs_card(ctx: dict) -> str:
+    """本次运行 + 历史运行：一个入口页，运行 ID 不再让人猜。"""
+    root = _run_root(ctx)
+    out_path = Path(str(ctx.get("out_path") or ""))
+    here = root.name if root is not None else "未指定"
+    rows = [f'<tr><td class="mono">{_esc(here)}</td>'
+            f'<td>{_esc(_run_label_cn(here))}</td><td class="ok">本页</td></tr>']
+    siblings = []
+    if out_path.parent.exists():
+        for hp in sorted(out_path.parent.glob("*.html")):
+            if hp.name in ("index.html", out_path.name):
+                continue
+            siblings.append(hp)
+    for hp in siblings[:12]:
+        rows.append(f'<tr><td class="mono">{_esc(hp.stem)}</td>'
+                    f'<td>{_esc(_run_label_cn(hp.stem))}</td>'
+                    f'<td><a href="{_esc(hp.name)}">打开</a></td></tr>')
+    body = ("<table><tr><th>运行 ID</th><th>是什么</th><th>链接</th></tr>"
+            + "".join(rows) + "</table>"
+            '<p class="hint">“本页”= 当前这一份；其余是历史运行，点开是同目录的'
+            '另一份 HTML。运行 ID 是执行时的目录名，这里只是给它配了人读标签。</p>')
+    return ('<div class="card wide"><h3>本次运行与历史运行</h3>'
+            '<div class="sub">一个入口页：默认显示最新的那次实验</div>'
+            f'<div>{body}</div></div>')
 
 
 def _card_wide_from_section(html: str) -> str:
