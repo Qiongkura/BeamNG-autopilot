@@ -613,3 +613,30 @@ def test_seeds_needed_for_effect_tells_you_when_to_stop() -> None:
                           [0.4239, 0.5396, 0.4242])
     assert real["verdict"] == "inconclusive"
     assert real["seeds_needed_for_effect"] == 12
+
+def test_a_non_positive_daily_cap_means_no_cap():
+    """每日 GPU 上限：`<= 0` = 不设上限（用户 2026-09-25 的明确指示）。
+
+    上限机制本身必须还在（填数字就生效），且"不设上限"要**说出来**——资源门
+    打印警告说明依据，而不是静默放行；账本照记，随时能看到今天用了多少。
+    """
+    from beamng_autopilot.experiments.controller import (
+        LoopConfig, ResourceState, resource_gate, should_stop,
+    )
+
+    st = ResourceState(now_hour=12, free_vram_mb=9000.0, free_disk_gb=50.0,
+                       gpu_minutes_today=999.0)
+    free = resource_gate(LoopConfig(dry_run=False, daily_gpu_minutes=0.0), st)
+    assert free["allowed"] is True, free
+    assert any("不设上限" in w for w in free["warnings"]), free["warnings"]
+    assert should_stop(LoopConfig(daily_gpu_minutes=0.0), [],
+                       gpu_minutes_today=999.0, candidates_used=0)["stop"] is False
+
+    capped = resource_gate(LoopConfig(dry_run=False, daily_gpu_minutes=60.0), st)
+    assert capped["allowed"] is False, capped
+    assert any("exhausted" in r for r in capped["reasons"]), capped
+    assert should_stop(LoopConfig(daily_gpu_minutes=60.0), [],
+                       gpu_minutes_today=999.0, candidates_used=0)["stop"] is True
+    # 负值同样按"不设上限"处理（配置写 -1 不是"立刻停"）
+    neg = resource_gate(LoopConfig(dry_run=False, daily_gpu_minutes=-1.0), st)
+    assert neg["allowed"] is True, neg

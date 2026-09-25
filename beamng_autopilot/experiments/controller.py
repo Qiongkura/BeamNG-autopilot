@@ -30,7 +30,10 @@ class LoopConfig:
     dataset_manifest: str = ""
     experiments_root: str = "logs/experiments"
     collect: str = "off"                 # off | tech（默认 off，待用户授权）
-    daily_gpu_minutes: float = 120.0
+    # 每日 GPU 时长上限（分钟）。**<= 0 = 不设上限**。
+    # 用户 2026-09-25 明确："不用限制 120min，只要我没说你就可以用"——
+    # 所以工作配置里改成不设上限；上限机制本身留着（要收紧时填数字就行）。
+    daily_gpu_minutes: float = 0.0
     max_wall_minutes: float = 180.0      # 单次连续运行上限
     window_start_hour: int = 0           # 空闲窗口（本地时间，闭区间起点）
     window_end_hour: int = 24
@@ -97,6 +100,14 @@ class LoopConfig:
 
 
 # ---------------------------------------------------------------------------
+def _cap_enabled(minutes) -> bool:
+    """上限是否生效：``<= 0`` = 不设上限（用户 2026-09-25 的指示）。"""
+    try:
+        return float(minutes) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 @dataclass
 class ResourceState:
     now_hour: int
@@ -120,10 +131,16 @@ def resource_gate(cfg: LoopConfig, st: ResourceState) -> dict:
             reasons.append(f"outside the idle window "
                            f"[{cfg.window_start_hour},{cfg.window_end_hour}) "
                            f"- now {st.now_hour}")
-    if st.gpu_minutes_today >= cfg.daily_gpu_minutes:
+    _cap = _cap_enabled(cfg.daily_gpu_minutes)
+    if _cap and st.gpu_minutes_today >= cfg.daily_gpu_minutes:
         reasons.append(f"daily GPU budget exhausted "
                        f"({st.gpu_minutes_today:.0f} >= "
                        f"{cfg.daily_gpu_minutes:.0f} min)")
+    elif not _cap:
+        warnings.append(
+            f"daily GPU budget: 不设上限（今天已用 "
+            f"{st.gpu_minutes_today:.1f} min）"
+            "——按用户 2026-09-25 的明确指示：没说停就可以用")
     if st.free_vram_mb < cfg.min_free_vram_mb:
         reasons.append(f"free VRAM {st.free_vram_mb:.0f} MB < "
                        f"{cfg.min_free_vram_mb:.0f} MB")
@@ -348,7 +365,8 @@ def should_stop(cfg: LoopConfig, history: list[RoundRecord], *,
     if streak >= cfg.max_rounds_without_gain:
         reasons.append(f"{streak} consecutive rounds without a credible gain "
                        f"(limit {cfg.max_rounds_without_gain})")
-    if gpu_minutes_today >= cfg.daily_gpu_minutes:
+    if _cap_enabled(cfg.daily_gpu_minutes) and \
+            gpu_minutes_today >= cfg.daily_gpu_minutes:
         reasons.append("daily GPU budget exhausted")
     if candidates_used >= cfg.max_candidates:
         reasons.append(f"candidate budget exhausted "
