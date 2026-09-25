@@ -259,8 +259,18 @@ def decide(*, pairings: dict, thresholds: Thresholds,
         return {"decision": "needs_evidence", "reasons": [
             f"{m}: not measured" for m in missing_metrics]}
 
-    n_seeds = min((p.get("n") or 0) for p in pairings.values()) \
-        if pairings else 0
+    # 只按**有测量**的配对算 seed 数：没测到的口径（n=0）走
+    # missing_metrics 去 needs_evidence，不能把整个判定一起拉成“样本不足”
+    # （实测踩到：新增两个未测口径后，本来能晋级的判定变成了
+    # needs_evidence）。
+    _measured = [p for p in (pairings or {}).values() if (p.get("n") or 0) > 0]
+    n_seeds = min((p.get("n") for p in _measured), default=0)
+    # 一个任务主指标都没测到：像素代理（IoU）不能替它下结论（方案 §10.3：
+    # "像素 candidate_better 只是研究结论，不能直接变成模型晋级"）。
+    if not [n for n in PRIMARY_ORDER if (pairings.get(n) or {}).get("n")]:
+        return {"decision": "needs_evidence", "reasons": [
+            "no primary (task) metric was measured: a pixel proxy alone "
+            "cannot promote"]}
     if n_seeds < int(thresholds.min_seeds):
         return {"decision": "needs_evidence", "reasons": [
             f"only {n_seeds} paired seeds < required "
