@@ -640,3 +640,35 @@ def test_a_non_positive_daily_cap_means_no_cap():
     # 负值同样按"不设上限"处理（配置写 -1 不是"立刻停"）
     neg = resource_gate(LoopConfig(dry_run=False, daily_gpu_minutes=-1.0), st)
     assert neg["allowed"] is True, neg
+
+
+def test_paint_usable_is_separate_from_valid():
+    """标线真值：能学（usable）与 能判（valid）必须分开。
+
+    实测（2026-09-25）：引擎标注的漆线类**存在但不完整**
+    （覆盖 RGB 漆线候选约 0.61）——不能当门槛真值，但可以当弱监督。
+    只用一个 valid 会把"不能判"误当成"不能学"，白白丢掉唯一的
+    标线监督。默认来源（engine_annotation）行为一字未变：usable=False。
+    """
+    import numpy as np
+
+    from beamng_autopilot.experiments.labels import (
+        ClassQuality, PAINT_SOURCE_RANK, audit_label,
+    )
+
+    lab = np.zeros((20, 30), np.uint8)
+    lab[5:15, :] = 1
+    lab[10, :8] = 2
+    q = audit_label(lab, paint_source="engine_annotation").paint
+    assert (q.valid, q.usable) == (False, False), q
+    assert "不完整" in q.reason or "incomplete" in q.reason, q.reason
+    q2 = audit_label(lab, paint_source="engine_annotation_partial").paint
+    assert (q2.valid, q2.usable) == (False, True), q2
+    q3 = audit_label(lab, paint_source="human_revision").paint
+    assert (q3.valid, q3.usable) == (True, True), q3
+    assert PAINT_SOURCE_RANK["engine_annotation_partial"] == "pseudo"
+    # 老调用方语义不变：usable 缺省等于 valid
+    assert ClassQuality(True, "x").usable is True
+    assert ClassQuality(False, "x").usable is False
+    assert set(ClassQuality(True, "x").as_dict()) == {"valid", "reason",
+                                                      "pixels", "usable"}

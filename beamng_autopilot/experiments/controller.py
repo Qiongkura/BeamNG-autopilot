@@ -59,6 +59,11 @@ class LoopConfig:
     allow_road_only: bool = False
     equal_steps: bool = True
     trainer_script: str = "m5_train_seg.py"
+    # 研究臂（弱监督）：漆线真值来源逐 run 指定
+    # （"RUN=SOURCE"）。给了就开启 line 通道训练，但判定记
+    # research_only、不允许晋级（真值不完整）。
+    paint_sources: tuple = ()
+    research_arm: bool = False
     # ---- 无人值守采集（用户 2026-09-25 授权；见 experiments/collection.py）---
     # 这些进 config_hash：采集参数一改，事件里的 config_hash 就跟着变，候选与
     # 配置仍然一一对应。
@@ -87,6 +92,8 @@ class LoopConfig:
             known["seeds"] = tuple(known["seeds"])
         if "collect_roles" in known:
             known["collect_roles"] = tuple(known["collect_roles"])
+        if "paint_sources" in known:
+            known["paint_sources"] = tuple(known["paint_sources"])
         if "collect_teleport" in known:
             known["collect_teleport"] = tuple(known["collect_teleport"])
         return cls(**known)
