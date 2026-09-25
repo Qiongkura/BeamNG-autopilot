@@ -3232,6 +3232,65 @@ def _closed_loop_state(ctx: dict) -> dict:
     return found
 
 
+def _guard_state(run_dir) -> dict:
+    """运行保护观测：入口每次启动写的 `resource_state.json`（方案 §8.2/W6）。
+
+    **未接入就是未接入**：用户活动信号缺失时 ``user_active=None``、
+    ``source="not connected"``，页面必须显示"未接入"，不能显示成"用户不在"。
+    """
+    if run_dir is None:
+        return {"readable": False, "error": "没有 run 目录"}
+    p = Path(run_dir) / "resource_state.json"
+    if not p.is_file():
+        return {"readable": False, "error": "还没有资源观测（入口未跑过）"}
+    try:
+        return {"readable": True, "state": json.loads(p.read_text(
+            encoding="utf-8"))}
+    except Exception as e:                                 # noqa: BLE001
+        return {"readable": False, "error": f"读不了：{e}"}
+
+
+def _guard_view(ctx: dict) -> str:
+    """资源门 / 墙钟 / 用户活动信号——"未测不显示零"同样适用。"""
+    g = ctx.get("guard") or {}
+    out = ["<h3>运行保护（资源门 / 墙钟 / 用户活动）</h3>"]
+    if not g.get("readable"):
+        out.append("<p>" + _unknown(f"资源观测不可读：{g.get('error')}",
+                                    level=LEVEL_TRAIN) + "</p>")
+        return "".join(out)
+    st = g["state"]
+    src = str(st.get("user_activity_source") or "not connected")
+    idle = st.get("user_idle_s")
+    active = st.get("user_active")
+    if src in ("", "not connected", "unknown") or active is None:
+        act = _unknown("未接入：无法按用户活动暂停（不能声称已实现随用随停）",
+                       level=LEVEL_TRAIN)
+    else:
+        act = Evidence(name="user_active", level=LEVEL_TRAIN,
+                       value=1.0 if active else 0.0, unit="bool").cell()
+    wall = st.get("wall_minutes")
+    limit = st.get("max_wall_minutes")
+    wall_txt = ("未测" if wall is None else f"{float(wall):.1f} min")
+    limit_txt = ("不限制" if not limit or float(limit) <= 0
+                 else f"{float(limit):.0f} min")
+    rows = [
+        ("用户活动信号", act),
+        ("信号来源", _esc(src)),
+        ("原始空闲秒数", ("未测" if idle is None else f"{float(idle):.1f} s")),
+        ("本次连续运行", f"{wall_txt} / 上限 {limit_txt}"),
+        ("资源门", ("通过" if st.get("allowed") else
+                    "阻止：" + "；".join(st.get("reasons") or []))),
+        ("观测时间", _esc(str(st.get("ts") or ""))),
+    ]
+    out.append("<table><tr><th>项</th><th>值</th></tr>")
+    for k, v in rows:
+        out.append(f"<tr><td>{_esc(k)}</td><td>{v}</td></tr>")
+    out.append("</table>")
+    for w in (st.get("warnings") or [])[:4]:
+        out.append(f'<p class="hint">{_esc(w)}</p>')
+    return "".join(out)
+
+
 def _resources_view(ctx: dict) -> str:
     out = ['<section id="resources"><h2>资源与闭环</h2>']
     ev = ctx["eval"]
@@ -3279,6 +3338,7 @@ def _resources_view(ctx: dict) -> str:
     else:
         out.append("<p>" + _unknown("事件流里没有资源指标（GPU 显存/训练速度/"
                                     "每轮耗时）", level=LEVEL_TRAIN) + "</p>")
+    out.append(_guard_view(ctx))
     out.append("<h3>闭环字段</h3>")
     found = _closed_loop_state(ctx)
     if found:
@@ -3348,6 +3408,7 @@ def build_context(args: argparse.Namespace) -> dict:
             out_dir),
         "tasks": _task_state(
             Path(args.tasks) if getattr(args, "tasks", None) else None),
+        "guard": _guard_state(run_dir),
     }
     return ctx
 

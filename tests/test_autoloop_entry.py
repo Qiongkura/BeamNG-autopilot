@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -76,12 +77,51 @@ def sandbox(tmp_path, monkeypatch):
     return loop, tmp_path, calls
 
 
+def test_the_wall_clock_limit_actually_stops_the_entry(sandbox, tmp_path):
+    """G08：`max_wall_minutes` 真的能停（不是配置里的装饰）。
+
+    起点落在 run 目录：这里预置一个"已经跑了 3 小时"的起点，配置上限 60 分钟
+    -> 入口必须**在采集/训练之前**停下（rc=8）并写事件。
+    """
+    loop, root, calls = sandbox
+    cfg = _config(tmp_path, max_wall_minutes=60.0, collect="off")
+    d = loop.exp_dir("e20")
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "run_state.json").write_text(json.dumps(
+        {"started_at": time.time() - 3 * 3600}), encoding="utf-8")
+    rc = loop.main(["run", "--run-id", "e20", "--no-dry-run", "--config",
+                    str(cfg), "--user-inactive"])
+    assert rc == 8, f"墙钟到顶应走停止路径（rc=8），实际 {rc}"
+    assert not calls, "墙钟到顶时不得调用 rounds"
+    evs = [json.loads(ln) for ln in (d / "events.jsonl").read_text(
+        encoding="utf-8").splitlines() if ln.strip()]
+    assert any("wall clock" in (e.get("note") or "") for e in evs), evs
+    # 停止后开新一轮：起点被清掉（否则下次启动还会立刻停）
+    assert not (d / "run_state.json").exists(), "停止后应重开墙钟"
+
+
+def test_a_declared_active_user_pauses_before_any_work(sandbox, tmp_path):
+    """G08：声明用户在用时，资源门在采集/训练之前拦下（rc=5）。"""
+    loop, root, calls = sandbox
+    cfg = _config(tmp_path, collect="off")
+    rc = loop.main(["run", "--run-id", "e21", "--no-dry-run", "--config",
+                    str(cfg), "--user-active"])
+    assert rc == 5, f"用户在用应被资源门拦下，实际 {rc}"
+    assert not calls
+    evs = [json.loads(ln) for ln in (loop.exp_dir("e21") / "events.jsonl"
+                                     ).read_text(encoding="utf-8").splitlines()
+           if ln.strip()]
+    assert any(e.get("status") == "resource_blocked" for e in evs), evs
+    assert any("user is using the machine" in (e.get("note") or "")
+               for e in evs), evs
+
+
 def test_run_no_dry_run_reuses_the_rounds_flow_and_records_the_budget(
         sandbox, tmp_path):
     loop, _root, calls = sandbox
     cfg = _config(tmp_path)
     rc = loop.main(["run", "--run-id", "e1", "--no-dry-run", "--config",
-                    str(cfg)])
+                    str(cfg), "--user-inactive"])
     assert calls, "非 dry-run 必须真的调用 rounds 流程"
     a = calls[0]
     assert a.rounds == 2 and a.allow_road_only is True
@@ -109,7 +149,7 @@ def test_the_daily_budget_blocks_the_entry_point_before_training(
         _t.strftime("%Y-%m-%d"): {"minutes": 999.0}}), encoding="utf-8")
     cfg = _config(tmp_path, daily_gpu_minutes=120.0)
     rc = loop.main(["run", "--run-id", "e2", "--no-dry-run", "--config",
-                    str(cfg)])
+                    str(cfg), "--user-inactive"])
     assert not calls, "预算耗尽时不得调用 rounds"
     assert rc == 5
     evs = [json.loads(ln) for ln in
@@ -166,7 +206,7 @@ def test_the_daily_gpu_cap_counts_the_whole_machine(sandbox, tmp_path,
         encoding="utf-8")
     cfg = _config(tmp_path, daily_gpu_minutes=120.0)
     rc = loop.main(["run", "--run-id", "e9", "--no-dry-run", "--config",
-                    str(cfg)])
+                    str(cfg), "--user-inactive"])
     assert not calls, "机器合计超上限就不能再训练"
     assert rc == 5
     evs = [json.loads(ln) for ln in
@@ -230,7 +270,7 @@ def test_the_closing_event_respects_the_state_machine(sandbox, tmp_path,
 
     rc = loop.main(["run", "--run-id", "e10", "--no-dry-run", "--config",
 
-                    str(cfg)])
+                    str(cfg), "--user-inactive"])
 
     assert rc == 1, "rounds 的退出码要透传"
 
@@ -300,7 +340,7 @@ def test_a_stop_condition_blocks_starting_the_round(sandbox, tmp_path,
 
     rc = loop.main(["run", "--run-id", "e11", "--no-dry-run", "--config",
 
-                    str(cfg)])
+                    str(cfg), "--user-inactive"])
 
     assert not collected, "停止条件满足时不得启动采集"
 
@@ -317,28 +357,56 @@ def test_a_stop_condition_blocks_starting_the_round(sandbox, tmp_path,
     assert any(e.get("status") == "stopped_before_start" for e in evs), evs
 
 
+
+
+
 def test_the_machine_lease_blocks_a_second_run(sandbox, tmp_path,
+
                                                monkeypatch):
+
     """G02：不同 run 也不能同时做重型实验（机器级租约）。
 
+
+
     旧实现是 run 内锁 + 非原子写 + 6 小时无条件接管；现在是机器级租约，
+
     活着的持有者抢不走。测试注入探测函数，不需真进程。
+
     """
+
     loop, _root, calls = sandbox
+
     import time as _t
+
     lease_path = tmp_path / "machine_lease.json"
+
     monkeypatch.setattr(loop, "machine_lease", lambda: loop.MachineLease(
+
         lease_path, alive_fn=lambda p: True,
+
         created_fn=lambda p: "t-holder"))
+
     lease_path.write_text(json.dumps({
+
         "pid": 424242, "created": "t-holder", "t": _t.time(),
+
         "hb": _t.time(), "host": "OTHER"}), encoding="utf-8")
+
     cfg = _config(tmp_path)
+
     rc = loop.main(["run", "--run-id", "e12", "--no-dry-run", "--config",
-                    str(cfg)])
+
+                    str(cfg), "--user-inactive"])
+
     assert rc == 4, f"租约被占时应拒绝启动，实际 {rc}"
+
     assert not calls, "租约被占时不得调用 rounds"
+
     evs = [json.loads(ln) for ln in
+
            (loop.exp_dir("e12") / "events.jsonl").read_text(
+
                encoding="utf-8").splitlines() if ln.strip()]
+
     assert any(e.get("status") == "lease_blocked" for e in evs), evs
+

@@ -888,3 +888,32 @@ def test_params_table_reads_the_newest_checkpoints(tmp_path, monkeypatch):
     assert "aaa_old" not in section, "名额被老 run 占满就是那个缺陷"
     assert "834931" in section and "T_max=48" in section.replace(" ", "")
 
+
+def test_the_resource_guard_view_shows_an_unconnected_signal_as_unmeasured(
+        tmp_path):
+    """W6/§8.2：看板必须显示"未接入"，不能把缺失的活动信号画成"用户不在"。"""
+    mod = dash          # 本文件已 import 过，直接用（别再加载第二份模块）
+    run = tmp_path / "run"
+    run.mkdir()
+    (run / "resource_state.json").write_text(json.dumps({
+        "ts": "2026-09-25T10:00:00", "user_active": None, "user_idle_s": None,
+        "user_activity_source": "not connected",
+        "wall_minutes": 12.5, "max_wall_minutes": 180.0, "allowed": True,
+        "reasons": [], "warnings": ["user activity signal 未接入"]}),
+        encoding="utf-8")
+    html = mod._guard_view({"guard": mod._guard_state(run)})
+    assert "未接入" in html and "随用随停" in html, html
+    assert "12.5 min" in html and "180 min" in html, html
+    # 测到"用户在动"时显示状态值，而不是"未接入"
+    (run / "resource_state.json").write_text(json.dumps({
+        "ts": "2026-09-25T10:01:00", "user_active": True, "user_idle_s": 3.0,
+        "user_activity_source": "GetLastInputInfo (keyboard/mouse idle)",
+        "wall_minutes": 13.0, "max_wall_minutes": 180.0, "allowed": False,
+        "reasons": ["user is using the machine: paused by configuration"],
+        "warnings": []}), encoding="utf-8")
+    html2 = mod._guard_view({"guard": mod._guard_state(run)})
+    assert "未接入" not in html2, html2
+    assert "3.0 s" in html2 and "user is using the machine" in html2, html2
+    # 没有观测文件时是"未测"，不是 0
+    html3 = mod._guard_view({"guard": mod._guard_state(tmp_path / "nope")})
+    assert "不可读" in html3 or "未测" in html3, html3

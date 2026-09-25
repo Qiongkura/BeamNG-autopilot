@@ -243,7 +243,7 @@ def test_run_with_collect_tech_puts_the_collected_group_in_the_first_round(
     monkeypatch.setattr(loop, "collect_once", fake_collect)
     cfg = _config(tmp_path, proposals="")
     rc = loop.main(["run", "--run-id", "c4", "--no-dry-run", "--config",
-                    str(cfg)])
+                    str(cfg), "--user-inactive"])
     assert order == ["collect"] and calls, "先采集再训练"
     assert rc == 1
     a = calls[0]
@@ -263,7 +263,7 @@ def test_a_rejected_collection_stops_the_round_before_training(loop,
     monkeypatch.setattr(loop, "collect_once",
                         lambda args, cfg, *, log: ({"ok": False}, 7))
     rc = loop.main(["run", "--run-id", "c5", "--no-dry-run", "--config",
-                    str(_config(tmp_path))])
+                    str(_config(tmp_path)), "--user-inactive"])
     assert rc == 7 and not calls, "采集没过闸门就不许训练"
 
 

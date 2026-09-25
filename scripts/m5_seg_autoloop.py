@@ -36,8 +36,8 @@ from dataclasses import asdict  # noqa: E402
 
 from beamng_autopilot import config  # noqa: E402
 from beamng_autopilot.experiments.controller import (  # noqa: E402
-    InstanceLock, LoopConfig, MachineLease, RoundRecord, plan_once,
-    probe_resources, resource_gate, should_stop,
+    InstanceLock, LoopConfig, MachineLease, RoundRecord, RunClock, plan_once,
+    probe_resources, resource_gate, should_stop, user_activity_probe,
 )
 from beamng_autopilot.experiments.events import Event, EventLog, metric  # noqa: E402
 from beamng_autopilot.experiments.checkpoint import file_sha16 as _ckpt_sha16
@@ -627,10 +627,45 @@ def cmd_run(args) -> int:
     used_today = max(float(args.gpu_minutes_today or 0.0),
                      gpu_minutes_today(args.run_id), _machine_today)
     print(f"[autoloop] GPU 今日：本 run {gpu_minutes_today(args.run_id):.1f} min，机器合计 {_machine_today:.1f} min（上限取机器合计）")
-    st = probe_resources(disk_path=ROOT,
-                         gpu_minutes_today=used_today,
-                         user_active=args.user_active)
+    # 用户活动信号：默认**真的去探测**（方案 §8.2：不能用写死的 false 冒充
+    # 检测）。`--user-active` 是显式声明（测试/人工指定），会标明"未测量"。
+    if getattr(args, "user_active", None) is None:
+        _act = user_activity_probe()
+    else:
+        _act = {"active": bool(args.user_active), "idle_s": None,
+                "source": "caller-declared (--user-active)",
+                "why": "declared on the command line, not measured"}
+    st = probe_resources(disk_path=ROOT, gpu_minutes_today=used_today,
+                         user_active=_act["active"])
+    st.user_idle_s = _act.get("idle_s")
+    st.user_activity_source = _act.get("source") or "unknown"
+    print(f"[autoloop] 用户活动信号：active={st.user_active} "
+          f"idle={st.user_idle_s}s 来源={st.user_activity_source}"
+          f"（{_act.get('why')}）")
     gate = resource_gate(cfg, st)
+    # 观测落盘（方案 W6"资源与恢复"视图 + §8.2"记录原始检测值和状态变更"）：
+    # 每次启动覆盖写一份**最新**观测，看板据此显示活动信号与墙钟；
+    # 未接入时写 None（页面显示"未接入"），不写 false。
+    _clock_probe = RunClock(exp_dir(args.run_id) / "run_state.json")
+    try:
+        _wall_now = _clock_probe.minutes()
+        (exp_dir(args.run_id) / "resource_state.json").write_text(json.dumps({
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "user_active": st.user_active,
+            "user_idle_s": st.user_idle_s,
+            "user_activity_source": st.user_activity_source,
+            "user_activity_why": _act.get("why"),
+            "wall_minutes": round(_wall_now, 2),
+            "max_wall_minutes": cfg.max_wall_minutes,
+            "daily_gpu_minutes": cfg.daily_gpu_minutes,
+            "gpu_minutes_today": used_today,
+            "free_vram_mb": st.free_vram_mb, "free_disk_gb": st.free_disk_gb,
+            "allowed": gate["allowed"], "reasons": gate["reasons"],
+            "warnings": gate["warnings"],
+            "note": "每次入口启动覆盖写：这是**最新观测**，不是历史",
+        }, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception as _e:                    # noqa: BLE001
+        print(f"[autoloop] 资源观测未落盘（不影响运行）：{_e}")
     print(f"[autoloop] 资源门：allowed={gate['allowed']}")
     for r in gate["reasons"]:
         print(f"  - 阻止：{r}")
@@ -673,10 +708,15 @@ def cmd_run(args) -> int:
                 round_index=len(hist), candidate_id=blob["candidate_id"],
                 decision=blob["decision"]["decision"],
                 reasons=blob["decision"]["reasons"]))
+        # 单次连续运行的墙钟（方案 §8.1）：起点落在 run 目录，重启不重置
+        clock = RunClock(exp_dir(args.run_id) / "run_state.json")
+        wall = clock.minutes()
         stop = should_stop(cfg, hist, gpu_minutes_today=used_today,
-                           candidates_used=len(hist))
+                           candidates_used=len(hist), wall_minutes=wall)
         print(f"[autoloop] 停止条件：stop={stop['stop']} "
-              f"连续无收益={stop['no_gain_streak']}")
+              f"连续无收益={stop['no_gain_streak']} "
+              f"本次连续运行={wall:.1f} min"
+              f"（上限 {cfg.max_wall_minutes:.0f} min，<=0 为不限）")
         for r in stop["reasons"]:
             print(f"  - {r}")
         if not gate["allowed"]:
@@ -694,6 +734,8 @@ def cmd_run(args) -> int:
                 log.append(_ev(args.run_id, "paused",
                                "stopped_before_start",
                                note="; ".join(stop["reasons"])[:200]))
+            # 停止后开新一轮：下次启动重新计墙钟（否则会永远停在这里）
+            clock.reset()
             return 8
         if cfg.dry_run:
             print("[autoloop] dry-run：未执行任何训练/采集命令")
@@ -2354,7 +2396,13 @@ def main(argv=None) -> int:
     s.add_argument("--dry-run", action="store_true", default=True)
     s.add_argument("--no-dry-run", dest="dry_run", action="store_false")
     s.add_argument("--gpu-minutes-today", type=float, default=0.0)
-    s.add_argument("--user-active", action="store_true")
+    # 用户活动信号（方案 §8.2）：**缺省是去探测**（None），不是写死的 false。
+    # 这两个开关是"显式声明"，用于测试或人工指定，会标明来源为未测量。
+    s.add_argument("--user-active", dest="user_active", action="store_const",
+                   const=True, default=None,
+                   help="声明用户正在用机器（不探测）；缺省=真的探测")
+    s.add_argument("--user-inactive", dest="user_active", action="store_const",
+                   const=False, help="声明用户没在用机器（不探测）")
     s.add_argument("--train-args", default="")
     s.add_argument("--force-lease", action="store_true",
                     help="显式抢走仍存活持有者的机器级租约（长任务"
