@@ -304,6 +304,88 @@ def _series_colour(name: str) -> str:
     return _PALETTE[sum(ord(c) for c in name) % len(_PALETTE)]
 
 
+def _svg_multi(sers: list, *, width: int = 470, height: int = 205,
+               fluid: bool = True) -> str:
+    """把同一个指称的多条曲线（不同 seed/臂）画在**一张**图里。
+
+    为什么：用户嫌"分出这么多曲线"——300 张单曲线图里绝大多数可以合并
+    （同一场实验的不同 seed 本来就是同一条曲线的重复测量）。图例给出每条线的
+    末值，方便直接比。
+    """
+    sers = [x for x in (sers or []) if x is not None]
+    if not sers:
+        return '<span class="miss">未测</span>'
+    xs, ys = [], []
+    for se in sers:
+        for x, v in se.points:
+            if v is not None:
+                xs.append(float(x))
+                ys.append(float(v))
+    if not xs:
+        return '<span class="miss">未测</span>'
+    x0, x1 = min(xs), max(xs)
+    if x0 == x1:
+        x0, x1 = x0 - 0.5, x1 + 0.5
+    lo, hi = min(ys), max(ys)
+    if lo == hi:
+        span = max(abs(lo) * 0.1, 1e-6)
+        lo, hi = lo - span, hi + span
+    span = hi - lo
+    lo, hi = lo - span * 0.12, hi + span * 0.12
+    pad_l, pad_r, pad_t, pad_b = 58, 96, 22, 30
+    plot_w, plot_h = width - pad_l - pad_r, height - pad_t - pad_b
+
+    def sx(x):
+        return pad_l + (x - x0) / (x1 - x0) * plot_w
+
+    def sy(v):
+        return height - pad_b - (v - lo) / (hi - lo) * plot_h
+
+    size_attr = ('width="100%" height="auto"' if fluid
+                 else f'width="{width}" height="{height}"')
+    out = [f'<svg class="{"fluid" if fluid else ""}" viewBox="0 0 {width} '
+           f'{height}" {size_attr} role="img">',
+           f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" '
+           f'fill="#fbfcfe" stroke="#e3e6ec"/>']
+    for i in range(5):
+        v = lo + (hi - lo) * i / 4.0
+        y = sy(v)
+        out.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{pad_l + plot_w}" '
+                   f'y2="{y:.1f}" stroke="#eef1f5"/>')
+        out.append(f'<text x="{pad_l - 5}" y="{y + 3.5:.1f}" class="ax">'
+                   f'{_esc(_fmt_point(v))}</text>')
+    for e in range(int(x0), int(x1) + 1):
+        if (x1 - x0) <= 14 or e % max(1, int((x1 - x0) / 8)) == 0:
+            out.append(f'<text x="{sx(e):.1f}" y="{height - pad_b + 13}" '
+                       f'class="xtick">{e}</text>')
+    legend_y = pad_t + 8
+    for i, se in enumerate(sers):
+        colour = _PALETTE[i % len(_PALETTE)]
+        segs, seg = [], []
+        for x, v in se.points:
+            if v is None:
+                if seg:
+                    segs.append(seg)
+                    seg = []
+                continue
+            seg.append((float(x), float(v)))
+        if seg:
+            segs.append(seg)
+        for sg in segs:
+            d = " ".join(("M" if k == 0 else "L") + f"{sx(x):.1f} {sy(v):.1f}"
+                         for k, (x, v) in enumerate(sg))
+            out.append(f'<path d="{d}" fill="none" stroke="{colour}" '
+                       f'stroke-width="1.6"/>')
+        last = [v for _x, v in se.points if v is not None]
+        tag = se.name.split("/")[-1] or se.name
+        out.append(f'<text x="{pad_l + plot_w + 6}" y="{legend_y:.0f}" '
+                   f'class="legend" fill="{colour}">{_esc(tag)} '
+                   f'{_esc(_fmt_point(last[-1]) if last else "未测")}</text>')
+        legend_y += 13
+    out.append("</svg>")
+    return "".join(out)
+
+
 def _sparkline(points, *, w: int = 130, h: int = 30, colour: str = "#2f6df6",
                invert: bool = False) -> str:
     """迷你曲线（无坐标轴），嵌在表格单元格里——一页能看很多条。
@@ -2138,11 +2220,12 @@ ALL_MAX_CKPTS = 24
 ALL_MAX_OVERLAYS = 12
 
 
-def _scan_all_runs(runs_root: Path) -> dict:
+def _scan_all_runs(runs_root: Path, *, include_all: bool = False) -> dict:
     """有界扫描运行目录：历史/指标/判定/数据版本/账本/checkpoint。"""
-    out = {"root": str(runs_root), "runs": [], "hist": [], "metrics": [],
-           "decisions": [], "datasets": [], "gpu": [], "ckpts": [],
-           "n_ckpt_total": 0}
+    out = {"root": str(runs_root), "runs": [], "skipped_runs": [],
+           "hist": [], "metrics": [], "decisions": [], "datasets": [],
+           "gpu": [], "ckpts": [], "n_ckpt_total": 0,
+           "include_all": bool(include_all)}
     if not runs_root.exists():
         return out
     for rd in sorted(x for x in runs_root.iterdir() if x.is_dir()):
@@ -2155,6 +2238,12 @@ def _scan_all_runs(runs_root: Path) -> dict:
         cks = sorted(rd.glob("*/seed*/checkpoint_last.pt")) + sorted(
             rd.glob("seed*/checkpoint_last.pt"))
         if not (hists or mets or decs or ds or cks):
+            continue
+        # 默认只保留"真产出过结论"的运行：有判定或有逐 step 指标。
+        # 纯历史训练目录（T13 三臂、t14_rounds1-5、det*_steps、gpu_tol…）默认不进，
+        # 否则 150 份历史会被摊成 300 张图（用户实测反馈："为什么这么多曲线"）。
+        if not include_all and not (decs or mets):
+            out["skipped_runs"].append(rd.name)
             continue
         out["runs"].append(rd.name)
         for h in hists:
@@ -2239,8 +2328,8 @@ def _metrics_summary(path: Path) -> dict:
             "epochs": hdr.get("epochs")}
 
 
-def _all_ctx(runs_root: Path) -> dict:
-    scan = _scan_all_runs(runs_root)
+def _all_ctx(runs_root: Path, *, include_all: bool = False) -> dict:
+    scan = _scan_all_runs(runs_root, include_all=include_all)
     series = []
     for h in scan["hist"]:
         series += _hist_series(h["path"], h["run"], h["tag"])
@@ -2346,10 +2435,15 @@ def _all_datasets_table(ctx: dict) -> str:
             b = json.loads(it["path"].read_text(encoding="utf-8"))
         except Exception:                                 # noqa: BLE001
             continue
-        cov = (b.get("coverage") or {}).get("train", {}) or {}
+        # 两种文件形状：DatasetManifest（coverage 按 split 嵌套 + groups）
+        # 与 `rounds` 的 rounds_dataset.json（coverage 就是 train 那段 + train_groups）
+        cov_raw = b.get("coverage") or {}
+        cov = cov_raw.get("train") if isinstance(cov_raw.get("train"), dict)             else cov_raw
         groups = b.get("groups") or {}
-        train_g = [g for g, v in groups.items() if v == "train"]
-        dev_g = [g for g, v in groups.items() if v == "dev"]
+        train_g = ([g for g, v in groups.items() if v == "train"]
+                   or list(b.get("train_groups") or []))
+        dev_g = ([g for g, v in groups.items() if v == "dev"]
+                 or list(b.get("dev_groups") or []))
         out.append(
             f'<tr><td class="mono">{_esc(it["run"])}</td>'
             f'<td class="mono">{_esc(str(b.get("dataset_id") or "")[:16])}</td>'
@@ -2427,25 +2521,40 @@ def _all_gpu_table(ctx: dict) -> str:
 
 
 def _all_cards(ctx: dict) -> str:
-    """一页全汇总：曲线卡（每 运行/臂-seed 一张）+ 各总表。"""
+    """一页全汇总：每 (运行, 指标) 一张多 seed 图 + 各总表。"""
     a = ctx.get("all") or {}
     scan = a.get("scan") or {}
     series = a.get("series") or []
-    by_name: dict = {}
-    for se in series:
-        by_name.setdefault(se.name, []).append(se)
-    cards = []
     order = ("train_loss", "val_miou", "val_line_iou", "val_acc")
-    for name in sorted(by_name):
-        sels = sorted([x for x in by_name[name] if x.metric in order],
-                      key=lambda x: order.index(x.metric))
-        if not sels:
+    # 按 (运行, 指标) 归并：同一场的所有 seed/臂画在一张图里
+    grouped: dict = {}
+    for se in series:
+        if se.metric not in order:
             continue
-        body = "".join(
-            f'<div class="sub">{_esc(x.metric)}</div>{_sparkline(x.points)} '
-            f'<span class="hint">{_esc(_series_stats(x))}</span><br>'
-            for x in sels[:2])
-        cards.append(_card(name, "迷你曲线（蓝=loss，绿=开发指标）", body))
+        run = se.name.split("/")[0]
+        grouped.setdefault((run, se.metric), []).append(se)
+    cards = []
+    for run in sorted({k[0] for k in grouped}):
+        # 每场只画两条：train_loss + 该场**最好的那个**开发指标
+        # （其余指标的数字在"指标总表"里，不必再各占一张图——用户反馈曲线太多）
+        picks = ["train_loss"]
+        for m in ("val_miou", "val_line_iou", "val_acc"):
+            if grouped.get((run, m)):
+                picks.append(m)
+                break
+        for metric in picks:
+            sels = grouped.get((run, metric))
+            if not sels:
+                continue
+            sels = sorted(sels, key=lambda x: x.name)
+            n_pts = sum(1 for x in sels for _p, v in x.points if v is not None)
+            if not n_pts:
+                continue
+            cards.append(_card(
+                f"{run} · {metric}",
+                f"单位：{metric}　横轴：epoch　线数：{len(sels)}"
+                f"（同场不同 seed/臂画在一张图里）",
+                _svg_multi(sels), stats=_series_stats(sels[0])))
     tables = [
         ("所有运行的指标总表", "每 运行/臂-seed 一行；lr/梯度/吞吐来自逐 step 指标",
          _all_metrics_table(ctx)),
@@ -3108,7 +3217,8 @@ def build_context(args: argparse.Namespace) -> dict:
         "compact": (getattr(args, "view", "compact") or "compact") == "compact",
         "dyn": _train_dynamics(Path(args.run_dir)
                               if getattr(args, "run_dir", None) else None),
-        "all": (_all_ctx(Path(getattr(args, "runs_root", "logs/experiments")))
+        "all": (_all_ctx(Path(getattr(args, "runs_root", "logs/experiments")),
+                         include_all=bool(getattr(args, "include_all", False)))
                 if getattr(args, "all_runs", False) else None),
         "out_path": out_path,
         "champion": getattr(args, "champion", None),
@@ -3420,6 +3530,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="把所有运行的数据汇总到一个网页（有界扫描）")
     render.add_argument("--runs-root", default="logs/experiments",
                         help="--all-runs 的扫描根（默认 logs/experiments）")
+    render.add_argument("--include-all", action="store_true",
+                        help="连纯历史训练目录也画（默认只画有判定/有指标的运行）")
     render.add_argument("--view", choices=("compact", "full"), default="compact",
                         help="compact=一页总览（默认）；full=原来 10 个分区的文档视图")
     render.add_argument("--refresh-sec", type=float, default=0.0,
@@ -3430,6 +3542,7 @@ def main(argv: list[str] | None = None) -> int:
     watch.add_argument("--all-runs", action="store_true",
                        help="把所有运行的数据汇总到一个网页（有界扫描）")
     watch.add_argument("--runs-root", default="logs/experiments")
+    watch.add_argument("--include-all", action="store_true")
     watch.add_argument("--view", choices=("compact", "full"), default="compact",
                        help="compact=一页总览（默认）；full=10 分区文档视图")
     watch.add_argument("--refresh-sec", type=float, default=10.0,
