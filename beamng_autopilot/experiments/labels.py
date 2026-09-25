@@ -67,6 +67,10 @@ class ClassQuality:
     reason: str
     pixels: int = 0
     usable: bool | None = None        # None = 跟 valid 一致（老调用方语义不变）
+    #: 标签来源档位（verified/agent/pseudo/unreliable/absent）。看板与报告要按
+    #: 档位分别计数（"640 生成帧"不等于"640 人工真值"），从散文 reason 里抠
+    #: 档位是脆的，所以直接记下来。
+    rank: str = ""
 
     def __post_init__(self) -> None:
         if self.usable is None:
@@ -74,7 +78,8 @@ class ClassQuality:
 
     def as_dict(self) -> dict:
         return {"valid": bool(self.valid), "reason": self.reason,
-                "pixels": int(self.pixels), "usable": bool(self.usable)}
+                "pixels": int(self.pixels), "usable": bool(self.usable),
+                "rank": str(self.rank or "")}
 
 
 @dataclass
@@ -134,32 +139,33 @@ def audit_label(label, *, paint_source: str = "engine_annotation",
     rank = PAINT_SOURCE_RANK.get(str(paint_source), "absent")
     if rank == "verified":
         paint = ClassQuality(True, f"paint truth from {paint_source}",
-                             line_px)
+                             line_px, rank=rank)
     elif rank == "pseudo":
         # 弱监督：可以学（usable=True），但不能当门槛真值（valid=False）
         paint = ClassQuality(
             False,
             f"weak/pseudo paint labels ({paint_source}): trainable as weak "
-            "supervision, never a gate", line_px, usable=True)
+            "supervision, never a gate", line_px, usable=True, rank=rank)
     elif rank == "agent":
         # agent 逐帧核对式标注：可训练、可测（报告里写清来源），但要晋级仍需人确认
         paint = ClassQuality(
             False,
             f"agent-reviewed paint labels ({paint_source}): machine-drawn with "
             "a per-frame visual pass - trainable and measurable, but promotion "
-            "still needs human sign-off", line_px, usable=True)
+            "still needs human sign-off", line_px, usable=True, rank=rank)
     elif line_px == 0 and rank == "unreliable":
         paint = ClassQuality(False,
                              "engine annotation provides no reliable paint "
                              "class; 0 line px is NOT evidence of no paint",
-                             0)
+                             0, rank=rank)
     else:
         paint = ClassQuality(
             False,
             "engine annotation's paint class exists but is incomplete "
             "(measured 2026-09-25: covers ~0.61 of RGB paint candidates, "
             "precision ~0.68) - unannotated paint would score as false "
-            "positives, so it is not admissible as gating truth", line_px)
+            "positives, so it is not admissible as gating truth", line_px,
+            rank=rank)
 
     road = ClassQuality(road_px >= int(road_min_px) and has_rgb,
                         "" if road_px >= int(road_min_px) else

@@ -762,7 +762,11 @@ def test_paint_usable_is_separate_from_valid():
     assert ClassQuality(True, "x").usable is True
     assert ClassQuality(False, "x").usable is False
     assert set(ClassQuality(True, "x").as_dict()) == {"valid", "reason",
-                                                      "pixels", "usable"}
+                                                      "pixels", "usable", "rank"}
+    # 档位要逐帧记下来：看板/报告要按档位分别计数（生成帧 ≠ 人工真值帧）
+    assert audit_label(lab, paint_source="human_revision").paint.rank == "verified"
+    assert audit_label(lab, paint_source="agent_revision").paint.rank == "agent"
+    assert audit_label(lab).paint.rank == "unreliable"
 
 
 def test_the_paired_interval_uses_a_documented_t_interval():
