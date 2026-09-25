@@ -325,6 +325,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 | 31 | **平台期结论在写判定时未定义** | `all_at_plateau` 的赋值被放在判定字典**之后** → 写盘那行 `UnboundLocalError`：训练全跑完却拿不到判定（第 6 轮白花 15 min GPU） | 赋值提到写判定之前；新增"整轮真的走到写判定"的回归（`tests/_stub_trainer_e2e.py` 桩训练器写合法 checkpoint + hist） |
 | 32 | **平台期守卫只看候选臂** | 只判候选臂时，"候选更好"可能只是候选训得更久（第 5 轮 96-epoch 臂 seed46 末段 spread 0.33 就是这种不稳定） | 两臂都判：`plateau_baseline_by_seed` 进判定；`all_at_plateau` 需两臂都过（缺测记 UNKNOWN，不当通过）；警告分别列出两臂仍动的 seed |
 
+| 33 | **每日 GPU 上限按 run 记账，换 run-id 就归零** | 今日实测：同一个 run-id 三次尝试累计 60.7 min，而另一个 run-id 看自己的账本是 0 —— "这台机器今天跑了多少"从来没被约束过 | `add_gpu_minutes` 同时写**机器级账本** `logs/experiments/gpu_ledger_machine.json`（含各 run 分项）；资源门取 `max(命令行, 本 run, 机器合计)`，并在入口打印两者；加测试（跨 run 累加、机器合计超限即拒绝训练） |
+
 ### 10.5 配方确定性与 OOM（计划 §7 第 4 条，已做完）
 
 * **CUDA + `--deterministic` 直接失败**（不是变慢）：`nll_loss2d_forward_out_cuda_template
