@@ -17,6 +17,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -192,6 +194,166 @@ def probe_resources(*, vram_probe=None, disk_path: str | Path = ".",
 
 
 # ---------------------------------------------------------------------------
+class MachineLease:
+    """机器级学习资源租约：同一 GPU 上只允许一个重型实验持有。
+
+    与 run 内 :class:`InstanceLock` 的区别（方案 G02 逐条对应）：
+
+    * **原子创建**：用 ``O_CREAT | O_EXCL`` 拿租约，而不是"先判断存在再写"——
+      并发下只有一个人能成功（旧写法两个进程可能都判断为"不存在"然后互相覆盖）；
+    * **所有者可验证**：记 pid **和该进程的创建时间**，回收前两者都要对得上。
+      只看 pid 会被 PID 复用骗到（旧进程早死了，新进程拿着同一个号的锁）；
+    * **心跳**：持有者定期 ``heartbeat()``；过期判据是**心跳旧 + 所有者不存活**
+      （或创建时间不符），**不是**"文件多久没动"。旧实现 6 小时无条件接管，
+      长任务（8 小时常驻验收）会被第二个进程抢走；
+    * 活着但不心跳（疑似挂死）时**仍然拒绝**，只在拒绝理由里写明"心跳过期"，
+      把强抢留给显式 ``force``。
+
+    探测函数可注入（``alive_fn`` / ``created_fn`` / ``now_fn``），测试不需要真进程。
+    """
+
+    def __init__(self, path: Path | str, *, heartbeat_s: float = 120.0,
+                 alive_fn=None, created_fn=None, now_fn=None):
+        self.path = Path(path)
+        self.heartbeat_s = float(heartbeat_s)
+        self._alive_fn = alive_fn or _alive
+        self._created_fn = created_fn or pid_created
+        self._now = now_fn or time.time
+
+    # ---- 读写 -----------------------------------------------------------
+    def _read(self) -> dict:
+        try:
+            return json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:                     # noqa: BLE001
+            return {}
+
+    def _write_fresh(self, blob: dict) -> bool:
+        """原子创建：已存在则不覆盖。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                         0o644)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(blob, ensure_ascii=False))
+        return True
+
+    def _replace(self, blob: dict) -> None:
+        """原地更新（心跳/回收）：先写临时文件再 replace，避免半写。"""
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(blob, ensure_ascii=False), encoding="utf-8")
+        os.replace(str(tmp), str(self.path))
+
+    def status(self) -> dict:
+        """当前租约（只读；没有则 ``{"held": False}``）。
+
+        ``owner_alive`` 与 ``pid_reused`` 分开报：进程不在了和"PID 被别的进程复用"
+        是两件事，回收理由要说清是哪一个。
+        """
+        blob = self._read()
+        if not blob:
+            return {"held": False}
+        pid = int(blob.get("pid", -1) or -1)
+        created = str(blob.get("created") or "")
+        now = float(self._now())
+        raw_alive = bool(pid > 0 and self._alive_fn(pid))
+        got_created = self._created_fn(pid) if raw_alive else None
+        pid_reused = bool(raw_alive and created and got_created
+                          and str(got_created) != created)
+        # 拿不到创建时间时不判定"复用"（证据不足）：按"活着"处理，避免误抢
+        owner_alive = bool(raw_alive and not pid_reused)
+        return {"held": True, "pid": pid, "created": created,
+                "owner_alive": owner_alive, "pid_reused": pid_reused,
+                "age_s": round(now - float(blob.get("t") or 0), 1),
+                "heartbeat_age_s": round(now - float(blob.get("hb") or 0), 1),
+                "heartbeat_stale": (now - float(blob.get("hb") or 0)
+                                    > self.heartbeat_s),
+                "blob": blob}
+
+    # ---- 生命周期 -------------------------------------------------------
+    def acquire(self, *, pid: int | None = None, force: bool = False) -> dict:
+        """拿租约。``acquired=False`` 时 ``reason`` 可直接打印给人看。"""
+        pid = os.getpid() if pid is None else int(pid)
+        created = str(self._created_fn(pid) or "")
+        blob = {"pid": pid, "created": created, "t": self._now(),
+                "hb": self._now(), "host": os.environ.get("COMPUTERNAME", "")}
+        if self._write_fresh(blob):
+            return {"acquired": True, "already_held": False, "holder": blob}
+        cur = self._read()
+        cur_pid = int(cur.get("pid", -1) or -1)
+        if cur_pid == pid and str(cur.get("created") or "") == created:
+            return {"acquired": True, "already_held": True, "holder": cur}
+        st = self.status()
+        if st["owner_alive"] and not force:
+            why = (f"lease held by pid {cur_pid} (age {st['age_s']:.0f}s, "
+                   f"heartbeat {st['heartbeat_age_s']:.0f}s)")
+            if st["heartbeat_stale"]:
+                why += (" - heartbeat is stale but the owner is still alive: "
+                        "not stealing a long task (use force to override)")
+            return {"acquired": False, "already_held": False,
+                    "reason": why, "holder": cur, "status": st}
+        # 回收：所有者不存活/创建时间不符（PID 复用），或显式 force
+        if force and st["owner_alive"]:
+            reason = "forced by caller"
+        elif st.get("pid_reused"):
+            reason = "owner pid was reused"
+        elif not st["owner_alive"]:
+            reason = "owner not alive"
+        else:
+            reason = "recovered"
+        self._replace(blob)
+        return {"acquired": True, "already_held": False, "holder": blob,
+                "recovered_stale": True, "recovery_reason": reason}
+
+    def heartbeat(self) -> bool:
+        """刷新心跳；不是持有者（或被回收）返回 False。"""
+        blob = self._read()
+        if not blob:
+            return False
+        if (int(blob.get("pid", -1) or -1) != os.getpid()
+                or str(blob.get("created") or "")
+                != str(self._created_fn(os.getpid()) or "")):
+            return False
+        blob["hb"] = self._now()
+        self._replace(blob)
+        return True
+
+    def release(self) -> None:
+        blob = self._read()
+        if blob and int(blob.get("pid", -1) or -1) == os.getpid():
+            try:
+                self.path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def pid_created(pid: int) -> str | None:
+    """进程创建时间（用于区分 PID 复用）；取不到返回 ``None``。
+
+    用 PowerShell 7 的 ``Get-Process.StartTime``——``wmic`` 在本机已不可用（实测），
+    ``tasklist`` 不提供创建时间。
+    """
+    if pid <= 0:
+        return None
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        return None
+    try:
+        r = subprocess.run(
+            [shell, "-NoProfile", "-Command",
+             f"(Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue)"
+             f".StartTime.Ticks"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60)
+    except Exception:                         # noqa: BLE001
+        return None
+    if r.returncode != 0:
+        return None
+    out = (r.stdout or "").strip()
+    return out if out.isdigit() else None
+
+
 class InstanceLock:
     """单实例锁：第二个控制器**不能**同时跑（方案 §后台运行规则）。"""
 
