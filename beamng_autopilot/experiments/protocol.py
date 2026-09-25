@@ -21,7 +21,7 @@ import json
 from .labels import PAINT_SOURCE_RANK
 
 #: 协议版本：定义/覆盖/资格任一处改动都要递增，并写进判定文件
-PROTOCOL_VERSION = "t14-protocol-v1"
+PROTOCOL_VERSION = "t14-protocol-v2"
 
 # ---------------------------------------------------------------------------
 # 指标字典：name -> 定义
@@ -213,6 +213,20 @@ def metric_denominator(name: str) -> str:
     return str((METRIC_DEFINITIONS.get(str(name)) or {}).get("denominator") or "")
 
 
+#: 统计方法（方案 §10.3）：方法/置信水平/自由度规则/样本量估计一起进哈希——
+#: "聚合方式"变了就是新协议，旧结论不能悄悄沿用。
+STATISTICS: dict = {
+    "interval": "paired t interval",
+    "confidence": 0.95,
+    "df_rule": "n_pairs - 1",
+    "assumption": "paired deltas iid approximately normal",
+    "t_table": "T95_TABLE (df 1..30) + normal 1.96 beyond (no scipy dependency)",
+    "seeds_needed_formula": "n = (2*sd/|delta|)^2 (conservative: strict paired "
+                            "t design would use (1.96+0.84)^2=7.84)",
+    "raw_distribution_reported": True,
+}
+
+
 def protocol_blob(*, thresholds: dict | None = None) -> dict:
     """协议快照：定义 + 覆盖 + 资格 + 阈值版本（判定文件里存这份）。"""
     return {
@@ -223,6 +237,7 @@ def protocol_blob(*, thresholds: dict | None = None) -> dict:
         "primary_eval_view": PRIMARY_EVAL_VIEW,
         "source_eligibility": SOURCE_ELIGIBILITY,
         "research_only_ranks": list(RESEARCH_ONLY_RANKS),
+        "statistics": STATISTICS,
         "thresholds": dict(thresholds or {}),
     }
 

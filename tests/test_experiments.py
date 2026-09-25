@@ -667,12 +667,52 @@ def test_paint_usable_is_separate_from_valid():
     q3 = audit_label(lab, paint_source="human_revision").paint
     assert (q3.valid, q3.usable) == (True, True), q3
     assert PAINT_SOURCE_RANK["engine_annotation_partial"] == "pseudo"
+
     # agent 逐帧核对式标注：可训练可测（usable），但晋级仍需人确认
+
     assert PAINT_SOURCE_RANK["agent_revision"] == "agent"
+
     q4 = audit_label(lab, paint_source="agent_revision").paint
+
     assert (q4.valid, q4.usable) == (False, True), q4
     # 老调用方语义不变：usable 缺省等于 valid
     assert ClassQuality(True, "x").usable is True
     assert ClassQuality(False, "x").usable is False
     assert set(ClassQuality(True, "x").as_dict()) == {"valid", "reason",
                                                       "pixels", "usable"}
+
+
+def test_the_paired_interval_uses_a_documented_t_interval():
+    """不确定度用**明确记录的** t 区间（方案 §10.3）。
+
+    旧口径 `2*sd/sqrt(n)` 只是「乘子取 2」的近似，小样本下会低估区间
+    （n=3 时 t=4.303，差 2 倍以上）——而区间宽度直接决定 verdict。
+    本测试同时把分位表与 scipy 对照（判定路径不依赖 scipy，但表值要对）。
+    """
+    from beamng_autopilot.experiments.gates import (
+        T95_TABLE, paired_compare, t_critical,
+    )
+
+    assert t_critical(0) == float("inf")
+    assert t_critical(3) == 3.182 and t_critical(31) == 1.96
+    try:
+        from scipy import stats
+        for df, v in T95_TABLE.items():
+            assert abs(v - float(stats.t.ppf(0.975, df))) < 0.0005, df
+    except ImportError:
+        pass
+
+    r = paired_compare("m", [0.10, 0.12, 0.14], [0.20, 0.23, 0.25])
+    assert r["df"] == 2 and "t interval" in r["ci_method"]
+    assert r["ci95_halfwidth"] > 2.0 * r["ci95_halfwidth_approx_2sd"], (
+        "小样本下 t 区间必须比旧口径宽（旧口径低估）",
+        r["ci95_halfwidth"], r["ci95_halfwidth_approx_2sd"])
+    assert r["ci95_halfwidth_approx_2sd"] is not None, "旧值要照实报告"
+    assert r["verdict"] == "candidate_better"
+    # 同一批数据，区间变宽后结论会变：这是口径变更的直接后果
+    # 同一批数据在两种口径下结论不同（旧：candidate_better；新：inconclusive）——
+    # 这正是"不确定度方法必须写清"的理由：差值的散布大时，旧口径会给出假阳性。
+    r2 = paired_compare("m", [0.00, 0.00, 0.00], [0.10, 0.02, 0.20])
+    assert r2["mean_delta"] > r2["ci95_halfwidth_approx_2sd"], r2
+    assert r2["ci95_halfwidth"] > abs(r2["mean_delta"]), r2
+    assert r2["verdict"] == "inconclusive", r2

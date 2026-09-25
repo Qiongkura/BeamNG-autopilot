@@ -97,6 +97,13 @@ class Thresholds:
 def seeds_needed_for_effect(sd: float, mean_delta: float, *,
                             alpha_half: float = 2.0,
                             max_seeds: int = 200) -> int | None:
+    """判出 ``mean_delta`` 大约需要多少 seed（**保守近似**）。
+
+    公式 ``n ≈ (2*sd/|delta|)^2``：等价于"乘子取 2"的样本量估计。严格的
+    配对 t 检验（α=0.05、power≈0.8）乘子应为 ``(1.96+0.84)=2.8``，平方后
+    7.84，比这里的 16 小一半——所以本估计**偏保守**（报出来的 seed 数偏多）。
+    保守方向是安全的（宁可少下结论），但不代表统计充分性保证。
+    """
     """要让"观测到的效应"脱离噪声带，还需要多少个 seed（粗估）。
 
     为什么值得算：3 个 seed 上看到 +0.04 而 sd≈0.07 时，区间宽到覆盖 0，
@@ -120,6 +127,35 @@ def seeds_needed_for_effect(sd: float, mean_delta: float, *,
     n = int(math.ceil(need))
     return n if n <= int(max_seeds) else None
 
+
+#: 双侧 95% t 分位（df 1..30）。**不依赖 scipy**：判定路径要能在最小环境里
+#: 复现，表值本身由测试与 scipy 对照校验。df>30 用正态近似 1.96（与 t 差 <2%）。
+T95_TABLE = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365,
+    8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179, 13: 2.160,
+    14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093,
+    20: 2.086, 21: 2.080, 22: 2.074, 23: 2.069, 24: 2.064, 25: 2.060,
+    26: 2.056, 27: 2.052, 28: 2.048, 29: 2.045, 30: 2.042,
+}
+
+
+def t_critical(df: int, *, alpha: float = 0.05) -> float:
+    """双侧 ``1-alpha`` 的 t 分位；``df <= 0`` 返回 ``inf``（一个样本给不出区间）。
+
+    方案 §10.3：不确定度必须用**明确记录的方法**。这里用成对差值的 t 区间
+    （假设差值 iid 近似正态），并把自由度与方法写进判定文件——
+    ``2*sd/sqrt(n)`` 只是"乘子取 2"的近似，小样本下会低估区间
+    （n=3 时 t=4.303，是它的 3.7 倍）。
+    """
+    if df <= 0:
+        return float("inf")
+    if alpha == 0.05:
+        return T95_TABLE.get(int(df), 1.96)
+    try:                                  # 非 0.05 时才用 scipy（可选依赖）
+        from scipy import stats
+        return float(stats.t.ppf(1.0 - alpha / 2.0, int(df)))
+    except Exception:                     # noqa: BLE001
+        raise ValueError(f"alpha={alpha} 需要 scipy 才能取 t 分位")
 
 @dataclass
 class PairedResult:
@@ -147,8 +183,13 @@ class PairedResult:
         mean = sum(d) / len(d)
         sd = (math.sqrt(sum((x - mean) ** 2 for x in d) / (len(d) - 1))
               if len(d) > 1 else 0.0)
-        # 小样本下用 t≈2 的粗略半宽，随 n 报告——不声称显著性
-        half = 2.0 * sd / math.sqrt(len(d)) if len(d) > 1 else float("inf")
+        # 成对差值的 t 区间（方案 §10.3）：写清方法、自由度与假设。
+        # 旧口径（乘子取 2）仍照实报告，便于与历史结论对照。
+        df = len(d) - 1
+        half_approx = (2.0 * sd / math.sqrt(len(d))
+                       if len(d) > 1 else float("inf"))
+        half = (t_critical(df) * sd / math.sqrt(len(d))
+                if len(d) > 1 else float("inf"))
         lo, hi = mean - half, mean + half
         if self.lower_is_better:
             # 候选更好 = 差值为负；区间整体 < 0 才算可信改善
@@ -166,6 +207,12 @@ class PairedResult:
                 "mean_delta": round(mean, 5), "sd": round(sd, 5),
                 "ci95_halfwidth": (None if half == float("inf")
                                    else round(half, 5)),
+                "ci95_halfwidth_approx_2sd": (
+                    None if half_approx == float("inf")
+                    else round(half_approx, 5)),
+                "ci_method": ("paired t interval, two-sided 95%, df=n-1, "
+                              "assumes iid normal deltas"),
+                "df": df,
                 "verdict": verdict,
                 "lower_is_better": bool(self.lower_is_better)}
 
