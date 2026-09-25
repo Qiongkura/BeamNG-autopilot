@@ -159,6 +159,8 @@
   "seeds_needed_formula": "n = (2*sd/|delta|)^2 (conservative: strict paired t design would use (1.96+0.84)^2=7.84)",
   "raw_distribution_reported": true
  },
+ "spatial_buffer_m": 50.0,
+ "spatial_buffer_note": "frozen from the front camera's visible range at 536x403 (~40-60 m of road): a conservative 50 m buffer. Changing the camera or resolution requires recalibration and a new protocol version.",
  "thresholds": {
   "candidate_identity_rate_min": 0.6,
   "line_recall_min": 0.7,
@@ -173,5 +175,5 @@
   "resume_control_max_rel_diff": 0.0033,
   "resume_max_rel_diff": 0.01
  },
- "hash": "1f6fe8de6f0cae66"
+ "hash": "fa1f9c9f769a6204"
 }
