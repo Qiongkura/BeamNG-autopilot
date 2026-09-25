@@ -729,6 +729,133 @@ def test_a_full_round_records_the_source_resolution_and_replays_it(tmp_path):
     assert "相同 1" in r2.stdout and "不同 0" in r2.stdout, r2.stdout
 
 
+def test_the_decision_carries_a_self_checking_protocol_snapshot(tmp_path):
+    """判定文件必须能自查口径（方案 §10.3：保存完整协议快照及哈希）。
+
+    实测缺口：判定文件只记了"阈值来自哪个文件"，协议定义（分母/聚合/空间缓冲）
+    完全没进文件——旧口径消失后，没人能证明这份判定是对哪套口径做的。
+    另外，重放**不能**默默换成今天的最新阈值：快照被改过要报不一致。
+    """
+    loop = _load()
+    a = _frames(tmp_path, "coll_ps")
+    b = _frames(tmp_path, "coll_ps_b")
+    dev = _frames(tmp_path, "coll_ps_dev")
+    stub = ROOT / "tests" / "_stub_trainer_e2e.py"
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})
+    _run(["rounds", "--run-id", "rw_proto", "--rounds", "1",
+          "--runs", str(a), "--eval-runs", str(dev), "--allow-road-only",
+          "--proposals", str(p), "--seeds", "42", "--epochs", "24",
+          "--device", "cpu", "--trainer-script", str(stub)],
+         tmp_path, expect=0)
+    dec = sorted((tmp_path / "logs" / "experiments" / "rw_proto"
+                  ).glob("decision_*.json"))[0]
+    blob = json.loads(dec.read_text(encoding="utf-8"))
+    snap = blob.get("protocol")
+    assert snap, "判定文件必须带协议快照"
+    ver = loop.verify_snapshot(snap)
+    assert ver["ok"], ver
+    assert ver["matches_current_protocol"], ver
+    # 快照里的阈值就是本轮真正用的那套（不是"此刻磁盘上最新的文件"）
+    assert snap["thresholds"]["line_recall_min"] ==         loop.Thresholds().line_recall_min
+    # 重放：一致 -> 相同 1；被改过 -> 明确报"协议快照不符"（不能静默按新口径算）
+    r = _run(["replay", "--run-id", "rw_proto"], tmp_path, expect=0)
+    assert "相同 1" in r.stdout, r.stdout
+    blob["protocol"]["spatial_buffer_m"] = 5.0
+    dec.write_text(json.dumps(blob, ensure_ascii=False), encoding="utf-8")
+    r2 = _run(["replay", "--run-id", "rw_proto"], tmp_path, expect=1)
+    assert "协议快照与记录的哈希不符" in r2.stdout, r2.stdout
+
+
+def test_final_confirmation_must_name_a_real_candidate_checkpoint():
+    """R2 绑定**具体 checkpoint**（方案 §10.3），不能登记一个跨 seed 的平均成绩。"""
+    loop = _load()
+    sha = {"42": "aaa", "43": "bbb", "44": "ccc"}
+    assert loop._match_confirmed_seed("bbb", sha) == ("43", [])
+    seed, issues = loop._match_confirmed_seed("zzz", sha)
+    assert seed is None and "not among this round's candidate checkpoints" in issues[0]
+    seed, issues = loop._match_confirmed_seed("", sha)
+    assert seed is None and "no model_sha16" in issues[0], issues
+
+
+def test_the_confirm_program_seals_confirms_and_consumes(tmp_path):
+    """端到端：封存 -> 唯一允许的读者评估一次 -> 再确认被拒（方案 §7）。
+
+    最终确认程序是**唯一**能读最终集的入口：搜索器读到封存目录会拒训
+    （另有测试），这里钉住确认程序自己：访问放行才评估、写绑定记录、
+    第二次确认被拒（失败也消费）。
+    """
+    import torch
+    from beamng_autopilot.vision.segmentation import SegUNet
+    loop = _load()          # 只为加载 scripts/ 到 sys.path
+    d = _frames(tmp_path, "final_scene")           # npz + meta（带身份）
+    frames = sorted(d.glob("frame_*.npz"))
+    assert len(frames) == 3
+    ckpt = tmp_path / "cand.pt"
+    torch.save({"state_dict": SegUNet(width=1.0).state_dict(),
+                "train_args": {"arch_args": {"width": 1.0}}}, ckpt)
+    seal_dir = tmp_path / "seal"
+    argv = [sys.executable, str(ROOT / "scripts" / "m5_final_set.py"),
+            "seal", "--name", "f1", "--dataset-id", "ds1", "--out", str(seal_dir)]
+    for f in frames:
+        argv += ["--frame", str(f)]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    rec_path = tmp_path / "confirmation.json"
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "m5_final_set.py"), "confirm",
+         "--out", str(seal_dir), "--dataset", str(d), "--candidate-id", "cand-A",
+         "--model", str(ckpt), "--record", str(rec_path), "--device", "cpu"],
+        capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stdout + r.stderr
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert rec["kind"] == "final_confirmation" and rec["candidate_id"] == "cand-A"
+    assert rec["protocol_hash"] and rec["seal_digest"] and rec["model_sha16"]
+    assert rec["results"]["overall"]["n_frames"] == 3, rec["results"]
+    assert rec["notes"], "没测的口径必须写明（不能拿一部分口径冒充整套）"
+    # 第二次确认：已被消费 -> 拒绝，且不评估（rc=3）
+    r2 = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "m5_final_set.py"), "confirm",
+         "--out", str(seal_dir), "--dataset", str(d), "--candidate-id", "cand-A",
+         "--model", str(ckpt), "--device", "cpu"],
+        capture_output=True, text=True, timeout=300)
+    assert r2.returncode == 3, r2.stdout + r2.stderr
+    assert "already consumed" in r2.stdout, r2.stdout
+
+
+def test_a_final_confirmation_that_does_not_match_is_rejected(tmp_path):
+    """确认记录对不上 = 输入不一致 -> rejected（方案 §10.3 第一条）。
+
+    反例：拿另一个候选/另一套权重的确认来给本轮候选背书。没有记录则只记
+    R2 未确认（研究结论不受影响），两者不能混成一个通道。
+    """
+    loop = _load()
+    a = _frames(tmp_path, "coll_fc")
+    b = _frames(tmp_path, "coll_fc_b")
+    dev = _frames(tmp_path, "coll_fc_dev")
+    stub = ROOT / "tests" / "_stub_trainer_e2e.py"
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})
+    rec = tmp_path / "bogus_confirmation.json"
+    rec.write_text(json.dumps({
+        "kind": "final_confirmation",
+        "protocol_hash": loop.snapshot_hash(loop.protocol_blob(
+            thresholds=loop.Thresholds().__dict__)),
+        "candidate_id": "some-other-candidate", "model_sha16": "deadbeef",
+        "seal_digest": "x"}), encoding="utf-8")
+    _run(["rounds", "--run-id", "rw_fc", "--rounds", "1", "--runs", str(a),
+          "--eval-runs", str(dev), "--allow-road-only", "--proposals", str(p),
+          "--seeds", "42", "--epochs", "24", "--device", "cpu",
+          "--trainer-script", str(stub), "--final-confirm", str(rec)],
+         tmp_path, expect=0)
+    blob = json.loads(sorted((tmp_path / "logs" / "experiments" / "rw_fc"
+                             ).glob("decision_*.json"))[0].read_text(
+                                 encoding="utf-8"))
+    conf = blob["final_confirmation"]
+    assert conf["status"] == "mismatch", conf
+    assert any("candidate" in i or "weights" in i for i in conf["issues"]), conf
+    assert blob["r2_confirmed"] is False
+    assert blob["decision"]["decision"] == "rejected", blob["decision"]
+
+
 def test_evaluate_also_downgrades_a_research_source(tmp_path):
     """直接调 evaluate 也不能旁路：同一条资格规则（G03）。"""
     loop = _load()

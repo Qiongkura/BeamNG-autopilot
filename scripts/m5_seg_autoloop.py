@@ -40,6 +40,10 @@ from beamng_autopilot.experiments.controller import (  # noqa: E402
     probe_resources, resource_gate, should_stop,
 )
 from beamng_autopilot.experiments.events import Event, EventLog, metric  # noqa: E402
+from beamng_autopilot.experiments.checkpoint import file_sha16 as _ckpt_sha16
+from beamng_autopilot.experiments.final_set import (  # noqa: E402
+    confirmation_check,
+)
 from beamng_autopilot.experiments.gates import (  # noqa: E402
     HARD_CHECKS, SCENE_HARD_FIELDS, Thresholds, decide, missing_metrics_for,
     paired_compare, per_seed_gate_violations, per_seed_missing, scene_report,
@@ -61,7 +65,8 @@ from beamng_autopilot.experiments.labels import (  # noqa: E402
     PAINT_SOURCE_RANK,
 )
 from beamng_autopilot.experiments.protocol import (  # noqa: E402
-    COVERAGE_GATE_FROZEN, effective_source, eligibility, sources_can_promote,
+    COVERAGE_GATE_FROZEN, effective_source, eligibility, protocol_blob,
+    snapshot_hash, sources_can_promote, verify_snapshot,
 )
 from beamng_autopilot.experiments.collection import (  # noqa: E402
     CollectSpec, close_started_game, collect_command, collection_proposal,
@@ -261,6 +266,7 @@ def cmd_evaluate(args) -> int:
         "config_hash": t.config_hash,
         "source": str(Path(args.thresholds) if args.thresholds
                       else newest_thresholds_file() or "code defaults")},
+        "protocol": _protocol_snapshot(t),
         "pairings": compared, "hard_gate_violations": violations,
         "decision": decision}
     # 事件先落、判定后落：反过来一旦状态机拒绝迁移，就会出现"有判定文件
@@ -315,8 +321,22 @@ def cmd_replay(args) -> int:
         print("[autoloop] 没有可重放的判定（先跑 evaluate）")
         return 2
     same, diff = 0, []
+    proto: list = []          # 每个判定文件的协议快照自查结果
+    tampered: list = []       # 快照内容与记录哈希不符（被改过/截断）
     for p in decs:
         blob = json.loads(p.read_text(encoding="utf-8"))
+        # 协议快照自查（方案 §10.3）：内容与记录的哈希是否自洽、是否就是
+        # 当前口径。**旧协议留档**要明说，不能让人误以为还按新口径复现过。
+        snap = blob.get("protocol")
+        if snap:
+            ver = verify_snapshot(snap)
+            proto.append({"file": p.name, "recorded": ver["recorded_hash"],
+                          "current": ver["current_hash"],
+                          "ok": ver["ok"],
+                          "matches_current": ver["matches_current_protocol"],
+                          "reasons": ver["reasons"]})
+            if not ver["ok"]:
+                tampered.append(p.name)
         t = thresholds(
             Path(blob["thresholds"]["source"])
             if Path(blob["thresholds"]["source"]).exists() else None)
@@ -343,10 +363,20 @@ def cmd_replay(args) -> int:
         else:
             diff.append({"file": p.name, "was": blob["decision"],
                          "now": again})
-    print(f"[autoloop] 重放 {len(decs)} 个判定：相同 {same}，不同 {len(diff)}")
+    for pr in proto:
+        if pr["ok"] and pr["matches_current"]:
+            continue
+        if not pr["ok"]:
+            print(f"  {pr['file']}: 协议快照与记录的哈希不符（判定文件被改过？）："
+                  f"{pr['reasons']}")
+            continue
+        print(f"  {pr['file']}: 按**旧协议** {pr['recorded']} 留档（当前 "
+              f"{pr['current']}）——结论有效，但不能与当前口径混比")
+    print(f"[autoloop] 重放 {len(decs)} 个判定：相同 {same}，不同 {len(diff)}"
+          + (f"，协议不一致 {len(tampered)}" if tampered else ""))
     for d in diff:
         print(f"  {d['file']}: 决策或理由不一致 -> 判定不可复现")
-    return 0 if not diff else 1
+    return 0 if not diff and not tampered else 1
 
 
 # ---------------------------------------------------------------------------
@@ -892,6 +922,36 @@ TASK_METRICS = ("candidate_identity_rate", "line_recall", "line_precision",
                 # G09：候选匹配的新口径（分母不同，必须分开报）
                 "candidate_reference_coverage",
                 "left_right_role_agreement")
+def _match_confirmed_seed(rec_sha, sha_by_seed: dict) -> tuple:
+    """确认记录里的权重哈希落在哪个 seed 的候选 checkpoint 上。
+
+    返回 ``(seed|None, issues)``。方案 §10.3 要求最终候选绑定**实际 checkpoint**，
+    所以"确认的权重不在本轮候选里"必须当输入不一致处理，而不是放行。
+    """
+    want = str(rec_sha or "")
+    if not want:
+        return None, ["confirmation record has no model_sha16: R2 must name the "
+                      "exact weights that were confirmed"]
+    matched = sorted(sd for sd, sha in sha_by_seed.items() if sha == want)
+    if not matched:
+        return None, [
+            f"confirmation weights {want!r} are not among this round's candidate "
+            "checkpoints: R2 must name the exact deployed weights"]
+    return matched[0], []
+
+
+def _protocol_snapshot(t: Thresholds) -> dict:
+    """判定文件里的协议快照 = protocol_blob(本轮阈值) + 哈希。
+
+    阈值取**本轮实际解析出来的那份**（而不是"此刻磁盘上最新的文件"）：
+    两者不一致时，判定必须按它自己用过的口径留档。
+    """
+    from dataclasses import asdict
+    thr = {k: v for k, v in asdict(t).items()}
+    blob = protocol_blob(thresholds=thr)
+    return {**blob, "hash": snapshot_hash(blob)}
+
+
 #: 越小越好的任务指标（路外假线计数、推理延迟）
 LOWER_IS_BETTER = ("offroad_false_line_px", "inference_ms_p95")
 
@@ -1964,8 +2024,50 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
                   f"（整体均值可能仍然是好的——这就是要分场景的原因）")
         if _violations:
             print(f"[rounds] 硬门违反 {len(_violations)} 条（含逐 seed/分场景）")
+        # 最终确认（方案 §7）：只允许最终确认程序读最终集；这里是它产物的
+        # **消费方**。对不上（换协议/换权重/换最终集）就是输入不一致 -> rejected；
+        # 没有记录只说明 R2 未确认，不推翻研究结论（两者不能混成一个通道）。
+        _conf = {"status": "missing", "issues": [],
+                 "why": "no --final-confirm record given"}
+        _conf_rec = None
+        if getattr(args, "final_confirm", None):
+            _p = Path(args.final_confirm)
+            if not _p.is_file():
+                _conf = {"status": "mismatch",
+                         "issues": [f"confirmation record {_p} does not exist"],
+                         "why": "missing file"}
+            else:
+                _conf_rec = json.loads(_p.read_text(encoding="utf-8"))
+                # 绑定**具体 checkpoint**（方案 §10.3）：确认记录里的权重哈希
+                # 必须就是本轮某个 seed 的候选权重——"横跨多个 seed 的平均成绩"
+                # 不能被登记成已确认的模型。
+                _sha_by_seed = {}
+                for seed in args.seeds:
+                    _cp = (exp_dir(args.run_id) / f"round{rnd}" / f"seed{seed}"
+                           / "checkpoint_last.pt")
+                    try:
+                        _sha_by_seed[str(seed)] = _ckpt_sha16(_cp)
+                    except OSError:
+                        _sha_by_seed[str(seed)] = "UNREADABLE"
+                # 权重一致性在这里单独查（用上面的逐 seed 哈希），所以不给
+                # confirmation_check 传 model_sha16——拿记录里的哈希比它自己
+                # 等于没查。
+                _ck = confirmation_check(
+                    _conf_rec, protocol_hash=_protocol_snapshot(t)["hash"],
+                    candidate_id=cand_id)
+                _matched, _w_issues = _match_confirmed_seed(
+                    (_conf_rec or {}).get("model_sha16"), _sha_by_seed)
+                if _w_issues:
+                    _ck = {**_ck, "status": "mismatch",
+                           "issues": list(_ck.get("issues") or []) + _w_issues}
+                _conf = {**_ck, "record": str(_p), "matched_seed": _matched,
+                         "candidate_sha_by_seed": _sha_by_seed}
+        _conf_issues = list(_conf.get("issues") or [])
+        if _conf.get("status") == "mismatch" and not _conf_issues:
+            _conf_issues = [_conf.get("why") or "confirmation mismatch"]
         dec = decide(pairings=paired, thresholds=t,
                      missing_metrics=_missing,
+                     confirmation_issues=_conf_issues,
                      hard_gate_violations=_violations)
         dec = _block_research_promotion(dec, _research)
         blob = {"candidate_id": cand_id,
@@ -1977,6 +2079,10 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
                                              if args.thresholds
                                              else newest_thresholds_file()
                                              or "code defaults")},
+                # 完整协议快照 + 哈希（方案 §10.3）：定义/覆盖/资格/统计/聚合/
+                # 空间缓冲/阈值一起留档。没有它，判定的口径只能靠"当时大概用
+                # 了哪份 docs"来回忆，旧协议路径消失时更会被悄悄换成新口径。
+                "protocol": _protocol_snapshot(t),
                 "pairings": paired,
                 # 三条通道都要落盘，replay 才能逐字重放（方案 G10/A8）：
                 # 硬门违反、缺测清单、逐 seed 与分场景的**原始测量**。
@@ -1985,6 +2091,9 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
                 "hard_by_seed": hard_by_seed,
                 "per_scene": per_scene,
                 "scene_candidates": scene_candidates,
+                "final_confirmation": _conf,
+                "r2_confirmed": bool(_conf.get("status") == "verified"
+                                     and dec["decision"] == "shadow_candidate"),
                 "decision": dec,
                 # 循环特有：证据与两臂清单（replay 只读上面四项）
                 "factor": factor, "applied_flags": extra,
@@ -2211,6 +2320,10 @@ def main(argv=None) -> int:
                    help="明标研究臂：判定照算，但不允许晋级（真值不完整）")
     s.add_argument("--eval-runs", nargs="+", required=True,
                    help="开发集目录（最终集不参与搜索）")
+    s.add_argument("--final-confirm", default=None, metavar="RECORD.json",
+                   help="最终确认记录（m5_final_set.py confirm 的产物）。"
+                        "给了就按它校验协议/候选/权重：对不上 -> rejected；"
+                        "没给 = 只记 R2 未确认，不推翻研究结论")
     s.add_argument("--proposals", default=None, help="propose 产出的 JSON")
     s.add_argument("--seeds", nargs="+", type=int, default=[42, 43, 44])
     s.add_argument("--epochs", type=int, default=3)
