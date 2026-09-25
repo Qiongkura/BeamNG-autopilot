@@ -47,6 +47,10 @@ from beamng_autopilot.experiments.manifest import DatasetManifest  # noqa: E402
 from beamng_autopilot.experiments.proposer import (  # noqa: E402
     bucket_errors, load_eval_artifacts, needs_review, propose,
 )
+from beamng_autopilot.experiments.collection import (  # noqa: E402
+    CollectSpec, collect_command, collection_proposal, game_running_probe,
+    merge_proposals, paint_frame_priority, preflight, verify_collection,
+)
 
 THRESHOLDS_DIR = ROOT / "docs"
 
@@ -296,6 +300,194 @@ def cmd_replay(args) -> int:
     return 0 if not diff else 1
 
 
+# ---------------------------------------------------------------------------
+# 无人值守采集（用户 2026-09-25 授权"允许无人值守启动 Tech 采集"）。
+#
+# 三条纪律，缺一条都不算接通：
+#   * 启动前过前置检查——游戏已在跑就不抢会话（可能有人在开），显存/磁盘
+#     不够就不启动；
+#   * 采集后过**身份审计**——缺 map_name/source_id 的采集一律拒收，绝不静默
+#     进训练（3h 轮 48 帧因身份丢失被判死的教训：只止损，不补票）；
+#   * 游戏时间记进每日 GPU 预算——游戏也是 GPU 负载，不记就是把上限写在纸上。
+# ---------------------------------------------------------------------------
+def collect_root() -> Path:
+    """采集产物根目录（单独一个函数是为了测试能指到 tmp，不写进仓库 logs/）。"""
+    return Path(config.LOGS_DIR) / "m5_seg"
+
+
+def _pick(cli_value, cfg_value, cast):
+    """命令行优先；``None`` 表示"没给"，才回落到配置（同 dry_run 的口径）。"""
+    return cfg_value if cli_value is None else cast(cli_value)
+
+
+def spec_from(cfg, args) -> CollectSpec:
+    g = lambda n: getattr(args, n, None)                    # noqa: E731
+    roles = _pick(g("collect_roles"), cfg.collect_roles, tuple)
+    return CollectSpec(
+        frames=int(_pick(g("collect_frames"), cfg.collect_frames, int)),
+        step_m=float(_pick(g("collect_step_m"), cfg.collect_step_m, float)),
+        roles=tuple(roles or ()),
+        follow_road=bool(_pick(g("collect_follow_road"),
+                               cfg.collect_follow_road, bool)),
+        runtime=str(cfg.collect_runtime),
+        save_annotation=bool(_pick(g("collect_save_annotation"),
+                                   cfg.collect_save_annotation, bool)),
+        step=int(_pick(g("collect_step"), cfg.collect_step, int)),
+        map_name=str(_pick(g("collect_map"), cfg.collect_map, str)),
+        attach=bool(_pick(g("collect_attach"), False, bool)),
+        teleport=tuple(_pick(g("collect_teleport"), cfg.collect_teleport,
+                             lambda v: tuple(v) if v else ()) or ()),
+        timeout_s=int(_pick(g("collect_timeout_s"), cfg.collect_timeout_s,
+                            int)),
+    )
+
+
+def probe_machine() -> tuple:
+    """``(游戏是否在跑, 空闲显存 MB, 磁盘 GB)``；任何一项探测失败都不编数。"""
+    free_vram = 0.0
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free_vram = torch.cuda.mem_get_info()[0] / 2 ** 20
+    except Exception:                                     # noqa: BLE001
+        free_vram = 0.0
+    try:
+        import shutil as _sh
+        free_disk = _sh.disk_usage(str(ROOT)).free / 2 ** 30
+    except Exception:                                     # noqa: BLE001
+        free_disk = 0.0
+    return game_running_probe(), free_vram, free_disk
+
+
+def collect_once(args, cfg, *, log) -> tuple:
+    """无人值守采集一次。返回 ``(record, rc)``；``rc != 0`` 时调用方必须停下。
+
+    rc 约定：0 通过；6 前置检查不通过（**没启动**游戏）；7 采集进程失败或
+    身份审计拒收。三种情况分别写事件，日志里能分清"没跑"和"跑了但不要"。
+    """
+    run_id = args.run_id
+    spec = spec_from(cfg, args)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out_dir = collect_root() / f"collect_{run_id}_{stamp}"
+    running, free_vram, free_disk = probe_machine()
+    pf = preflight(spec=spec, game_running=running, free_vram_mb=free_vram,
+                   free_disk_gb=free_disk,
+                   force=bool(getattr(args, "collect_force", False)))
+    print(f"[collect] 前置检查 ok={pf['ok']} 游戏在跑={running} "
+          f"空闲显存={free_vram:.0f}MB 磁盘={free_disk:.1f}GB")
+    for r in pf["reasons"]:
+        print(f"[collect]   阻止：{r}")
+    for w in pf["warnings"]:
+        print(f"[collect]   提示：{w}")
+    if not pf["ok"]:
+        log.append(_ev(run_id, "auditing", "collect_blocked",
+                       note="; ".join(pf["reasons"])[:200]))
+        return None, 6
+    cmd = collect_command(python=sys.executable,
+                          script=ROOT / "scripts" / "m5_collect_seg_ring.py",
+                          spec=spec, out_dir=out_dir)
+    print(f"[collect] 采集目录：{out_dir}")
+    print("[collect] 命令：" + " ".join(str(c) for c in cmd))
+    log.append(_ev(run_id, "auditing", "collecting",
+                   note=(f"启动采集 {out_dir.name} frames={spec.frames} "
+                         f"roles={list(spec.roles)}")[:200]))
+    mark_gpu_start(run_id)
+    t0 = time.time()
+    rc, tail = 0, ""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=int(spec.timeout_s), errors="replace")
+        rc = int(proc.returncode)
+        tail = ((proc.stdout or "") + (proc.stderr or ""))[-400:]
+    except subprocess.TimeoutExpired:
+        rc, tail = 124, f"采集超时 {spec.timeout_s}s"
+    except Exception as exc:                              # noqa: BLE001
+        rc, tail = 125, f"采集启动失败 {type(exc).__name__}: {exc}"
+    used = (time.time() - t0) / 60.0
+    settled = settle_gpu_minutes(run_id)
+    total = settled if settled > 0 else add_gpu_minutes(run_id, used)
+    print(f"[collect] rc={rc} 用时 {used:.1f} min（今日累计 {total:.1f} min）")
+    if tail.strip():
+        print("[collect] 采集输出尾部：" + tail.replace("\n", " | ")[-320:])
+    rep = verify_collection(
+        out_dir, expected_roles=spec.roles,
+        expected_frames=int(spec.frames) * max(1, len(spec.roles)))
+    rep.update({"rc": rc, "cmd": [str(c) for c in cmd], "stamp": stamp,
+                "spec": spec.as_dict(), "gpu_minutes": round(used, 2),
+                "gpu_minutes_today": round(float(total), 2),
+                "preflight": pf, "output_tail": tail[-400:]})
+    print(f"[collect] 身份审计 ok={rep['ok']} map={rep['map_name']!r} "
+          f"source={rep['source_id']!r} 帧={rep['frames_total']} "
+          f"各视角={rep['roles']}")
+    for r in rep["reasons"]:
+        print(f"[collect]   拒收：{r}")
+    for w in rep["warnings"]:
+        print(f"[collect]   提示：{w}")
+    meta_p = Path(rep["meta_path"])
+    if meta_p.exists():
+        try:
+            prio = paint_frame_priority(
+                json.loads(meta_p.read_text(encoding="utf-8")), top=30)
+            rq = exp_dir(run_id) / f"review_queue_collect_{stamp}.json"
+            rq.write_text(json.dumps(
+                {"why": "漆线像素最多的帧：人工修订从这里开始。引擎不给 line "
+                        "类，但「哪里看得见漆线」是实测的",
+                 "out_dir": str(out_dir), "frames": prio},
+                indent=1, ensure_ascii=False), encoding="utf-8")
+            print(f"[collect] 复核队列（漆线像素最多 30 帧）-> {rq}")
+            rep["review_queue"] = str(rq)
+        except Exception as exc:                          # noqa: BLE001
+            print(f"[collect] 复核队列生成失败（不掩盖）："
+                  f"{type(exc).__name__}: {exc}")
+    if rc != 0:
+        log.append(_ev(run_id, "auditing", "collect_failed",
+                       note=f"采集进程 rc={rc}：{tail[-120:]}"[:200]))
+    elif not rep["ok"]:
+        log.append(_ev(run_id, "needs_review", "collect_rejected",
+                       note="; ".join(rep["reasons"])[:200]))
+    else:
+        prop = collection_proposal(
+            role_dirs=[out_dir / r for r in spec.roles],
+            candidate_id=f"collect-{stamp}", stamp=stamp)
+        pp = exp_dir(run_id) / f"proposals_collect_{stamp}.json"
+        pp.write_text(json.dumps(prop, indent=1, ensure_ascii=False),
+                      encoding="utf-8")
+        rep["proposal_path"] = str(pp)
+        log.append(_ev(run_id, "auditing", "collect_ok",
+                       candidate=f"collect-{stamp}",
+                       note=(f"{rep['frames_total']} 帧 {rep['map_name']}/"
+                             f"{rep['source_id']}")[:200]))
+    rp = exp_dir(run_id) / f"collect_{stamp}.json"
+    rp.parent.mkdir(parents=True, exist_ok=True)
+    rp.write_text(json.dumps(rep, indent=1, ensure_ascii=False),
+                  encoding="utf-8")
+    print(f"[collect] 记录 -> {rp}")
+    return rep, (0 if (rc == 0 and rep["ok"]) else 7)
+
+
+def cmd_collect(args) -> int:
+    """单独跑一次无人值守采集（不起训练），供 runbook/验收单独调用。"""
+    cfg_path = Path(args.config)
+    cfg = (LoopConfig.load(cfg_path) if cfg_path.exists() else LoopConfig())
+    log = _log(args.run_id)
+    lock = InstanceLock(exp_dir(args.run_id) / "controller.lock")
+    held = lock.acquire()
+    if not held["acquired"]:
+        print(f"[collect] 单实例锁：{held['reason']}")
+        return 4
+    try:
+        rep, rc = collect_once(args, cfg, log=log)
+    finally:
+        lock.release()
+    if rep is None:
+        print("[collect] 未启动：前置检查不通过（游戏可能有人在开）")
+        return rc
+    print(f"[collect] 结果: ok={rep['ok']} rc={rep['rc']} "
+          f"帧={rep['frames_total']} 目录={rep['out_dir']}")
+    return rc
+
+
+
 def cmd_run(args) -> int:
     cfg_path = Path(args.config)
     cfg = (LoopConfig.load(cfg_path) if cfg_path.exists()
@@ -362,10 +554,18 @@ def cmd_run(args) -> int:
         if cfg.dry_run:
             print("[autoloop] dry-run：未执行任何训练/采集命令")
             return 0
-        # ---- 非 dry-run：复用 rounds 同一条流程 -------------------------
-        if cfg.collect != "off":
-            print(f"[autoloop] collect={cfg.collect}：后台采集尚未授权，"
-                  f"本轮仍只用现有数据（方案 §136）")
+        # ---- 无人值守采集（授权后才有这一支；先采集再训练）-------------
+        collect_rec = None
+        if cfg.collect == "tech":
+            collect_rec, rc_c = collect_once(args, cfg, log=log)
+            if rc_c:
+                print(f"[autoloop] 采集未通过（rc={rc_c}）：本轮不训练")
+                return rc_c
+        elif cfg.collect not in ("off", ""):
+            print(f"[autoloop] collect={cfg.collect} 不是 off/tech：不猜，按 off 走")
+        collect_proposals = ([collect_rec["proposal_path"]]
+                             if collect_rec and collect_rec.get("proposal_path")
+                             else [])
         if not cfg.runs or not cfg.eval_runs:
             print("[autoloop] 配置缺 runs/eval_runs：后台入口无事可做（不猜路径）")
             log.append(_ev(args.run_id, "paused", "no_data_configured",
@@ -376,7 +576,8 @@ def cmd_run(args) -> int:
             _dev = "cuda" if _torch.cuda.is_available() else "cpu"
         except Exception:                                 # noqa: BLE001
             _dev = "cpu"
-        r_args = rounds_args_from(cfg, args.run_id, device=_dev)
+        r_args = rounds_args_from(cfg, args.run_id, device=_dev,
+                                  collect_proposals=collect_proposals)
         mark_gpu_start(args.run_id)
         _t0 = time.time()
         log.append(_ev(args.run_id, "training", "running",
@@ -477,7 +678,8 @@ def add_gpu_minutes(run_id: str, minutes: float, *,
 
 def rounds_args_from(cfg, run_id: str, *, device: str = "cuda",
                      thresholds: str | None = None,
-                     timeout_s: int = 3600) -> argparse.Namespace:
+                     timeout_s: int = 3600,
+                     collect_proposals: list | None = None) -> argparse.Namespace:
     """把 ``LoopConfig`` 变成 `rounds` 的参数——`run` 复用的就是同一条流程。
 
     这样"后台入口"与手工 `rounds` **共用**审计门/因子应用/基线臂/按 seed 配对/
@@ -491,10 +693,26 @@ def rounds_args_from(cfg, run_id: str, *, device: str = "cuda",
     cfg_path.write_text(json.dumps(asdict(cfg), indent=1, ensure_ascii=False,
                                     default=str), encoding="utf-8")
 
+    # 本轮采集出来的数据组作为**第一个**候选：它是本轮唯一的新信息；配置里
+    # 手写的提议按原顺序跟在后面。合并后的文件写进 run 目录，重放能对上。
+    props = cfg.proposals or None
+    extra = [str(p) for p in (collect_proposals or []) if p and Path(p).exists()]
+    if extra:
+        blobs = [json.loads(Path(p).read_text(encoding="utf-8")) for p in extra]
+        if props and Path(props).exists():
+            blobs.append(json.loads(Path(props).read_text(encoding="utf-8")))
+        merged = merge_proposals(*blobs)
+        mp = exp_dir(run_id) / "proposals_merged.json"
+        mp.write_text(json.dumps(merged, indent=1, ensure_ascii=False),
+                      encoding="utf-8")
+        props = str(mp)
+        print(f"[autoloop] 提议合并：{len(merged['proposals'])} 条"
+              f"（采集在前）-> {mp}")
+
     return argparse.Namespace(
         run_id=run_id, rounds=int(cfg.rounds),
         runs=list(cfg.runs), baseline_runs=list(cfg.baseline_runs) or None,
-        eval_runs=list(cfg.eval_runs), proposals=(cfg.proposals or None),
+        eval_runs=list(cfg.eval_runs), proposals=props,
         seeds=list(cfg.seeds), epochs=int(cfg.epochs), batch=int(cfg.batch),
         lr=float(cfg.lr), split="tail", device=device,
         thresholds=thresholds, config=str(cfg_path),
@@ -1225,6 +1443,36 @@ def cmd_rounds(args) -> int:
     return 0
 
 
+def _add_collect_flags(ap) -> None:
+    """采集参数：`collect` 与 `run` 两个入口共用同一套开关。"""
+    ap.add_argument("--collect-frames", type=int, default=None,
+                    help="无人值守采集的帧数（缺省用配置）")
+    ap.add_argument("--collect-step-m", type=float, default=None,
+                    help="每帧沿路推进的米数；0=静止取帧会得到重复样本")
+    ap.add_argument("--collect-roles", nargs="+", default=None,
+                    help="采集视角（缺省用配置里的四个：前向两档+左右柱）")
+    ap.add_argument("--collect-map", default=None, help="连接器加载的地图名")
+    ap.add_argument("--collect-timeout-s", type=int, default=None,
+                    help="采集子进程超时（秒）")
+    ap.add_argument("--collect-no-follow-road", dest="collect_follow_road",
+                    action="store_false", default=None,
+                    help="不沿路网走（默认沿路网，避免走到图外）")
+    ap.add_argument("--collect-no-annotation", dest="collect_save_annotation",
+                    action="store_false", default=None,
+                    help="不额外保存引擎调色板帧（默认保存，材料级诊断要用）")
+    ap.add_argument("--collect-teleport", nargs=3, type=float, default=None,
+                    metavar=("X", "Y", "YAW_DEG"),
+                    help="采集起点：换一个没采过的路段（同一 spawn 连采两次"
+                         "会得到重复样本）")
+    ap.add_argument("--collect-attach", dest="collect_attach",
+                    action="store_true", default=None,
+                    help="进入已有会话（无人值守不该用：那个会话可能有人在开）")
+    ap.add_argument("--collect-force", action="store_true",
+                    help="把「游戏可能有人在开」从阻止降级为警告；资源门不降级，"
+                         "用了会在产物里记 forced")
+
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         description="T14 阶段 D 离线循环：审计/提议/评估/重放/dry-run")
@@ -1322,7 +1570,17 @@ def main(argv=None) -> int:
     s.add_argument("--gpu-minutes-today", type=float, default=0.0)
     s.add_argument("--user-active", action="store_true")
     s.add_argument("--train-args", default="")
+    _add_collect_flags(s)
+
     s.set_defaults(func=cmd_run)
+
+    s = sub.add_parser("collect",
+                       help="无人值守采集一次（前置检查+身份审计，不训练）")
+    s.add_argument("--run-id", required=True)
+    s.add_argument("--config",
+                   default=str(exp_dir("") / "loop_config.json"))
+    _add_collect_flags(s)
+    s.set_defaults(func=cmd_collect)
 
     args = ap.parse_args(argv)
     return int(args.func(args) or 0)
