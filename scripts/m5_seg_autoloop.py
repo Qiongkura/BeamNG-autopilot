@@ -48,8 +48,9 @@ from beamng_autopilot.experiments.proposer import (  # noqa: E402
     bucket_errors, load_eval_artifacts, needs_review, propose,
 )
 from beamng_autopilot.experiments.collection import (  # noqa: E402
-    CollectSpec, collect_command, collection_proposal, game_running_probe,
-    merge_proposals, paint_frame_priority, preflight, verify_collection,
+    CollectSpec, collect_command, collection_proposal, collector_python,
+    game_running_probe, merge_proposals, paint_frame_priority, preflight,
+    python_can_import, verify_collection,
 )
 
 THRESHOLDS_DIR = ROOT / "docs"
@@ -370,11 +371,17 @@ def collect_once(args, cfg, *, log) -> tuple:
     stamp = time.strftime("%Y%m%d_%H%M%S")
     out_dir = collect_root() / f"collect_{run_id}_{stamp}"
     running, free_vram, free_disk = probe_machine()
+    # 解释器：系统 Python 通常没有 beamngpy（实测踩到：白起一局，rc=1，然后被
+    # 身份审计拒收）。启动前先问它能不能 import，问不过就不启动。
+    py, py_src = collector_python(ROOT, configured=cfg.python)
+    py_ok = python_can_import(py)
     pf = preflight(spec=spec, game_running=running, free_vram_mb=free_vram,
                    free_disk_gb=free_disk,
-                   force=bool(getattr(args, "collect_force", False)))
+                   force=bool(getattr(args, "collect_force", False)),
+                   collector_python_ok=py_ok, collector_python=py)
     print(f"[collect] 前置检查 ok={pf['ok']} 游戏在跑={running} "
-          f"空闲显存={free_vram:.0f}MB 磁盘={free_disk:.1f}GB")
+          f"空闲显存={free_vram:.0f}MB 磁盘={free_disk:.1f}GB "
+          f"解释器={py}（{py_src}）beamngpy={py_ok}")
     for r in pf["reasons"]:
         print(f"[collect]   阻止：{r}")
     for w in pf["warnings"]:
@@ -383,7 +390,7 @@ def collect_once(args, cfg, *, log) -> tuple:
         log.append(_ev(run_id, "auditing", "collect_blocked",
                        note="; ".join(pf["reasons"])[:200]))
         return None, 6
-    cmd = collect_command(python=sys.executable,
+    cmd = collect_command(python=py,
                           script=ROOT / "scripts" / "m5_collect_seg_ring.py",
                           spec=spec, out_dir=out_dir)
     print(f"[collect] 采集目录：{out_dir}")
@@ -391,18 +398,29 @@ def collect_once(args, cfg, *, log) -> tuple:
     log.append(_ev(run_id, "auditing", "collecting",
                    note=(f"启动采集 {out_dir.name} frames={spec.frames} "
                          f"roles={list(spec.roles)}")[:200]))
+    log_path = exp_dir(run_id) / f"collect_{stamp}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     mark_gpu_start(run_id)
     t0 = time.time()
     rc, tail = 0, ""
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True,
-                              timeout=int(spec.timeout_s), errors="replace")
+        # 输出**写文件**而不是管道：采集会拉起游戏，游戏会继承子进程的
+        # stdout；用 capture_output 时那个管道的写端被游戏握着，采集进程
+        # 已经退出、120 帧也落了盘，父进程却还在 communicate() 上等 EOF
+        # （实测卡了 30 分钟直到超时）。文件句柄不会被孙子进程拖住。
+        with open(log_path, "w", encoding="utf-8", errors="replace") as fh:
+            proc = subprocess.run(cmd, stdout=fh,
+                                  stderr=subprocess.STDOUT, text=True,
+                                  timeout=int(spec.timeout_s))
         rc = int(proc.returncode)
-        tail = ((proc.stdout or "") + (proc.stderr or ""))[-400:]
     except subprocess.TimeoutExpired:
         rc, tail = 124, f"采集超时 {spec.timeout_s}s"
     except Exception as exc:                              # noqa: BLE001
         rc, tail = 125, f"采集启动失败 {type(exc).__name__}: {exc}"
+    try:                    # 采集自己的日志尾巴（完整日志留在 log_path）
+        tail = log_path.read_text(encoding="utf-8", errors="replace")[-400:]
+    except Exception:                                     # noqa: BLE001
+        pass
     used = (time.time() - t0) / 60.0
     settled = settle_gpu_minutes(run_id)
     total = settled if settled > 0 else add_gpu_minutes(run_id, used)
@@ -413,8 +431,10 @@ def collect_once(args, cfg, *, log) -> tuple:
         out_dir, expected_roles=spec.roles,
         expected_frames=int(spec.frames) * max(1, len(spec.roles)))
     rep.update({"rc": rc, "cmd": [str(c) for c in cmd], "stamp": stamp,
+                "collector_python": py, "collector_python_source": py_src,
                 "spec": spec.as_dict(), "gpu_minutes": round(used, 2),
                 "gpu_minutes_today": round(float(total), 2),
+                "collect_log": str(log_path),
                 "preflight": pf, "output_tail": tail[-400:]})
     print(f"[collect] 身份审计 ok={rep['ok']} map={rep['map_name']!r} "
           f"source={rep['source_id']!r} 帧={rep['frames_total']} "
@@ -462,6 +482,7 @@ def collect_once(args, cfg, *, log) -> tuple:
     rp.write_text(json.dumps(rep, indent=1, ensure_ascii=False),
                   encoding="utf-8")
     print(f"[collect] 记录 -> {rp}")
+    print(f"[collect] 采集日志 -> {log_path}")
     return rep, (0 if (rc == 0 and rep["ok"]) else 7)
 
 

@@ -65,7 +65,9 @@ def _load():
 
 
 class _FakeSP:
-    """假的 subprocess 模块：只要 run 与 TimeoutExpired 两个成员。"""
+    """假的 subprocess 模块：run / TimeoutExpired / STDOUT 三个成员。"""
+
+    STDOUT = -2                  # 采集的 stderr 并进同一个日志文件
 
     class TimeoutExpired(Exception):
         pass
@@ -140,6 +142,10 @@ def test_collect_rejects_a_collection_without_identity(loop, monkeypatch,
         out = Path(cmd[cmd.index("--out") + 1])
         _write_collection(out, map_name="", roles=("front_main",),
                           frames_per_role=2)
+        # 采集的输出必须写文件，不能被父进程用管道收走：游戏会继承那个管道，
+        # 采集进程退出后父进程会一直等 EOF（实测卡 30 分钟）
+        assert kw.get("stdout") is not None, "采集输出要重定向到文件"
+        kw["stdout"].write("来自采集进程的日志" + chr(10))
         return R()
 
     monkeypatch.setattr(loop, "subprocess", _FakeSP(fake_run))
@@ -152,6 +158,11 @@ def test_collect_rejects_a_collection_without_identity(loop, monkeypatch,
     rec = json.loads(next(d.glob("collect_*.json")).read_text(encoding="utf-8"))
     assert rec["ok"] is False and rec["rc"] == 0
     assert any("map_name" in r for r in rec["reasons"]), rec["reasons"]
+    # 采集自己的日志要留在盘上（排障用），尾巴也进记录
+    log_p = Path(rec["collect_log"])
+    assert log_p.exists(), rec.get("collect_log")
+    assert "来自采集进程的日志" in log_p.read_text(encoding="utf-8")
+    assert "来自采集进程的日志" in rec["output_tail"]
     st = [e["status"] for e in _events(loop, "c2")]
     assert "collect_rejected" in st, st
 
@@ -247,6 +258,54 @@ def test_a_rejected_collection_stops_the_round_before_training(loop,
     rc = loop.main(["run", "--run-id", "c5", "--no-dry-run", "--config",
                     str(_config(tmp_path))])
     assert rc == 7 and not calls, "采集没过闸门就不许训练"
+
+
+def test_collect_runs_under_the_resolved_interpreter(loop, monkeypatch,
+                                                    tmp_path):
+    """采集子进程必须用"装了 beamngpy 的那个"解释器，并把选择记进产物。"""
+    monkeypatch.setattr(loop, "game_running_probe", lambda: False)
+    monkeypatch.setattr(loop, "collector_python",
+                        lambda root, configured="": ("X:/venv/python.exe",
+                                                     "project-venv"))
+    monkeypatch.setattr(loop, "python_can_import", lambda py, *a, **k: True)
+    seen = {}
+
+    class R:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = list(cmd)
+        return R()
+
+    monkeypatch.setattr(loop, "subprocess", _FakeSP(fake_run))
+    rc = loop.main(["collect", "--run-id", "c6", "--config",
+                    str(_config(tmp_path)), "--collect-roles", "front_main",
+                    "--collect-frames", "2"])
+    assert rc == 7, "假子进程没产出采集目录 -> 审计拒收（但命令已经拼好）"
+    assert seen["cmd"][0] == "X:/venv/python.exe", seen["cmd"][:1]
+    rec = json.loads(next(loop.exp_dir("c6").glob("collect_*.json"))
+                     .read_text(encoding="utf-8"))
+    assert rec["collector_python"] == "X:/venv/python.exe"
+    assert rec["collector_python_source"] == "project-venv"
+
+
+def test_collect_refuses_an_interpreter_without_beamngpy(loop, monkeypatch,
+                                                        tmp_path):
+    monkeypatch.setattr(loop, "game_running_probe", lambda: False)
+    monkeypatch.setattr(loop, "collector_python",
+                        lambda root, configured="": ("X:/bad/python.exe", "config"))
+    monkeypatch.setattr(loop, "python_can_import", lambda py, *a, **k: False)
+    called = []
+    monkeypatch.setattr(loop, "subprocess", _FakeSP(
+        lambda *a, **k: called.append(a) or None))
+    rc = loop.main(["collect", "--run-id", "c7", "--config",
+                    str(_config(tmp_path))])
+    assert rc == 6 and not called, "解释器不合格时不该起游戏"
+    evs = _events(loop, "c7")
+    assert any(e["status"] == "collect_blocked" and "beamngpy" in e["note"]
+               for e in evs), evs
 
 
 def test_cli_collect_flags_override_the_config(loop, tmp_path):
