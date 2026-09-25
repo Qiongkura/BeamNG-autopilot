@@ -273,9 +273,46 @@ def protocol_blob(*, thresholds: dict | None = None) -> dict:
     }
 
 
-def protocol_hash(*, thresholds: dict | None = None) -> str:
-    """协议哈希：定义/覆盖/资格/阈值任一变化都会变。"""
-    blob = protocol_blob(thresholds=thresholds)
+#: 参与哈希的字段（顺序无关，哈希前会排序）。``hash`` 本身不在内——
+#: 否则重算时会把旧的哈希值也算进去。
+SNAPSHOT_FIELDS = ("version", "metrics", "coverage_requirements",
+                   "min_eval_groups", "primary_eval_view", "source_eligibility",
+                   "research_only_ranks", "statistics", "aggregation",
+                   "coverage_gate_frozen", "spatial_buffer_m",
+                   "spatial_buffer_note", "thresholds")
+
+
+def snapshot_hash(snap: dict) -> str:
+    """对**判定文件里记下来的**协议快照重算哈希。
+
+    为什么需要：判定文件必须能自查"我这份快照有没有被改过、是不是按当前口径
+    写的"。只比对 ``snap["hash"]`` 等于当前哈希不够——手改快照内容而留旧哈希
+    就查不出来（方案 §10.3：判定文件保存完整协议快照及哈希）。
+    """
+    view = {k: snap.get(k) for k in SNAPSHOT_FIELDS}
     return hashlib.sha256(
-        json.dumps(blob, sort_keys=True, ensure_ascii=False).encode()
+        json.dumps(view, sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()[:16]
+
+
+def verify_snapshot(snap: dict) -> dict:
+    """校验一份记录下来的协议快照：内容自洽 + 与当前口径是否一致。"""
+    got = snapshot_hash(snap)
+    recorded = snap.get("hash")
+    cur = protocol_hash(thresholds=snap.get("thresholds") or None)
+    reasons = []
+    if recorded is None:
+        reasons.append("snapshot has no hash: cannot tell which protocol it was "
+                       "written under")
+    elif str(recorded) != got:
+        reasons.append(f"snapshot content does not match its recorded hash "
+                       f"({got}) - the decision file was edited or truncated")
+    return {"ok": not reasons, "recorded_hash": recorded,
+            "recomputed_hash": got, "current_hash": cur,
+            "matches_current_protocol": bool(recorded == cur),
+            "reasons": reasons}
+
+
+def protocol_hash(*, thresholds: dict | None = None) -> str:
+    """协议哈希：定义/覆盖/资格/聚合/阈值任一变化都会变。"""
+    return snapshot_hash(protocol_blob(thresholds=thresholds))

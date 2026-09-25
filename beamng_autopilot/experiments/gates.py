@@ -228,6 +228,7 @@ def decide(*, pairings: dict, thresholds: Thresholds,
            missing_metrics: list | None = None,
            production_mismatch: bool = False,
            definition_drift: bool = False,
+           confirmation_issues: list | None = None,
            hard_gate_violations: list | None = None) -> dict:
     """晋级判定：``rejected`` / ``needs_evidence`` / ``shadow_candidate``。
 
@@ -245,6 +246,12 @@ def decide(*, pairings: dict, thresholds: Thresholds,
     if definition_drift:
         return {"decision": "rejected", "reasons": [
             "metric definitions drifted within the round"]}
+    if confirmation_issues:
+        # 方案 §10.3 第一条：输入不一致 -> invalid/rejected。最终确认记录对不上
+        # （换了协议/权重/最终集）就是在拿另一次确认冒充这一次。
+        return {"decision": "rejected", "reasons": [
+            "final-set confirmation does not match this candidate: "
+            + "; ".join(confirmation_issues)]}
     if hard_gate_violations:
         # 硬门槛失败时也要把成对比较的结论一起给出：否则读者只看到"缺测/越界"，
         # 看不到主指标到底有没有改善（两者是不同的问题）。

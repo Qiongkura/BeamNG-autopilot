@@ -102,6 +102,70 @@ def verify_seal(out_dir) -> dict:
             + ([f"{len(missing)} frame(s) unreadable"] if missing else [])}
 
 
+def confirmation_record(*, seal_dir, protocol_hash: str, candidate_id: str,
+                        caller: str, model_sha16: str, dataset_id: str = "",
+                        results: dict | None = None,
+                        notes: list | None = None) -> dict:
+    """一次最终确认的**结论记录**：绑定协议、候选、权重与结果（方案 §7）。
+
+    为什么账本不够：账本记的是"谁在什么时候读了一次"，它回答不了判定要问的
+    "这个候选是不是在**同一协议**下、用**这个权重**、在**这份最终集**上做过
+    确认"。两者缺一，"换独立确认协议不覆盖旧判定"（A8）就无从检查。
+    """
+    seal_rec = read_seal(seal_dir) or {}
+    return {
+        "schema": 1,
+        "kind": "final_confirmation",
+        "seal_dir": str(seal_dir),
+        "seal_name": seal_rec.get("name"),
+        "seal_digest": seal_rec.get("digest"),
+        "dataset_id": str(dataset_id or seal_rec.get("dataset_id") or ""),
+        "protocol_hash": str(protocol_hash),
+        "candidate_id": str(candidate_id),
+        "caller": str(caller),
+        "model_sha16": str(model_sha16),
+        "confirmed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "results": dict(results or {}),
+        "notes": list(notes or []),
+    }
+
+
+def confirmation_check(rec: dict | None, *, protocol_hash: str,
+                       candidate_id: str, model_sha16: str | None = None,
+                       seal_digest: str | None = None) -> dict:
+    """判定/报告侧校验：确认记录与**当前**协议、候选、权重是否一致。
+
+    返回 ``{"status": "missing"|"verified"|"mismatch", "issues": [...]}``。
+    区别对待两种"没有确认"：**没有记录**只说明 R2 未确认（不推翻研究结论），
+    而**记录对不上**是输入不一致（方案 §10.3 第一条 → invalid/rejected）：
+    换了协议/换了权重/换了最终集，旧确认一律作废。
+    """
+    if not rec:
+        return {"status": "missing", "issues": [],
+                "why": "no final confirmation record: R2 (independent final-set "
+                       "confirmation) is not established"}
+    issues: list = []
+    if str(rec.get("protocol_hash")) != str(protocol_hash):
+        issues.append(
+            f"confirmation was made under protocol {rec.get('protocol_hash')!r}, "
+            f"current protocol is {protocol_hash!r} - a confirmation under "
+            f"another protocol cannot be reused")
+    if str(rec.get("candidate_id")) != str(candidate_id):
+        issues.append(f"confirmation is for candidate {rec.get('candidate_id')!r}, "
+                      f"not {candidate_id!r}")
+    if model_sha16 is not None and str(rec.get("model_sha16")) != str(model_sha16):
+        issues.append(
+            f"confirmation used weights {rec.get('model_sha16')!r}, current "
+            f"checkpoint is {model_sha16!r} - a confirmation of other weights "
+            f"does not transfer")
+    if seal_digest is not None and str(rec.get("seal_digest")) != str(seal_digest):
+        issues.append(f"confirmation is bound to final-set digest "
+                      f"{rec.get('seal_digest')!r}, current seal is {seal_digest!r}")
+    return {"status": "mismatch" if issues else "verified", "issues": issues,
+            "why": ("" if not issues else
+                    "confirmation record does not match the current inputs")}
+
+
 def ledger_path(out_dir) -> Path:
     return Path(out_dir) / LEDGER_NAME
 

@@ -25,8 +25,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from beamng_autopilot.experiments.final_set import (  # noqa: E402
-    ALLOWED_PURPOSES, SEAL_NAME, access, consumption, frame_digests,
-    ledger_path, read_seal, seal, verify_seal,
+    ALLOWED_PURPOSES, SEAL_NAME, access, confirmation_check,
+    confirmation_record, consumption, frame_digests, ledger_path, read_seal,
+    seal, verify_seal,
 )
 
 
@@ -152,3 +153,47 @@ def test_a_new_set_can_be_sealed_after_the_old_one_is_consumed(tmp_path):
     assert access(tmp_path / "seal2", protocol_hash="ph-1",
                   candidate_id="cand-B", caller="m5_final_confirm",
                   purpose="final_confirm")["allowed"] is True
+
+
+def test_a_confirmation_record_is_bound_to_protocol_candidate_and_weights():
+    """确认记录必须绑定协议/候选/权重（方案 §7、A8）。
+
+    实测缺口：原来只有账本（"谁在什么时候读了一次"），于是"换一个独立确认协议
+    再宣称旧判定仍然成立"无从检查。这里把三种对不上都钉住。
+    """
+    rec = {"kind": "final_confirmation", "protocol_hash": "ph-2",
+           "candidate_id": "cand-A", "model_sha16": "abc123",
+           "seal_digest": "seal-9"}
+    ok = confirmation_check(rec, protocol_hash="ph-2", candidate_id="cand-A",
+                            model_sha16="abc123", seal_digest="seal-9")
+    assert ok["status"] == "verified" and not ok["issues"], ok
+    # 换了协议：旧确认不能复用
+    bad = confirmation_check(rec, protocol_hash="ph-3", candidate_id="cand-A",
+                             model_sha16="abc123", seal_digest="seal-9")
+    assert bad["status"] == "mismatch" and "another protocol" in bad["issues"][0]
+    # 换了权重：确认的不是这个 checkpoint
+    w = confirmation_check(rec, protocol_hash="ph-2", candidate_id="cand-A",
+                           model_sha16="other")
+    assert w["status"] == "mismatch" and "weights" in w["issues"][0]
+    # 换了候选 / 换了最终集
+    c = confirmation_check(rec, protocol_hash="ph-2", candidate_id="cand-B")
+    assert c["status"] == "mismatch" and "candidate" in c["issues"][0]
+    h = confirmation_check(rec, protocol_hash="ph-2", candidate_id="cand-A",
+                           seal_digest="seal-other")
+    assert h["status"] == "mismatch" and "digest" in h["issues"][0]
+    # 没有记录 = R2 未确认，**不是**"记录对不上"（不推翻研究结论）
+    none = confirmation_check(None, protocol_hash="ph-2", candidate_id="cand-A")
+    assert none["status"] == "missing" and none["issues"] == []
+
+
+def test_confirmation_record_records_what_was_measured(tmp_path):
+    """记录要能看出"测了哪些口径"（方案 §10.1：没测的记 UNKNOWN）。"""
+    _seal(tmp_path)
+    rec = confirmation_record(seal_dir=tmp_path / "seal", protocol_hash="ph-1",
+                              candidate_id="cand-A", caller="test",
+                              model_sha16="abc", results={"overall":
+                                                          {"line_recall": 0.5}},
+                              notes=["identity probe not run"])
+    assert rec["seal_digest"] and rec["protocol_hash"] == "ph-1"
+    assert rec["results"]["overall"]["line_recall"] == 0.5
+    assert rec["notes"] == ["identity probe not run"]
