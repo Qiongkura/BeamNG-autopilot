@@ -172,7 +172,10 @@ def test_an_unapplicable_factor_refuses_to_train(tmp_path):
     phases = [json.loads(ln)["phase"] for ln in
               (d / "events.jsonl").read_text(encoding="utf-8")
               .splitlines() if ln.strip()]
-    assert "needs_evidence" in phases
+    # 拒训事件必须落在**合法阶段**上：这里日志已经在 training（候选逐轮训练那条
+    # 先写了），从 training 只能到 evaluating/failed/paused —— 所以是 paused。
+    # 原来写 needs_evidence 会直接抛 ValueError，把整轮炸掉（实测踩到）。
+    assert phases[-1] in ("paused", "needs_review"), phases
 
 
 def test_road_only_masks_the_line_channel_in_both_arms(tmp_path):
@@ -825,3 +828,63 @@ def test_a_running_game_or_an_unknown_probe_blocks_the_timing():
     assert running and "game process is running" in running, running
     unknown = loop.timing_precondition(None)
     assert unknown and "UNKNOWN" in unknown, unknown
+
+
+def _located_frames(tmp_path: Path, name: str, *, source_id: str,
+                    pos, n: int = 3) -> Path:
+    """带地图身份与逐帧位姿的小数据目录（空间隔离要用）。"""
+    base = 10 + (sum(map(ord, name)) % 120)
+    d = tmp_path / "located" / name / "front_main"
+    d.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for i in range(n):
+        colour = np.full((30, 40, 3), base + i * 5, np.uint8)
+        label = np.zeros((30, 40), np.uint8)
+        label[6:26, :] = 1
+        np.savez(d / f"frame_{i:05d}.npz", colour=colour, label=label)
+        frames.append({"path": f"front_main/frame_{i:05d}.npz",
+                       "view": "front_main", "exposure": i,
+                       "pos": [float(pos[0]) + i * 2.0, float(pos[1]), 0.0],
+                       "heading": 0.0})
+    (d.parent / "meta.json").write_text(json.dumps({
+        "map_name": "italy", "map_name_source": "test",
+        "source_id": source_id, "roles": {"front_main": n},
+        "frames": frames}, ensure_ascii=False), encoding="utf-8")
+    return d
+
+
+def test_the_audit_refuses_a_same_place_recollection(tmp_path):
+    """W2 反例：不同 source_id 但**同一地点**的采集不能绕过隔离。
+
+    实测依据：`diverse_straightstreet` 与 `ident_probe_straight` 首帧相距 **0 m**，
+    source_id 不同——整组隔离的字面实现会放过这种泄漏。
+    """
+    loop = _load()
+    train = _located_frames(tmp_path, "coll_p", source_id="ring_p",
+                           pos=(700.0, 700.0))
+    dev = _located_frames(tmp_path, "coll_q", source_id="ring_q",
+                          pos=(720.0, 700.0))     # 相距 20 m < 50 m 缓冲
+    # 因子必须**真能生效**（否则先被 factor_not_applied 拦下，测不到空间闸门）：
+    # 用训练器开关型因子，只改配方不改数据。
+    p = _proposal(tmp_path, {"line_tversky_weight": 2.0})
+    r = _run(["rounds", "--run-id", "rw_spatial", "--rounds", "1",
+              "--runs", str(train), "--eval-runs", str(dev),
+              "--allow-road-only", "--proposals", str(p),
+              "--seeds", "42", "--plan-only"], tmp_path, expect=0)
+    assert r.returncode == 0
+    # plan-only 不过审计，所以直接跑审计路径：用真的 rounds
+    r2 = _run(["rounds", "--run-id", "rw_spatial2", "--rounds", "1",
+               "--runs", str(train), "--eval-runs", str(dev),
+               "--allow-road-only", "--proposals", str(p),
+               "--seeds", "42", "--epochs", "24", "--device", "cpu",
+               "--trainer-script", str(ROOT / "tests" / "_stub_trainer_e2e.py")],
+              tmp_path, expect=3)
+    assert "空间隔离违规" in r2.stdout, r2.stdout[-600:]
+    d = tmp_path / "logs" / "experiments" / "rw_spatial2"
+    rep = json.loads((d / "rounds_dataset.json").read_text(encoding="utf-8"))
+    sp = rep.get("spatial") or {}
+    assert sp.get("violations") and sp["violations"][0]["why"] == "within_buffer"
+    # 帧内步距 2 m：最近的一对是 coll_p 的末帧(+4 m) 与 coll_q 的首帧(+0 m)
+    assert sp["min_distance_m"] == 16.0, sp
+    assert sp["buffer_m"] == 50.0
+    assert not (d / "round0").exists(), "拒绝后不得训练"

@@ -47,6 +47,9 @@ from beamng_autopilot.experiments.manifest import DatasetManifest  # noqa: E402
 from beamng_autopilot.experiments.proposer import (  # noqa: E402
     bucket_errors, load_eval_artifacts, needs_review, propose,
 )
+from beamng_autopilot.experiments.spatial import (  # noqa: E402
+    SPATIAL_BUFFER_M, group_exposure_leak, spatial_conflicts,
+)
 from beamng_autopilot.experiments.credentials import (  # noqa: E402
     read_dir_credentials,
 )
@@ -1235,7 +1238,25 @@ def _log_give_up(log, run_id: str, cand_id: str, status: str, note: str,
             phase == "needs_evidence":
         log.append(_ev(run_id, "evaluating", "input_check", candidate=cand_id,
                        note=note[:120]))
-    log.append(_ev(run_id, phase, status, candidate=cand_id, note=note[:200]))
+    try:
+        log.append(_ev(run_id, phase, status, candidate=cand_id,
+                       note=note[:200]))
+        return
+    except ValueError:
+        pass
+    # 阶段不合法时**不能**让整轮以 ValueError 结束（实测踩到：auditing ->
+    # needs_evidence 被拒，"因子没生效"这种拒训反而把入口炸掉）。退到当前阶段
+    # 允许的"需要人看"，再退"暂停"；状态名（status）保持原样，原因照写。
+    for _fb in ("needs_review", "paused"):
+        if _fb == phase:
+            continue
+        try:
+            log.append(_ev(run_id, _fb, status, candidate=cand_id,
+                           note=note[:200]))
+            return
+        except ValueError:
+            continue
+    raise
 
 
 def paint_sources_from(args) -> dict:
@@ -1344,10 +1365,17 @@ def _rounds_audit(args, train_runs, log) -> tuple:
     overlap = sorted(set(train_groups) & set(dev_groups))
     rejected = [{"path": r.path, "reason": r.reject_reason}
                 for r in mf_tr.records if r.reject_reason]
+    # 空间隔离（方案 W2 §7.3）：不同 source_id 但**同一地点**的采集也会泄漏，
+    # 整组隔离抓不到（实测：diverse_straightstreet 与 ident_probe_straight 相距 0 m）。
+    spatial = spatial_conflicts(mf_tr.records, mf_dev.records,
+                               buffer_m=SPATIAL_BUFFER_M)
+    exp_leak = group_exposure_leak(list(mf_tr.records)
+                                   + list(mf_dev.records))
     report = {"dataset_id": mf_tr.dataset_id,
               "dev_dataset_id": mf_dev.dataset_id,
               "train_groups": train_groups, "dev_groups": dev_groups,
               "group_overlap": overlap, "coverage": cov,
+              "spatial": spatial, "exposure_leak": exp_leak,
               "rejected": rejected, "notes": mf_tr.notes + mf_dev.notes}
     out = exp_dir(args.run_id)
     out.mkdir(parents=True, exist_ok=True)
@@ -1373,6 +1401,21 @@ def _rounds_audit(args, train_runs, log) -> tuple:
                      f"训练/开发共用组 {overlap}：泄漏风险，先整组重划",
                      phase="needs_review")
         print(f"[rounds] 审计不通过：训练与开发共用组 {overlap}（泄漏），不训练")
+        return report, 3
+
+    if spatial["violations"]:
+        _why = spatial["violations"][0]
+        _log_give_up(log, args.run_id, "audit", "spatial_leak",
+                     f"训练/开发存在同地点或同曝光泄漏（{len(spatial['violations'])} 条，缓冲 {SPATIAL_BUFFER_M:.0f} m）：{_why}",
+                     phase="needs_review")
+        print(f"[rounds] 审计不通过：空间隔离违规 {len(spatial['violations'])} 条（首条={_why['why']}，最小距离 {spatial['min_distance_m']} m，"
+              f"缓冲 {SPATIAL_BUFFER_M:.0f} m）——不训练")
+        return report, 3
+    if exp_leak:
+        _log_give_up(log, args.run_id, "audit", "exposure_split",
+                     f"同一曝光的多视角被拆到不同组：{exp_leak[:3]}",
+                     phase="needs_review")
+        print(f"[rounds] 审计不通过：同曝光多视角跨组 {len(exp_leak)} 条（必须同组）——不训练")
         return report, 3
     _line_sup = bool(_ps)
     if _line_sup:
@@ -1479,7 +1522,10 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
         if not extra and not data_note["applied"]:
             note = ("factor_not_applied: " + "; ".join(
                 data_note["not_applied"] or ["提议没有可用因子"]))
-            _log_give_up(log, args.run_id, cand_id, "factor_not_applied", note)
+            # "因子没生效"是提议/配置问题（不是数据问题）：写 needs_review，
+            # 让下一轮拿一条可修的提议来（从 auditing 到 needs_evidence 非法）
+            _log_give_up(log, args.run_id, cand_id, "factor_not_applied",
+                         note, phase="needs_review")
             print(f"[rounds] 第 {rnd + 1} 轮拒绝训练：{note}")
             print("  候选与基线的训练输入会完全相同。要么让训练器支持该因子"
                   "（例如样本采样权重），要么换一个真能生效的因子。")
@@ -1581,7 +1627,8 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
             print("[rounds] 没有基线记录（champion.json 缺失）：拒绝用本轮"
                   "候选自己的值当对照")
             _log_give_up(log, args.run_id, cand_id, "no_baseline",
-                         "champion.json 缺失，无法做非自我比较")
+                         "champion.json 缺失，无法做非自我比较",
+                         phase="needs_review")
             return 3
         # ---- 候选臂 ------------------------------------------------
         cand_by_seed: dict = {}
