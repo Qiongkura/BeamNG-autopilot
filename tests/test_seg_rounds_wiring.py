@@ -816,6 +816,22 @@ def test_a_promotion_needs_a_task_metric_improvement_not_just_iou():
     assert dec3["decision"] == "needs_evidence", dec3
 
 
+def test_seed_hard_covers_every_hard_check():
+    """接线漂移守卫：逐 seed 度量必须覆盖硬门表里的每一项。
+
+    实测缺口（G05）：判定要的指标没接线，于是任何候选都晋不了级；这类漂移
+    不会报错，只会永远给不出通过——所以用测试钉住键的对齐。
+    """
+    loop = _load()
+    got = loop._seed_hard({"line_recall": 0.5, "line_precision": 0.4,
+                           "offroad_false_frac_of_pred": 0.1},
+                          {"candidate_identity_rate": 0.7}, 18.0)
+    assert set(got) == {n for n, _l, _b in loop.HARD_CHECKS}, got
+    assert got["inference_ms_p95"] == 18.0
+    # 缺测写 None，不写 0（UNKNOWN ≠ 0）
+    assert loop._seed_hard({}, None, None)["line_recall"] is None
+
+
 def test_a_running_game_or_an_unknown_probe_blocks_the_timing():
     """G06：游戏在跑、或探测失败（UNKNOWN）时，独占计时的前提不成立。
 
@@ -946,34 +962,68 @@ def test_a_sealed_final_set_may_not_be_read_by_the_loop(tmp_path):
     assert not (d / "round0").exists(), "拒绝后不得训练"
 
 
+
+
+
 def test_identity_metrics_report_coverage_and_roles(tmp_path):
+
     """G09：候选匹配要**分口径报**（冻结匹配率 / 带参考匹配率 /
 
+
+
     可测候选覆盖率 / 左右角色一致率）——旧口径的分母里混着
+
     "该侧没有参考"的候选（实测约 38%），那些应记 UNKNOWN。
+
     """
+
     loop = _load()
+
     d = _located_frames(tmp_path, "coll_id", source_id="ring_i",
+
                         pos=(900.0, 900.0))
 
+
+
     def fake(run, meta, *, view, model_path):
+
         return {"summary": {"match_rate": 0.15,
+
                             "match_rate_with_reference": 0.28,
+
                             "role_agreement_rate": 0.42,
+
                             "candidate_paint_recall": 0.31,
+
                             "n_candidates": 100,
+
                             "n_candidates_with_reference": 62}}
 
+
+
     got = loop.identity_metrics(Path("ck.pt"), [str(d)], probe_fn=fake)
+
     assert got["candidate_identity_rate"] == 0.15, got
+
     assert got["candidate_identity_rate_with_reference"] == 0.28
+
     assert got["candidate_reference_coverage"] == 0.62, got
+
     assert got["left_right_role_agreement"] == 0.42
+
     assert got["n_candidates"] == 100.0
+
     # 测不到（没有 meta / 没有帧）就是 None，不写 0
+
     got2 = loop.identity_metrics(Path("ck.pt"),
+
                                  [str(tmp_path / "nope")], probe_fn=fake)
+
     assert got2["candidate_identity_rate"] is None
+
     assert got2["candidate_reference_coverage"] is None
+
     # 覆盖率门槛尚未标定：阻止相应晋级（方案 §10.2）
+
     assert loop.COVERAGE_GATE_FROZEN is False
+

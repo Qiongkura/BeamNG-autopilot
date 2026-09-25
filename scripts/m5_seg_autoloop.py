@@ -41,9 +41,13 @@ from beamng_autopilot.experiments.controller import (  # noqa: E402
 )
 from beamng_autopilot.experiments.events import Event, EventLog, metric  # noqa: E402
 from beamng_autopilot.experiments.gates import (  # noqa: E402
-    Thresholds, decide, paired_compare, threshold_violations,
+    HARD_CHECKS, SCENE_HARD_FIELDS, Thresholds, decide, missing_metrics_for,
+    paired_compare, per_seed_gate_violations, per_seed_missing, scene_report,
+    threshold_violations,
 )
-from beamng_autopilot.experiments.manifest import DatasetManifest  # noqa: E402
+from beamng_autopilot.experiments.manifest import (  # noqa: E402
+    DatasetManifest, dir_group,
+)
 from beamng_autopilot.experiments.proposer import (  # noqa: E402
     bucket_errors, load_eval_artifacts, needs_review, propose,
 )
@@ -57,7 +61,7 @@ from beamng_autopilot.experiments.labels import (  # noqa: E402
     PAINT_SOURCE_RANK,
 )
 from beamng_autopilot.experiments.protocol import (  # noqa: E402
-    effective_source, eligibility, sources_can_promote,
+    COVERAGE_GATE_FROZEN, effective_source, eligibility, sources_can_promote,
 )
 from beamng_autopilot.experiments.collection import (  # noqa: E402
     CollectSpec, close_started_game, collect_command, collection_proposal,
@@ -317,9 +321,15 @@ def cmd_replay(args) -> int:
             Path(blob["thresholds"]["source"])
             if Path(blob["thresholds"]["source"]).exists() else None)
         compared = {name: spec for name, spec in blob["pairings"].items()}
+        # 缺测清单**优先用判定文件里落盘的那份**：它可能含逐 seed/分场景缺测
+        # 以及"新硬门未标定"这类不由 pairings 推导出来的条目；旧判定文件
+        # 没有这个键时才按 pairings 重推（旧行为）。
+        if blob.get("missing_metrics") is not None:
+            _missing = list(blob["missing_metrics"])
+        else:
+            _missing = [k for k, v in compared.items() if not v.get("n")]
         again = decide(pairings=compared, thresholds=t,
-                       missing_metrics=[k for k, v in compared.items()
-                                        if not v.get("n")],
+                       missing_metrics=_missing,
                        hard_gate_violations=blob["hard_gate_violations"])
         # 重放必须包含"研究来源后置降级"（方案 G10）：判定文件里存了
         # research_only / paint_source_resolution，重放按同一结论走。
@@ -886,6 +896,23 @@ TASK_METRICS = ("candidate_identity_rate", "line_recall", "line_precision",
 LOWER_IS_BETTER = ("offroad_false_line_px", "inference_ms_p95")
 
 
+def _seed_hard(metrics: dict, ident: dict | None, p95: float | None) -> dict:
+    """一个 seed（或一个场景）自己的硬门输入（方案 §10.2：均值不能替它过门）。
+
+    键与 ``gates.HARD_CHECKS`` 同名——两边漂移就会出现"判定要的指标没接线"
+    （G05 的原始缺陷），所以有测试卡住这个对齐。测不到一律 ``None``
+    （= UNKNOWN，不当通过）。
+    """
+    ident = ident or {}
+    return {
+        "candidate_identity_rate": ident.get("candidate_identity_rate"),
+        "line_recall": (metrics or {}).get("line_recall"),
+        "line_precision": (metrics or {}).get("line_precision"),
+        "offroad_false_ratio": (metrics or {}).get("offroad_false_frac_of_pred"),
+        "inference_ms_p95": p95,
+    }
+
+
 def task_metric_value(name: str, metrics: dict, identity: float | None):
     """从一次 ``_pixel_eval`` 的结果里取任务指标；缺测返回 ``None``（UNKNOWN）。
 
@@ -928,10 +955,17 @@ def task_pairings(champ_task: dict, cand_task: dict, seeds, *, extra: dict | Non
 
 
 def _pixel_eval(model_path: Path, eval_runs: list, device: str) -> dict:
-    """开发集上的像素层指标（复用评估矩阵的实现，不另写一套口径）。"""
+    """开发集上的像素层指标（复用评估矩阵的实现，不另写一套口径）。
+
+    按 ``map/source_id`` 分组评估（方案 §10.2/A7）：返回**同形状**的总体指标，
+    另有 ``per_group`` 明细——每个场景自己过不过门，不能只看池化均值。
+    同组的多个目录（例如同一次采集的不同视角）合并成一个场景。
+    """
     import m5_seg_eval_matrix as em
-    frames = em.load_frames([Path(r) for r in eval_runs])
-    return em.evaluate_model(model_path, frames, device=device)
+    by: dict = {}
+    for r in eval_runs:
+        by.setdefault(dir_group(r), []).extend(em.load_frames([Path(r)]))
+    return em.evaluate_model_per_group(model_path, by, device=device)
 
 
 #: 候选匹配的新口径（方案 G09）：冻结口径之外，还要报
@@ -942,11 +976,6 @@ IDENTITY_FIELDS = ("candidate_identity_rate",
                    "left_right_role_agreement",
                    "candidate_paint_recall",
                    "n_candidates", "n_candidates_with_reference")
-#: 覆盖率门槛尚未标定：标记为**未冻结**，阻止相应晋级
-#: （方案 §10.2：新硬门未完成基线标定前不得当通过）。
-COVERAGE_GATE_FROZEN = False
-
-
 def identity_metrics(model_path: Path, eval_runs: list, *,
                      probe_fn=None) -> dict:
     """候选匹配的全口径：冻结匹配率 + 覆盖率 + 角色一致率。
@@ -1729,6 +1758,9 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
         offroads: list = []
         idents: list = []
         hard_measured: dict = {}
+        hard_by_seed: dict = {}          # 每个 seed 自己的硬门度量
+        scene_by_seed: dict = {}         # 每个 seed 的分场景度量
+        scene_ident_by_seed: dict = {}   # 分场景候选口径（只上报）
         for seed in args.seeds:
             out = exp_dir(args.run_id) / f"round{rnd}" / f"seed{seed}"
             _cmd = train_cmd(args, cand_runs, out, seed, extra)
@@ -1807,6 +1839,18 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
             _ident = _idc.get("candidate_identity_rate")
             if _ident is not None:
                 idents.append(_ident)
+            # 逐 seed 硬门（方案 §10.2：一个坏 seed 不能被跨 seed 均值藏掉）
+            hard_by_seed[str(seed)] = _seed_hard(metrics, _idc, _p95)
+            # 逐场景明细：每个 map/source_id 组自己那一份（像素层可当硬门，
+            # 身份类只上报——单场景候选数可能只有几个，门槛尚未标定）
+            _pg = metrics.get("per_group") or {}
+            if _pg:
+                scene_by_seed[str(seed)] = {
+                    str(g): _seed_hard(gm, None, gm.get("inference_ms_p95"))
+                    for g, gm in _pg.items()}
+                scene_ident_by_seed[str(seed)] = {
+                    str(g): dict(iv or {})
+                    for g, iv in ((_idc.get("per_group") or {}).items())}
         # 按 **seed** 配对：顺序/数量不一致说明对照不完整，拒绝而不是截断
         missing = [str(s) for s in args.seeds if str(s) not in champ_by_seed]
         if missing:
@@ -1863,6 +1907,13 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
                 print(f"  - {_tn}")
             hard["inference_ms_p95"] = None
             hard["timing_suspect"] = timing_notes
+            # 逐 seed / 分场景耗时要跟着作废：本轮计时不可引用时
+            # 任何一个"很漂亮"的分场景 p95 也不许进硬门。
+            for _hs in list(hard_by_seed.values()):
+                _hs["inference_ms_p95"] = None
+            for _ss in scene_by_seed.values():
+                for _sv in _ss.values():
+                    _sv["inference_ms_p95"] = None
         # 研究臂（弱监督标签）：判定照算但**不允许晋级**——真值不完整时
         # "line_precision 达标"可能只是"只预测了被标注的那部分"。把 shadow_candidate
         # 降级为 needs_evidence 并写明原因，不让它混进晋级流程。
@@ -1876,17 +1927,46 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
             print(f"[rounds] 来源凭证：{_n}")
         for _r in _src_res["reasons"]:
             print(f"[rounds] 来源资格：{_r}")
-        _missing = [k for k, v in paired.items() if not v.get("n")]
-        # G09：可测候选覆盖率本身必须过门，但它的阈值尚未标定
-        # （方案 §10.2：新硬门未完成基线标定前不得当通过）——标记为未冻结
-        # 并阻止晋级，直到在独立数据上标定后写进协议。
-        if not COVERAGE_GATE_FROZEN and any(
-                v.get("n") for k, v in paired.items()
-                if k == "candidate_reference_coverage"):
-            _missing.append("candidate_reference_coverage: gate not calibrated (unfrozen)")
+        # 分场景：跨 seed 汇总**每个场景自己的最差**——同一场景在不同 seed 的
+        # 表现不能被平均掉（方案 §10.2：关键场景不允许被总体均值抵消）。
+        per_scene: dict = {}
+        for _ss in scene_by_seed.values():
+            for _g, _sv in _ss.items():
+                for _k, _v in _sv.items():
+                    cur = per_scene.setdefault(_g, {}).get(_k)
+                    if _v is None:
+                        continue
+                    if cur is None or float(_v) < float(cur):
+                        per_scene[_g][_k] = _v
+        _scene = scene_report(per_scene, t)
+        # 分场景候选口径（匹配率/覆盖/左右角色）：**只上报不进硬门**——
+        # 单场景候选数可能只有几个，逐场景身份门槛尚未标定（方案 §10.2）。
+        _scene_keys = sorted({g for d in scene_ident_by_seed.values()
+                              for g in d})
+        _cand_fields = ("candidate_identity_rate",
+                        "candidate_reference_coverage",
+                        "left_right_role_agreement", "n_candidates")
+        scene_candidates: dict = {}
+        for _g in _scene_keys:
+            scene_candidates[_g] = {
+                f: _mean_or_none([(d.get(_g) or {}).get(f)
+                                  for d in scene_ident_by_seed.values()])
+                for f in _cand_fields}
+        # 缺测与硬门：总体、逐 seed、分场景三路都要进来（方案 §10.2/A7）
+        _missing = missing_metrics_for(
+            paired, coverage_gate_frozen=COVERAGE_GATE_FROZEN)
+        _missing += per_seed_missing(hard_by_seed, t) + _scene["missing"]
+        _violations = (threshold_violations(hard, t)
+                       + per_seed_gate_violations(hard_by_seed, t)
+                       + _scene["violations"])
+        if _scene["violations"]:
+            print(f"[rounds] 逐场景硬门不通过：{len(_scene['violations'])} 条"
+                  f"（整体均值可能仍然是好的——这就是要分场景的原因）")
+        if _violations:
+            print(f"[rounds] 硬门违反 {len(_violations)} 条（含逐 seed/分场景）")
         dec = decide(pairings=paired, thresholds=t,
                      missing_metrics=_missing,
-                     hard_gate_violations=threshold_violations(hard, t))
+                     hard_gate_violations=_violations)
         dec = _block_research_promotion(dec, _research)
         blob = {"candidate_id": cand_id,
                 "research_only": bool(_research),
@@ -1898,7 +1978,13 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
                                              else newest_thresholds_file()
                                              or "code defaults")},
                 "pairings": paired,
-                "hard_gate_violations": threshold_violations(hard, t),
+                # 三条通道都要落盘，replay 才能逐字重放（方案 G10/A8）：
+                # 硬门违反、缺测清单、逐 seed 与分场景的**原始测量**。
+                "hard_gate_violations": _violations,
+                "missing_metrics": _missing,
+                "hard_by_seed": hard_by_seed,
+                "per_scene": per_scene,
+                "scene_candidates": scene_candidates,
                 "decision": dec,
                 # 循环特有：证据与两臂清单（replay 只读上面四项）
                 "factor": factor, "applied_flags": extra,

@@ -200,13 +200,12 @@ def load_frames(dirs: list) -> list:
     return frames
 
 
-def evaluate_model(model_path: Path, frames: list, *, device: str = "cuda"
-                   ) -> dict:
-    """在一个 checkpoint 上跑完整评估（学习掩码 + 后处理，走 Segmenter）。"""
-    from beamng_autopilot.experiments.checkpoint import file_sha16
-    seg = Segmenter(model_path=str(model_path))
-    acc: dict = {}
-    ms: list = []
+def _eval_frames(seg, frames: list, acc: dict, ms: list) -> list:
+    """把一批帧喂给同一个 ``Segmenter``，累加进 ``acc``/``ms``，返回逐帧明细。
+
+    抽出来是为了**只加载一次模型**就能分别评估多个场景（方案 §10.2：
+    坏场景不能被合并均值抵消——要为每个场景单独算一份，而不是把帧池起来）。
+    """
     per_frame: list = []
     for _name, colour, label in frames:
         road, line, _probs = seg.predict_with_probs(colour)
@@ -219,10 +218,56 @@ def evaluate_model(model_path: Path, frames: list, *, device: str = "cuda"
                           "iou": (None if denom == 0
                                   else rm["r_tp_px"] / denom),
                           "gt_px": rm["gt_road_px"]})
-    out = totals_to_metrics(acc, n_frames=len(frames), ms=ms)
+    return per_frame
+
+
+def _finalize(acc: dict, *, n_frames: int, ms: list, per_frame: list,
+              model_path) -> dict:
+    from beamng_autopilot.experiments.checkpoint import file_sha16
+    out = totals_to_metrics(acc, n_frames=n_frames, ms=ms)
     out["mask_compare"] = worst_frames(per_frame)
     out["model"] = str(model_path)
     out["sha256_16"] = file_sha16(model_path)
+    return out
+
+
+def evaluate_model(model_path: Path, frames: list, *, device: str = "cuda"
+                   ) -> dict:
+    """在一个 checkpoint 上跑完整评估（学习掩码 + 后处理，走 Segmenter）。"""
+    seg = Segmenter(model_path=str(model_path))
+    acc: dict = {}
+    ms: list = []
+    per_frame = _eval_frames(seg, frames, acc, ms)
+    return _finalize(acc, n_frames=len(frames), ms=ms,
+                     per_frame=per_frame, model_path=model_path)
+
+
+def evaluate_model_per_group(model_path: Path, by_group: dict, *,
+                             device: str = "cuda") -> dict:
+    """按**场景/组**分别评估，再给总体（方案 §10.2/A7）。
+
+    ``by_group``：``{组键: [(路径, colour, label), ...]}``。返回值与
+    :func:`evaluate_model` 同形状（所以调用方不用改），另加
+    ``per_group``：每个场景自己那一份完整指标（含它自己的 ``mask_compare``）。
+    **每个场景各自是一份独立测量**：坏场景不会被池化均值稀释掉。
+    """
+    seg = Segmenter(model_path=str(model_path))
+    acc: dict = {}
+    ms: list = []
+    per_frame: list = []
+    per_group: dict = {}
+    for gname, frames in (by_group or {}).items():
+        gacc: dict = {}
+        gms: list = []
+        gframes = _eval_frames(seg, frames, gacc, gms)
+        per_group[str(gname)] = totals_to_metrics(gacc, n_frames=len(frames),
+                                                  ms=gms)
+        accumulate(acc, gacc)
+        ms.extend(gms)
+        per_frame.extend(gframes)
+    out = _finalize(acc, n_frames=len(per_frame), ms=ms, per_frame=per_frame,
+                    model_path=model_path)
+    out["per_group"] = per_group
     return out
 
 
