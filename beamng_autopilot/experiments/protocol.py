@@ -1,0 +1,184 @@
+"""实验协议 v1：指标定义、覆盖要求与标签来源资格（可哈希、可复现）。
+
+为什么要有这个模块（方案 W0/W5）：
+
+* 指标不能只留一个名字。"line_precision 0.30" 在**分母含不含未知区**、
+  参考缺失的候选算不算进来这两种口径下是两个数，混着比就是假结论。
+  所以每个指标都带：层级、单位、**分母**、有效区域要求、未知怎么记。
+* 来源资格必须与真值**凭证**绑定，而不是与命令行字符串绑定：写 ``human_revision``
+  不能把 agent 数据升格（方案 §6.1、验收 A1）。
+* 协议本身要能进哈希：定义、覆盖要求、来源资格、阈值版本一起算，
+  变了就是新协议，旧结论不能悄悄沿用（方案 §10.2）。
+
+本模块只放**定义与纯函数**，不做 I/O、不读日志、不起进程。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+#: 协议版本：定义/覆盖/资格任一处改动都要递增，并写进判定文件
+PROTOCOL_VERSION = "t14-protocol-v1"
+
+# ---------------------------------------------------------------------------
+# 指标字典：name -> 定义
+#   level: pixel | candidate | geometry | control | performance
+#   unit:  ratio | ms | count | m
+#   denominator: 分母口径（**必须写清**，含有效区域规则）
+#   unknown_rule: 未知/缺测时怎么记（一律 UNKNOWN，不写 0）
+# ---------------------------------------------------------------------------
+METRIC_DEFINITIONS: dict = {
+    "road_iou": {
+        "level": "pixel", "unit": "ratio",
+        "denominator": "road TP+FP+FN over the known area (label != 255)",
+        "unknown_rule": "no prediction or no known area -> UNKNOWN (never 0)",
+        "note": "道路像素代理；不能证明没有把土肩当道路（那要铺装/土肩单独指标）",
+    },
+    "line_iou": {
+        "level": "pixel", "unit": "ratio",
+        "denominator": "line TP+FP+FN over the known area (label != 255)",
+        "unknown_rule": "no predicted line px or no known line px -> UNKNOWN",
+        "note": "研究结论用；单独改善不能变成模型晋级（见 gates.PRIMARY_ORDER）",
+    },
+    "line_precision": {
+        "level": "pixel", "unit": "ratio",
+        "denominator": "predicted line px **inside the known area**",
+        "unknown_rule": "no predicted line px -> UNKNOWN",
+        "note": "未知区里的预测不参与分子分母，但要单独计数上报",
+    },
+    "line_recall": {
+        "level": "pixel", "unit": "ratio",
+        "denominator": "reference line px inside the known area",
+        "unknown_rule": "no reference line px -> UNKNOWN",
+        "note": "只在有效标线参考上统计；**必须报告场景覆盖**（参考缺失的帧不进分母）",
+    },
+    "offroad_false_ratio": {
+        "level": "pixel", "unit": "ratio",
+        "denominator": "predicted line px inside the known area (NOT all predicted px)",
+        "unknown_rule": "no known-area prediction -> UNKNOWN",
+        "note": "实测口径缺陷（G04）：旧实现用全部预测像素当分母，未知区的预测会稀释它",
+    },
+    "pred_unknown_line_px": {
+        "level": "pixel", "unit": "count",
+        "denominator": "count",
+        "unknown_rule": "always a count (0 is a real value here)",
+        "note": "落在未知区的预测像素：不算成功、不算假线，但必须上报",
+    },
+    "candidate_identity_rate": {
+        "level": "candidate", "unit": "ratio",
+        "denominator": "candidates that have a usable reference (projection match within the frozen tolerance)",
+        "unknown_rule": "no reference for a candidate -> that candidate is UNKNOWN, not a miss",
+        "note": "当前实现是投影候选匹配率；不等于左右车道身份正确，必须与角色一致率分开报",
+    },
+    "candidate_reference_coverage": {
+        "level": "candidate", "unit": "ratio",
+        "denominator": "all candidates in the evaluated frames",
+        "unknown_rule": "no candidates at all -> coverage UNKNOWN",
+        "note": "可测候选覆盖率：覆盖率本身要过门，不能只在容易区域算高匹配率",
+    },
+    "left_right_role_agreement": {
+        "level": "candidate", "unit": "ratio",
+        "denominator": "matched candidates with a side label on both sides",
+        "unknown_rule": "missing side label -> UNKNOWN",
+        "note": "左右角色一致率：与 identity_rate 分开报",
+    },
+    "inference_ms_p95": {
+        "level": "performance", "unit": "ms",
+        "denominator": "n/a (percentile over per-frame totals)",
+        "unknown_rule": "no clean repeat -> UNKNOWN (polluted repeats are recorded, not averaged)",
+        "note": "离线分割链（预处理+前向+后处理）；**不能**替代完整驾驶 tick deadline",
+    },
+    "tick_deadline_miss_ratio": {
+        "level": "control", "unit": "ratio",
+        "denominator": "all ticks in the run",
+        "unknown_rule": "no Tech run -> UNKNOWN",
+        "note": "完整驾驶闭环指标，离线实验一律未测",
+    },
+}
+
+# ---------------------------------------------------------------------------
+# 覆盖要求：首批人工评价集起步量（方案 §6.3；数量是起步工作量，不是统计充分性）
+# ---------------------------------------------------------------------------
+COVERAGE_REQUIREMENTS: tuple = (
+    {"scene": "clear_paint", "what": "左/右边缘、中央线、白/黄线、实/虚线",
+     "min_frames": 20, "min_groups": 2},
+    {"scene": "curve_and_junction", "what": "斜线、断线、交汇、不同远近尺度",
+     "min_frames": 20, "min_groups": 2},
+    {"scene": "degraded_occluded", "what": "阴影、磨损、车辆遮挡、亮度变化",
+     "min_frames": 20, "min_groups": 2},
+    {"scene": "confusable_texture", "what": "路缘石、排水槽、护栏反光、墙面、轮胎印",
+     "min_frames": 20, "min_groups": 2},
+    {"scene": "no_paint_paved", "what": "能确认整片评价区域无线，保留边界信息",
+     "min_frames": 20, "min_groups": 2},
+    {"scene": "pavement_vs_shoulder", "what": "铺装/土肩与纯土路分别标记",
+     "min_frames": 20, "min_groups": 2},
+)
+#: 至少 6 个完整路段组；关键场景尽量两个独立组，达不到要显式记缺口
+MIN_EVAL_GROUPS = 6
+#: 评价主视角；其他相机要单独声明覆盖
+PRIMARY_EVAL_VIEW = "front_main"
+
+# ---------------------------------------------------------------------------
+# 来源资格：由 PAINT_SOURCE_RANK 的真实取值派生，**不由命令行字符串决定**
+#   can_train: 能进训练监督；can_measure: 能用于测量（报数）；
+#   can_promote: 能作为晋级评价参考
+# ---------------------------------------------------------------------------
+SOURCE_ELIGIBILITY: dict = {
+    "verified": {"can_train": True, "can_measure": True, "can_promote": True},
+    "agent": {"can_train": True, "can_measure": True, "can_promote": False},
+    "pseudo": {"can_train": True, "can_measure": True, "can_promote": False},
+    "unreliable": {"can_train": False, "can_measure": False, "can_promote": False},
+    "absent": {"can_train": False, "can_measure": False, "can_promote": False},
+}
+#: 允许研究使用（训练/测量）但不能晋级的来源 rank
+RESEARCH_ONLY_RANKS = tuple(sorted(
+    r for r, e in SOURCE_ELIGIBILITY.items() if e["can_measure"] and not e["can_promote"]))
+
+
+def eligibility(rank: str) -> dict:
+    """某个 rank 的资格；未知 rank 按最保守处理（全 False）。"""
+    return dict(SOURCE_ELIGIBILITY.get(str(rank), SOURCE_ELIGIBILITY["absent"]))
+
+
+def can_promote(ranks) -> tuple:
+    """``(ok, reasons)``：给定一组来源 rank，能否作为晋级评价参考。
+
+    任何一个是"只许研究"的 rank 就不能晋级；rank 未知同样不能（不猜）。
+    """
+    bad = []
+    for r in ranks or ():
+        e = eligibility(r)
+        if not e["can_promote"]:
+            bad.append(str(r))
+    if bad:
+        return False, [f"paint source rank {r!r} is not admissible as a promotion "
+                       f"reference" for r in sorted(set(bad))]
+    return True, []
+
+
+def metric_denominator(name: str) -> str:
+    """指标的分母口径；未定义的名字返回空串（调用方必须显式报"未定义"）。"""
+    return str((METRIC_DEFINITIONS.get(str(name)) or {}).get("denominator") or "")
+
+
+def protocol_blob(*, thresholds: dict | None = None) -> dict:
+    """协议快照：定义 + 覆盖 + 资格 + 阈值版本（判定文件里存这份）。"""
+    return {
+        "version": PROTOCOL_VERSION,
+        "metrics": METRIC_DEFINITIONS,
+        "coverage_requirements": list(COVERAGE_REQUIREMENTS),
+        "min_eval_groups": int(MIN_EVAL_GROUPS),
+        "primary_eval_view": PRIMARY_EVAL_VIEW,
+        "source_eligibility": SOURCE_ELIGIBILITY,
+        "research_only_ranks": list(RESEARCH_ONLY_RANKS),
+        "thresholds": dict(thresholds or {}),
+    }
+
+
+def protocol_hash(*, thresholds: dict | None = None) -> str:
+    """协议哈希：定义/覆盖/资格/阈值任一变化都会变。"""
+    blob = protocol_blob(thresholds=thresholds)
+    return hashlib.sha256(
+        json.dumps(blob, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()[:16]
