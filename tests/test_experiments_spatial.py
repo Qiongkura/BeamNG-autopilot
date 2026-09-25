@@ -109,3 +109,65 @@ def test_missing_positions_are_not_guessed():
     assert rep["min_distance_m"] is None
     assert rep["n_missing_position"] == 1
     assert rep["n_pairs_checked"] == 1
+
+
+def test_cross_map_pairs_are_not_compared_by_coordinates():
+    """跨地图不比坐标（实测：两张地图的默认出生点都在原点附近）。
+
+    west_coast_usa 首帧 (-0.03,-0.01)、italy gm_walk 首帧 (-0.03,0.003)——
+    按距离算是"相距 0.016 m 的同地点重采"，纯属假冲突；而同一地图内的
+    0 m 重采必须继续被抓到。
+    """
+    from beamng_autopilot.experiments.spatial import spatial_conflicts
+
+    class R:
+        def __init__(self, path, group, map_name, sid, pos):
+            self.path, self.group, self.map_name = path, group, map_name
+            self.source_id, self.exposure, self.view = sid, 0, "front_main"
+            self.pos = pos
+
+    tr = [R("a", "italy/ring_a", "italy", "ring_a", (0.0, 0.0))]
+    dv = [R("b", "west_coast_usa/ring_b", "west_coast_usa", "ring_b",
+            (0.0, 0.0))]
+    got = spatial_conflicts(tr, dv)
+    assert got["violations"] == [], got
+    assert got["n_pairs_skipped_other_map"] == 1, got
+    # 同一地图内的 0 m 重采仍然要报
+    dv2 = [R("c", "italy/ring_c", "italy", "ring_c", (0.0, 0.0))]
+    got2 = spatial_conflicts(tr, dv2)
+    assert got2["violations"] and got2["violations"][0]["why"] == "within_buffer"
+
+
+def test_group_spread_reveals_a_near_duplicate_collection():
+    """覆盖范围：30 帧 × 2 m 步长却只走了 13 m 的采集是近重复集。
+
+    实测依据：west_coast_usa 那次采集 x 跨度 6.5 m、y 跨度 12.3 m（车辆几乎没动），
+    而身份/计数审计全过（120 帧、四个视角各 30）。帧数不等于独立样本。
+    """
+    from beamng_autopilot.experiments.spatial import group_spread
+
+    class R:
+        def __init__(self, path, group, pos):
+            self.path, self.group, self.map_name = path, group, "italy"
+            self.source_id, self.exposure, self.view = "ring_a", 0, "front_main"
+            self.pos = pos
+
+    near_dup = [R(f"f{i}", "italy/ring_a", (i * 0.43, 0.0)) for i in range(30)]
+    got = group_spread(near_dup, expect_step_m=2.0)
+    assert len(got) == 1 and got[0]["step_ratio"] < 0.5, got
+    assert got[0]["extent_m"] < 15, got
+    # 正常采集（间距接近期望步长）不该被判成近重复
+    normal = [R(f"g{i}", "italy/ring_b", (i * 2.0, 0.0)) for i in range(30)]
+    got2 = group_spread(normal, expect_step_m=2.0)
+    assert 0.9 < got2[0]["step_ratio"] < 1.1, got2
+    assert got2[0]["coverage_ratio"] > 0.9, got2
+    # 间距正常但路径在小范围折返：覆盖比会很低（实测 west_coast_usa 那次：
+    # 间距 1.997 m≈期望，跨度只有 13.9 m，覆盖比 0.058）——两件事分开报
+    loop = [R(f"l{i}", "italy/ring_d",
+              (float(i % 4) * 2.0, float(i // 4) * 2.0)) for i in range(30)]
+    got4 = group_spread(loop, expect_step_m=2.0)
+    assert got4[0]["step_ratio"] > 0.5, got4
+    assert got4[0]["coverage_ratio"] < 0.3, got4
+    # 位姿缺失不参与（不猜），且要能看出"没有可定位的帧"
+    got3 = group_spread([R("x", "italy/ring_c", None)])
+    assert got3[0]["extent_m"] is None and "unknown" in got3[0]["note"]

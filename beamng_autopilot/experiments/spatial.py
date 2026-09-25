@@ -47,6 +47,7 @@ def frame_key(rec) -> dict:
     """从 manifest 记录里取判定需要的字段（缺失就是缺失）。"""
     return {"path": str(getattr(rec, "path", "") or ""),
             "group": str(getattr(rec, "group", "") or ""),
+            "map_name": str(getattr(rec, "map_name", "") or ""),
             "source_id": str(getattr(rec, "source_id", "") or ""),
             "exposure": getattr(rec, "exposure", None),
             "view": str(getattr(rec, "view", "") or ""),
@@ -68,9 +69,17 @@ def spatial_conflicts(train_records, dev_records, *,
     missing = 0
     best: float | None = None
     n_pairs = 0
+    n_other_map = 0
     for a in tr:
         for b in dv:
             n_pairs += 1
+            # 跨地图不比坐标：不同地图的世界坐标不可比。实测踩到——两张地图的
+            # 默认出生点都落在原点附近（west_coast_usa 首帧 (-0.03,-0.01)、
+            # italy gm_walk 首帧 (-0.03, 0.003)），按距离算就是"相距 0.016 m
+            # 的同地点重采"，纯属假冲突（方案 §7.3 的本意是同一地图内的泄漏）。
+            if a["map_name"] and b["map_name"] and                     a["map_name"] != b["map_name"]:
+                n_other_map += 1
+                continue
             if a["group"] and a["group"] == b["group"]:
                 violations.append({"why": "same_group", "train": a["path"],
                                    "dev": b["path"], "group": a["group"],
@@ -101,6 +110,7 @@ def spatial_conflicts(train_records, dev_records, *,
             break
     return {"buffer_m": float(buffer_m), "violations": violations,
             "n_pairs_checked": n_pairs,
+            "n_pairs_skipped_other_map": n_other_map,
             "min_distance_m": None if best is None else round(best, 2),
             "n_missing_position": missing,
             "truncated": len(violations) >= int(max_report)}
@@ -117,3 +127,60 @@ def group_exposure_leak(records) -> list:
             k["group"])
     return [{"source_id": sid, "exposure": e, "groups": sorted(g)}
             for (sid, e), g in sorted(by_exp.items()) if len(g) > 1]
+
+
+def group_spread(records, *, expect_step_m: float | None = None) -> list:
+    """每个组的**实际覆盖范围**：位姿跨度与"相邻帧间距"。
+
+    为什么审计要报它（实测教训）：一次采集 30 帧 × 2 m 步长，期望沿路走 ~58 m，
+    实测位姿只在 ~13 m 内变化（车辆几乎没动）——这样的 30 帧是**近重复集**，
+    不是"新增了 30 个独立样本"。帧数审计（身份/计数）看不出这一点，所以把
+    跨度单独报出来，让人和选样规则都能看见。
+
+    ``expect_step_m`` 给出期望步长时，另报 ``median_step_m`` 与
+    ``step_ratio``（实测中位间距 / 期望步长）；两者不可比时记 ``None``。
+    """
+    by_group: dict = {}
+    for r in records:
+        k = frame_key(r)
+        # 缺位姿的帧也要**留下组名**：整组都缺位姿时不能在报告里消失
+        # （"没有测量"必须看得见，不能变成"没有这一组"）。
+        by_group.setdefault(k["group"], [])
+        if k["pos"] is not None:
+            by_group[k["group"]].append(k)
+    out = []
+    for g, ks in sorted(by_group.items()):
+        pts = [_xy(k["pos"]) for k in ks]
+        pts = [p for p in pts if p is not None]
+        if len(pts) < 2:
+            out.append({"group": g, "n_positioned": len(pts),
+                        "extent_m": None, "median_step_m": None,
+                        "note": ("no positioned frames: spread unknown"
+                                 if not pts else
+                                 "fewer than 2 positioned frames: spread "
+                                 "unknown")})
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        extent = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+        steps = sorted(math.hypot(pts[i + 1][0] - pts[i][0],
+                                  pts[i + 1][1] - pts[i][1])
+                       for i in range(len(pts) - 1))
+        med = steps[len(steps) // 2] if steps else None
+        row = {"group": g, "n_positioned": len(pts),
+               "extent_m": round(extent, 2),
+               "median_step_m": None if med is None else round(med, 3),
+               "min_step_m": round(steps[0], 3) if steps else None,
+               "max_step_m": round(steps[-1], 3) if steps else None}
+        if expect_step_m:
+            row["expected_step_m"] = float(expect_step_m)
+            row["step_ratio"] = (None if not med
+                                 else round(med / float(expect_step_m), 3))
+            # 覆盖比 = 实际跨度 / "一直朝前走"应有的距离。实测例子：30 帧 × 2 m
+            # 步长、间距正常（step_ratio≈1），但跨度只有 13.9 m —— 路径在小范围
+            # 折返：帧不重复，**场景覆盖小**。两件事必须分开报（间距正常不等于
+            # 覆盖够，覆盖够也不等于帧不重复）。
+            span = max(1e-9, (len(pts) - 1) * float(expect_step_m))
+            row["coverage_ratio"] = round(extent / span, 3)
+        out.append(row)
+    return out
