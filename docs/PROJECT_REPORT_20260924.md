@@ -293,6 +293,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 | 4 | **训练预算 24→48 epoch**（数据不动） | 5 | 24/48 | 120/240 | 是 | **+0.0092**（ci95 ±0.0078，5/5 非负） | `candidate_better`（**可引用**；硬门仍 UNKNOWN 故正式判定 rejected） |
 | 5 | **训练预算 48→96 epoch**（数据不动） | 5 | 48/96 | 240/480 | **否**（seed46 spread 0.33） | +0.0042（ci95 ±0.0078） | `inconclusive`（需 18 个 seed；**暂行**） |
 | 6 | **容量 width 1.0→2.0**（数据/步数/lr 都不动，参数 ×3.99） | 5 | 48/48 | 240/240 | — | +0.0039（ci95 ±0.0135）/ best 口径 −0.0057 | `inconclusive`（需 61 / 10 个 seed；两口径均值**符号相反**） |
+| 6b | **同 6 的独立重跑**（缺陷 30/31 修好后，正式判定落盘） | 5 | 48/48 | 240/240 | **两臂都到** | +0.00056（ci95 ±0.01119） | `rejected`（4 项硬门 UNKNOWN + inconclusive）——**复现了「容量不是杆杆」** |
 
 **结论（可引用）**：
 
@@ -370,6 +371,6 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 | 采集/训练代码与测试 | `beamng_autopilot/experiments/collection.py`、`scripts/m5_seg_autoloop.py`、`scripts/m5_annotate_package.py`、`tests/test_experiments_collection.py`、`tests/test_seg_collect_unattended.py`、`tests/test_annotate_package.py` |
 | 确定性/速度实测 | `logs/experiments/t14_perf_det/`（`train_on.log` 的 RuntimeError、CPU 两次计时） |
 | 人工修订任务包 | `logs/m5_seg/annotate_pkg_20260925/`（README + 32 帧） |
-| 容量对照（width 1.0 vs 2.0） | `logs/experiments/t14_auto_20260925_width2/`（`eval_criterion.json`、两臂 checkpoint 的 `arch_args.width`） |
+| 容量对照（width 1.0 vs 2.0） | `logs/experiments/t14_auto_20260925_width2/`（`eval_criterion.json`、`DECISION_MISSING.md`）与 `..._width2b/`（**正式判定** `decision_width2-r0.json`，独立复现） |
 | 计时复核（静默协议 + 后处理分解） | `logs/experiments/t14_auto_20260925/timing_retest_round3.json`、`report.md` §12 |
 | 评估口径对照（last vs best） | `logs/experiments/t14_auto_20260925_width2/eval_criterion.json`、`..._steps96/eval_criterion.json`、`report.md` §14 |
