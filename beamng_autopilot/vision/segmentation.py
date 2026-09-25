@@ -253,10 +253,22 @@ def constrain_line_to_road(line: np.ndarray, road: np.ndarray,
 
 
 class SegUNet(nn.Module):
-    """Lightweight UNet: 3 encoder blocks + skip connections (~1.3M params)."""
+    """Lightweight UNet: 3 encoder blocks + skip connections (~1.3M params).
 
-    def __init__(self, in_channels: int = 3, n_classes: int = N_CLASSES):
+    ``width`` 是通道宽度倍数，供"容量"对照用（第 5 轮之后的下一条杠杆：
+    数据因子与训练预算都已测到回报边界，剩下的模型侧变量就是容量/结构）。
+    **``width=1.0`` 与原版逐位一致**（同样的层名与通道数），所以已有
+    checkpoint 照旧能加载；这就是默认值，不改变任何现有行为。
+    """
+
+    def __init__(self, in_channels: int = 3, n_classes: int = N_CLASSES,
+                 width: float = 1.0):
         super().__init__()
+        self.width = float(width)
+
+        def _c(base: int) -> int:
+            # 通道数必须是整数：取整后下限 8，避免小宽度把通道压到 0
+            return max(8, int(round(base * self.width)))
 
         def _blk(cin, cout):
             return nn.Sequential(
@@ -265,18 +277,18 @@ class SegUNet(nn.Module):
                 nn.Conv2d(cout, cout, 3, padding=1), nn.BatchNorm2d(cout),
                 nn.ReLU(inplace=True))
 
-        self.e1 = _blk(in_channels, 32)
-        self.e2 = _blk(32, 64)
-        self.e3 = _blk(64, 128)
+        self.e1 = _blk(in_channels, _c(32))
+        self.e2 = _blk(_c(32), _c(64))
+        self.e3 = _blk(_c(64), _c(128))
         self.pool = nn.MaxPool2d(2)
-        self.mid = _blk(128, 128)
-        self.up2 = nn.ConvTranspose2d(128, 64, 2, stride=2)
-        self.d2 = _blk(64 + 128, 64)   # up2(64) + skip e3(128)
-        self.up1 = nn.ConvTranspose2d(64, 32, 2, stride=2)
-        self.d1 = _blk(32 + 64, 32)    # up1(32) + skip e2(64)
-        self.up0 = nn.ConvTranspose2d(32, 16, 2, stride=2)
-        self.d0 = _blk(16 + 32, 32)    # up0(16) + skip e1(32)
-        self.head = nn.Conv2d(32, n_classes, 1)
+        self.mid = _blk(_c(128), _c(128))
+        self.up2 = nn.ConvTranspose2d(_c(128), _c(64), 2, stride=2)
+        self.d2 = _blk(_c(64) + _c(128), _c(64))   # up2 + skip e3
+        self.up1 = nn.ConvTranspose2d(_c(64), _c(32), 2, stride=2)
+        self.d1 = _blk(_c(32) + _c(64), _c(32))    # up1 + skip e2
+        self.up0 = nn.ConvTranspose2d(_c(32), _c(16), 2, stride=2)
+        self.d0 = _blk(_c(16) + _c(32), _c(32))    # up0 + skip e1
+        self.head = nn.Conv2d(_c(32), n_classes, 1)
 
     def forward(self, x):
         x1 = self.e1(x)
@@ -418,9 +430,20 @@ class Segmenter:
         self.device = device or (
             "cuda" if torch.cuda.is_available() else "cpu")
         ckpt = torch.load(path, map_location=self.device)
+        # 容量（通道宽度）必须从 checkpoint 自己读出来：容量对照跑出来的臂是
+        # width=2 的模型，按默认宽度建模型会 size mismatch（实测踩到：候选臂
+        # 的 checkpoint 装不进评估链，整轮判定失败）。缺字段时按 1.0 处理，
+        # 与老 checkpoint 逐位一致。
+        arch_args = (ckpt.get("train_args") or {}).get("arch_args") or {}
+        self.width = float(arch_args.get("width") or 1.0)
         self.model = SegUNet(
-            n_classes=int(ckpt.get("n_classes", N_CLASSES)))
-        self.model.load_state_dict(ckpt["state_dict"])
+            n_classes=int(ckpt.get("n_classes", N_CLASSES)),
+            width=self.width)
+        got = self.model.load_state_dict(ckpt["state_dict"])
+        if got.missing_keys or got.unexpected_keys:
+            raise RuntimeError(
+                f"checkpoint 与模型结构不匹配：缺 {list(got.missing_keys)[:3]}、"
+                f"多 {list(got.unexpected_keys)[:3]}（{path}）")
         self.model.to(self.device).eval()
         # GPU 上半精度推理：显存/延迟都减半，训练好的 BN 运行统计在
         # eval 模式下不受影响。CPU 保持 fp32。
