@@ -119,10 +119,22 @@ def line_supervision_flags(ys, paint_source: str) -> list:
     out = []
     for b in range(arr.shape[0]):
         try:
-            out.append(bool(audit_label(arr[b],
-                                        paint_source=paint_source).paint.usable))
+            q = audit_label(arr[b], paint_source=paint_source).paint
         except Exception:                                 # noqa: BLE001
             out.append(False)
+            continue
+        if not q.usable:
+            out.append(False)                    # 来源不可用：整通道屏蔽
+            continue
+        if q.valid:
+            # 已核验来源（人工/独立验证）：零标线帧是**真的没有标线**，
+            # 可以合法贡献负例（方案 §6.2 的"已确认的无线帧"）。
+            out.append(True)
+            continue
+        # 弱/agent 来源：**只保留确认过的标线正例**。零标线帧是"没标注"，
+        # 不是"确实没有标线"——把它当负例就是在教"看不见的地方没有漆线"
+        # （方案 §6.2 明确禁止）。
+        out.append(bool(int(q.pixels) > 0))
     return out
 
 
