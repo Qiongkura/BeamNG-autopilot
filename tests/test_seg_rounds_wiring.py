@@ -750,3 +750,78 @@ def test_evaluate_also_downgrades_a_research_source(tmp_path):
     assert blob["decision"]["decision"] == "rejected", blob["decision"]
     reasons = " ".join(blob["decision"]["reasons"])
     assert "line_iou" in reasons, blob["decision"]["reasons"]
+
+
+def test_a_promotion_needs_a_task_metric_improvement_not_just_iou():
+    """G05 的三个关键判定例（方案 §10.3）。
+
+    实测缺口：`rounds` 只把 IoU 送进判定器，而判定要求**任务主指标**
+    有可信改善——于是任何候选都晋不了级（IoU 在判定里只是辅助指标）。
+    现在逐 seed 采集任务主指标并按 seed 成对。三个例子：
+
+    * 任务主指标可信改善 + 硬门全过 → ``shadow_candidate``；
+    * **IoU 改善但任务主指标变差** → ``rejected``（IoU 不能覆盖）；
+    * 任务指标缺测 → ``needs_evidence``（不当通过）。
+    """
+    loop = _load()
+    seeds = [42, 43, 44, 45, 46]
+    t = loop.Thresholds()
+
+    def _arm(base, jitter):
+        out = {}
+        for i, s in enumerate(seeds):
+            out[str(s)] = {k: v + jitter * (i - 2) * 0.001
+                           for k, v in base.items()}
+        return out
+
+    champ_base = {"candidate_identity_rate": 0.62, "line_recall": 0.72,
+                  "line_precision": 0.42, "offroad_false_line_px": 1000.0,
+                  "inference_ms_p95": 20.0}
+    # 情况 1：主指标全面变好
+    cand_good = {"candidate_identity_rate": 0.85, "line_recall": 0.88,
+                 "line_precision": 0.58, "offroad_false_line_px": 600.0,
+                 "inference_ms_p95": 16.0}
+    iou_up = loop.paired_compare("line_iou", [0.20] * 5, [0.30] * 5)
+    paired = loop.task_pairings(_arm(champ_base, 1.0), _arm(cand_good, 1.0),
+                                seeds, extra={"line_iou": iou_up})
+    for name in loop.TASK_METRICS:
+        assert name in paired, f"{name} 必须进成对比较"
+    assert paired["candidate_identity_rate"]["verdict"] == "candidate_better"
+    dec = loop.decide(pairings=paired, thresholds=t, missing_metrics=[],
+                      hard_gate_violations=[])
+    assert dec["decision"] == "shadow_candidate", dec
+
+    # 情况 2：IoU 改善、但主指标变差 -> rejected
+    cand_bad = {"candidate_identity_rate": 0.55, "line_recall": 0.60,
+                "line_precision": 0.35, "offroad_false_line_px": 1500.0,
+                "inference_ms_p95": 25.0}
+    paired2 = loop.task_pairings(_arm(champ_base, 1.0), _arm(cand_bad, 1.0),
+                                 seeds, extra={"line_iou": iou_up})
+    dec2 = loop.decide(pairings=paired2, thresholds=t, missing_metrics=[],
+                       hard_gate_violations=[])
+    assert dec2["decision"] == "rejected", dec2
+    assert any("line_recall" in r or "candidate_identity_rate" in r
+               for r in dec2["reasons"]), dec2["reasons"]
+
+    # 情况 3：任务指标测不到（缺测）-> needs_evidence，不当通过
+    empty = {str(s): {} for s in seeds}
+    paired3 = loop.task_pairings(empty, empty, seeds,
+                                 extra={"line_iou": iou_up})
+    assert paired3["line_recall"]["n"] == 0
+    dec3 = loop.decide(pairings=paired3, thresholds=t, missing_metrics=[],
+                       hard_gate_violations=[])
+    assert dec3["decision"] == "needs_evidence", dec3
+
+
+def test_a_running_game_or_an_unknown_probe_blocks_the_timing():
+    """G06：游戏在跑、或探测失败（UNKNOWN）时，独占计时的前提不成立。
+
+    两种情况都必须返回原因（进判定文件的 timing_suspect，硬门 p95 记 None）；
+    只有"确认没有游戏"才允许引用本轮延迟。
+    """
+    loop = _load()
+    assert loop.timing_precondition(False) is None
+    running = loop.timing_precondition(True)
+    assert running and "game process is running" in running, running
+    unknown = loop.timing_precondition(None)
+    assert unknown and "UNKNOWN" in unknown, unknown

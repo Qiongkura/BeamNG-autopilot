@@ -441,6 +441,7 @@ def collect_once(args, cfg, *, log) -> tuple:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     mark_gpu_start(run_id)
     t0 = time.time()
+    launched_after = float(t0)      # 所有权校验用：这个时刻之后创建的进程才归我们
     rc, tail = 0, ""
     try:
         # 输出**写文件**而不是管道：采集会拉起游戏，游戏会继承子进程的
@@ -469,7 +470,8 @@ def collect_once(args, cfg, *, log) -> tuple:
     # 收尾：关掉本次采集启动的游戏。实测缺陷（2026-09-25）：采集器只关连接、
     # 进程留着，一局游戏 4.4 GB 显存 + 持续吃 CPU/GPU 挂了 1.5 小时，把后面
     # 几轮实验的吞吐拖慢一个量级、推理 p95 漂到 7.6 倍。
-    game_after = close_started_game(pids_before)
+    game_after = close_started_game(pids_before,
+                                    launched_after=launched_after)
     _ga_closed = game_after.get("closed")
     _ga_killed = game_after.get("killed")
     _ga_note = game_after.get("reason") or game_after.get("note") or ""
@@ -871,6 +873,53 @@ def rounds_args_from(cfg, run_id: str, *, device: str = "cuda",
         equal_steps=bool(cfg.equal_steps), resume=True)
 
 
+#: 任务主指标（与 gates.PRIMARY_ORDER 同定义）：晋级判定必须看到它们。
+TASK_METRICS = ("candidate_identity_rate", "line_recall", "line_precision",
+                "offroad_false_line_px", "inference_ms_p95")
+#: 越小越好的任务指标（路外假线计数、推理延迟）
+LOWER_IS_BETTER = ("offroad_false_line_px", "inference_ms_p95")
+
+
+def task_metric_value(name: str, metrics: dict, identity: float | None):
+    """从一次 ``_pixel_eval`` 的结果里取任务指标；缺测返回 ``None``（UNKNOWN）。
+
+    实测口径（方案 G05）：原来只把 IoU 送进判定器，而判定要求**任务主指标**
+    有可信改善 —— 于是任何候选都不可能晋级（"IoU 改善"在判定里是辅助指标）。
+    """
+    if name == "candidate_identity_rate":
+        return identity
+    if name == "offroad_false_line_px":
+        return metrics.get("offroad_false_line_px")
+    return metrics.get(name)
+
+
+def task_pairings(champ_task: dict, cand_task: dict, seeds, *, extra: dict | None = None) -> dict:
+    """按 seed 组装任务主指标的成对比较（缺测的 seed 直接不进配对，不补 0）。
+
+    ``champ_task`` / ``cand_task``：``{seed: {metric: value}}``。
+    ``extra``：像素代理指标（IoU）等附加成对结果。
+    """
+    out = dict(extra or {})
+    for name in TASK_METRICS:
+        va, vb = [], []
+        for s in seeds:
+            a = (champ_task.get(str(s)) or {}).get(name)
+            b = (cand_task.get(str(s)) or {}).get(name)
+            if a is None or b is None:
+                continue
+            va.append(float(a))
+            vb.append(float(b))
+        if not va:
+            # 一个 seed 都测不到：记 UNKNOWN（不进分母、不写成 0）
+            out[name] = {"metric": name, "n": 0, "champion": [], "candidate": [],
+                         "verdict": "needs_evidence",
+                         "why": "no paired measurement for this metric"}
+            continue
+        out[name] = paired_compare(name, va, vb,
+                                   lower_is_better=name in LOWER_IS_BETTER)
+    return out
+
+
 def _pixel_eval(model_path: Path, eval_runs: list, device: str) -> dict:
     """开发集上的像素层指标（复用评估矩阵的实现，不另写一套口径）。"""
     import m5_seg_eval_matrix as em
@@ -1099,6 +1148,20 @@ def timing_suspect(p50: float | None, p95: float | None) -> bool:
 #: 平台期判据：最后 k 轮验证指标的最大变化不超过它就认为"已到平台期"。
 #: 实测依据：3 epoch 时同一配方的读数摆 ±0.26，12 epoch 时收敛到 ±0.03 并单调上升。
 PLATEAU_TOL = 0.02
+
+
+def timing_precondition(game_state: bool | None) -> str | None:
+    """独占计时的前提：``None`` = 可以计时；否则返回不可引用的原因（方案 G06）。
+
+    * ``True``：有游戏在跑（GPU 被占用）→ 延迟不可引用；
+    * ``None``：进程探测失败 → **不确定**，同样不可引用（不猜）。
+    """
+    if game_state is None:
+        return ("game state UNKNOWN (process probe failed): exclusive timing "
+                "not established")
+    if game_state:
+        return ("a game process is running: exclusive timing not established")
+    return None
 
 
 def _both_at_plateau(cand: dict, base: dict):
@@ -1444,6 +1507,7 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
             continue
         # ---- 基线臂：第 0 轮训练一次并落盘，跨轮沿用 ----------------
         base_steps: dict = {}
+        champ_task: dict = {}     # 逐 seed 任务主指标（G05）：{seed: {metric: value}}
         base_n_train: int = 0
         equal_cap: int = 0
         plateau_base_by_seed: dict = {}
@@ -1466,6 +1530,13 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
                 champ_by_seed[str(seed)] = float(
                     m[_key] if m.get(_key) is not None
                     else m.get("line_iou") or 0.0)
+                # 任务主指标也逐 seed 收（方案 G05）：判定要求主指标有可信改善，
+                # 只送 IoU 等于让任何候选都晋不了级。
+                _idb = _identity_rate(out / "checkpoint_last.pt",
+                                      args.eval_runs)
+                champ_task[str(seed)] = {
+                    name: task_metric_value(name, m, _idb)
+                    for name in TASK_METRICS}
                 # 基线臂的平台期也要判：只判候选臂时，"候选更好"可能只是
                 # 候选训得更久（第 5 轮 seed 46 的末段大跳就是这么暴露的）
                 plateau_base_by_seed[str(seed)] = plateau_from_hist(
@@ -1514,6 +1585,7 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
             return 3
         # ---- 候选臂 ------------------------------------------------
         cand_by_seed: dict = {}
+        cand_task: dict = {}      # 逐 seed 任务主指标（G05）
         timing_repeats: list = []
         plateau_by_seed: dict = {}
         worst_by_seed: dict = {}
@@ -1541,6 +1613,10 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
             cand_by_seed[str(seed)] = float(
                 metrics[_key] if metrics.get(_key) is not None
                 else metrics.get("line_iou") or 0.0)
+            _idc = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
+            cand_task[str(seed)] = {
+                name: task_metric_value(name, metrics, _idc)
+                for name in TASK_METRICS}
             # 硬门输入一律取自**本轮实测**（方案点名：--hard-* 是命令行输入，
             # 不能把阈值本身当测量结果；缺测就是 None=UNKNOWN）
             offroads.append(metrics.get("offroad_false_frac_of_pred"))
@@ -1609,8 +1685,10 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
         cand = [cand_by_seed[str(s)] for s in args.seeds]
         road_only = bool(getattr(args, "allow_road_only", False))
         pair_metric = "road_iou" if road_only else "line_iou"
-        paired = {name: paired_compare(name, champ, cand)
-                  for name in (pair_metric,)}
+        # 像素代理（IoU）照旧成对比较；任务主指标另按 seed 组装（G05）
+        _proxy = {pair_metric: paired_compare(pair_metric, champ, cand)}
+        paired = task_pairings(champ_task, cand_task, args.seeds,
+                               extra=_proxy)
         if road_only:
             # line 通道被整通道屏蔽：标线/身份指标**没有真值**，一律 UNKNOWN
             # （记 None 而不是 0，避免"没测"被读成"很差"或被硬门当违反）
@@ -1636,10 +1714,15 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
         if args.equal_steps and _need:
             print(f"[rounds] 该效应按当前 sd 需要约 {_need} 个 seed 才判得出"
                   f"（现在 {len(args.seeds)} 个）——先算规模再决定加不加 GPU")
+        # 独占计时的前提（方案 G06）：没有游戏在跑。跑着、或探测不确定 ->
+        # 本轮延迟记 UNKNOWN（不是"测出来很快"），理由进判定文件。
+        _pre = timing_precondition(game_running_probe())
+        if _pre:
+            timing_notes.append(_pre)
         if timing_notes:
-            print(f"[rounds] 警告：{len(timing_notes)} 个 seed 的 p95/p50 超过 "
-                  f"{TIMING_SUSPECT_RATIO:g}×，计时疑似受并发负载污染"
-                  f"——已记录，不作为模型延迟引用")
+            print(f"[rounds] 警告：本轮计时不可引用（{len(timing_notes)} 条原因）：")
+            for _tn in timing_notes:
+                print(f"  - {_tn}")
             hard["inference_ms_p95"] = None
             hard["timing_suspect"] = timing_notes
         # 研究臂（弱监督标签）：判定照算但**不允许晋级**——真值不完整时
