@@ -1378,7 +1378,7 @@ def _cases_html(cases: list[dict]) -> str:
         return ('<p class="hint">missing data: 没有确定性样例'
                 "（--tasks 未给出 case 字段）。</p>")
     rows = ['<table><tr><th>样例</th><th>证据等级</th><th>真值有效区</th>'
-            "<th>FP / FN</th><th>指标</th><th>判定 / 淘汰理由</th></tr>"]
+            "<th>FP / FN</th><th>指标<br><span style=font-weight:400;font-size:11px;color:#6b7280>成对比较用的主指标（当前 road_iou；标线指标缺真值时为 UNKNOWN）</span></th><th>判定 / 淘汰理由</th></tr>"]
     for case in cases:
         level = SPLIT_LEVEL.get(str(case.get("level") or "dev"), LEVEL_DEV)
         quality = case.get("quality") or {}
@@ -1707,9 +1707,9 @@ def _decisions_view(ctx: dict) -> str:
                           f'{_esc(str(it["max_train_frames"]))}'
                           if it.get("equal_steps") else "")
                        + "</p>")
-        rows = ['<table><tr><th>指标</th><th>champion 每 seed</th>'
+        rows = ['<table><tr><th>指标<br><span style=font-weight:400;font-size:11px;color:#6b7280>成对比较用的主指标（当前 road_iou；标线指标缺真值时为 UNKNOWN）</span></th><th>champion 每 seed</th>'
                 "<th>candidate 每 seed</th><th>deltas</th>"
-                "<th>mean delta</th><th>ci95 半宽</th><th>verdict</th></tr>"]
+                "<th>mean delta</th><th>ci95 半宽</th><th>verdict<br><span style=font-weight:400;font-size:11px;color:#6b7280>candidate_better / champion_better / inconclusive</span></th></tr>"]
         for name, sp in sorted((it.get("pairings") or {}).items()):
             rows.append(
                 f"<tr><td>{_esc(name)}</td>"
@@ -1911,11 +1911,11 @@ def _dl_params_view(ctx: dict) -> str:
                    '（用 --run-dir 指定运行目录）。</p>')
     else:
         out.append("<table><tr><th>臂/seed</th><th>arch / 参数量</th>"
-                   "<th>输入</th><th>batch × epochs</th>"
-                   "<th>lr 初值 → 调度器</th><th>优化器</th>"
+                   "<th>输入</th><th>batch × epochs<br><span style=font-weight:400;font-size:11px;color:#6b7280>批大小 × 训练轮数</span></th>"
+                   "<th>lr 初值 → 调度器</th><th>优化器<br><span style=font-weight:400;font-size:11px;color:#6b7280>优化器与其超参（Adam: betas / weight decay）</span></th>"
                    "<th>AMP / 确定性</th><th>类别权重（bg/road/line）</th>"
                    "<th>步/epoch</th><th>n_train/n_val</th>"
-                   "<th>数据因子</th><th>数据版本 / commit</th>"
+                   "<th>数据因子<br><span style=font-weight:400;font-size:11px;color:#6b7280>这一轮改动的是哪一项数据/标签口径（line 屏蔽 / 截帧 / 采样权重…）</span></th><th>数据版本 / commit</th>"
                    "<th>设备 / 环境</th></tr>")
         for r in rows:
             head = f'<td>{_esc(r["arm"])}/{_esc(r["seed"])}</td>'
@@ -1972,7 +1972,7 @@ def _dl_params_view(ctx: dict) -> str:
     dyn = _train_dynamics(root)
     if dyn:
         out.append("<h3>训练动力学（逐 step 记录）</h3>"
-                   "<table><tr><th>run</th><th>步数</th>"
+                   "<table><tr><th>run</th><th>步数<br><span style=font-weight:400;font-size:11px;color:#6b7280>本 run 实际记录的优化步数 / 计划步数</span></th>"
                    "<th>lr 首 → 末</th><th>|grad| p50 / p95 / max</th>"
                    "<th>step 耗时 p50</th><th>steps/s</th>"
                    "<th>batch × epochs × seed</th></tr>")
@@ -2089,7 +2089,10 @@ def _series_stats(se) -> str:
     def f(v):
         return f"{v:.4g}"
     return (f"当前 {f(cur)} · 均值 {f(mean)} · 峰值 {f(vmax)} · 中位 {f(med)}"
-            f" · n={len(got)}")
+            f" · n={len(got)}"
+            "<span style=color:#6b7280;font-size:11px>"
+            "（当前=最后一个 epoch；均值/峰值/中位=整段；n=参与统计的 epoch 数）"
+            "</span>")
 
 
 def _card(title: str, sub: str, body: str, *, stats: str = "",
@@ -2364,9 +2367,9 @@ def _all_metrics_table(ctx: dict) -> str:
     rows = a.get("rows") or {}
     if not rows:
         return '<p class="hint">missing data: 没有训练历史。</p>'
-    out = ["<table><tr><th>运行 / 臂-seed</th><th>train loss 首→末</th>"
-           "<th>开发指标 首→末</th><th>lr 首→末</th><th>|grad| p50/p95</th>"
-           "<th>步/s</th><th>步数</th></tr>"]
+    out = ["<table><tr><th>运行 / 臂-seed</th><th>train loss 首→末<br><span style=font-weight:400;font-size:11px;color:#6b7280>训练集损失，越低越好；首末=第 0 轮与最后一轮</span></th>"
+           "<th>开发指标 首→末<br><span style=font-weight:400;font-size:11px;color:#6b7280>验证集指标，越高越好；取该 run 可用的 val_miou/val_line_iou/val_acc</span></th><th>lr 首→末<br><span style=font-weight:400;font-size:11px;color:#6b7280>学习率；余弦退火按 --epochs 收到接近 0（T_max=epochs）</span></th><th>|grad| p50/p95<br><span style=font-weight:400;font-size:11px;color:#6b7280>梯度 L2 范数（AMP 下 unscale 后统计），衡量每步更新幅度</span></th>"
+           "<th>步/s<br><span style=font-weight:400;font-size:11px;color:#6b7280>每秒优化步数（吞吐），由逐 step 耗时中位数换算</span></th><th>步数<br><span style=font-weight:400;font-size:11px;color:#6b7280>本 run 实际记录的优化步数 / 计划步数</span></th></tr>"]
     for key in sorted(rows):
         r = rows[key]
         d = r.get("dyn") or {}
@@ -2396,8 +2399,8 @@ def _all_decisions_table(ctx: dict) -> str:
     decs = (a.get("scan") or {}).get("decisions") or []
     if not decs:
         return '<p class="hint">missing data: 没有判定文件。</p>'
-    out = ["<table><tr><th>运行</th><th>候选</th><th>指标</th><th>逐 seed（champion / candidate）</th>"
-           "<th>均值 / ci95</th><th>verdict</th><th>判定</th></tr>"]
+    out = ["<table><tr><th>运行</th><th>候选<br><span style=font-weight:400;font-size:11px;color:#6b7280>候选 ID：提议的因子 + 轮次</span></th><th>指标<br><span style=font-weight:400;font-size:11px;color:#6b7280>成对比较用的主指标（当前 road_iou；标线指标缺真值时为 UNKNOWN）</span></th><th>逐 seed（champion / candidate）<br><span style=font-weight:400;font-size:11px;color:#6b7280>基线与候选在同一 seed 下的值，逐对比较</span></th>"
+           "<th>均值 / ci95<br><span style=font-weight:400;font-size:11px;color:#6b7280>配对差均值 / 95% 置信半宽；区间跨 0 = 不可判定（不是没效果）</span></th><th>verdict<br><span style=font-weight:400;font-size:11px;color:#6b7280>candidate_better / champion_better / inconclusive</span></th><th>判定<br><span style=font-weight:400;font-size:11px;color:#6b7280>晋级结论：rejected / needs_evidence / shadow_candidate</span></th></tr>"]
     for d in decs:
         try:
             b = json.loads(d["path"].read_text(encoding="utf-8"))
@@ -2427,9 +2430,9 @@ def _all_datasets_table(ctx: dict) -> str:
     items = (a.get("scan") or {}).get("datasets") or []
     if not items:
         return '<p class="hint">missing data: 没有数据版本文件。</p>'
-    out = ["<table><tr><th>运行</th><th>dataset_id</th><th>train 组</th>"
-           "<th>dev 组</th><th>trainable</th><th>paint_ok</th>"
-           "<th>被拒帧</th></tr>"]
+    out = ["<table><tr><th>运行</th><th>dataset_id<br><span style=font-weight:400;font-size:11px;color:#6b7280>帧内容+标签+划分的内容哈希；数据动一点就变</span></th><th>train 组<br><span style=font-weight:400;font-size:11px;color:#6b7280>训练用的采集组（map/source_id），整组隔离</span></th>"
+           "<th>dev 组<br><span style=font-weight:400;font-size:11px;color:#6b7280>开发集组；与训练组不得重叠</span></th><th>trainable<br><span style=font-weight:400;font-size:11px;color:#6b7280>有可用真值的帧数（路面或标线任一可用）</span></th><th>paint_ok<br><span style=font-weight:400;font-size:11px;color:#6b7280>漆线真值可用的帧数；0 = 标线类指标一律未测，不得当 0 分</span></th>"
+           "<th>被拒帧<br><span style=font-weight:400;font-size:11px;color:#6b7280>被准入门隔离的帧数（身份缺失/内容重复/泄漏）</span></th></tr>"]
     for it in items:
         try:
             b = json.loads(it["path"].read_text(encoding="utf-8"))
@@ -2462,9 +2465,9 @@ def _all_params_table(ctx: dict) -> str:
     total = (a.get("scan") or {}).get("n_ckpt_total") or 0
     if not cks:
         return '<p class="hint">missing data: 没有 checkpoint。</p>'
-    out = ["<table><tr><th>运行 / 臂-seed</th><th>arch / 参数</th><th>batch × epochs</th>"
-           "<th>lr → 调度器</th><th>优化器</th><th>类别权重</th>"
-           "<th>数据因子</th><th>数据集 / commit</th></tr>"]
+    out = ["<table><tr><th>运行 / 臂-seed</th><th>arch / 参数<br><span style=font-weight:400;font-size:11px;color:#6b7280>模型结构 / 可训练参数量</span></th><th>batch × epochs<br><span style=font-weight:400;font-size:11px;color:#6b7280>批大小 × 训练轮数</span></th>"
+           "<th>lr → 调度器<br><span style=font-weight:400;font-size:11px;color:#6b7280>初值学习率 → 调度器(T_max)；T_max 跟着 --epochs 走，改 epochs 等于换计划</span></th><th>优化器<br><span style=font-weight:400;font-size:11px;color:#6b7280>优化器与其超参（Adam: betas / weight decay）</span></th><th>类别权重<br><span style=font-weight:400;font-size:11px;color:#6b7280>median-frequency 平衡后的 bg/road/line 权重；line 再乘 --line-weight</span></th>"
+           "<th>数据因子<br><span style=font-weight:400;font-size:11px;color:#6b7280>这一轮改动的是哪一项数据/标签口径（line 屏蔽 / 截帧 / 采样权重…）</span></th><th>数据集 / commit<br><span style=font-weight:400;font-size:11px;color:#6b7280>数据版本（dataset_id）与代码提交</span></th></tr>"]
     for c in cks:
         try:
             rows = _ckpt_params(c["path"].parent, limit=1)
@@ -2506,7 +2509,7 @@ def _all_gpu_table(ctx: dict) -> str:
     items = (a.get("scan") or {}).get("gpu") or []
     if not items:
         return '<p class="hint">未测：没有 GPU 账本（只有后台入口运行会写）。</p>'
-    out = ["<table><tr><th>运行</th><th>日期</th><th>分钟</th></tr>"]
+    out = ["<table><tr><th>运行</th><th>日期<br><span style=font-weight:400;font-size:11px;color:#6b7280>本地日期</span></th><th>分钟<br><span style=font-weight:400;font-size:11px;color:#6b7280>该 run 当日累计 GPU 墙钟（跨进程累计，供每日上限）</span></th></tr>"]
     for it in items:
         try:
             b = json.loads(it["path"].read_text(encoding="utf-8"))
@@ -2552,8 +2555,8 @@ def _all_cards(ctx: dict) -> str:
                 continue
             cards.append(_card(
                 f"{run} · {metric}",
-                f"单位：{metric}　横轴：epoch　线数：{len(sels)}"
-                f"（同场不同 seed/臂画在一张图里）",
+                f"单位：{metric}（{_CURVE_MEAN.get(metric, '')}）　"
+                f"横轴：epoch　线数：{len(sels)}（同场不同 seed/臂画在一张图里）",
                 _svg_multi(sels), stats=_series_stats(sels[0])))
     tables = [
         ("所有运行的指标总表", "每 运行/臂-seed 一行；lr/梯度/吞吐来自逐 step 指标",
@@ -2569,6 +2572,13 @@ def _all_cards(ctx: dict) -> str:
                      f'<div class="sub">{_esc(sub)}</div>'
                      f'<div>{body}</div></div>')
     return ("<main>" + "".join(cards) + "</main>")
+
+
+#: 曲线指标与统计行的含义（写在副标题/统计行里）
+_CURVE_MEAN = {"train_loss": "训练集损失，越低越好",
+               "val_miou": "验证集 mIoU，越高越好",
+               "val_line_iou": "验证集标线 IoU（缺可信真值时为未测）",
+               "val_acc": "验证集像素准确率，越高越好"}
 
 
 def _all_status_items(ctx: dict) -> str:
@@ -2675,8 +2685,8 @@ def _compact_view(ctx: dict) -> str:
         out.append("<table><tr><th>臂 / seed</th>"
                    "<th>train loss（迷你曲线 · 首→末）</th>"
                    "<th>开发指标（迷你曲线 · 首→末）</th>"
-                   "<th>lr 首→末</th><th>|grad| p50/p95</th><th>步/s</th>"
-                   "<th>步数</th></tr>")
+                   "<th>lr 首→末<br><span style=font-weight:400;font-size:11px;color:#6b7280>学习率；余弦退火按 --epochs 收到接近 0（T_max=epochs）</span></th><th>|grad| p50/p95<br><span style=font-weight:400;font-size:11px;color:#6b7280>梯度 L2 范数（AMP 下 unscale 后统计），衡量每步更新幅度</span></th><th>步/s<br><span style=font-weight:400;font-size:11px;color:#6b7280>每秒优化步数（吞吐），由逐 step 耗时中位数换算</span></th>"
+                   "<th>步数<br><span style=font-weight:400;font-size:11px;color:#6b7280>本 run 实际记录的优化步数 / 计划步数</span></th></tr>")
         for r in rows:
             loss_spark = _sparkline(r["loss_series"].points
                                     if r["loss_series"] else None)
@@ -2741,9 +2751,9 @@ def _compare_view(ctx: dict) -> str:
     if not promo["seeds"]:
         out.append('<p class="hint">missing data: 两个臂没有共同 seed，'
                    "成对差值未测（不取单 seed 晋级）。</p>")
-    table = ['<table><tr><th>指标</th><th>分子/分母</th><th>champion 每 seed</th>'
+    table = ['<table><tr><th>指标<br><span style=font-weight:400;font-size:11px;color:#6b7280>成对比较用的主指标（当前 road_iou；标线指标缺真值时为 UNKNOWN）</span></th><th>分子/分母</th><th>champion 每 seed</th>'
              "<th>candidate 每 seed</th><th>mean delta</th><th>ci95 半宽</th>"
-             "<th>verdict</th></tr>"]
+             "<th>verdict<br><span style=font-weight:400;font-size:11px;color:#6b7280>candidate_better / champion_better / inconclusive</span></th></tr>"]
     for row in promo["rows"]:
         metric = row["metric"]
         if not row["pairs"]:
@@ -2821,7 +2831,7 @@ def _compare_ident(ctx: dict) -> str:
         arms.setdefault(arm.group(1), {})[seed] = entry.get("summary") or {}
     out.append('<p class="hint">ident 跑在冻结集路段上（t13_testA2/t13_testB），'
                "口径是候选层 image-plane / 投影，与像素层不混算。</p>")
-    table = ['<table><tr><th>指标</th><th>模型</th><th>每 seed 值（分子/分母）'
+    table = ['<table><tr><th>指标<br><span style=font-weight:400;font-size:11px;color:#6b7280>成对比较用的主指标（当前 road_iou；标线指标缺真值时为 UNKNOWN）</span></th><th>模型</th><th>每 seed 值（分子/分母）'
              "</th></tr>"]
     rows: dict[str, dict[str, list]] = {}
     for label, field_key, num_key, den_key in (
