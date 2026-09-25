@@ -378,9 +378,10 @@ def test_the_event_metric_is_named_after_the_paired_metric(tmp_path):
     实测缺陷：road-only 运行的候选事件流写死 `line_iou`，而那次运行根本没有 line
     监督——看板于是显示了一个并不存在的量。
     """
-    import inspect
     loop = _load()
-    src = inspect.getsource(loop.cmd_rounds)
+    # 扫**整个入口文件**而不是 cmd_rounds 的函数体：实现允许把主体拆到内部函数
+    # （例如加了机器级租约之后），但"事件里的指标名跟着 pair_metric"这条属性不变。
+    src = (ROOT / "scripts" / "m5_seg_autoloop.py").read_text(encoding="utf-8")
     assert "metrics={pair_metric:" in src, "事件流的指标名要跟着 pair_metric"
     assert '"line_iou": metric(' not in src, "不能把指标名写死成 line_iou"
 
