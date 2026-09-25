@@ -92,6 +92,12 @@ def test_build_writes_identity_provenance_and_only_legal_labels(tmp_path):
     assert len(side["frames"]) == 2
     assert side["frames"][1]["overrides"] is True
     assert (out / "front_main" / "meta.json").exists(), "身份要跟着走"
+    # 凭证也要跟着帧走（方案 §6.1）：只写在根目录时，读取方按 self->parent 回退
+    # 会先读到采集 meta（引擎来源），把 agent 数据误判成 engine_annotation
+    cred = json.loads((out / "front_main" / "annotation.json").read_text(
+        encoding="utf-8"))
+    assert cred["label_source"] == "agent_revision", cred
+    assert cred["view"] == "front_main" and len(cred["frames"]) == 2, cred
     with np.load(out / "front_main" / "frame_00000.npz") as z:
         assert str(z["map_name"].item()) == "italy"
         assert str(z["source_id"].item()) == "ring_test"
@@ -123,18 +129,36 @@ def test_the_agent_source_is_usable_but_never_a_gate():
     assert "agent" in q.reason
 
 
+
+
+
 def test_haze_is_not_taken_for_paint():
+
     """天际线雾不能被当成漆线：判别特征是**饱和度**。
 
+
+
     实测（2026-09-25）：真漆线（白/灰）mx-mn = 1.2–12，远处雾/云边 = 30–32；
+
     亮度（188–190 vs 199–213）与形状（同样细长）都分不开。阈值收到 20 后
+
     雾消失、真漆线保留（逐帧目视复核过）。
+
     """
+
     t = _load()
+
     colour, road, engine = _frame()
+
     # 在路面上画一条"雾色"细长条：亮 189、饱和 31
+
     colour[30:54, 20:23] = (189, 175, 158)
+
     _line, _unk, st = t.propose(colour, engine, road)
+
     assert t.SAT_MAX <= 20, "阈值被改回去了？"
+
     # 雾条不能进 "added"
+
     assert st["added_px"] < 200, st
+

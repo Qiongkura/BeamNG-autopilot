@@ -47,6 +47,15 @@ from beamng_autopilot.experiments.manifest import DatasetManifest  # noqa: E402
 from beamng_autopilot.experiments.proposer import (  # noqa: E402
     bucket_errors, load_eval_artifacts, needs_review, propose,
 )
+from beamng_autopilot.experiments.credentials import (  # noqa: E402
+    read_dir_credentials,
+)
+from beamng_autopilot.experiments.labels import (  # noqa: E402
+    PAINT_SOURCE_RANK,
+)
+from beamng_autopilot.experiments.protocol import (  # noqa: E402
+    effective_source, eligibility, sources_can_promote,
+)
 from beamng_autopilot.experiments.collection import (  # noqa: E402
     CollectSpec, close_started_game, collect_command, collection_proposal,
     collector_python, game_pids, game_running_probe, merge_proposals,
@@ -229,9 +238,19 @@ def cmd_evaluate(args) -> int:
                       production_mismatch=bool(args.production_mismatch),
                       definition_drift=bool(args.definition_drift),
                       hard_gate_violations=violations)
+    # 与 rounds 共用同一条资格规则（方案 G03/G10）：evaluate 也不能被旁路
+    _src_res = resolve_paint_sources(args)
+    _research = bool(getattr(args, "research_arm", False)) or \
+        bool(_src_res["research_only"])
+    for _n in _src_res["notes"]:
+        print(f"[evaluate] 来源凭证：{_n}")
+    decision = _block_research_promotion(decision, _research)
     out = exp_dir(args.run_id)
     out.mkdir(parents=True, exist_ok=True)
-    blob = {"candidate_id": args.candidate_id, "thresholds": {
+    blob = {"candidate_id": args.candidate_id,
+        "research_only": bool(_research),
+        "paint_source_resolution": _src_res,
+        "thresholds": {
         "config_hash": t.config_hash,
         "source": str(Path(args.thresholds) if args.thresholds
                       else newest_thresholds_file() or "code defaults")},
@@ -299,6 +318,13 @@ def cmd_replay(args) -> int:
                        missing_metrics=[k for k, v in compared.items()
                                         if not v.get("n")],
                        hard_gate_violations=blob["hard_gate_violations"])
+        # 重放必须包含"研究来源后置降级"（方案 G10）：判定文件里存了
+        # research_only / paint_source_resolution，重放按同一结论走。
+        _research = bool(blob.get("research_only"))
+        if not _research and blob.get("paint_source_resolution"):
+            _research = bool(
+                (blob.get("paint_source_resolution") or {}).get("research_only"))
+        again = _block_research_promotion(again, _research)
         if again == blob["decision"]:
             same += 1
         else:
@@ -1190,6 +1216,48 @@ def _block_research_promotion(dec: dict, research: bool) -> dict:
             "reasons": list(dec.get("reasons") or []) + [reason]}
 
 
+def resolve_paint_sources(args) -> dict:
+    """把 ``--paint-source RUN=SOURCE`` 解析成**以凭证为准**的资格结论。
+
+    方案 §6.1 / G03：命令行字符串不能决定资格。对每个 run：
+
+    * 读该目录自己的凭证（``annotation.json`` / ``meta.json``）；
+    * ``effective_source(declared, credential)`` —— 凭证优先，命令行不能抬高质量；
+    * rank 不能晋级的（agent / pseudo / 未知）→ 整轮记 ``research_only``。
+
+    返回 ``{runs, research_only, reasons, notes, missing_credentials}``；
+    调用方把整份结论写进判定文件，**replay 才能重放同一结论**。
+    """
+    out = {"runs": {}, "research_only": False, "reasons": [], "notes": [],
+           "missing_credentials": []}
+    for item in (getattr(args, "paint_source", None) or []):
+        if "=" not in item:
+            continue
+        run, declared = item.split("=", 1)
+        run, declared = run.strip(), declared.strip()
+        cred = read_dir_credentials(run)
+        cred_src = None if cred is None else str(cred.get("label_source") or "")
+        eff, notes = effective_source(declared, cred_src)
+        rank = PAINT_SOURCE_RANK.get(eff, "absent")
+        ok, why = sources_can_promote([eff])
+        if cred is None:
+            out["missing_credentials"].append(run)
+        if not ok:
+            out["research_only"] = True
+            out["reasons"].append(
+                f"{run}: effective source {eff!r} (rank {rank}) cannot be used "
+                f"as a promotion reference")
+        for n in notes:
+            out["notes"].append(f"{run}: {n}")
+        out["runs"][run] = {"declared": declared, "credential": cred_src,
+                            "credential_path": (cred or {}).get("path"),
+                            "credential_frames": (cred or {}).get("frames"),
+                            "effective": eff, "rank": rank,
+                            "eligibility": eligibility(rank),
+                            "can_promote": bool(ok), "notes": notes}
+    return out
+
+
 def _rounds_audit(args, train_runs, log) -> tuple:
     """训练前的数据准入门（方案步骤 5 的"审计"那一步）。
 
@@ -1577,9 +1645,16 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
         # 研究臂（弱监督标签）：判定照算但**不允许晋级**——真值不完整时
         # "line_precision 达标"可能只是"只预测了被标注的那部分"。把 shadow_candidate
         # 降级为 needs_evidence 并写明原因，不让它混进晋级流程。
-        _research = bool(getattr(args, "research_arm", False)) or any(
-            str(v).endswith("_partial") or str(v) == "pseudo"
-            for v in paint_sources_from(args).values())
+        # 来源资格：**以凭证为准**（G03）。原来用"字符串以 _partial 结尾/等于
+        # pseudo"判断，于是 --paint-source X=agent_revision 不带 --research-arm
+        # 就能绕过晋级限制；在命令行写 human_revision 也能把 agent 数据升格。
+        _src_res = resolve_paint_sources(args)
+        _research = bool(getattr(args, "research_arm", False)) or \
+            bool(_src_res["research_only"])
+        for _n in _src_res["notes"]:
+            print(f"[rounds] 来源凭证：{_n}")
+        for _r in _src_res["reasons"]:
+            print(f"[rounds] 来源资格：{_r}")
         dec = decide(pairings=paired, thresholds=t,
                      missing_metrics=[k for k, v in paired.items()
                                       if not v.get("n")],
@@ -1588,6 +1663,7 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
         blob = {"candidate_id": cand_id,
                 "research_only": bool(_research),
                 "paint_sources": paint_sources_from(args),
+                "paint_source_resolution": _src_res,
                 "thresholds": {"config_hash": t.config_hash,
                                "source": str(Path(args.thresholds)
                                              if args.thresholds
@@ -1768,7 +1844,8 @@ def main(argv=None) -> int:
     s.add_argument("--max-proposals", type=int, default=3)
     s.set_defaults(func=cmd_propose)
 
-    s = sub.add_parser("evaluate", help="成对 seed + 硬门槛 -> 判定")
+    s = sub.add_parser("evaluate",
+                       help="成对 seed + 硬门槛 -> 判定（研究来源自动降级）")
     s.add_argument("--run-id", required=True)
     s.add_argument("--candidate-id", required=True)
     s.add_argument("--pairings", required=True,
@@ -1777,6 +1854,10 @@ def main(argv=None) -> int:
     s.add_argument("--hard-gate", default=None,
                    help="JSON：{metric: value}，缺测项按 UNKNOWN 处理（不算通过）")
     s.add_argument("--thresholds", default=None)
+    s.add_argument("--paint-source", action="append", default=None,
+                   metavar="RUN=SOURCE", help="与 rounds 同一口径：以凭证为准")
+    s.add_argument("--research-arm", action="store_true",
+                   help="显式声明研究臂（来源资格不足时同样会降级）")
     s.add_argument("--production-mismatch", action="store_true")
     s.add_argument("--definition-drift", action="store_true")
     s.set_defaults(func=cmd_evaluate)

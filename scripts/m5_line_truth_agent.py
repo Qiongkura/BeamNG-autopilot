@@ -139,6 +139,7 @@ def build(cfg: dict, *, out: Path) -> dict:
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False,
                                                indent=1), encoding="utf-8")
         frames_meta[view] = meta
+        view_records: list = []
         for p in sorted(src.glob("frame_*.npz")):
             with np.load(p) as z:
                 colour = np.asarray(z["colour"], np.uint8)
@@ -174,6 +175,16 @@ def build(cfg: dict, *, out: Path) -> dict:
             records.append({"path": f"{view}/{p.name}", "view": view,
                             "identity": ident, "stats": st,
                             "overrides": bool(ov)})
+            view_records.append(records[-1])
+        # 凭证跟着帧走：每个视角目录写一份（方案 §6.1：来源资格要能逐目录查证；
+        # 只写在根目录时，读取方按 self->parent 回退才能找到，容易读到采集 meta）
+        (d / "annotation.json").write_text(json.dumps({
+            "label_source": "agent_revision",
+            "view": view,
+            "generator": "scripts/m5_line_truth_agent.py",
+            "source_dir": str(src),
+            "frames": view_records}, ensure_ascii=False, indent=1),
+            encoding="utf-8")
     sidecar = {"label_source": "agent_revision",
                "note": ("机器提议 + 逐帧目视复核：引擎标线整块保留；细长亮条"
                         "（短边≤24、细长比≥2.5）补进来；宽亮带（路缘石一类）判背景；"

@@ -649,3 +649,104 @@ def test_paint_source_flag_parsing():
     assert loop.paint_sources_from(type("A", (), {"paint_source": None})()) == {}
     assert loop.paint_sources_from(type("A", (), {
         "paint_source": ["no-equals-sign"]})()) == {}
+
+
+def _agent_dir(tmp_path: Path, name: str) -> Path:
+    """带「agent 逐帧核对」凭证的数据目录（凭证跟着帧走）。"""
+    d = _frames(tmp_path, name)
+    (d / "annotation.json").write_text(json.dumps({
+        "label_source": "agent_revision", "generator": "test",
+        "frames": [{"path": f"{name}/front_main/frame_{i:05d}.npz"}
+                   for i in range(3)]}, ensure_ascii=False),
+        encoding="utf-8")
+    return d
+
+
+def test_an_agent_source_cannot_be_promoted_even_without_the_flag(tmp_path):
+    """G03 反例：漏传 --research-arm 也不能让 agent 数据参与晋级。
+
+    原实现用"字符串以 _partial 结尾或等于 pseudo"判研究臂，
+    于是 `--paint-source X=agent_revision` 不带 flag 就能绕过；
+    现在资格由**逐帧凭证**派生。
+    """
+    loop = _load()
+    a = _agent_dir(tmp_path, "coll_a")
+    dev = _agent_dir(tmp_path, "coll_dev")
+    p = _proposal(tmp_path, {"line_tversky_weight": 2.0})
+    r = _run(["rounds", "--run-id", "rw_src1", "--rounds", "1",
+              "--runs", str(a), "--eval-runs", str(dev),
+              "--paint-source", f"{a}=agent_revision",
+              "--proposals", str(p), "--seeds", "42", "--epochs", "24",
+              "--plan-only"], tmp_path, expect=0)
+    assert r.returncode == 0
+    # plan-only 不写判定，所以直接验证解析结果
+    res = loop.resolve_paint_sources(type("A", (), {
+        "paint_source": [f"{a}=agent_revision"],
+        "research_arm": False})())
+    assert res["research_only"] is True, res
+    run = list(res["runs"].values())[0]
+    assert run["effective"] == "agent_revision" and run["can_promote"] is False
+    assert run["credential"] == "agent_revision", "凭证要能读到"
+
+
+def test_declaring_human_revision_cannot_upgrade_agent_data(tmp_path):
+    """命令行写 human_revision 不能把 agent 数据升格（凭证优先）。"""
+    loop = _load()
+    a = _agent_dir(tmp_path, "coll_b")
+    res = loop.resolve_paint_sources(type("A", (), {
+        "paint_source": [f"{a}=human_revision"], "research_arm": False})())
+    run = list(res["runs"].values())[0]
+    assert run["effective"] == "agent_revision", run
+    assert run["can_promote"] is False and res["research_only"] is True
+    assert any("using the credential" in n for n in res["notes"]), res["notes"]
+
+
+def test_a_full_round_records_the_source_resolution_and_replays_it(tmp_path):
+    """判定里存来源资格，replay 重放同一结论（方案 G10）。"""
+    loop = _load()
+    a = _agent_dir(tmp_path, "coll_c")
+    dev = _agent_dir(tmp_path, "coll_dev2")
+    stub = ROOT / "tests" / "_stub_trainer_e2e.py"
+    p = _proposal(tmp_path, {"line_tversky_weight": 2.0})
+    r = _run(["rounds", "--run-id", "rw_src2", "--rounds", "1",
+              "--runs", str(a), "--eval-runs", str(dev),
+              "--paint-source", f"{a}=agent_revision",
+              "--proposals", str(p), "--seeds", "42", "--epochs", "24",
+              "--device", "cpu", "--trainer-script", str(stub)],
+             tmp_path, expect=0)
+    d = tmp_path / "logs" / "experiments" / "rw_src2"
+    decs = sorted(d.glob("decision_*.json"))
+    assert decs, r.stdout[-1200:]
+    blob = json.loads(decs[0].read_text(encoding="utf-8"))
+    assert blob["research_only"] is True, "无 flag 也要记研究臂"
+    res = blob.get("paint_source_resolution") or {}
+    assert res.get("research_only") is True and res.get("runs"), res
+    # replay 必须重放出同一判定（包括研究臂后置降级）
+    r2 = _run(["replay", "--run-id", "rw_src2"], tmp_path, expect=0)
+    assert "相同 1" in r2.stdout and "不同 0" in r2.stdout, r2.stdout
+
+
+def test_evaluate_also_downgrades_a_research_source(tmp_path):
+    """直接调 evaluate 也不能旁路：同一条资格规则（G03）。"""
+    loop = _load()
+    a = _agent_dir(tmp_path, "coll_e")
+    pairings = tmp_path / "pairings.json"
+    pairings.write_text(json.dumps({"line_iou": {
+        "champion": [0.10, 0.11, 0.12],
+        "candidate": [0.30, 0.31, 0.32]}}), encoding="utf-8")
+    gate = tmp_path / "gate.json"
+    gate.write_text(json.dumps({}), encoding="utf-8")
+    r = _run(["evaluate", "--run-id", "rw_ev",
+              "--candidate-id", "cand", "--pairings", str(pairings),
+              "--hard-gate", str(gate),
+              "--paint-source", f"{a}=agent_revision"],
+             tmp_path, expect=1)   # 不可晋级的判定 rc=1
+    d = tmp_path / "logs" / "experiments" / "rw_ev"
+    blob = json.loads(sorted(d.glob("decision_*.json"))[0].read_text(
+        encoding="utf-8"))
+    assert blob["research_only"] is True, blob.get("decision")
+    # 同时作为 G05 的反例：**只有 line_iou 改善**（任务主指标缺失）不能进入影子
+    # 候选，判定必须是 rejected（而不是被研究臂降级成的 needs_evidence）。
+    assert blob["decision"]["decision"] == "rejected", blob["decision"]
+    reasons = " ".join(blob["decision"]["reasons"])
+    assert "line_iou" in reasons, blob["decision"]["reasons"]
