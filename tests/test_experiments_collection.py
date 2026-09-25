@@ -27,9 +27,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from beamng_autopilot.experiments.collection import (  # noqa: E402
-    CollectSpec, collect_command, collection_proposal, game_running_probe,
-    merge_proposals, paint_frame_priority, preflight, verify_collection,
+from beamng_autopilot.experiments.collection import (
+    CollectSpec, collect_command, collection_proposal, collector_python,
+    game_running_probe, merge_proposals, paint_frame_priority, preflight,
+    python_can_import, verify_collection,
 )
 
 
@@ -68,6 +69,44 @@ def test_preflight_flags_a_stationary_grab_as_duplicate_samples():
                    free_vram_mb=8000.0, free_disk_gb=50.0)
     assert pf["ok"] is True
     assert any("重复样本" in w for w in pf["warnings"]), pf
+
+
+def test_the_collector_uses_the_project_venv_not_the_system_python(tmp_path):
+    """实测缺陷：系统 Python 没有 beamngpy，采集会白起一局再被审计拒收。"""
+    v = tmp_path / ".venv" / "Scripts"
+    v.mkdir(parents=True)
+    (v / "python.exe").write_bytes(b"")
+    got, src = collector_python(tmp_path)
+    assert src == "project-venv" and Path(got) == v / "python.exe"
+    # 配置里给了就用配置的（来源要标出来，别让人以为是自动挑的）
+    got2, src2 = collector_python(tmp_path, configured="D:/other/python.exe")
+    assert (got2, src2) == ("D:/other/python.exe", "config")
+    # 没有 venv 时回落到 sys.executable，来源照写
+    got3, src3 = collector_python(tmp_path / "nope")
+    assert src3 == "sys.executable" and got3
+
+
+def test_python_can_import_reports_a_missing_module(tmp_path):
+    import sys as _sys
+    assert python_can_import(_sys.executable, "definitely_not_a_module_xyz") \
+        is False
+    assert python_can_import(_sys.executable, "json") is True
+    assert python_can_import(str(tmp_path / "no-such-python.exe")) is False
+
+
+def test_preflight_refuses_an_interpreter_without_beamngpy():
+    pf = preflight(spec=CollectSpec(), game_running=False,
+                   free_vram_mb=8000.0, free_disk_gb=50.0,
+                   collector_python_ok=False,
+                   collector_python="I:/python/python.exe")
+    assert pf["ok"] is False
+    assert any("beamngpy" in r for r in pf["reasons"]), pf
+    assert pf["collector_python"] == "I:/python/python.exe"
+    # 没检查过不算通过（要报出来，不能默认当成好的）
+    pf2 = preflight(spec=CollectSpec(), game_running=False,
+                    free_vram_mb=8000.0, free_disk_gb=50.0)
+    assert pf2["ok"] is True
+    assert any("beamngpy" in w for w in pf2["warnings"]), pf2
 
 
 def test_attach_is_not_the_unattended_default():

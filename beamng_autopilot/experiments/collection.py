@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -95,6 +96,33 @@ def game_running_probe(images: tuple = GAME_IMAGES) -> bool | None:
     return False
 
 
+def collector_python(root: str | Path, *, configured: str = "") -> tuple:
+    """采集该用哪个解释器：``(路径, 来源)``。
+
+    实测踩到：无人值守入口拿 ``sys.executable``（系统 Python）去起采集，那个
+    解释器**没有 beamngpy**，于是白起一局、rc=1、身份审计拒收——闸门拦住了脏
+    数据，但这一轮的时间是白花的。项目自己的 venv 才是装了 beamngpy 的那个。
+    """
+    if configured:
+        return str(configured), "config"
+    venv = Path(root) / ".venv" / "Scripts" / "python.exe"
+    if venv.exists():
+        return str(venv), "project-venv"
+    return str(sys.executable), "sys.executable"
+
+
+def python_can_import(python: str, module: str = "beamngpy",
+                      *, timeout_s: int = 90) -> bool:
+    """那个解释器能不能 ``import <module>``：启动前先问，别让子进程替我们问。"""
+    try:
+        out = subprocess.run([str(python), "-c", f"import {module}"],
+                             capture_output=True, text=True, errors="replace",
+                             timeout=int(timeout_s))
+        return out.returncode == 0
+    except Exception:                            # noqa: BLE001
+        return False
+
+
 def collect_command(*, python: str, script: str | Path, spec: CollectSpec,
                     out_dir: str | Path) -> list:
     """采集命令行；``--out`` 由调用方给死，采集目录因此可写进事件与产物。"""
@@ -122,7 +150,9 @@ def preflight(*, spec: CollectSpec, game_running: bool | None,
               free_vram_mb: float, free_disk_gb: float,
               min_free_vram_mb: float = 2048.0,
               min_free_disk_gb: float = 20.0,
-              force: bool = False) -> dict:
+              force: bool = False,
+              collector_python_ok: bool | None = None,
+              collector_python: str = "") -> dict:
     """启动前的硬检查；``force`` 只降级"人在不在开"这一类，不降级资源门。"""
     reasons: list = []
     warnings: list = []
@@ -145,14 +175,22 @@ def preflight(*, spec: CollectSpec, game_running: bool | None,
     if float(free_vram_mb) < float(min_free_vram_mb):
         reasons.append(f"free VRAM {free_vram_mb:.0f} MB < "
                        f"{min_free_vram_mb:.0f} MB")
-    if float(spec.step_m) > 0 and not spec.follow_road and             len(tuple(spec.teleport or ())) == 3:
+    _has_teleport = len(tuple(spec.teleport or ())) == 3
+    if float(spec.step_m) > 0 and not spec.follow_road and _has_teleport:
         warnings.append("给了 teleport 但没开 follow-road：直线推算会在几米内"
                         "离开铺装（实测过），只适合单帧样例")
+    if collector_python_ok is False:
+        reasons.append(f"采集解释器 {collector_python or '(unknown)'} 里没有 "
+                       f"beamngpy：起了也是白起（无人值守先问再启动）")
+    elif collector_python_ok is None:
+        warnings.append("没有检查采集解释器能否 import beamngpy：出了错要等"
+                        "子进程报")
     if float(free_disk_gb) < float(min_free_disk_gb):
         reasons.append(f"free disk {free_disk_gb:.1f} GB < "
                        f"{min_free_disk_gb:.1f} GB")
     return {"ok": not reasons, "reasons": reasons, "warnings": warnings,
-            "spec": spec.as_dict(), "forced": bool(force)}
+            "spec": spec.as_dict(), "forced": bool(force),
+            "collector_python": str(collector_python)}
 
 
 def _roles_from_meta(meta: dict, out_dir: Path) -> dict:
