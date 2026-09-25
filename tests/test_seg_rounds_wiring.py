@@ -456,3 +456,32 @@ def test_every_arm_and_seed_streams_per_step_metrics(tmp_path):
     base_ids = {l.split()[l.split().index("--metrics-run") + 1] for l in base}
     cand_ids = {l.split()[l.split().index("--metrics-run") + 1] for l in cand}
     assert not (base_ids & cand_ids), (base_ids, cand_ids)
+
+
+def test_a_recipe_factor_is_reported_with_its_own_epochs(tmp_path):
+    """配方类因子改了训练轮数，记录里就不能写基线轮的数值。
+
+    因子族里有 `epochs`（TRAINER_FLAG_FACTORS），旗标附在候选臂命令末尾、
+    覆盖 `--epochs`。若判定文件还写 24、实际跑了 48，就是"记录与实际不一致"。
+    """
+    loop = _load()
+    assert loop.factor_epochs(24, ["--epochs", "48"]) == 48
+    assert loop.factor_epochs(24, []) == 24
+    assert loop.factor_epochs(24, ["--lr", "0.002"]) == 24
+    # 命令行最后出现的 --epochs 胜出（与 argparse 一致）
+    assert loop.factor_epochs(24, ["--epochs", "48", "--epochs", "12"]) == 12
+    a = _frames(tmp_path, "coll_a")
+    dev = _frames(tmp_path, "coll_dev")
+    p = tmp_path / "prop_epochs.json"
+    p.write_text(json.dumps({"proposals": [{"candidate_id": "longer",
+                                            "factor": {"epochs": 48}}]}),
+                 encoding="utf-8")
+    r = _run(["rounds", "--run-id", "rw_epochs", "--rounds", "1",
+              "--runs", str(a), "--eval-runs", str(dev),
+              "--allow-road-only", "--proposals", str(p),
+              "--seeds", "42", "--epochs", "24", "--plan-only"],
+             tmp_path, expect=0)
+    cand = [ln for ln in r.stdout.splitlines() if ln.startswith("[plan] candidate")]
+    base = [ln for ln in r.stdout.splitlines() if ln.startswith("[plan] baseline")]
+    assert cand and "--epochs 48" in cand[0], cand[:1]
+    assert base and "--epochs 24" in base[0], base[:1]

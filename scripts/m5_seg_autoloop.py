@@ -852,6 +852,22 @@ def arm_runs(base_runs, factor) -> tuple:
     return runs, note
 
 
+def factor_epochs(base_epochs: int, extra: list) -> int:
+    """记录里该写的训练轮数：因子用 ``--epochs`` 覆盖时以因子的为准。
+
+    因子族里有 ``epochs``（TRAINER_FLAG_FACTORS），它的旗标附在训练命令末尾、
+    覆盖命令行的 ``--epochs``。判定文件里若还写基线轮的数值，就成了"记录与实际
+    不一致"——实测步数虽然在 ``steps_by_arm`` 里，但那种不一致本身就是本项目
+    要杜绝的东西。命令行最后出现的那个 ``--epochs`` 胜出（与 argparse 一致）。
+    """
+    out = int(base_epochs)
+    toks = list(extra or ())
+    for i, tok in enumerate(toks):
+        if tok == "--epochs" and i + 1 < len(toks):
+            out = int(toks[i + 1])
+    return out
+
+
 def train_cmd(args, runs, out: Path, seed: int, extra: list) -> list:
     """两臂共用同一条训练命令构造。
 
@@ -1158,7 +1174,7 @@ def cmd_rounds(args) -> int:
         base_steps: dict = {}
         base_n_train: int = 0
         equal_cap: int = 0
-        cand_epochs = int(args.epochs)
+        cand_epochs = factor_epochs(args.epochs, extra)
         if rnd == 0:
             champ_by_seed: dict = {}
             for seed in args.seeds:
