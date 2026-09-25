@@ -558,11 +558,13 @@ def main() -> None:
                     help="缺可信标线真值的帧：把 line 类从 softmax 分母里去掉"
                          "（既无正样本也无负样本），只训练路面/背景通道；"
                          "判据来自标签审计，不是命令行声明")
+    from beamng_autopilot.experiments.labels import PAINT_SOURCE_RANK
     ap.add_argument("--paint-source", default="engine_annotation",
-                    choices=("engine_annotation", "engine_annotation_partial",
-                             "human_revision", "pseudo"),
-                    help="标记真值来源；审计判为 usable 才监督 line 通道"
-                         "（engine_annotation_partial = 弱监督研究臂）")
+                    choices=tuple(PAINT_SOURCE_RANK),
+                    help="标记真值来源；审计判为 usable 才监督 line 通道。"
+                         "取值直接来自 PAINT_SOURCE_RANK（单一事实来源）——"
+                         "实测踩到：硬编码列表会漏掉新来源（agent_revision），"
+                         "训练以 argparse 报错告终")
     ap.add_argument("--line-tversky-weight", type=float, default=1.0,
                     help="line-channel Tversky term weight (FN>FP, thin-line "
                          "recall); 0 disables and falls back to pure "

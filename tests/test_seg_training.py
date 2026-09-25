@@ -352,3 +352,24 @@ def test_the_width_flag_is_recorded_in_the_checkpoint(tmp_path) -> None:
                     weights_only=True)
     assert b1["train_args"]["arch_args"]["width"] == 1.0
     assert b1["train_args"]["n_params"] == 834931
+
+
+def test_every_paint_source_in_the_rank_table_is_accepted():
+    """训练器的 --paint-source 取值必须跟随 PAINT_SOURCE_RANK（单一事实来源）。
+
+    实测踩到：硬编码的 choices 漏了新来源 `agent_revision`，整轮训练
+    直接以 argparse 报错告终（而且是在基线臂里才发现，白跑一次）。
+    """
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    from beamng_autopilot.experiments.labels import PAINT_SOURCE_RANK
+
+    root = Path(__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, str(root / "scripts" /
+                                           "m5_train_seg.py"), "--help"],
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0
+    for name in PAINT_SOURCE_RANK:
+        assert f"{name}" in r.stdout, f"{name} 不在 --paint-source 的取值里"

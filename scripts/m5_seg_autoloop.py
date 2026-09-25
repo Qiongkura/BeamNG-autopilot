@@ -645,8 +645,17 @@ def cmd_run(args) -> int:
                             candidates_used=len(hist2))
         note = (f"rounds rc={rc}; 停因: " + "; ".join(stop2["reasons"])
                 if stop2["stop"] else f"rounds rc={rc}; 未触发停止条件")
-        log.append(_ev(args.run_id, "paused" if stop2["stop"] else "training",
-                       "stopped" if stop2["stop"] else "idle", note=note[:200]))
+        # 收尾事件也要守状态机：rounds 里若已经写过 failed，从 failed 只能到
+        # queued/paused，写 "training" 会被事件日志拒绝（实测踩到：整轮跑完，
+        # 最后一步抛 ValueError，rc 变成 1）。
+        _phase = "paused" if stop2["stop"] else "training"
+        try:
+            log.append(_ev(args.run_id, _phase,
+                           "stopped" if stop2["stop"] else "idle",
+                           note=note[:200]))
+        except ValueError:
+            log.append(_ev(args.run_id, "paused", "stopped",
+                           note=note[:200]))
         print(f"[autoloop] 后台入口结束：{note}")
         return int(rc)
     finally:
@@ -1122,7 +1131,13 @@ def paint_sources_from(args) -> dict:
         if "=" not in item:
             continue
         run, src = item.split("=", 1)
-        out[run.strip()] = src.strip()
+        run, src = run.strip(), src.strip()
+        out[run] = src
+        # manifest 按 ``str(rd)`` 查（rd 由 runs/eval_runs 的字符串构造，Windows
+        # 下是反斜杠），所以把规范化后的路径也登记一份——实测踩到：只用正斜杠的键
+        # 会静默回落 engine_annotation（训练侧仍按 --paint-source 走，但审计报告里
+        # 的 paint_ok 与原因就是错的）。不登记 basename：不同采集的 front_main 同名。
+        out[str(Path(run))] = src
     return out
 
 

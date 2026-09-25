@@ -630,12 +630,21 @@ def test_a_research_arm_cannot_be_promoted():
 
 
 def test_paint_source_flag_parsing():
-    """--paint-source RUN=SOURCE → {run: source}；格式不对的条目不猜。"""
+    """--paint-source RUN=SOURCE → {run: source}；格式不对的条目不猜。
+
+    同时登记**规范化后的路径**：manifest 按 ``str(rd)`` 查来源，而 rd 由
+    runs/eval_runs 的字符串构造（Windows 下是反斜杠）——实测踩到：只用正斜杠的键
+    会静默回落 engine_annotation，审计报告里的 paint_ok 与原因就是错的。
+    """
     loop = _load()
     args = type("A", (), {"paint_source": [
         " logs/m5_seg/x/front_main =engine_annotation_partial"]})()
-    assert loop.paint_sources_from(args) == {
-        "logs/m5_seg/x/front_main": "engine_annotation_partial"}
+    got = loop.paint_sources_from(args)
+    assert got["logs/m5_seg/x/front_main"] == "engine_annotation_partial"
+    # 同时登记规范化路径：manifest 按 str(rd) 查来源（Windows 是反斜杠）
+    norm = str(Path("logs/m5_seg/x/front_main"))
+    assert got[norm] == "engine_annotation_partial", got
+    assert len(got) == 2, got
     assert loop.paint_sources_from(type("A", (), {"paint_source": None})()) == {}
     assert loop.paint_sources_from(type("A", (), {
         "paint_source": ["no-equals-sign"]})()) == {}

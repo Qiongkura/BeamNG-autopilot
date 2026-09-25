@@ -189,3 +189,31 @@ def test_gpu_minutes_sum_across_run_ids(sandbox, tmp_path, monkeypatch):
     blob = json.loads((tmp_path / "machine.json").read_text(encoding="utf-8"))
     runs = list(blob.values())[0]["runs"]
     assert runs == {"runA": 10.0, "runB": 5.5}, runs
+
+
+def test_the_closing_event_respects_the_state_machine(sandbox, tmp_path,
+                                                      monkeypatch):
+    """整轮失败后的收尾事件也要合法（实测踩到：从 failed 只能到
+
+    queued/paused，写 training 会抛 ValueError，整轮跑完却以 rc=1 结束）。
+    """
+    loop, _root, _calls = sandbox
+    from beamng_autopilot.experiments.events import Event
+
+    def failing_rounds(args):
+        log = loop._log(args.run_id)
+        log.append(loop._ev(args.run_id, "failed", "train_error",
+                            note="boom"))
+        return 1
+
+    monkeypatch.setattr(loop, "cmd_rounds", failing_rounds)
+    cfg = _config(tmp_path, rounds=1)
+    rc = loop.main(["run", "--run-id", "e10", "--no-dry-run", "--config",
+                    str(cfg)])
+    assert rc == 1, "rounds 的退出码要透传"
+    evs = [json.loads(ln) for ln in
+           (loop.exp_dir("e10") / "events.jsonl").read_text(
+               encoding="utf-8").splitlines() if ln.strip()]
+    assert evs[-1]["phase"] == "paused", evs[-1]
+    assert any(e["status"] == "train_error" for e in evs)
+    assert Event is not None
