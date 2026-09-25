@@ -532,6 +532,31 @@ def collect_once(args, cfg, *, log) -> tuple:
                 "gpu_minutes_today": round(float(total), 2),
                 "collect_log": str(log_path),
                 "preflight": pf, "output_tail": tail[-400:]})
+    # 覆盖范围（方案 W2：帧数不等于独立样本）：车辆几乎没动的采集是近重复集，
+    # 身份/计数审计看不出来，所以单独报出来。
+    try:
+        from beamng_autopilot.experiments.spatial import group_spread
+        _mf = DatasetManifest.build([Path(rep["out_dir"]) / r
+                                     for r in spec.roles], root=ROOT)
+        _spread = group_spread(_mf.records, expect_step_m=spec.step_m)
+        rep["group_spread"] = _spread
+        for _sp in _spread:
+            _ratio = _sp.get("step_ratio")
+            print(f"[collect] 覆盖范围 {_sp['group']}: 跨度 "
+                  f"{_sp.get('extent_m')} m / {_sp.get('n_positioned')} 帧，"
+                  f"中位间距 {_sp.get('median_step_m')} m"
+                  + (f"（期望 {_sp.get('expected_step_m')} m，比值 {_ratio}）"
+                     if _ratio is not None else ""))
+            if _ratio is not None and float(_ratio) < 0.5:
+                print("[collect]   警告：实测间距远小于期望步长——这批帧是"
+                      "近重复集（车辆几乎没动），不能当'新增了这么多独立样本'")
+            _cov = _sp.get("coverage_ratio")
+            if _cov is not None and float(_cov) < 0.3:
+                print(f"[collect]   注意：路径在小范围折返（覆盖比 {_cov}）——"
+                      "帧与帧不重复，但整组只覆盖很小一片区域，"
+                      "不能当'新场景覆盖'")
+    except Exception as exc:                              # noqa: BLE001
+        print(f"[collect] 覆盖范围未计算（不掩盖）：{type(exc).__name__}: {exc}")
     print(f"[collect] 身份审计 ok={rep['ok']} map={rep['map_name']!r} "
           f"source={rep['source_id']!r} 帧={rep['frames_total']} "
           f"各视角={rep['roles']}")
