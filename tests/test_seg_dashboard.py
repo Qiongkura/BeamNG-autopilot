@@ -837,3 +837,54 @@ def test_collect_table_keeps_the_three_states_apart(tmp_path):
     assert "拒收" in html and "meta 里 map_name 为空" in html
     assert "未测（一个帧都没有，不是 0）" in html, (
         "没有帧的采集：漆线帧是未测，不能写 0")
+
+
+
+def test_params_table_reads_the_newest_checkpoints(tmp_path, monkeypatch):
+    """超参表要读**最新**的 checkpoint，不按目录名字母序。
+
+    实测踩到：按字母序时 `t14_3h_*` 这类老 run 占满名额（它们缺 arch/scheduler/
+    optimizer 字段），字段最全的新 run 一个都没读到，整张超参表看起来全是"未测"。
+    """
+    import os
+    import time
+
+    import torch
+
+    from beamng_autopilot.vision.segmentation import SegUNet
+
+    runs = tmp_path / "experiments"
+    old = runs / "aaa_old" / "round0" / "seed42"
+    new = runs / "zzz_new" / "round0" / "seed42"
+    old.mkdir(parents=True)
+    new.mkdir(parents=True)
+    torch.save({"state_dict": SegUNet().state_dict(),
+                "train_args": {"epochs": 3, "batch": 4, "lr": 0.001}},
+               old / "checkpoint_last.pt")
+    torch.save({"state_dict": SegUNet().state_dict(),
+                "train_args": {"arch": "SegUNet", "n_params": 834931,
+                               "epochs": 48, "batch": 4, "lr": 0.001,
+                               "scheduler": {"name": "CosineAnnealingLR",
+                                             "T_max": 48, "eta_min": 0.0},
+                               "optimizer": {"name": "Adam",
+                                             "betas": [0.9, 0.999],
+                                             "weight_decay": 0.0}}},
+               new / "checkpoint_last.pt")
+    # 默认视图只保留"真产出过结论"的 run（有判定或逐 step 指标）：这两个假 run
+    # 只给 checkpoint 会被跳过，超参表就不渲染了
+    for rd in (old, new):
+        (rd.parent.parent / "metrics.jsonl").write_text(
+            json.dumps({"kind": "task", "run_id": "x", "status": "done"}) + chr(10),
+            encoding="utf-8")
+    past = time.time() - 3600
+    os.utime(old / "checkpoint_last.pt", (past, past))
+    monkeypatch.setattr(dash, "ALL_MAX_CKPTS", 1)
+    out = tmp_path / "p.html"
+    assert dash.main(["render", "--all-runs", "--runs-root", str(runs),
+                      "--out", str(out)]) == 0
+    html = out.read_text(encoding="utf-8")
+    section = re.search(r"所有训练超参.*?</table>", html, re.S).group(0)
+    assert "zzz_new" in section, "最新 checkpoint 必须在超参表里"
+    assert "aaa_old" not in section, "名额被老 run 占满就是那个缺陷"
+    assert "834931" in section and "T_max=48" in section.replace(" ", "")
+

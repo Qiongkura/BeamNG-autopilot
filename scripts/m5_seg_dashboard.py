@@ -2225,6 +2225,7 @@ ALL_MAX_OVERLAYS = 12
 
 def _scan_all_runs(runs_root: Path, *, include_all: bool = False) -> dict:
     """有界扫描运行目录：历史/指标/判定/数据版本/账本/checkpoint。"""
+    all_ck: list = []
     out = {"root": str(runs_root), "runs": [], "skipped_runs": [],
            "hist": [], "metrics": [], "decisions": [], "datasets": [],
            "gpu": [], "ckpts": [], "n_ckpt_total": 0,
@@ -2259,8 +2260,13 @@ def _scan_all_runs(runs_root: Path, *, include_all: bool = False) -> dict:
         out["gpu"] += [{"run": rd.name, "path": g} for g in gpu]
         out["collects"] += [{"run": rd.name, "path": c} for c in cols]
         out["n_ckpt_total"] += len(cks)
-        for c in cks[:max(0, ALL_MAX_CKPTS - len(out["ckpts"]))]:
-            out["ckpts"].append({"run": rd.name, "path": c})
+        all_ck += [(c, rd.name) for c in cks]
+    # 超参表读**最新**的 checkpoint，不按目录名字母序：实测踩到——按字母序时
+    # "t14_3h_*" 这类老 run 占满名额，字段最全的新 run 一个都没读到，整表看起来
+    # 全是"未测"（旧 checkpoint 里根本没有那些字段）。
+    all_ck.sort(key=lambda it: it[0].stat().st_mtime, reverse=True)
+    for c, run in all_ck[:max(0, ALL_MAX_CKPTS)]:
+        out["ckpts"].append({"run": run, "path": c})
     return out
 
 
@@ -2647,7 +2653,7 @@ def _all_cards(ctx: dict) -> str:
          _all_metrics_table(ctx)),
         ("所有判定（成对比较）", "来自各运行的 decision_*.json", _all_decisions_table(ctx)),
         ("所有数据版本", "来自各运行的 rounds_dataset.json", _all_datasets_table(ctx)),
-        ("所有训练超参", f"读前 {len(scan.get('ckpts') or [])}/"
+        ("所有训练超参", f"读最新 {len(scan.get('ckpts') or [])}/"
          f"{scan.get('n_ckpt_total') or 0} 个 checkpoint", _all_params_table(ctx)),
         ("无人值守采集", "每次采集一行：身份审计 + 复核队列 + GPU 分钟 + 解释器",
          _all_collect_table(ctx)),
