@@ -123,8 +123,89 @@ class ResourceState:
     free_vram_mb: float
     free_disk_gb: float
     gpu_minutes_today: float
-    user_active: bool = False
+    #: 三态：True=测到用户在用 / False=测到没人 / **None=信号未接入**（UNKNOWN）。
+    #: 方案 §8.2 明令"不能用写死的 user_active=false 冒充检测"，所以"没接入"
+    #: 必须是 None，不能落到 False。
+    user_active: bool | None = None
     temperature_c: float | None = None
+    #: 原始检测值（秒）与信号来源：事后能核对"当时凭什么这么判"
+    user_idle_s: float | None = None
+    user_activity_source: str = "not connected"
+
+
+#: 多久没有键鼠输入算"用户在用机器"（秒）。取 2 分钟：比"看一眼屏幕"长，
+#: 比"出门一趟"短。
+USER_IDLE_ACTIVE_S = 120.0
+
+
+def _raw_input_idle() -> tuple | None:
+    """``(idle_s, tick, dwTime)``；读不到返回 None。32 位 tick 要处理回绕。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+        info = _LASTINPUTINFO()
+        info.cbSize = ctypes.sizeof(_LASTINPUTINFO)
+        if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):
+            return None
+        tick = int(ctypes.windll.kernel32.GetTickCount())
+        idle = ((tick - int(info.dwTime)) & 0xFFFFFFFF) / 1000.0
+        return idle, tick, int(info.dwTime)
+    except Exception:                          # noqa: BLE001
+        return None
+
+
+def last_input_idle_seconds(*, gap_s: float = 0.6) -> float | None:
+    """距上次键盘/鼠标输入的秒数；**信号不可用时返回 None（未接入）**。
+
+    两个坑都踩过（本机实测）：
+
+    * ``GetLastInputInfo`` 给的是 32 位 tick，必须与 ``GetTickCount()`` 配对并
+      处理 49.7 天回绕；混用 64 位版本会算出巨大偏差；
+    * **接口在无交互桌面的会话里会把 ``dwTime`` 直接返回成当前 tick**（实测
+      idle 恒为 0.0s）——看起来像"用户一直在打字"。所以做一次两采样校验：
+      若 ``dwTime`` 与 tick 同步推进（差值不变且都等于当前 tick），说明这个
+      会话拿不到真实输入时间，返回 None，而不是报一个假的"用户在用"。
+    """
+    a = _raw_input_idle()
+    if a is None:
+        return None
+    if gap_s > 0:
+        time.sleep(gap_s)
+        b = _raw_input_idle()
+        if b is None:
+            return None
+        dt_ms = max(1.0, (b[1] - a[1]) * 1000.0 if b[1] >= a[1]
+                    else (b[1] + 0x100000000 - a[1]) * 1000.0)
+        tracks_clock = abs(dt_ms - gap_s * 1000.0) < 250.0
+        if tracks_clock and b[2] == b[1] and a[2] == a[1]:
+            return None            # 信号不可用（dwTime 跟着 tick 走）
+        a = b
+    return max(0.0, float(a[0]))
+
+
+def user_activity_probe(*, idle_probe=None,
+                        idle_threshold_s: float = USER_IDLE_ACTIVE_S) -> dict:
+    """真实用户活动信号：``{active, idle_s, source, why}``。
+
+    ``active`` 三态（True/False/None）。``idle_probe`` 可注入（测试/无 GUI）。
+    """
+    idle_probe = idle_probe or last_input_idle_seconds
+    idle = idle_probe()
+    if idle is None:
+        return {"active": None, "idle_s": None, "source": "not connected",
+                "why": ("no input-idle signal available: user activity is "
+                        "UNKNOWN, not 'no user'")}
+    return {"active": float(idle) < float(idle_threshold_s),
+            "idle_s": round(float(idle), 1),
+            "source": "GetLastInputInfo (keyboard/mouse idle)",
+            "why": (f"idle {float(idle):.0f}s vs active threshold "
+                    f"{float(idle_threshold_s):.0f}s")}
 
 
 def resource_gate(cfg: LoopConfig, st: ResourceState) -> dict:
@@ -157,7 +238,14 @@ def resource_gate(cfg: LoopConfig, st: ResourceState) -> dict:
         reasons.append(f"free disk {st.free_disk_gb:.1f} GB < "
                        f"{cfg.min_free_disk_gb:.1f} GB")
     if cfg.pause_while_user_active and st.user_active:
-        reasons.append("user is using the machine: paused by configuration")
+        reasons.append(f"user is using the machine: paused by configuration "
+                       f"({st.user_activity_source}, idle {st.user_idle_s}s)")
+    elif cfg.pause_while_user_active and st.user_active is None:
+        # 未接入 = UNKNOWN：不据此暂停（没证据），但**必须**说清楚
+        # "随用随停尚未实现"，不能让人以为它已经在工作。
+        warnings.append(
+            f"user activity signal 未接入（{st.user_activity_source}）："
+            "无法按用户活动暂停，也不能声称已实现随用随停（方案 §3/§8.2）")
     if cfg.collect == "tech":
         warnings.append("collect=tech requires explicit authorisation; the "
                         "console must be free before starting the game")
@@ -167,8 +255,19 @@ def resource_gate(cfg: LoopConfig, st: ResourceState) -> dict:
 
 def probe_resources(*, vram_probe=None, disk_path: str | Path = ".",
                     gpu_minutes_today: float = 0.0,
-                    user_active: bool = False) -> ResourceState:
-    """读当前资源。``vram_probe`` 可注入（测试与无 GPU 机器）。"""
+                    user_active: bool | None = None,
+                    activity_probe=None) -> ResourceState:
+    """读当前资源。``vram_probe``/``activity_probe`` 可注入（测试与无 GPU 机器）。
+
+    ``user_active=None`` 表示**去探测**（默认）：拿不到信号就是 None（未接入），
+    不是 False。调用方要固定值（测试/显式声明）时才传 True/False。
+    """
+    if user_active is None:
+        act = (activity_probe or user_activity_probe)()
+    else:
+        act = {"active": bool(user_active), "idle_s": None,
+               "source": "caller-declared (not measured)",
+               "why": "user_active was passed in, not probed"}
     free_vram = 0.0
     temp = None
     if vram_probe is not None:
@@ -190,10 +289,57 @@ def probe_resources(*, vram_probe=None, disk_path: str | Path = ".",
     return ResourceState(now_hour=time.localtime().tm_hour,
                          free_vram_mb=free_vram, free_disk_gb=free_disk,
                          gpu_minutes_today=gpu_minutes_today,
-                         user_active=user_active, temperature_c=temp)
+                         user_active=act["active"], temperature_c=temp,
+                         user_idle_s=act.get("idle_s"),
+                         user_activity_source=act.get("source") or "unknown")
 
 
 # ---------------------------------------------------------------------------
+class RunClock:
+    """单次**连续运行**的墙钟：起点落在 run 目录，重启不重置。
+
+    为什么起点要落盘：方案 §8.1 要求"单次任务的最长时长"是运行保护，而不是
+    "每次启动重新计时"——否则崩溃重启（W3 的故障矩阵）会把上限无限延长。
+    停止（墙钟到顶/用户暂停）之后要开新一轮，所以 :meth:`reset` 由停止路径调用。
+    """
+
+    def __init__(self, path: Path | str):
+        self.path = Path(path)
+
+    def _read(self) -> dict:
+        try:
+            blob = json.loads(self.path.read_text(encoding="utf-8"))
+            return blob if isinstance(blob, dict) else {}
+        except Exception:                                  # noqa: BLE001
+            return {}
+
+    def write_started_at(self, ts: float) -> None:
+        blob = self._read()
+        blob["started_at"] = float(ts)
+        blob["written_at"] = time.time()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(blob), encoding="utf-8")
+
+    def start(self) -> dict:
+        """读取起点；没有就**现在**开始计时（返回 ``{started_at, ...}``）。"""
+        blob = self._read()
+        if not blob.get("started_at"):
+            self.write_started_at(time.time())
+            blob = self._read()
+        return blob
+
+    def minutes(self) -> float:
+        blob = self.start()
+        return max(0.0, (time.time() - float(blob["started_at"])) / 60.0)
+
+    def reset(self) -> None:
+        """开新一轮（停止后调用）：删掉起点，下次从零计。"""
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 class MachineLease:
     """机器级学习资源租约：同一 GPU 上只允许一个重型实验持有。
 
@@ -522,8 +668,13 @@ class RoundRecord:
 
 
 def should_stop(cfg: LoopConfig, history: list[RoundRecord], *,
-                gpu_minutes_today: float, candidates_used: int) -> dict:
-    """停止条件：预算耗尽、连续无收益、或没有可提议的因子。"""
+                gpu_minutes_today: float, candidates_used: int,
+                wall_minutes: float = 0.0) -> dict:
+    """停止条件：预算耗尽、单次墙钟到顶、连续无收益、或候选用尽。
+
+    ``wall_minutes``：本次**连续运行**已进行的分钟数（见 :class:`RunClock`）。
+    ``max_wall_minutes <= 0`` 与每日上限同一口径 = 不限制。
+    """
     reasons: list[str] = []
     streak = 0
     for r in reversed(history):
@@ -540,8 +691,11 @@ def should_stop(cfg: LoopConfig, history: list[RoundRecord], *,
     if candidates_used >= cfg.max_candidates:
         reasons.append(f"candidate budget exhausted "
                        f"({candidates_used}/{cfg.max_candidates})")
+    if cfg.max_wall_minutes > 0 and wall_minutes >= cfg.max_wall_minutes:
+        reasons.append(f"single-run wall clock exhausted "
+                       f"({wall_minutes:.1f} >= {cfg.max_wall_minutes:.0f} min)")
     return {"stop": bool(reasons), "reasons": reasons,
-            "no_gain_streak": streak}
+            "no_gain_streak": streak, "wall_minutes": round(float(wall_minutes), 1)}
 
 
 def _utc() -> str:

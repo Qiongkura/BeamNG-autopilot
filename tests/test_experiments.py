@@ -230,6 +230,87 @@ def test_the_resource_gate_blocks_on_budget_and_vram() -> None:
     assert any("VRAM" in r for r in bad["reasons"])
 
 
+def test_the_wall_clock_limit_is_consumed() -> None:
+    """G08 反例：`max_wall_minutes` 必须真的能停，不能只是配置里的一个数字。
+
+    实测缺口：`max_wall_minutes` 在核查的入口里**没有任何消费点**——配置写着
+    180 分钟，跑 8 小时也不会停（方案 §8.1：停止条件要在下一轮前检查）。
+    """
+    from beamng_autopilot.experiments.controller import LoopConfig, should_stop
+
+    cfg = LoopConfig(max_wall_minutes=60.0, daily_gpu_minutes=0.0,
+                     max_candidates=99, max_rounds_without_gain=99)
+    st = should_stop(cfg, [], gpu_minutes_today=0, candidates_used=0,
+                     wall_minutes=61.0)
+    assert st["stop"] is True, st
+    assert any("wall" in r.lower() for r in st["reasons"]), st["reasons"]
+    # 没到上限不停；上限 <= 0 = 不限制（与每日上限同一口径）
+    assert should_stop(cfg, [], gpu_minutes_today=0, candidates_used=0,
+                       wall_minutes=59.0)["stop"] is False
+    unlimited = LoopConfig(max_wall_minutes=0.0, daily_gpu_minutes=0.0,
+                           max_candidates=99, max_rounds_without_gain=99)
+    assert should_stop(unlimited, [], gpu_minutes_today=0, candidates_used=0,
+                       wall_minutes=9999.0)["stop"] is False
+
+
+def test_an_absent_user_activity_signal_is_unknown_not_false() -> None:
+    """G08/A6：用户活动信号**未接入**时记 UNKNOWN，不能写死 false 冒充检测。
+
+    方案 §8.2：「不能用写死的 user_active=false 冒充检测」「记录原始检测值和
+    状态变更」。所以三态：True（测到在用）/ False（测到没人）/ None（没接入）。
+    """
+    from beamng_autopilot.experiments.controller import (
+        LoopConfig, ResourceState, resource_gate, user_activity_probe)
+
+    cfg = LoopConfig(dry_run=False, pause_while_user_active=True,
+                     daily_gpu_minutes=0.0, min_free_vram_mb=0.0,
+                     min_free_disk_gb=0.0)
+    # 测到用户在动 -> 暂停
+    busy = resource_gate(cfg, ResourceState(now_hour=3, free_vram_mb=8000,
+                                            free_disk_gb=50,
+                                            gpu_minutes_today=0,
+                                            user_active=True, user_idle_s=1.0))
+    assert busy["allowed"] is False
+    assert any("user" in r for r in busy["reasons"])
+    # 没接入 -> 放行但**必须警告**"未接入"，且状态里保留 None（不是 False）
+    unknown = ResourceState(now_hour=3, free_vram_mb=8000, free_disk_gb=50,
+                            gpu_minutes_today=0, user_active=None,
+                            user_activity_source="not connected")
+    gate = resource_gate(cfg, unknown)
+    assert gate["allowed"] is True
+    assert any("未接入" in w or "not connected" in w for w in gate["warnings"]),         gate["warnings"]
+    assert unknown.user_active is None
+    # 探测函数在无法读取时必须返回 None（未接入），绝不回落到 False
+    probe = user_activity_probe(idle_probe=lambda: None)
+    assert probe["active"] is None and probe["source"] == "not connected", probe
+    # 有信号时给原始值与阈值，便于事后核对状态变更
+    probe2 = user_activity_probe(idle_probe=lambda: 5.0, idle_threshold_s=120.0)
+    assert probe2["active"] is True and probe2["idle_s"] == 5.0
+    probe3 = user_activity_probe(idle_probe=lambda: 600.0, idle_threshold_s=120.0)
+    assert probe3["active"] is False and probe3["idle_s"] == 600.0
+
+
+def test_the_run_clock_survives_a_restart_and_resets_after_a_stop() -> None:
+    """单次连续运行的墙钟：起点落盘（重启不重置），停止后重开一轮。"""
+    import time as _time
+
+    from beamng_autopilot.experiments.controller import RunClock
+
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        clk = RunClock(Path(td) / "run_state.json")
+        first = clk.start()
+        assert clk.minutes() < 1.0
+        # 第二次读取（模拟重启）不重置起点
+        again = RunClock(Path(td) / "run_state.json").start()
+        assert again["started_at"] == first["started_at"]
+        # 手改起点 -> 墙钟反映真实经过时间
+        clk.write_started_at(_time.time() - 3600)
+        assert 59.0 < clk.minutes() < 61.0
+        clk.reset()
+        assert clk.minutes() < 1.0
+
+
 def test_the_stop_rule_counts_consecutive_rounds_without_gain() -> None:
     from beamng_autopilot.experiments.controller import (
         LoopConfig, RoundRecord, should_stop)
