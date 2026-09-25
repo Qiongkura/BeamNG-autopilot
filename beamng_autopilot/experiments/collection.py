@@ -146,8 +146,41 @@ def collect_command(*, python: str, script: str | Path, spec: CollectSpec,
     return cmd
 
 
+def _pid_created(pid: int) -> str | None:
+    """进程创建时间（.NET ticks 字符串）；取不到返回 ``None``。
+
+    与 ``controller.pid_created`` 同源（PowerShell 7 的 ``Get-Process.StartTime``）：
+    **PID 会被复用**，只看 pid 号无法证明“这个进程是我们起的”。
+    """
+    from .controller import pid_created
+    return pid_created(pid)
+
+
+def game_procs(images: tuple = GAME_IMAGES) -> dict | None:
+    """``{pid: created_ticks}``；探测失败返回 ``None``（不确定就不敢动）。
+
+    ``created`` 可能是 ``None``（拿不到创建时间）——那种进程**不能**被当作
+    “我们起的”来关闭（方案 G06：按真实所有权关闭，而不是凭名字或 pid 号）。
+    """
+    pids = game_pids(images)
+    if pids is None:
+        return None
+    return {int(p): _pid_created(int(p)) for p in pids}
+
+
+def _created_unix(ticks) -> float | None:
+    """``.NET ticks`` -> unix 秒；解析不了返回 ``None``。"""
+    try:
+        # .NET ticks = 自 0001-01-01 起的 100ns；到 1970-01-01 的秒数是固定常数。
+        # 实测踩到：用 datetime 相减取偏移会把符号弄反（那个差是负数），
+        # 于是"创建时间早于启动时刻"永远判不出来 -> 反而把所有新 pid 都当自己的关掉。
+        TICKS_TO_UNIX_S = 62135596800.0
+        return float(ticks) / 1e7 - TICKS_TO_UNIX_S
+    except Exception:                                     # noqa: BLE001
+        return None
+
+
 def game_pids(images: tuple = GAME_IMAGES) -> set | None:
-    """当前游戏进程的 pid 集合；探测失败返回 ``None``（不确定就不敢杀）。"""
     out: set = set()
     for img in images:
         try:
@@ -171,7 +204,8 @@ def game_pids(images: tuple = GAME_IMAGES) -> set | None:
 
 
 def close_started_game(pids_before, *, images: tuple = GAME_IMAGES,
-                       timeout_s: int = 30) -> dict:
+                       timeout_s: int = 30,
+                       launched_after: float | None = None) -> dict:
     """结束**本次采集期间新出现**的游戏进程；已存在的会话一律不碰。
 
     实测缺陷（2026-09-25）：无人值守采集结束后游戏还在跑——采集器只关了连接，
@@ -188,9 +222,34 @@ def close_started_game(pids_before, *, images: tuple = GAME_IMAGES,
         return {"closed": False, "killed": [],
                 "reason": "采集后没能可靠列出游戏进程：不猜、不乱杀"}
     started = sorted(after - set(int(p) for p in pids_before))
+    # 所有权校验（方案 G06）：新出现的 pid 还要能证明“是这次任务起的”——
+    # 创建时间晚于我们启动采集的时刻。拿不到创建时间、或创建时间早于启动时刻
+    # （PID 复用），一律**不关**，只报 unverified 让人看清。
+    unverified: list = []
+    if started and launched_after is not None:
+        procs = game_procs(images)
+        verified: list = []
+        for pid in started:
+            created = (procs or {}).get(pid)
+            cu = _created_unix(created) if created is not None else None
+            if cu is None:
+                unverified.append({"pid": pid,
+                                   "why": "no usable creation time: "
+                                          "ownership unproven"})
+                continue
+            if cu + 5.0 < float(launched_after):
+                unverified.append({"pid": pid,
+                                   "why": "created before this task started "
+                                          "(pid reuse)"})
+                continue
+            verified.append(pid)
+        started = verified
     if not started:
         return {"closed": True, "killed": [],
-                "note": "采集没有留下新的游戏进程"}
+                "unverified": unverified,
+                "note": ("采集没有留下新的游戏进程"
+                         + ("（有进程无法证明归属，未动）"
+                            if unverified else ""))}
     killed, failed = [], []
     for pid in started:
         try:
@@ -206,7 +265,7 @@ def close_started_game(pids_before, *, images: tuple = GAME_IMAGES,
     still = sorted((set(int(p) for p in left) if left is not None else set())
                    & set(started))
     return {"closed": not still, "killed": killed, "failed": failed,
-            "still_running": still,
+            "unverified": unverified, "still_running": still,
             "reason": ("" if not still else
                        f"仍在运行：{still}（GPU 仍在被占用，后续计时会被污染）")}
 

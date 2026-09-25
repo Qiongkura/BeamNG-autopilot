@@ -346,3 +346,49 @@ def test_close_started_game_reports_what_is_still_running(monkeypatch):
     got = col.close_started_game({4})
     assert got["closed"] is False and got["still_running"] == [6], got
     assert "GPU 仍在被占用" in got["reason"], got
+
+
+def test_the_game_is_closed_only_with_proven_ownership(monkeypatch):
+    """G06：新出现的 pid 还要能证明是这次任务起的才关。
+
+    实测风险：只看 pid 差集会把"PID 复用"的旧进程（或拿不到
+    创建时间的进程）当成自己起的而结束掉。
+    """
+    import time as _t
+
+    from beamng_autopilot.experiments import collection as col
+
+    now = _t.time()
+
+    def ticks(unix):
+        return str(int((unix + 62135596800) * 1e7))   # .NET ticks
+
+    monkeypatch.setattr(col, "game_pids", lambda *a, **k: {7, 8, 9})
+    monkeypatch.setattr(col, "game_procs", lambda *a, **k: {
+        7: ticks(now - 3600),        # 早就在跑（不在差集里）
+        8: ticks(now + 1),           # 刚刚由我们启动 -> 可关
+        9: None})                    # 拿不到创建时间 -> 不能关
+
+    class R:
+        returncode = 0
+
+    calls: list = []
+    monkeypatch.setattr(col.subprocess, "run",
+                        lambda cmd, **k: calls.append(list(cmd)) or R())
+    got = col.close_started_game({7}, launched_after=now)
+    assert got["killed"] == [8], got
+    killed = [c[c.index("/PID") + 1] for c in calls if "/PID" in c]
+    assert killed == ["8"], killed
+    assert [u["pid"] for u in got["unverified"]] == [9], got
+    # 创建时间早于启动时刻（PID 复用）也不关
+    monkeypatch.setattr(col, "game_procs", lambda *a, **k: {
+        7: ticks(now - 3600), 8: ticks(now - 60), 9: ticks(now + 1)})
+    calls.clear()
+    got2 = col.close_started_game({7}, launched_after=now)
+    assert got2["killed"] == [9], got2
+    assert any(u["pid"] == 8 and "pid reuse" in u["why"]
+               for u in got2["unverified"]), got2
+    # 不给 launched_after（旧调用）：保持原行为，不做所有权判定
+    calls.clear()
+    got3 = col.close_started_game({7})
+    assert sorted(got3["killed"]) == [8, 9], got3
