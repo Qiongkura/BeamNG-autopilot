@@ -917,3 +917,29 @@ def test_the_resource_guard_view_shows_an_unconnected_signal_as_unmeasured(
     # 没有观测文件时是"未测"，不是 0
     html3 = mod._guard_view({"guard": mod._guard_state(tmp_path / "nope")})
     assert "不可读" in html3 or "未测" in html3, html3
+
+
+def test_generated_frames_are_not_shown_as_human_truth(tmp_path):
+    """§6.3 验收：四个计数分别可查，**生成帧 ≠ 人工确认帧**。
+
+    最容易犯的过度声明是把"生成了 640 帧标签"写成"640 帧人工真值"。这里钉住
+    看板把生成帧与 verified 档分开计数，且没测到的评价帧数写"未测"。
+    """
+    recs = []
+    for i in range(5):
+        recs.append({"path": f"f{i}.npz", "view": "front_main", "split": "train",
+                     "quality": {"paint": {"rank": "agent"}}})
+    for i in range(2):
+        recs.append({"path": f"h{i}.npz", "view": "pillar_left", "split": "dev",
+                     "quality": {"paint": {"rank": "verified"}}})
+    html = dash._label_source_view(recs, {"eval": {"readable": False}})
+    assert "生成帧" in html and ">7<" in html, html
+    assert "人工确认帧" in html and ">2<" in html, html
+    assert "未测" in html, html
+    assert "agent 逐帧核对" in html, html
+    # 全部都是 verified 时不再提示"不要把生成帧当人工真值"
+    html2 = dash._label_source_view(
+        [{"path": "a.npz", "view": "front_main",
+          "quality": {"paint": {"rank": "verified"}}}],
+        {"eval": {"readable": False}})
+    assert "过度声明" not in html2, html2

@@ -3103,6 +3103,82 @@ def _coverage_row(records: list[dict], split: str) -> dict:
     return out
 
 
+#: 档位 -> 人读名字（看板与报告共用同一套说法）
+RANK_LABEL = {
+    "verified": "人工/独立验证真值",
+    "agent": "agent 逐帧核对（研究可用）",
+    "pseudo": "弱监督（引擎部分标注）",
+    "unreliable": "不可靠（引擎默认）",
+    "absent": "无来源/未复核",
+}
+
+
+def _label_source_view(records: list, ctx: dict) -> str:
+    """按**标签档位**分别计数（方案 §6.3 验收：四个计数分别可查）。
+
+    方案原话：「640 生成帧、实际训练帧、有效评价帧、人工确认帧四个计数分别可查」。
+    最容易犯的错是把"生成 640 帧"显示成"640 帧人工真值"——所以这里把
+    **生成帧**与**人工确认帧**分开写，并把"没测到"写"未测"而不是 0。
+    """
+    by_rank: dict = {}
+    by_view: dict = {}
+    for r in records:
+        q = ((r.get("quality") or {}).get("paint") or {})
+        rank = str(q.get("rank") or "")
+        key = rank or "unknown"
+        by_rank[key] = by_rank.get(key, 0) + 1
+        v = str(r.get("view") or "")
+        if v:
+            by_view[v] = by_view.get(v, 0) + 1
+    n_all = len(records)
+    n_verified = by_rank.get("verified", 0)
+    ev = ctx.get("eval") or {}
+    n_eval = 0
+    eval_measured = False
+    if ev.get("readable"):
+        for split in (ev.get("splits") or {}).values():
+            for entry in split.values():
+                n = entry.get("n_frames")
+                if n:
+                    n_eval += int(n)
+                    eval_measured = True
+    out = ["<h3>标签档位与复核覆盖（生成 ≠ 人工真值）</h3>"]
+    rows = ['<table><tr><th>计数</th><th>值</th><th>说明</th></tr>']
+    rows.append(f'<tr><td>生成帧（清单里全部记录）</td>'
+                f'<td class="num">{n_all}</td>'
+                f'<td class="hint">采集/标注产出的帧，不代表任何真值等级</td></tr>')
+    rows.append(f'<tr><td>人工确认帧（verified 档）</td>'
+                f'<td class="num">{n_verified}</td>'
+                f'<td class="hint">只有这一档能当晋级评价参考；'
+                f'{n_all - n_verified} 帧不属于此档</td></tr>')
+    rows.append('<tr><td>有效评价帧（评估矩阵实测）</td>'
+                f'<td class="num">{"未测" if not eval_measured else n_eval}</td>'
+                '<td class="hint">来自评估矩阵的 n_frames；'
+                '没有评估矩阵就是未测</td></tr>')
+    rows.append('</table>')
+    out.append("".join(rows))
+    if n_all and n_verified < n_all:
+        out.append('<p class="hint">提示：把生成帧数当作人工真值数是常见的过度声明；'
+                   "本页按档位分开计数。</p>")
+    rows2 = ['<table><tr><th>档位</th><th>帧数</th></tr>']
+    for rank in ("verified", "agent", "pseudo", "unreliable", "absent",
+                 "unknown"):
+        if rank in by_rank:
+            rows2.append(f'<tr><td>{_esc(RANK_LABEL.get(rank, rank))}'
+                         f'{_badge(LEVEL_TRAIN)}</td>'
+                         f'<td class="num">{by_rank[rank]}</td></tr>')
+    rows2.append("</table>")
+    out.append("".join(rows2))
+    if by_view:
+        rows3 = ['<table><tr><th>相机</th><th>帧数</th></tr>']
+        for v in sorted(by_view):
+            rows3.append(f'<tr><td class="mono">{_esc(v)}</td>'
+                         f'<td class="num">{by_view[v]}</td></tr>')
+        rows3.append("</table>")
+        out.append("<h4>相机覆盖</h4>" + "".join(rows3))
+    return "".join(out)
+
+
 def _data_view(ctx: dict) -> str:
     mf = ctx["manifest"]
     out = ['<section id="data"><h2>数据与标签</h2>']
@@ -3168,6 +3244,7 @@ def _data_view(ctx: dict) -> str:
             "</td></tr>")
     table.append("</table>")
     out.append("".join(table))
+    out.append(_label_source_view(records, ctx))
     rejected = [r for r in records if str(r.get("reject_reason") or "")]
     out.append(f'<h3>被隔离帧: {len(rejected)}{_badge(LEVEL_TRAIN)}</h3>'
                '<p class="hint">被隔离帧不进入任何划分，'
