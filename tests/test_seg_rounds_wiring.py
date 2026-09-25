@@ -1154,3 +1154,13 @@ def test_identity_metrics_report_coverage_and_roles(tmp_path):
 
     assert loop.COVERAGE_GATE_FROZEN is False
 
+    # 逐场景明细必须真的有：调用方读 per_group 时静默拿到空字典，会看起来像
+
+    # "这个场景没有候选"，实际是没接线（实测踩到）
+
+    assert set(got["per_group"]) == {"italy/ring_i"}, got.get("per_group")
+
+    assert got["per_group"]["italy/ring_i"]["candidate_identity_rate"] == 0.15
+
+    assert got2["per_group"] == {}
+

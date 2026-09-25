@@ -1145,6 +1145,7 @@ def identity_metrics(model_path: Path, eval_runs: list, *,
     import m5_marking_identity_probe as ip
     probe_fn = probe_fn or ip.probe
     acc: dict = {k: [] for k in IDENTITY_FIELDS}
+    gacc: dict = {}          # 逐场景（map/source_id 组）明细
     for r in eval_runs:
         run = Path(r)
         meta = run / "meta.json"
@@ -1176,8 +1177,16 @@ def identity_metrics(model_path: Path, eval_runs: list, *,
         for k, v in vals.items():
             if v is not None:
                 acc[k].append(float(v))
+                gacc.setdefault(dir_group(r), {}).setdefault(k, []).append(
+                    float(v))
     out = {k: (round(sum(v) / len(v), 4) if v else None)
            for k, v in acc.items()}
+    # 逐场景明细（方案 §10.2：分场景候选口径只上报，不进硬门）。没有它，
+    # 调用方读 `per_group` 会**静默拿到空字典**——看起来像"没有候选"，
+    # 实际是没接线（实测踩到）。
+    out["per_group"] = {
+        g: {k: round(sum(v) / len(v), 4) for k, v in d.items()}
+        for g, d in gacc.items()}
     return out
 
 
