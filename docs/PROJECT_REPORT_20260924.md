@@ -330,6 +330,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 
 | 34 | **后处理延迟取决于预测内容，p95 被「碎掩码」帧撑爆** | 逐 stage 实测：`constrain_line_to_road` 对每个连通域做 `labels == i`（每块扫全帧）→ 掩码碎成上千块的帧上 59 ms/帧、整条链 p95 121.7 ms；同架构不同 seed 的 p95 差 8.7 倍 | 判据不动，换成一次 `np.bincount` 直方图 + LUT（包围盒取连通域 stats）：1118 块上 181→**3.3 ms**、端到端 p95 121.7→**14.4 ms**、跨 seed 离散 8.7×→**1.03×**；与参考实现逐位一致（含 `elongated_frac=None/0.0` 两个语义）+ 回归测试 |
 
+| 35 | **标线质量被「不完整真值」系统性压低** | 同一批模型在引擎弱真值下 line IoU 只有 0.13–0.32、precision 0.26；逐帧核对后发现弱真值漏标约四成漆线，把**正确预测算成假阳** | 逐帧核对式标注（`agent_revision`：引擎标线∪细长亮条，宽亮带判背景，碎亮斑写 255=ignore，32 帧 4 视角逐帧目视复核并修掉 pillar_right 一处假阳）→ 换真值后同一批模型 **line IoU 0.50–0.58 / precision 0.57–0.65 / recall 0.77–0.85**，路外假线仅 1–2%（每帧 44–99 px）。来源 rank=`agent`：可训练可测，**晋级仍需人确认** |
+
 ### 10.5 配方确定性与 OOM（计划 §7 第 4 条，已做完）
 
 * **CUDA + `--deterministic` 直接失败**（不是变慢）：`nll_loss2d_forward_out_cuda_template
@@ -373,6 +375,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 | 采集/训练代码与测试 | `beamng_autopilot/experiments/collection.py`、`scripts/m5_seg_autoloop.py`、`scripts/m5_annotate_package.py`、`tests/test_experiments_collection.py`、`tests/test_seg_collect_unattended.py`、`tests/test_annotate_package.py` |
 | 确定性/速度实测 | `logs/experiments/t14_perf_det/`（`train_on.log` 的 RuntimeError、CPU 两次计时） |
 | 人工修订任务包 | `logs/m5_seg/annotate_pkg_20260925/`（README + 32 帧） |
+| agent 核对式标线真值（32 帧 4 视角） | `logs/m5_seg/line_truth_agent_20260925/`（含 README：画法、逐帧复核结论、升级成 human_revision 的命令） |
 | 容量对照（width 1.0 vs 2.0） | `logs/experiments/t14_auto_20260925_width2/`（`eval_criterion.json`、`DECISION_MISSING.md`）与 `..._width2b/`（**正式判定** `decision_width2-r0.json`，独立复现） |
 | 计时复核（静默协议 + 后处理分解） | `logs/experiments/t14_auto_20260925/timing_retest_round3.json`、`report.md` §12 |
 | 评估口径对照（last vs best） | `logs/experiments/t14_auto_20260925_width2/eval_criterion.json`、`..._steps96/eval_criterion.json`、`report.md` §14 |
