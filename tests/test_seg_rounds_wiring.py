@@ -569,3 +569,73 @@ def test_a_full_round_writes_a_decision_file(tmp_path):
     # 步数来自 checkpoint 的 train_args（桩：n_train=2, batch=2 -> 1 步/轮 × 24）
     assert blob["steps_by_arm"]["baseline"]["42"] == 24, blob["steps_by_arm"]
     assert blob["steps_by_arm"]["candidate"]["42"] == 24, "等步数对照"
+
+
+def test_a_line_supervised_arm_trains_the_line_channel(tmp_path):
+    """研究臂：给了漆线来源就**不再屏蔽 line 通道**，两臂都带 --paint-source。
+
+    实测依据（2026-09-25）：引擎标注的漆线类存在但不完整（覆盖
+    RGB 漆线候选 ~0.61），可以当弱监督——不开它的时候模型
+    完全不产出标线（评估里 `no predicted line pixels at all`）。
+    """
+    loop = _load()
+    a = _frames(tmp_path, "coll_a")
+    dev = _frames(tmp_path, "coll_dev")
+    p = _proposal(tmp_path, {"line_tversky_weight": 2.0})
+    r = _run(["rounds", "--run-id", "rw_line", "--rounds", "1",
+              "--runs", str(a), "--eval-runs", str(dev),
+              "--paint-source", "coll_a=engine_annotation_partial",
+              "--research-arm", "--proposals", str(p),
+              "--seeds", "42", "--epochs", "24", "--plan-only"],
+             tmp_path, expect=0)
+    cand = [ln for ln in r.stdout.splitlines() if ln.startswith("[plan] candidate")]
+    base = [ln for ln in r.stdout.splitlines() if ln.startswith("[plan] baseline")]
+    assert cand and base, r.stdout[-600:]
+    for line in (cand[0], base[0]):
+        assert "--paint-source engine_annotation_partial" in line, line
+        assert "--ignore-line-class" not in line, "line 通道必须开着"
+    assert "--line-tversky-weight 2.0" in cand[0]
+    assert "--line-tversky-weight" not in base[0], "因子只加在候选臂"
+    # 路面方案的老行为不变：--allow-road-only 仍然屏蔽 line 通道
+    r2 = _run(["rounds", "--run-id", "rw_road", "--rounds", "1",
+               "--runs", str(a), "--eval-runs", str(dev),
+               "--allow-road-only", "--proposals", str(p),
+               "--seeds", "42", "--epochs", "24", "--plan-only"],
+              tmp_path, expect=0)
+    road = [ln for ln in r2.stdout.splitlines() if ln.startswith("[plan] candidate")]
+    assert road and "--ignore-line-class" in road[0]
+    assert "--paint-source" not in road[0]
+
+
+def test_a_research_arm_cannot_be_promoted():
+    """弱监督真值下不允许晋级：「精度达标」可能只是「只预测了
+
+    被标注的那部分」。非研究臂不受影响。
+    """
+    loop = _load()
+    assert loop._block_research_promotion(
+        {"decision": "shadow_candidate", "reasons": ["x"]},
+        False)["decision"] == "shadow_candidate"
+    got = loop._block_research_promotion(
+        {"decision": "shadow_candidate", "reasons": ["x"]}, True)
+    assert got["decision"] == "needs_evidence", got
+    assert "x" in got["reasons"] and any("research arm" in r
+                                        for r in got["reasons"]), got
+    assert loop._block_research_promotion(
+        {"decision": "approved_for_review"}, True)["decision"] == \
+        "needs_evidence"
+    # 已被拒/缺证据的结论不动
+    for d in ("rejected", "needs_evidence"):
+        assert loop._block_research_promotion({"decision": d}, True)["decision"] == d
+
+
+def test_paint_source_flag_parsing():
+    """--paint-source RUN=SOURCE → {run: source}；格式不对的条目不猜。"""
+    loop = _load()
+    args = type("A", (), {"paint_source": [
+        " logs/m5_seg/x/front_main =engine_annotation_partial"]})()
+    assert loop.paint_sources_from(args) == {
+        "logs/m5_seg/x/front_main": "engine_annotation_partial"}
+    assert loop.paint_sources_from(type("A", (), {"paint_source": None})()) == {}
+    assert loop.paint_sources_from(type("A", (), {
+        "paint_source": ["no-equals-sign"]})()) == {}

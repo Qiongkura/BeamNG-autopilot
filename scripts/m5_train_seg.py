@@ -108,9 +108,11 @@ def line_supervision_flags(ys, paint_source: str) -> list:
     """逐样本判断：这一帧的 **line 通道**有没有可信真值。
 
     返回 False 的帧，其 line 类会被整通道屏蔽：既不做正样本也不做负样本。
-    判据来自仓库统一的标签审计 ``audit_label``，不是命令行声明——引擎标注的
-    paint 类在这批地图上不可用（可见漆线常被标成沥青），所以会被判 False 并
-    **不再产生错误监督**。审计抛异常时按"不可信"处理（拒绝监督是保守方向）。
+    判据来自仓库统一的标签审计 ``audit_label``，不是命令行声明。用 **usable**
+    而不是 valid：valid 是"能不能当门槛真值"，usable 是"能不能当监督"。
+    实测（2026-09-25）：引擎标注的漆线类存在但不完整（覆盖 RGB 漆线候选 ~0.61）
+    —— 不能判，但可以学；默认的 ``engine_annotation`` 仍然两者都不给（usable=False），
+    研究臂要显式指定 ``engine_annotation_partial``。审计抛异常按"不可信"处理。
     """
     from beamng_autopilot.experiments.labels import audit_label
     arr = np.asarray(ys.detach().cpu().numpy(), dtype=np.uint8)
@@ -118,7 +120,7 @@ def line_supervision_flags(ys, paint_source: str) -> list:
     for b in range(arr.shape[0]):
         try:
             out.append(bool(audit_label(arr[b],
-                                        paint_source=paint_source).paint.valid))
+                                        paint_source=paint_source).paint.usable))
         except Exception:                                 # noqa: BLE001
             out.append(False)
     return out
@@ -557,8 +559,10 @@ def main() -> None:
                          "（既无正样本也无负样本），只训练路面/背景通道；"
                          "判据来自标签审计，不是命令行声明")
     ap.add_argument("--paint-source", default="engine_annotation",
-                    choices=("engine_annotation", "human_revision", "pseudo"),
-                    help="标记真值来源；只有审计判为可用时才监督 line 通道")
+                    choices=("engine_annotation", "engine_annotation_partial",
+                             "human_revision", "pseudo"),
+                    help="标记真值来源；审计判为 usable 才监督 line 通道"
+                         "（engine_annotation_partial = 弱监督研究臂）")
     ap.add_argument("--line-tversky-weight", type=float, default=1.0,
                     help="line-channel Tversky term weight (FN>FP, thin-line "
                          "recall); 0 disables and falls back to pure "

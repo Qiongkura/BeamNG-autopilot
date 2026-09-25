@@ -800,6 +800,8 @@ def rounds_args_from(cfg, run_id: str, *, device: str = "cuda",
         hard_recall=0.70, hard_precision=0.40, hard_p95=45.0,
         timeout_s=int(timeout_s), trainer_script=str(cfg.trainer_script),
         plan_only=False, allow_road_only=bool(cfg.allow_road_only),
+        paint_source=list(cfg.paint_sources) or None,
+        research_arm=bool(cfg.research_arm),
         equal_steps=bool(cfg.equal_steps), resume=True)
 
 
@@ -946,6 +948,11 @@ def train_cmd(args, runs, out: Path, seed: int, extra: list) -> list:
     # 逐 step 指标：每臂每 seed 一个 run id（监控器/看板按"最新有指标的 run"服务）。
     # 不传的话训练不写 metrics.jsonl，看板就没有实时曲线（实测踩到）。
     metrics_run = f"{args.run_id}-{Path(out).parent.name}-s{seed}"
+    # 研究臂（弱监督）：指定漆线真值来源，训练器会按 usable
+    # 判据对 line 通道做监督（默认 engine_annotation 仍然屏蔽）。
+    # 这是**两臂共享的配方**，不是因子差异。
+    _srcs = sorted(set(paint_sources_from(args).values()))
+    paint_flags = (["--paint-source", _srcs[0]] if len(_srcs) == 1 else [])
     return [sys.executable, str(script),
             "--runs", *[str(r) for r in runs],
             "--split", args.split, "--val-frac", "0.2",
@@ -953,7 +960,7 @@ def train_cmd(args, runs, out: Path, seed: int, extra: list) -> list:
             "--lr", str(args.lr), "--seed", str(seed),
             "--device", args.device, "--save-every-epoch",
             "--metrics-run", metrics_run,
-            "--out", str(out), *road_only, *extra]
+            "--out", str(out), *road_only, *paint_flags, *extra]
 
 
 def steps_per_epoch(n_train: int, batch: int) -> int:
@@ -1102,6 +1109,41 @@ def _log_give_up(log, run_id: str, cand_id: str, status: str, note: str,
     log.append(_ev(run_id, phase, status, candidate=cand_id, note=note[:200]))
 
 
+def paint_sources_from(args) -> dict:
+    """``--paint-source RUN=SOURCE`` -> ``{run: source}``。
+
+    为什么要逐 run 指定：引擎的漆线类**存在但不完整**
+    （2026-09-25 实测：覆盖 RGB 漆线候选的 ~0.61），所以它不能当门槛真值，
+    但可以当弱监督让模型先学会"产出标线"。字典键支持目录名
+    或完整路径（与 manifest 的查找顺序一致）。
+    """
+    out: dict = {}
+    for item in (getattr(args, "paint_source", None) or []):
+        if "=" not in item:
+            continue
+        run, src = item.split("=", 1)
+        out[run.strip()] = src.strip()
+    return out
+
+
+def _block_research_promotion(dec: dict, research: bool) -> dict:
+    """研究臂不允许晋级：弱监督真值不完整时，
+
+    「精度达标」可能只是「只预测了被标注的那部分」。把
+    ``shadow_candidate`` / ``approved_for_review`` 降级为 ``needs_evidence``
+    并写明原因，不让它混进晋级流程；非研究臂原样返回。
+    """
+    if not research:
+        return dec
+    if dec.get("decision") not in ("shadow_candidate", "approved_for_review"):
+        return dec
+    reason = ("research arm: paint truth is weak/pseudo (engine "
+              "annotation is incomplete) - promotion requires "
+              "human-revised truth")
+    return {**dec, "decision": "needs_evidence",
+            "reasons": list(dec.get("reasons") or []) + [reason]}
+
+
 def _rounds_audit(args, train_runs, log) -> tuple:
     """训练前的数据准入门（方案步骤 5 的"审计"那一步）。
 
@@ -1109,8 +1151,14 @@ def _rounds_audit(args, train_runs, log) -> tuple:
     训练侧逐通道可用真值、被拒帧（身份/格式）、训练组与开发组的**整组隔离**、
     以及"标线真值不可用"（除非显式 ``--allow-road-only``）。
     """
-    mf_tr = DatasetManifest.build([Path(r) for r in train_runs], root=ROOT)
-    mf_dev = DatasetManifest.build([Path(r) for r in args.eval_runs], root=ROOT)
+    # 漆线真值来源：默认引擎标注（不可当门槛真值）；研究臂可以显式
+    # 指定 `engine_annotation_partial`（弱监督）——此时 paint 仍记 valid=False，
+    # 但训练不再屏蔽 line 通道，判定也带 research_only 标记。
+    _ps = paint_sources_from(args)
+    mf_tr = DatasetManifest.build([Path(r) for r in train_runs], root=ROOT,
+                                  paint_sources=_ps)
+    mf_dev = DatasetManifest.build([Path(r) for r in args.eval_runs], root=ROOT,
+                                   paint_sources=_ps)
     cov = mf_tr.coverage().get("train", {})
     trainable = int(cov.get("trainable_frames") or 0)
     paint_ok = int(cov.get("paint_valid_frames") or 0)
@@ -1149,7 +1197,12 @@ def _rounds_audit(args, train_runs, log) -> tuple:
                      phase="needs_review")
         print(f"[rounds] 审计不通过：训练与开发共用组 {overlap}（泄漏），不训练")
         return report, 3
-    if not paint_ok and not getattr(args, "allow_road_only", False):
+    _line_sup = bool(_ps)
+    if _line_sup:
+        print(f"[rounds] 研究臂：训练开启 line 通道（来源 {_ps}，弱监督：可学不可判）；"
+              f"判定记 research_only，不允许晋级")
+    if not paint_ok and not getattr(args, "allow_road_only", False) \
+            and not _line_sup:
         _log_give_up(log, args.run_id, "audit", "paint_truth_missing",
                      "有 Tech annotation 但无可靠标线真值：只做路面通道需 "
                      "--allow-road-only", phase="needs_review")
@@ -1452,11 +1505,20 @@ def cmd_rounds(args) -> int:
                   f"——已记录，不作为模型延迟引用")
             hard["inference_ms_p95"] = None
             hard["timing_suspect"] = timing_notes
+        # 研究臂（弱监督标签）：判定照算但**不允许晋级**——真值不完整时
+        # "line_precision 达标"可能只是"只预测了被标注的那部分"。把 shadow_candidate
+        # 降级为 needs_evidence 并写明原因，不让它混进晋级流程。
+        _research = bool(getattr(args, "research_arm", False)) or any(
+            str(v).endswith("_partial") or str(v) == "pseudo"
+            for v in paint_sources_from(args).values())
         dec = decide(pairings=paired, thresholds=t,
                      missing_metrics=[k for k, v in paired.items()
                                       if not v.get("n")],
                      hard_gate_violations=threshold_violations(hard, t))
+        dec = _block_research_promotion(dec, _research)
         blob = {"candidate_id": cand_id,
+                "research_only": bool(_research),
+                "paint_sources": paint_sources_from(args),
                 "thresholds": {"config_hash": t.config_hash,
                                "source": str(Path(args.thresholds)
                                              if args.thresholds
@@ -1675,6 +1737,12 @@ def main(argv=None) -> int:
     s.add_argument("--allow-road-only", action="store_true",
                    help="标线真值不可用时只做路面通道实验（否则审计判 "
                         "needs_review 并停止）")
+    s.add_argument("--paint-source", action="append", default=None,
+                   metavar="RUN=SOURCE",
+                   help="逐 run 指定漆线真值来源；`engine_annotation_partial` "
+                        "= 弱监督研究臂（line 通道不屏蔽，但不允许晋级）")
+    s.add_argument("--research-arm", action="store_true",
+                   help="明标研究臂：判定照算，但不允许晋级（真值不完整）")
     s.add_argument("--eval-runs", nargs="+", required=True,
                    help="开发集目录（最终集不参与搜索）")
     s.add_argument("--proposals", default=None, help="propose 产出的 JSON")
