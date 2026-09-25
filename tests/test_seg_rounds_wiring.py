@@ -888,3 +888,31 @@ def test_the_audit_refuses_a_same_place_recollection(tmp_path):
     assert sp["min_distance_m"] == 16.0, sp
     assert sp["buffer_m"] == 50.0
     assert not (d / "round0").exists(), "拒绝后不得训练"
+
+
+def test_a_sealed_final_set_may_not_be_read_by_the_loop(tmp_path):
+    """最终集只允许确认程序读（方案 §7/§10.3）。
+
+    搜索/训练入口读到带封存文件的目录必须**拒训**（否则"独立最终集"就只是一句话）。
+    """
+    loop = _load()
+    train = _frames(tmp_path, "coll_final")
+    dev = _frames(tmp_path, "coll_dev_final")
+    (train / "final_set_seal.json").write_text(json.dumps({
+        "name": "f", "digest": "x", "protocol_hash": "p"}),
+        encoding="utf-8")
+    p = _proposal(tmp_path, {"line_tversky_weight": 2.0})
+    r = _run(["rounds", "--run-id", "rw_final", "--rounds", "1",
+              "--runs", str(train), "--eval-runs", str(dev),
+              "--allow-road-only", "--proposals", str(p),
+              "--seeds", "42", "--plan-only"], tmp_path, expect=0)
+    assert r.returncode == 0
+    r2 = _run(["rounds", "--run-id", "rw_final2", "--rounds", "1",
+               "--runs", str(train), "--eval-runs", str(dev),
+               "--allow-road-only", "--proposals", str(p),
+               "--seeds", "42", "--epochs", "24", "--device", "cpu",
+               "--trainer-script", str(ROOT / "tests" / "_stub_trainer_e2e.py")],
+              tmp_path, expect=3)
+    assert "最终集" in r2.stdout, r2.stdout[-500:]
+    d = tmp_path / "logs" / "experiments" / "rw_final2"
+    assert not (d / "round0").exists(), "拒绝后不得训练"

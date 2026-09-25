@@ -1352,6 +1352,19 @@ def _rounds_audit(args, train_runs, log) -> tuple:
     # 漆线真值来源：默认引擎标注（不可当门槛真值）；研究臂可以显式
     # 指定 `engine_annotation_partial`（弱监督）——此时 paint 仍记 valid=False，
     # 但训练不再屏蔽 line 通道，判定也带 research_only 标记。
+    # 最终集不得被搜索/训练读取（方案 §7/§10.3）：带封存文件的目录一律拒训。
+    _sealed = []
+    for _r in list(train_runs) + list(args.eval_runs):
+        _d = Path(_r)
+        for _cand in (_d, _d.parent):
+            if (_cand / "final_set_seal.json").is_file():
+                _sealed.append(str(_cand))
+    if _sealed:
+        _log_give_up(log, args.run_id, "audit", "final_set_read",
+                     f"搜索/训练不得读最终集（封存目录 {sorted(set(_sealed))[:2]}）",
+                     phase="needs_review")
+        print(f"[rounds] 审计不通过：输入里含已封存的最终集 {sorted(set(_sealed))[:2]}——最终集只允许确认程序读，不训练")
+        return {"final_set_read": sorted(set(_sealed))}, 3
     _ps = paint_sources_from(args)
     mf_tr = DatasetManifest.build([Path(r) for r in train_runs], root=ROOT,
                                   paint_sources=_ps)
