@@ -41,6 +41,12 @@ PAINT_SOURCE_RANK = {
     # 之后才谈得上压线判断。
     "engine_annotation": "unreliable",
     "engine_annotation_partial": "pseudo",  # 弱监督（研究臂，不得晋级）
+    # agent 逐帧核对式标注（2026-09-25，scripts/m5_line_truth_agent.py）：
+    # 机器提议（引擎标线 ∪ 细长亮条，宽亮带判背景，其余碎亮斑写 255=ignore）
+    # + **逐帧目视复核**（32 帧 4 视角全部看过，抓到并修掉 pillar_right 的一处假阳）。
+    # 它比引擎弱标签完整（补回虚线中线与右边缘线），但仍是**机器画的**：
+    # 可训练、可测，晋级仍需人确认 → valid=False, usable=True。
+    "agent_revision": "agent",
     "pseudo": "pseudo",               # HSV 注入等，不得当真值
     "none": "absent",
 }
@@ -135,6 +141,13 @@ def audit_label(label, *, paint_source: str = "engine_annotation",
             False,
             f"weak/pseudo paint labels ({paint_source}): trainable as weak "
             "supervision, never a gate", line_px, usable=True)
+    elif rank == "agent":
+        # agent 逐帧核对式标注：可训练、可测（报告里写清来源），但要晋级仍需人确认
+        paint = ClassQuality(
+            False,
+            f"agent-reviewed paint labels ({paint_source}): machine-drawn with "
+            "a per-frame visual pass - trainable and measurable, but promotion "
+            "still needs human sign-off", line_px, usable=True)
     elif line_px == 0 and rank == "unreliable":
         paint = ClassQuality(False,
                              "engine annotation provides no reliable paint "

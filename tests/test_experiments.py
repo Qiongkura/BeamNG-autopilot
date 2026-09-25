@@ -667,6 +667,10 @@ def test_paint_usable_is_separate_from_valid():
     q3 = audit_label(lab, paint_source="human_revision").paint
     assert (q3.valid, q3.usable) == (True, True), q3
     assert PAINT_SOURCE_RANK["engine_annotation_partial"] == "pseudo"
+    # agent 逐帧核对式标注：可训练可测（usable），但晋级仍需人确认
+    assert PAINT_SOURCE_RANK["agent_revision"] == "agent"
+    q4 = audit_label(lab, paint_source="agent_revision").paint
+    assert (q4.valid, q4.usable) == (False, True), q4
     # 老调用方语义不变：usable 缺省等于 valid
     assert ClassQuality(True, "x").usable is True
     assert ClassQuality(False, "x").usable is False
