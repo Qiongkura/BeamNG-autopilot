@@ -7,8 +7,9 @@
 
 本模块只做**决策与记录**，不自己训练、不自己采集：``plan_once`` 返回要执行
 的命令列表（dry-run 直接打印），``run_once`` 通过注入的 runner 执行。游戏
-采集默认关闭（``collect=off``），因为是否允许无人值守启动 Tech 尚待用户
-指定。
+采集的**授权与前置检查口径**在 ``experiments/collection.py``：用户 2026-09-25
+授权"允许无人值守启动 Tech 采集"，但要过前置检查（游戏已在跑就不抢会话）与
+采集后的身份审计（缺 ``map_name``/``source_id`` 一律拒收）。
 """
 
 from __future__ import annotations
@@ -55,6 +56,20 @@ class LoopConfig:
     allow_road_only: bool = False
     equal_steps: bool = True
     trainer_script: str = "m5_train_seg.py"
+    # ---- 无人值守采集（用户 2026-09-25 授权；见 experiments/collection.py）---
+    # 这些进 config_hash：采集参数一改，事件里的 config_hash 就跟着变，候选与
+    # 配置仍然一一对应。
+    collect_frames: int = 30
+    collect_step_m: float = 2.0
+    collect_roles: tuple = ("front_main", "front_fisheye", "pillar_left",
+                            "pillar_right")
+    collect_follow_road: bool = True
+    collect_save_annotation: bool = True
+    collect_step: int = 10
+    collect_map: str = "italy"
+    collect_teleport: tuple = ()        # (x, y, yaw_deg)：换没采过的路段
+    collect_runtime: str = "tech"
+    collect_timeout_s: int = 1800
 
     def hash(self) -> str:
         blob = json.dumps(asdict(self), sort_keys=True, default=str)
@@ -67,6 +82,10 @@ class LoopConfig:
                  if k in cls.__dataclass_fields__}
         if "seeds" in known:
             known["seeds"] = tuple(known["seeds"])
+        if "collect_roles" in known:
+            known["collect_roles"] = tuple(known["collect_roles"])
+        if "collect_teleport" in known:
+            known["collect_teleport"] = tuple(known["collect_teleport"])
         return cls(**known)
 
     def save(self, path: Path | str) -> Path:
@@ -277,12 +296,24 @@ def plan_once(cfg: LoopConfig, *, run_id: str, candidate_id: str,
             name="collect_tech", phase="auditing", gpu_minutes=5.0,
             optional=True,
             cmd=[py, str(Path(script_dir) / "m5_collect_seg_ring.py"),
-                 "--attach", "--runtime", "tech", "--frames", "30",
-                 "--step-m", "2.0", "--follow-road",
-                 "--out", str(Path("logs/m5_seg") / f"{run_id}_collect")],
-            reason="需要用户授权；采集前必须确认没有驾驶会话在控制车辆"))
+                 "--runtime", cfg.collect_runtime,
+                 "--map", cfg.collect_map,
+                 "--frames", str(int(cfg.collect_frames)),
+                 "--step-m", str(float(cfg.collect_step_m)),
+                 "--step", str(int(cfg.collect_step)),
+                 "--roles", *[str(r) for r in cfg.collect_roles],
+                 *(["--teleport"] + [str(float(v)) for v in cfg.collect_teleport]
+                   if len(tuple(cfg.collect_teleport or ())) == 3 else []),
+                 *(["--follow-road"] if cfg.collect_follow_road else []),
+                 *(["--save-annotation"] if cfg.collect_save_annotation else []),
+                 "--out", str(Path("logs/m5_seg") / f"collect_{run_id}_<stamp>")],
+            reason=("用户 2026-09-25 已授权无人值守采集；启动前过前置检查"
+                    "（游戏在跑就不抢会话），采集后过身份审计（缺 "
+                    "map_name/source_id 拒收）")))
     return LoopPlan(run_id=run_id, config_hash=cfg.hash(), actions=acts,
                     notes=[f"collect={cfg.collect}",
+                           f"collect_roles={list(cfg.collect_roles)}",
+                           f"collect_frames={cfg.collect_frames}",
                            f"dry_run={cfg.dry_run}",
                            f"seeds={list(cfg.seeds)}"])
 

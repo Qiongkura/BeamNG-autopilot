@@ -1,0 +1,221 @@
+"""无人值守采集的**决策与校验**（`experiments/collection.py`）。
+
+用户 2026-09-25 授权"允许无人值守启动 Tech 采集"。授权放开的是**自动启动游戏**，
+不是"把没经过人工修订的采集结果当标线真值"，也不是"少一道检查"。本文件钉：
+
+1. 前置检查：游戏已经在跑就不抢会话（有人可能在开），探测不确定**不算通过**；
+   `--collect-force` 只能降级"人在开"这一类，资源门不降级；
+2. 采集后身份审计：缺 `map_name`/`source_id` 一律拒收；身份来源弱（命令行回退）
+   与"某视角没有漆线像素"要作为警告报出来，不能混成"通过"；
+3. 起点：同一个 spawn 连采两次会得到同一段路，所以起点必须能换（`--teleport`）；
+4. Tech 与 Steam 的进程名不同，探测必须都查——只查一个会在别人开着 Tech 时
+   误判"没在跑"，然后去抢一个已经在用的端口。
+
+脚本侧的接线（采集→训练）在 `tests/test_seg_collect_unattended.py`。
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from beamng_autopilot.experiments.collection import (  # noqa: E402
+    CollectSpec, collect_command, collection_proposal, game_running_probe,
+    merge_proposals, paint_frame_priority, preflight, verify_collection,
+)
+
+
+# ---------------------------------------------------------------------------
+# 前置检查
+# ---------------------------------------------------------------------------
+def test_preflight_blocks_when_the_game_is_already_running():
+    pf = preflight(spec=CollectSpec(), game_running=True,
+                   free_vram_mb=8000.0, free_disk_gb=50.0)
+    assert pf["ok"] is False
+    assert any("游戏已在运行" in r for r in pf["reasons"]), pf
+
+
+def test_preflight_force_downgrades_only_the_game_signal():
+    pf = preflight(spec=CollectSpec(), game_running=True,
+                   free_vram_mb=8000.0, free_disk_gb=50.0, force=True)
+    assert pf["ok"] is True and pf["forced"] is True
+    assert any("游戏已在运行" in w for w in pf["warnings"]), pf
+    # 资源门不因为 force 降级
+    hard = preflight(spec=CollectSpec(), game_running=True, free_vram_mb=10.0,
+                     free_disk_gb=50.0, force=True, min_free_vram_mb=2048.0)
+    assert hard["ok"] is False
+    assert any("VRAM" in r for r in hard["reasons"]), hard
+
+
+def test_an_unknown_probe_result_is_not_a_pass():
+    """探测不确定（tasklist 读不出来）≠ 没在跑：无人值守不猜。"""
+    pf = preflight(spec=CollectSpec(), game_running=None,
+                   free_vram_mb=8000.0, free_disk_gb=50.0)
+    assert pf["ok"] is False
+    assert any("无法确认游戏是否在运行" in r for r in pf["reasons"]), pf
+
+
+def test_preflight_flags_a_stationary_grab_as_duplicate_samples():
+    pf = preflight(spec=CollectSpec(step_m=0.0), game_running=False,
+                   free_vram_mb=8000.0, free_disk_gb=50.0)
+    assert pf["ok"] is True
+    assert any("重复样本" in w for w in pf["warnings"]), pf
+
+
+def test_attach_is_not_the_unattended_default():
+    cmd = collect_command(python="py", script="s.py", spec=CollectSpec(),
+                          out_dir="o")
+    assert "--attach" not in cmd, "无人值守默认不带 --attach（不抢别人的会话）"
+    assert cmd[cmd.index("--runtime") + 1] == "tech"
+    assert cmd[cmd.index("--out") + 1] == "o"
+    assert "--follow-road" in cmd and "--save-annotation" in cmd
+    roles = cmd[cmd.index("--roles") + 1:cmd.index("--out")]
+    assert list(roles) == ["front_main", "front_fisheye", "pillar_left",
+                           "pillar_right"]
+    pf = preflight(spec=CollectSpec(attach=True), game_running=False,
+                   free_vram_mb=8000.0, free_disk_gb=50.0)
+    assert any("attach" in w for w in pf["warnings"]), pf
+
+
+def test_a_fresh_start_point_can_be_given():
+    """同一个 spawn 连采两次会得到同一段路：起点必须能换。"""
+    spec = CollectSpec(teleport=(1312.2, 676.9, 34.8))
+    cmd = collect_command(python="py", script="s.py", spec=spec, out_dir="o")
+    i = cmd.index("--teleport")
+    assert cmd[i + 1:i + 4] == ["1312.2", "676.9", "34.8"], cmd
+    assert spec.as_dict()["teleport"] == [1312.2, 676.9, 34.8]
+    # 没给起点就不带这个开关（默认按场景 spawn）
+    assert "--teleport" not in collect_command(
+        python="py", script="s.py", spec=CollectSpec(), out_dir="o")
+
+
+# ---------------------------------------------------------------------------
+# 采集后身份审计
+# ---------------------------------------------------------------------------
+def _write_collection(root: Path, *, map_name="italy",
+                      source_id="ring_20260925_120000",
+                      map_source="session.get_current().level",
+                      roles=("front_main", "pillar_left"),
+                      frames_per_role=3, paint_roles=("front_main",)) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    recs = []
+    for role in roles:
+        d = root / role
+        d.mkdir(parents=True, exist_ok=True)
+        for i in range(frames_per_role):
+            (d / f"frame_{i:05d}.npz").write_bytes(b"not-a-real-npz")
+            recs.append({"i": i, "view": role, "exposure": i,
+                         "path": f"{role}/frame_{i:05d}.npz",
+                         "line_pixels": 500 if role in paint_roles else 0,
+                         "pos": [1.0, 2.0, 3.0], "heading": 0.5})
+    meta = {"stamp": "20260925_120000", "roles": {r: frames_per_role
+                                                 for r in roles},
+            "width": 536, "height": 403,
+            "classes": ["background", "road", "line"],
+            "map_name": map_name, "map_name_source": map_source,
+            "source_id": source_id, "frames": recs}
+    (root / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
+                                    encoding="utf-8")
+    return root
+
+
+def test_verify_accepts_a_collection_with_identity(tmp_path):
+    d = _write_collection(tmp_path / "c1")
+    rep = verify_collection(d, expected_roles=("front_main", "pillar_left"),
+                            expected_frames=6)
+    assert rep["ok"] is True, rep
+    assert rep["map_name"] == "italy"
+    assert rep["source_id"] == "ring_20260925_120000"
+    assert rep["frames_total"] == 6
+    assert rep["paint_frames_by_role"] == {"front_main": 3}
+
+
+def test_verify_rejects_a_collection_without_map_identity(tmp_path):
+    d = _write_collection(tmp_path / "c2", map_name="", map_source=None)
+    rep = verify_collection(d)
+    assert rep["ok"] is False
+    assert any("map_name 为空" in r for r in rep["reasons"]), rep
+    # 身份缺失时不许伪造：审计结果里没有地图名
+    assert rep["map_name"] == ""
+
+
+def test_verify_rejects_an_empty_view(tmp_path):
+    d = _write_collection(tmp_path / "c3")
+    rep = verify_collection(d, expected_roles=("front_main", "front_fisheye"))
+    assert rep["ok"] is False
+    assert any("front_fisheye" in r for r in rep["reasons"]), rep
+
+
+def test_verify_warns_on_weak_provenance_and_on_a_paintless_view(tmp_path):
+    d = _write_collection(tmp_path / "c4", map_source="argument-fallback")
+    rep = verify_collection(d, expected_roles=("front_main", "pillar_left"))
+    assert rep["ok"] is True, rep
+    assert any("argument-fallback" in w for w in rep["warnings"]), rep
+    assert any("pillar_left" in w and "漆线" in w for w in rep["warnings"]), rep
+
+
+def test_paint_priority_points_the_annotator_at_the_paint(tmp_path):
+    d = _write_collection(tmp_path / "c5", roles=("front_main",),
+                          frames_per_role=3)
+    meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+    meta["frames"][0]["line_pixels"] = 9000
+    rows = paint_frame_priority(meta, top=2)
+    assert [r["line_pixels"] for r in rows] == [9000, 500]
+    assert rows[0]["view"] == "front_main"
+
+
+# ---------------------------------------------------------------------------
+# 提议合并 / 进程探测
+# ---------------------------------------------------------------------------
+def test_merge_proposals_dedupes_by_candidate_id_and_keeps_order():
+    a = collection_proposal(role_dirs=["x/front_main"], candidate_id="collect-1")
+    b = {"note": "手写", "proposals": [
+        {"candidate_id": "collect-1", "factor": {"add_runs": ["dup"]}},
+        {"candidate_id": "manual", "factor": {"add_runs": ["y"]}}]}
+    merged = merge_proposals(a, b)
+    ids = [p["candidate_id"] for p in merged["proposals"]]
+    assert ids == ["collect-1", "manual"], ids
+    # Windows 上 Path 用反斜杠；比较 Path 而不是字面串
+    assert [Path(p) for p in merged["proposals"][0]["factor"]["add_runs"]] ==         [Path("x/front_main")]
+
+
+def test_the_tech_process_name_is_probed_too():
+    """Tech 的进程名与 Steam 版不同；只查 drive 会在别人开着 Tech 时误判。"""
+    from beamng_autopilot.experiments.collection import GAME_IMAGES
+    assert "BeamNG.tech.x64.exe" in GAME_IMAGES, GAME_IMAGES
+
+
+def test_game_probe_treats_unreadable_output_as_not_running(monkeypatch):
+    """中文 Windows 的 tasklist 输出不是 UTF-8；乱码里没有进程名就是没在跑。"""
+    import subprocess as sp
+
+    class R:
+        returncode = 0
+        stdout = ("\u4fe1\u606f: \u6ca1\u6709\u8fd0\u884c\u7684\u4efb\u52a1"
+                  "\u5339\u914d\u6307\u5b9a\u7684\u6807\u51c6\u3002")
+
+    monkeypatch.setattr(sp, "run", lambda *a, **k: R())
+    assert game_running_probe() is False
+
+    class R2:
+        returncode = 0
+        stdout = ("BeamNG.drive.x64.exe           1234 Console"
+                  "                    1  1,000,000 K")
+
+    monkeypatch.setattr(sp, "run", lambda *a, **k: R2())
+    assert game_running_probe() is True
+
+    class R3:
+        returncode = 1
+        stdout = ""
+
+    monkeypatch.setattr(sp, "run", lambda *a, **k: R3())
+    assert game_running_probe() is None, "返回码非 0 时不敢说'没在跑'"
