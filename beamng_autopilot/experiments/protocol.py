@@ -213,6 +213,15 @@ def metric_denominator(name: str) -> str:
     return str((METRIC_DEFINITIONS.get(str(name)) or {}).get("denominator") or "")
 
 
+#: 空间隔离缓冲（米）：冻结值，依据前向相机 536×403 的可见范围（约 40–60 m）取保守值。
+#: 改相机/分辨率必须重新标定并递增协议版本（方案 §7.3："空间缓冲依据相机可见范围
+#: 制定并冻结"）。判据实现见 ``experiments/spatial.py``。
+SPATIAL_BUFFER_M = 50.0
+SPATIAL_BUFFER_NOTE = ("frozen from the front camera's visible range at 536x403 "
+                       "(~40-60 m of road): a conservative 50 m buffer. "
+                       "Changing the camera or resolution requires recalibration "
+                       "and a new protocol version.")
+
 #: 统计方法（方案 §10.3）：方法/置信水平/自由度规则/样本量估计一起进哈希——
 #: "聚合方式"变了就是新协议，旧结论不能悄悄沿用。
 STATISTICS: dict = {
@@ -238,6 +247,8 @@ def protocol_blob(*, thresholds: dict | None = None) -> dict:
         "source_eligibility": SOURCE_ELIGIBILITY,
         "research_only_ranks": list(RESEARCH_ONLY_RANKS),
         "statistics": STATISTICS,
+        "spatial_buffer_m": SPATIAL_BUFFER_M,
+        "spatial_buffer_note": SPATIAL_BUFFER_NOTE,
         "thresholds": dict(thresholds or {}),
     }
 

@@ -63,6 +63,10 @@ class FrameRecord:
     quality: dict
     split: str = "none"
     reject_reason: str = ""
+    # 逐帧位姿（来自采集 meta）：空间隔离要用它判断"同地点重采"。
+    # 缺失就是 None —— 空间判定不猜（方案 W2：不能只靠字节重复）。
+    pos: tuple | None = None
+    heading: float | None = None
 
     @property
     def trainable(self) -> bool:
@@ -153,6 +157,11 @@ class DatasetManifest:
                                   else float(frame["t_wall"]))
                     rec.exposure = (None if frame.get("exposure") is None
                                     else int(frame["exposure"]))
+                    _p = frame.get("pos")
+                    rec.pos = (None if not _p else tuple(
+                        float(v) for v in _p[:2]))
+                    _h = frame.get("heading")
+                    rec.heading = (None if _h is None else float(_h))
         # map identity must be real: a collection that cannot name its map is
         # not admissible (the T13 round found a collector hardcoding "italy")
         for rec in records:
