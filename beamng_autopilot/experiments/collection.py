@@ -420,15 +420,34 @@ def paint_frame_priority(meta: dict, *, top: int = 20,
 
 
 def collection_proposal(*, role_dirs, candidate_id: str | None = None,
-                        stamp: str = "", note: str = "") -> dict:
-    """把一次采集变成 ``add_runs`` 数据因子提议（下一轮训练直接消费）。"""
+                        stamp: str = "", note: str = "",
+                        selection: dict | None = None) -> dict:
+    """把一次采集变成 ``add_runs`` 数据因子提议（下一轮训练直接消费）。
+
+    ``selection``：:func:`beamng_autopilot.experiments.selection.pick_batch` 的
+    产出（方案 §7.6「每次只增加预设小批场景，经审计后才训练」）。带上它，
+    提议里就能看到"这一批选了多少帧、多少只能进复核队列、配额丢了什么"，
+    而不是把整次采集无声地倒进训练集。
+    """
     dirs = [str(Path(d)) for d in role_dirs]
     cid = candidate_id or (f"collect-{stamp}" if stamp else "collect")
-    return {"note": note or ("无人值守采集产出的数据因子：把本次采集的视角目录"
-                             "追加进训练集（路面通道；漆线真值仍待人工修订）"),
-            "proposals": [{"candidate_id": cid,
-                           "family": "data_composition",
-                           "factor": {"add_runs": dirs}}]}
+    base_note = note or ("无人值守采集产出的数据因子：把本次采集的视角目录"
+                         "追加进训练集（路面通道；漆线真值仍待人工修订）")
+    out = {"note": base_note,
+           "proposals": [{"candidate_id": cid,
+                          "family": "data_composition",
+                          "factor": {"add_runs": dirs}}]}
+    if selection:
+        n = int(selection.get("n_items") or 0)
+        rev = int(selection.get("n_review_only") or 0)
+        out["selection"] = selection
+        out["note"] = (f"{base_note} | 选样：本批 {n} 帧，其中 {rev} 帧"
+                       f"只能进复核队列（标签未复核）")
+        out["proposals"][0]["selection"] = {
+            "n_items": n, "n_review_only": rev,
+            "n_trainable": int(selection.get("n_trainable") or 0),
+            "reasons": list(selection.get("reasons") or [])}
+    return out
 
 
 def merge_proposals(*blobs) -> dict:
