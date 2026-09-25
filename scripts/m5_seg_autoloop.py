@@ -543,8 +543,10 @@ def cmd_run(args) -> int:
     _recovered = settle_gpu_minutes(args.run_id)
     if _recovered > 0:
         print(f"[autoloop] 补记上次未结算的 GPU 时间 {_recovered:.1f} min")
+    _machine_today = machine_gpu_minutes_today()
     used_today = max(float(args.gpu_minutes_today or 0.0),
-                     gpu_minutes_today(args.run_id))
+                     gpu_minutes_today(args.run_id), _machine_today)
+    print(f"[autoloop] GPU 今日：本 run {gpu_minutes_today(args.run_id):.1f} min，机器合计 {_machine_today:.1f} min（上限取机器合计）")
     st = probe_resources(disk_path=ROOT,
                          gpu_minutes_today=used_today,
                          user_active=args.user_active)
@@ -668,6 +670,24 @@ def gpu_minutes_today(run_id: str, *, today: str | None = None) -> float:
     return float(blob.get(today, {}).get("minutes") or 0.0)
 
 
+def machine_gpu_path() -> Path:
+    """机器级 GPU 账本（当天所有 run 合计）。"""
+    return Path(config.LOGS_DIR) / "experiments" / "gpu_ledger_machine.json"
+
+
+def machine_gpu_minutes_today(*, today: str | None = None) -> float:
+    """这台机器今天一共跑了多少分钟（缺文件按 0）。"""
+    today = today or time.strftime("%Y-%m-%d")
+    p = machine_gpu_path()
+    if not p.exists():
+        return 0.0
+    try:
+        blob = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:                                     # noqa: BLE001
+        return 0.0
+    return float((blob.get(today) or {}).get("minutes") or 0.0)
+
+
 def gpu_pending_path(run_id: str) -> Path:
     return exp_dir(run_id) / "gpu_minutes.pending.json"
 
@@ -713,6 +733,26 @@ def add_gpu_minutes(run_id: str, minutes: float, *,
     blob[today] = slot
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(blob, indent=1, ensure_ascii=False),
+                 encoding="utf-8")
+    # 机器级账本：每日上限是"这台机器今天跑了多少"，不是"这个 run 跑了多少"。
+    # 实测缺口：只按 run 记账时，换一个 run-id 当天已用时长就归零，上限形同虚设。
+    m = machine_gpu_path()
+    mblob = {}
+    if m.exists():
+        try:
+            mblob = json.loads(m.read_text(encoding="utf-8"))
+        except Exception:                             # noqa: BLE001
+            mblob = {}
+    mslot = dict(mblob.get(today) or {})
+    mslot["minutes"] = round(float(mslot.get("minutes") or 0.0)
+                             + max(0.0, float(minutes)), 2)
+    runs = dict(mslot.get("runs") or {})
+    runs[run_id] = round(float(runs.get(run_id) or 0.0)
+                         + max(0.0, float(minutes)), 2)
+    mslot["runs"] = runs
+    mblob[today] = mslot
+    m.parent.mkdir(parents=True, exist_ok=True)
+    m.write_text(json.dumps(mblob, indent=1, ensure_ascii=False),
                  encoding="utf-8")
     return float(slot["minutes"])
 

@@ -147,3 +147,45 @@ def test_resume_skips_rounds_that_already_have_a_decision(tmp_path,
                     "--plan-only"])
     assert rc == 0
     assert not (run_dir / "round0").exists(),         "resume 跳过的轮不得留下训练产物"
+
+
+def test_the_daily_gpu_cap_counts_the_whole_machine(sandbox, tmp_path,
+                                                  monkeypatch):
+    """每日上限是"这台机器今天跑了多少"，不是"这个 run 跑了多少"。
+
+    实测缺口：只按 run 记账时，换一个 run-id 当天已用时长就归零，上限形同虚设
+    （本轮实测：三次重跑同一个 run-id 累计 60.7 min，而别的 run-id看不到）。
+    """
+    loop, _root, calls = sandbox
+    monkeypatch.setattr(loop, "machine_gpu_path",
+                        lambda: tmp_path / "machine.json")
+    import time as _t
+    today = _t.strftime("%Y-%m-%d")
+    (tmp_path / "machine.json").write_text(json.dumps({
+        today: {"minutes": 130.0, "runs": {"something_else": 130.0}}}),
+        encoding="utf-8")
+    cfg = _config(tmp_path, daily_gpu_minutes=120.0)
+    rc = loop.main(["run", "--run-id", "e9", "--no-dry-run", "--config",
+                    str(cfg)])
+    assert not calls, "机器合计超上限就不能再训练"
+    assert rc == 5
+    evs = [json.loads(ln) for ln in
+           (loop.exp_dir("e9") / "events.jsonl").read_text(
+               encoding="utf-8").splitlines() if ln.strip()]
+    assert any(e.get("status") == "resource_blocked" for e in evs), evs
+
+
+def test_gpu_minutes_sum_across_run_ids(sandbox, tmp_path, monkeypatch):
+    """机器级账本把当天所有 run 加在一起；每个 run 的自己那份不变。"""
+    loop, _root, _calls = sandbox
+    monkeypatch.setattr(loop, "machine_gpu_path",
+                        lambda: tmp_path / "machine.json")
+    monkeypatch.setattr(loop, "gpu_minutes_path",
+                        lambda rid: tmp_path / f"{rid}.json")
+    loop.add_gpu_minutes("runA", 10.0)
+    loop.add_gpu_minutes("runB", 5.5)
+    assert loop.machine_gpu_minutes_today() == 15.5
+    assert loop.gpu_minutes_today("runB") == 5.5
+    blob = json.loads((tmp_path / "machine.json").read_text(encoding="utf-8"))
+    runs = list(blob.values())[0]["runs"]
+    assert runs == {"runA": 10.0, "runB": 5.5}, runs
