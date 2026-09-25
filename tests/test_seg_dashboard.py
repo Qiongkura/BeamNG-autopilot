@@ -777,3 +777,63 @@ def test_compact_view_is_the_default_and_fits_one_page(tmp_path):
     full = out.read_text(encoding="utf-8")
     assert "<figure>" in full or "<img" in full, "full 视图才有大图/探针图"
     assert len(full) > len(html), "full 视图更长（含曲线大图与逐帧细节）"
+
+
+
+def test_every_table_header_carries_its_meaning(tmp_path):
+    """用户要求「把每个参数的含义都写在它标题的后面」：表头必须带小字含义。
+
+    没有含义的表头等于让人猜「均值是哪个均值、首末是哪两轮」。这里钉住
+    **所有**表头都有含义（含「运行」这种行键列），新增表时忘写含义会红。
+    """
+    hists = _write_t13_hists(tmp_path / "hists")
+    out = tmp_path / "m.html"
+    assert dash.main(["render", "--t13-import", str(hists), "--out",
+                      str(out), "--all-runs"]) == 0
+    html = out.read_text(encoding="utf-8")
+    ths = re.findall(r"<th>(.*?)</th>", html, re.S)
+    assert len(ths) >= 20, f"表头太少，渲染不完整：{len(ths)}"
+    missing = [re.sub(r"<[^>]+>", "", t)[:40] for t in ths
+               if "font-weight:400" not in t]
+    assert not missing, f"这些表头没写含义：{missing}"
+
+
+def test_collect_table_keeps_the_three_states_apart(tmp_path):
+    """无人值守采集表：身份、漆线帧、复核队列、GPU 分钟都要看得见。
+
+    三态纪律：一个**帧都没有**的采集，漆线帧不能写 0（那是未测）；
+    有帧但确实没有漆线像素才是 0。拒收的采集也要留在表里（附原因）。
+    """
+    runs = tmp_path / "experiments"
+    run = runs / "auto_run"
+    run.mkdir(parents=True)
+    ok_rec = {"ok": True, "rc": 0, "stamp": "20260925_121718",
+              "map_name": "italy",
+              "map_name_source": "session.get_current().level",
+              "source_id": "ring_20260925_121722",
+              "roles": {"front_main": 30, "pillar_left": 30},
+              "frames_total": 60,
+              "paint_frames_by_role": {"front_main": 30, "pillar_left": 28},
+              "gpu_minutes": 1.57, "review_queue": "",
+              "collector_python": "X:/proj/.venv/Scripts/python.exe",
+              "collector_python_source": "project-venv"}
+    bad_rec = {"ok": False, "rc": 7, "stamp": "20260925_120849",
+               "roles": {}, "frames_total": 0, "paint_frames_by_role": {},
+               "gpu_minutes": 0.0,
+               "reasons": ["meta 里 map_name 为空"]}
+    (run / "collect_20260925_121718.json").write_text(
+        json.dumps(ok_rec, ensure_ascii=False), encoding="utf-8")
+    (run / "collect_20260925_120849.json").write_text(
+        json.dumps(bad_rec, ensure_ascii=False), encoding="utf-8")
+    out = tmp_path / "c.html"
+    assert dash.main(["render", "--all-runs", "--runs-root", str(runs),
+                      "--out", str(out)]) == 0
+    html = out.read_text(encoding="utf-8")
+    assert "无人值守采集" in html
+    assert "italy" in html and "ring_20260925_121722" in html
+    assert "front_main:30" in html, "各视角帧数要看得见"
+    assert "project-venv" in html, "采集解释器要看得见（没有 beamngpy 会白起一局）"
+    assert "1.57" in html, "采集的 GPU 分钟要看得见"
+    assert "拒收" in html and "meta 里 map_name 为空" in html
+    assert "未测（一个帧都没有，不是 0）" in html, (
+        "没有帧的采集：漆线帧是未测，不能写 0")

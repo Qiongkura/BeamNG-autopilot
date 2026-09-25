@@ -2228,7 +2228,7 @@ def _scan_all_runs(runs_root: Path, *, include_all: bool = False) -> dict:
     out = {"root": str(runs_root), "runs": [], "skipped_runs": [],
            "hist": [], "metrics": [], "decisions": [], "datasets": [],
            "gpu": [], "ckpts": [], "n_ckpt_total": 0,
-           "include_all": bool(include_all)}
+           "collects": [], "include_all": bool(include_all)}
     if not runs_root.exists():
         return out
     for rd in sorted(x for x in runs_root.iterdir() if x.is_dir()):
@@ -2238,14 +2238,15 @@ def _scan_all_runs(runs_root: Path, *, include_all: bool = False) -> dict:
         decs = sorted(rd.glob("**/decision_*.json"))
         ds = sorted(rd.glob("**/rounds_dataset.json"))
         gpu = sorted(rd.glob("**/gpu_minutes.json"))
+        cols = sorted(rd.glob("collect_*.json"))
         cks = sorted(rd.glob("*/seed*/checkpoint_last.pt")) + sorted(
             rd.glob("seed*/checkpoint_last.pt"))
-        if not (hists or mets or decs or ds or cks):
+        if not (hists or mets or decs or ds or cks or cols):
             continue
         # 默认只保留"真产出过结论"的运行：有判定或有逐 step 指标。
         # 纯历史训练目录（T13 三臂、t14_rounds1-5、det*_steps、gpu_tol…）默认不进，
         # 否则 150 份历史会被摊成 300 张图（用户实测反馈："为什么这么多曲线"）。
-        if not include_all and not (decs or mets):
+        if not include_all and not (decs or mets or cols):
             out["skipped_runs"].append(rd.name)
             continue
         out["runs"].append(rd.name)
@@ -2256,6 +2257,7 @@ def _scan_all_runs(runs_root: Path, *, include_all: bool = False) -> dict:
         out["decisions"] += [{"run": rd.name, "path": d} for d in decs]
         out["datasets"] += [{"run": rd.name, "path": d} for d in ds]
         out["gpu"] += [{"run": rd.name, "path": g} for g in gpu]
+        out["collects"] += [{"run": rd.name, "path": c} for c in cols]
         out["n_ckpt_total"] += len(cks)
         for c in cks[:max(0, ALL_MAX_CKPTS - len(out["ckpts"]))]:
             out["ckpts"].append({"run": rd.name, "path": c})
@@ -2359,7 +2361,23 @@ def _all_ctx(runs_root: Path, *, include_all: bool = False) -> dict:
                     row["dyn"] = s_
             rows.setdefault(m["run"], {"run": m["run"], "name": m["run"]})
             rows[m["run"]]["dyn"] = s_
-    return {"scan": scan, "series": series, "rows": rows, "dyn": dyn}
+    cols, col_stat = [], {"n": 0, "ok": 0, "rejected": 0, "frames": 0,
+                          "paint_frames": 0, "gpu_minutes": 0.0}
+    for c in scan["collects"]:
+        try:
+            b = json.loads(c["path"].read_text(encoding="utf-8"))
+        except Exception:                                 # noqa: BLE001
+            continue
+        b["_run"], b["_path"] = c["run"], str(c["path"])
+        cols.append(b)
+        col_stat["n"] += 1
+        col_stat["ok" if b.get("ok") else "rejected"] += 1
+        col_stat["frames"] += int(b.get("frames_total") or 0)
+        col_stat["paint_frames"] += sum(
+            int(v) for v in (b.get("paint_frames_by_role") or {}).values())
+        col_stat["gpu_minutes"] += float(b.get("gpu_minutes") or 0.0)
+    return {"scan": scan, "series": series, "rows": rows, "dyn": dyn,
+            "collects": cols, "collect_stats": col_stat}
 
 
 def _all_metrics_table(ctx: dict) -> str:
@@ -2367,7 +2385,7 @@ def _all_metrics_table(ctx: dict) -> str:
     rows = a.get("rows") or {}
     if not rows:
         return '<p class="hint">missing data: 没有训练历史。</p>'
-    out = ["<table><tr><th>运行 / 臂-seed</th><th>train loss 首→末<br><span style=font-weight:400;font-size:11px;color:#6b7280>训练集损失，越低越好；首末=第 0 轮与最后一轮</span></th>"
+    out = ["<table><tr><th>运行 / 臂-seed<br><span style=font-weight:400;font-size:11px;color:#6b7280>运行目录 / 实验臂 + 随机种子；同一 run 的每个臂每个 seed 一行</span></th><th>train loss 首→末<br><span style=font-weight:400;font-size:11px;color:#6b7280>训练集损失，越低越好；首末=第 0 轮与最后一轮</span></th>"
            "<th>开发指标 首→末<br><span style=font-weight:400;font-size:11px;color:#6b7280>验证集指标，越高越好；取该 run 可用的 val_miou/val_line_iou/val_acc</span></th><th>lr 首→末<br><span style=font-weight:400;font-size:11px;color:#6b7280>学习率；余弦退火按 --epochs 收到接近 0（T_max=epochs）</span></th><th>|grad| p50/p95<br><span style=font-weight:400;font-size:11px;color:#6b7280>梯度 L2 范数（AMP 下 unscale 后统计），衡量每步更新幅度</span></th>"
            "<th>步/s<br><span style=font-weight:400;font-size:11px;color:#6b7280>每秒优化步数（吞吐），由逐 step 耗时中位数换算</span></th><th>步数<br><span style=font-weight:400;font-size:11px;color:#6b7280>本 run 实际记录的优化步数 / 计划步数</span></th></tr>"]
     for key in sorted(rows):
@@ -2399,7 +2417,7 @@ def _all_decisions_table(ctx: dict) -> str:
     decs = (a.get("scan") or {}).get("decisions") or []
     if not decs:
         return '<p class="hint">missing data: 没有判定文件。</p>'
-    out = ["<table><tr><th>运行</th><th>候选<br><span style=font-weight:400;font-size:11px;color:#6b7280>候选 ID：提议的因子 + 轮次</span></th><th>指标<br><span style=font-weight:400;font-size:11px;color:#6b7280>成对比较用的主指标（当前 road_iou；标线指标缺真值时为 UNKNOWN）</span></th><th>逐 seed（champion / candidate）<br><span style=font-weight:400;font-size:11px;color:#6b7280>基线与候选在同一 seed 下的值，逐对比较</span></th>"
+    out = ["<table><tr><th>运行<br><span style=font-weight:400;font-size:11px;color:#6b7280>运行目录名：一次后台入口 / 一轮实验的产物都在这个目录里</span></th><th>候选<br><span style=font-weight:400;font-size:11px;color:#6b7280>候选 ID：提议的因子 + 轮次</span></th><th>指标<br><span style=font-weight:400;font-size:11px;color:#6b7280>成对比较用的主指标（当前 road_iou；标线指标缺真值时为 UNKNOWN）</span></th><th>逐 seed（champion / candidate）<br><span style=font-weight:400;font-size:11px;color:#6b7280>基线与候选在同一 seed 下的值，逐对比较</span></th>"
            "<th>均值 / ci95<br><span style=font-weight:400;font-size:11px;color:#6b7280>配对差均值 / 95% 置信半宽；区间跨 0 = 不可判定（不是没效果）</span></th><th>verdict<br><span style=font-weight:400;font-size:11px;color:#6b7280>candidate_better / champion_better / inconclusive</span></th><th>判定<br><span style=font-weight:400;font-size:11px;color:#6b7280>晋级结论：rejected / needs_evidence / shadow_candidate</span></th></tr>"]
     for d in decs:
         try:
@@ -2430,7 +2448,7 @@ def _all_datasets_table(ctx: dict) -> str:
     items = (a.get("scan") or {}).get("datasets") or []
     if not items:
         return '<p class="hint">missing data: 没有数据版本文件。</p>'
-    out = ["<table><tr><th>运行</th><th>dataset_id<br><span style=font-weight:400;font-size:11px;color:#6b7280>帧内容+标签+划分的内容哈希；数据动一点就变</span></th><th>train 组<br><span style=font-weight:400;font-size:11px;color:#6b7280>训练用的采集组（map/source_id），整组隔离</span></th>"
+    out = ["<table><tr><th>运行<br><span style=font-weight:400;font-size:11px;color:#6b7280>运行目录名：一次后台入口 / 一轮实验的产物都在这个目录里</span></th><th>dataset_id<br><span style=font-weight:400;font-size:11px;color:#6b7280>帧内容+标签+划分的内容哈希；数据动一点就变</span></th><th>train 组<br><span style=font-weight:400;font-size:11px;color:#6b7280>训练用的采集组（map/source_id），整组隔离</span></th>"
            "<th>dev 组<br><span style=font-weight:400;font-size:11px;color:#6b7280>开发集组；与训练组不得重叠</span></th><th>trainable<br><span style=font-weight:400;font-size:11px;color:#6b7280>有可用真值的帧数（路面或标线任一可用）</span></th><th>paint_ok<br><span style=font-weight:400;font-size:11px;color:#6b7280>漆线真值可用的帧数；0 = 标线类指标一律未测，不得当 0 分</span></th>"
            "<th>被拒帧<br><span style=font-weight:400;font-size:11px;color:#6b7280>被准入门隔离的帧数（身份缺失/内容重复/泄漏）</span></th></tr>"]
     for it in items:
@@ -2465,7 +2483,7 @@ def _all_params_table(ctx: dict) -> str:
     total = (a.get("scan") or {}).get("n_ckpt_total") or 0
     if not cks:
         return '<p class="hint">missing data: 没有 checkpoint。</p>'
-    out = ["<table><tr><th>运行 / 臂-seed</th><th>arch / 参数<br><span style=font-weight:400;font-size:11px;color:#6b7280>模型结构 / 可训练参数量</span></th><th>batch × epochs<br><span style=font-weight:400;font-size:11px;color:#6b7280>批大小 × 训练轮数</span></th>"
+    out = ["<table><tr><th>运行 / 臂-seed<br><span style=font-weight:400;font-size:11px;color:#6b7280>运行目录 / 实验臂 + 随机种子；同一 run 的每个臂每个 seed 一行</span></th><th>arch / 参数<br><span style=font-weight:400;font-size:11px;color:#6b7280>模型结构 / 可训练参数量</span></th><th>batch × epochs<br><span style=font-weight:400;font-size:11px;color:#6b7280>批大小 × 训练轮数</span></th>"
            "<th>lr → 调度器<br><span style=font-weight:400;font-size:11px;color:#6b7280>初值学习率 → 调度器(T_max)；T_max 跟着 --epochs 走，改 epochs 等于换计划</span></th><th>优化器<br><span style=font-weight:400;font-size:11px;color:#6b7280>优化器与其超参（Adam: betas / weight decay）</span></th><th>类别权重<br><span style=font-weight:400;font-size:11px;color:#6b7280>median-frequency 平衡后的 bg/road/line 权重；line 再乘 --line-weight</span></th>"
            "<th>数据因子<br><span style=font-weight:400;font-size:11px;color:#6b7280>这一轮改动的是哪一项数据/标签口径（line 屏蔽 / 截帧 / 采样权重…）</span></th><th>数据集 / commit<br><span style=font-weight:400;font-size:11px;color:#6b7280>数据版本（dataset_id）与代码提交</span></th></tr>"]
     for c in cks:
@@ -2504,12 +2522,78 @@ def _all_params_table(ctx: dict) -> str:
     return "".join(out)
 
 
+def _all_collect_table(ctx: dict) -> str:
+    """无人值守采集：每次采集一行。**身份审计结果必须看得见**（拒收的采集不产出候选）。"""
+    a = ctx.get("all") or {}
+    cols = a.get("collects") or []
+    if not cols:
+        return ('<p class="hint">未测：没有采集记录（`collect_*.json` 只在后台入口'
+                '真的启动过采集时写出）。</p>')
+    span = "font-weight:400;font-size:11px;color:#6b7280"
+    out = ["<table><tr>",
+           "<th>运行<br><span style=font-weight:400;font-size:11px;color:#6b7280>运行目录名：一次后台入口 / 一轮实验的产物都在这个目录里</span></th>",
+           "<th>时间戳<br><span style=" + span + ">采集开始时刻（本地）</span></th>",
+           "<th>地图 / source_id<br><span style=" + span + ">身份读自运行中的会话，"
+           "不是命令行参数</span></th>",
+           "<th>帧数<br><span style=" + span + ">按视角分；总帧=各视角之和</span></th>",
+           "<th>身份审计<br><span style=" + span + ">ok=能进训练；拒收的采集不产出候选"
+           "</span></th>",
+           "<th>漆线帧<br><span style=" + span + ">line_pixels&gt;0 的帧数：引擎不给 "
+           "line 类，这些是「看得见漆线」的帧</span></th>",
+           "<th>复核队列<br><span style=" + span + ">按漆线像素排序的待人工修订帧清单"
+           "</span></th>",
+           "<th>解释器<br><span style=" + span + ">采集用的解释器：没有 beamngpy 会白起一局"
+           "</span></th>",
+           "<th>GPU 分钟<br><span style=" + span + ">本次采集墙钟；游戏也是 GPU 负载，"
+           "记进每日上限</span></th>",
+           "<th>rc<br><span style=" + span + ">0=通过；6=前置检查拦下（没启动）；"
+           "7=采集失败或审计拒收</span></th>",
+           "</tr>"]
+    for b in sorted(cols, key=lambda x: str(x.get("stamp") or ""), reverse=True):
+        roles = b.get("roles") or {}
+        roles_txt = "　".join(f"{k}:{v}" for k, v in sorted(roles.items())) \
+            or "未测"
+        paint = b.get("paint_frames_by_role") or {}
+        if paint:
+            paint_txt = "　".join(f"{k}:{v}"
+                                 for k, v in sorted(paint.items()))
+        elif int(b.get("frames_total") or 0) <= 0:
+            paint_txt = "未测（一个帧都没有，不是 0）"
+        else:
+            paint_txt = "0（有帧但都没有漆线像素）"
+        rq = b.get("review_queue")
+        rq_txt = ("有" if (rq and Path(rq).exists()) else "未测")
+        ident = (f"{b.get('map_name') or '未测'}<br>"
+                 f"<span class=mono>{_esc(str(b.get('source_id') or '未测'))}</span>")
+        if b.get("ok"):
+            ok_txt = f'<span class="pill ok">ok</span>'
+        else:
+            why = (b.get("reasons") or ["未写原因"])[0]
+            ok_txt = (f'<span class="pill bad">拒收</span><br>'
+                      f'<span style="{span}">{_esc(str(why)[:90])}</span>')
+        py_ = str(b.get("collector_python") or "未测")
+        src = str(b.get("collector_python_source") or "")
+        gpu = b.get("gpu_minutes")
+        gpu_txt = (f"{float(gpu):.2f}" if gpu is not None else "未测")
+        out.append(
+            f'<tr><td class="mono">{_esc(str(b.get("_run") or ""))}</td>'
+            f'<td class="mono">{_esc(str(b.get("stamp") or ""))}</td>'
+            f'<td>{ident}</td><td class="mono">{_esc(roles_txt)}</td>'
+            f'<td>{ok_txt}</td><td class="mono">{_esc(paint_txt)}</td>'
+            f'<td>{rq_txt}</td>'
+            f'<td class="mono">{_esc(Path(py_).name)}{_esc("（" + src + "）" if src else "")}</td>'
+            f'<td class="mono">{gpu_txt}</td>'
+            f'<td class="mono">{_esc(str(b.get("rc")))}</td></tr>')
+    out.append("</table>")
+    return "".join(out)
+
+
 def _all_gpu_table(ctx: dict) -> str:
     a = ctx.get("all") or {}
     items = (a.get("scan") or {}).get("gpu") or []
     if not items:
         return '<p class="hint">未测：没有 GPU 账本（只有后台入口运行会写）。</p>'
-    out = ["<table><tr><th>运行</th><th>日期<br><span style=font-weight:400;font-size:11px;color:#6b7280>本地日期</span></th><th>分钟<br><span style=font-weight:400;font-size:11px;color:#6b7280>该 run 当日累计 GPU 墙钟（跨进程累计，供每日上限）</span></th></tr>"]
+    out = ["<table><tr><th>运行<br><span style=font-weight:400;font-size:11px;color:#6b7280>运行目录名：一次后台入口 / 一轮实验的产物都在这个目录里</span></th><th>日期<br><span style=font-weight:400;font-size:11px;color:#6b7280>本地日期</span></th><th>分钟<br><span style=font-weight:400;font-size:11px;color:#6b7280>该 run 当日累计 GPU 墙钟（跨进程累计，供每日上限）</span></th></tr>"]
     for it in items:
         try:
             b = json.loads(it["path"].read_text(encoding="utf-8"))
@@ -2565,7 +2649,9 @@ def _all_cards(ctx: dict) -> str:
         ("所有数据版本", "来自各运行的 rounds_dataset.json", _all_datasets_table(ctx)),
         ("所有训练超参", f"读前 {len(scan.get('ckpts') or [])}/"
          f"{scan.get('n_ckpt_total') or 0} 个 checkpoint", _all_params_table(ctx)),
-        ("GPU 账本", "跨进程累计", _all_gpu_table(ctx)),
+        ("无人值守采集", "每次采集一行：身份审计 + 复核队列 + GPU 分钟 + 解释器",
+         _all_collect_table(ctx)),
+        ("GPU 账本", "跨进程累计（含采集期间的游戏时间）", _all_gpu_table(ctx)),
     ]
     for title, sub, body in tables:
         cards.append(f'<div class="card wide"><h3>{_esc(title)}</h3>'
@@ -2584,6 +2670,7 @@ _CURVE_MEAN = {"train_loss": "训练集损失，越低越好",
 def _all_status_items(ctx: dict) -> str:
     a = ctx.get("all") or {}
     scan = a.get("scan") or {}
+    cs = a.get("collect_stats") or {}
     items = [
         ('<span class="item"><span class="k">范围</span>'
          f'<span class="v">{_esc(str(scan.get("root") or ""))}</span></span>'),
@@ -2591,6 +2678,10 @@ def _all_status_items(ctx: dict) -> str:
          f'<span class="v">{len(scan.get("runs") or [])}</span></span>'),
         ('<span class="item"><span class="k">曲线</span>'
          f'<span class="v">{len(a.get("series") or [])}</span></span>'),
+        ('<span class="item"><span class="k">采集</span>'
+         f'<span class="v">{cs.get("ok", 0)}/{cs.get("n", 0)}</span></span>'
+         f'<span class="item"><span class="k">采集帧</span>'
+         f'<span class="v">{cs.get("frames", 0)}</span></span>'),
         ('<span class="item"><span class="k">判定</span>'
          f'<span class="v">{len(scan.get("decisions") or [])}</span></span>'),
         ('<span class="item"><span class="k">数据版本</span>'
