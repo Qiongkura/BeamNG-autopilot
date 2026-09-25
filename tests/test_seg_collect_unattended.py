@@ -211,6 +211,10 @@ def test_collect_happy_path_records_gpu_time_and_a_data_factor(loop,
     assert {f["view"] for f in rq["frames"]} == {"front_main", "pillar_left"}
     st = [e["status"] for e in _events(loop, "c3")]
     assert "collecting" in st and "collect_ok" in st, st
+    # 收尾必须把自己起的游戏关掉（实测缺陷：一局游戏挂了 1.5 小时，
+    # 后面几轮的吞吐被拖慢一个量级、推理 p95 漂到 7.6 倍）
+    assert "game_after_collect" in rec, rec.keys()
+    assert rec["game_pids_before"] == [], "采集前没有游戏进程"
 
 
 def test_run_with_collect_tech_puts_the_collected_group_in_the_first_round(

@@ -485,3 +485,87 @@ def test_a_recipe_factor_is_reported_with_its_own_epochs(tmp_path):
     base = [ln for ln in r.stdout.splitlines() if ln.startswith("[plan] baseline")]
     assert cand and "--epochs 48" in cand[0], cand[:1]
     assert base and "--epochs 24" in base[0], base[:1]
+
+
+def test_a_capacity_factor_only_changes_the_candidate(tmp_path):
+    """容量族（`width`）必须走白名单变成 `--width`，且只加在候选臂上。
+
+    数据与步数都不动、只改模型宽度——这是"数据因子"和"训练预算"两条杠杆都测到
+    回报边界之后的第三条杠杆，命令行的逐项 diff 必须干净（基线臂不能被动到）。
+    """
+    loop = _load()
+    flags, skipped = loop.factor_to_flags({"width": 2.0})
+    assert flags == ["--width", "2.0"] and not skipped, (flags, skipped)
+    assert "width" in loop.TRAINER_FLAG_FACTORS
+    a = _frames(tmp_path, "coll_a")
+    dev = _frames(tmp_path, "coll_dev")
+    p = tmp_path / "prop_width.json"
+    p.write_text(json.dumps({"proposals": [{"candidate_id": "wide",
+                                            "factor": {"width": 2.0}}]}),
+                 encoding="utf-8")
+    r = _run(["rounds", "--run-id", "rw_width", "--rounds", "1",
+              "--runs", str(a), "--eval-runs", str(dev),
+              "--allow-road-only", "--proposals", str(p),
+              "--seeds", "42", "--epochs", "24", "--plan-only"],
+             tmp_path, expect=0)
+    cand = [ln for ln in r.stdout.splitlines() if ln.startswith("[plan] candidate")]
+    base = [ln for ln in r.stdout.splitlines() if ln.startswith("[plan] baseline")]
+    assert cand and "--width 2.0" in cand[0], cand[:1]
+    assert base and "--width" not in base[0], base[:1]
+
+
+def test_the_plateau_guard_needs_both_arms(tmp_path):
+    """平台期要两臂都判：只判候选臂时，"候选更好"可能只是候选训得更久。
+
+    实测来历：第 5 轮 96-epoch 臂有一个 seed 末段大跳（spread 0.33），而基线臂
+    的轮内波动一直很小——只看一臂会把这种不稳定读成"候选的容量/预算效应"。
+    """
+    loop = _load()
+    ok = {"42": {"at_plateau": True}}
+    bad = {"42": {"at_plateau": False}}
+    unknown = {"42": {"at_plateau": None}}
+    assert loop._both_at_plateau(ok, ok) is True
+    assert loop._both_at_plateau(ok, bad) is False
+    assert loop._both_at_plateau(ok, unknown) is None, "缺测是 UNKNOWN，不当通过"
+    assert loop._both_at_plateau({}, {}) is None
+    missing = loop.plateau_from_hist(tmp_path / "nope.json")
+    assert missing["at_plateau"] is None and "missing" in missing
+    good = tmp_path / "train_hist.json"
+    good.write_text(json.dumps({"epoch": [0, 1, 2, 3],
+                                "val_miou": [0.5, 0.6, 0.601, 0.602]}),
+                    encoding="utf-8")
+    assert loop.plateau_from_hist(good)["at_plateau"] is True
+
+
+def test_a_full_round_writes_a_decision_file(tmp_path):
+    """整轮跑到底（桩训练器写合法产物）→ 判定必须落盘。
+
+    实测踩到：把 `all_at_plateau` 的赋值放在判定字典**之后**，写盘那行直接
+    UnboundLocalError——训练全跑完却拿不到判定，一轮 GPU 白花。只测
+    `--plan-only`、或只测被栏下的路径都抓不到它，必须有一条"真的走到
+    写判定"的回归。
+    """
+    _load()
+    a = _frames(tmp_path, "coll_a")
+    b = _frames(tmp_path, "coll_b")
+    dev = _frames(tmp_path, "coll_dev")
+    stub = ROOT / "tests" / "_stub_trainer_e2e.py"
+    p = _proposal(tmp_path, {"add_runs": [str(b)]})
+    r = _run(["rounds", "--run-id", "rw_full", "--rounds", "1",
+              "--runs", str(a), "--eval-runs", str(dev),
+              "--allow-road-only", "--proposals", str(p), "--seeds", "42",
+              "--epochs", "24", "--device", "cpu",
+              "--trainer-script", str(stub)], tmp_path, expect=0)
+    d = tmp_path / "logs" / "experiments" / "rw_full"
+    decs = sorted(d.glob("decision_*.json"))
+    assert decs, r.stdout[-1400:] + r.stderr[-800:]
+    blob = json.loads(decs[0].read_text(encoding="utf-8"))
+    assert "all_at_plateau" in blob, sorted(blob)
+    assert "plateau_baseline_by_seed" in blob, "两臂平台期都要记"
+    assert blob["plateau_by_seed"]["42"]["at_plateau"] is True
+    assert blob["plateau_baseline_by_seed"]["42"]["at_plateau"] is True
+    assert blob["all_at_plateau"] is True
+    assert blob["pairings"]["road_iou"]["n"] == 1
+    # 步数来自 checkpoint 的 train_args（桩：n_train=2, batch=2 -> 1 步/轮 × 24）
+    assert blob["steps_by_arm"]["baseline"]["42"] == 24, blob["steps_by_arm"]
+    assert blob["steps_by_arm"]["candidate"]["42"] == 24, "等步数对照"

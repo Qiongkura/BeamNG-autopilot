@@ -48,9 +48,9 @@ from beamng_autopilot.experiments.proposer import (  # noqa: E402
     bucket_errors, load_eval_artifacts, needs_review, propose,
 )
 from beamng_autopilot.experiments.collection import (  # noqa: E402
-    CollectSpec, collect_command, collection_proposal, collector_python,
-    game_running_probe, merge_proposals, paint_frame_priority, preflight,
-    python_can_import, verify_collection,
+    CollectSpec, close_started_game, collect_command, collection_proposal,
+    collector_python, game_pids, game_running_probe, merge_proposals,
+    paint_frame_priority, preflight, python_can_import, verify_collection,
 )
 
 THRESHOLDS_DIR = ROOT / "docs"
@@ -393,6 +393,10 @@ def collect_once(args, cfg, *, log) -> tuple:
     cmd = collect_command(python=py,
                           script=ROOT / "scripts" / "m5_collect_seg_ring.py",
                           spec=spec, out_dir=out_dir)
+    # 采集会自己起一局游戏；记下"采集前有哪些游戏进程"，收尾只关
+    # **本次新出现**的那些（用户自己开着的会话永远不在差集里）
+    pids_before = game_pids()
+    print(f"[collect] 采集前游戏进程：{pids_before}")
     print(f"[collect] 采集目录：{out_dir}")
     print("[collect] 命令：" + " ".join(str(c) for c in cmd))
     log.append(_ev(run_id, "auditing", "collecting",
@@ -427,10 +431,22 @@ def collect_once(args, cfg, *, log) -> tuple:
     print(f"[collect] rc={rc} 用时 {used:.1f} min（今日累计 {total:.1f} min）")
     if tail.strip():
         print("[collect] 采集输出尾部：" + tail.replace("\n", " | ")[-320:])
+    # 收尾：关掉本次采集启动的游戏。实测缺陷（2026-09-25）：采集器只关连接、
+    # 进程留着，一局游戏 4.4 GB 显存 + 持续吃 CPU/GPU 挂了 1.5 小时，把后面
+    # 几轮实验的吞吐拖慢一个量级、推理 p95 漂到 7.6 倍。
+    game_after = close_started_game(pids_before)
+    _ga_closed = game_after.get("closed")
+    _ga_killed = game_after.get("killed")
+    _ga_note = game_after.get("reason") or game_after.get("note") or ""
+    print(f"[collect] 收尾关游戏：closed={_ga_closed} "
+          f"killed={_ga_killed} {_ga_note}")
     rep = verify_collection(
         out_dir, expected_roles=spec.roles,
         expected_frames=int(spec.frames) * max(1, len(spec.roles)))
-    rep.update({"rc": rc, "cmd": [str(c) for c in cmd], "stamp": stamp,
+    rep.update({"game_pids_before": (sorted(pids_before)
+                                 if pids_before is not None else None),
+                "game_after_collect": game_after,
+                "rc": rc, "cmd": [str(c) for c in cmd], "stamp": stamp,
                 "collector_python": py, "collector_python_source": py_src,
                 "spec": spec.as_dict(), "gpu_minutes": round(used, 2),
                 "gpu_minutes_today": round(float(total), 2),
@@ -782,7 +798,11 @@ def _identity_rate(model_path: Path, eval_runs: list) -> float | None:
 #: 训练器开关型因子（值是标量）。``run_weights`` 是字典型，单独格式化。
 TRAINER_FLAG_FACTORS = ("epochs", "lr", "line_weight", "line_tversky_weight",
                         "line_cldice_weight", "line_tversky_beta",
-                        "run_weights")
+                        "run_weights",
+                        # 容量族：数据与步数不动，只改模型宽度（参数约按平方增长）。
+                        # 加这一族是因为前两条杠杆都测到了边界：单段新数据 <1 点且
+                        # 跨 0，训练预算 120→240 步 +0.0092、240→480 步没有可判定增益。
+                        "width")
 
 
 def factor_to_flags(factor: dict) -> tuple:
@@ -967,6 +987,28 @@ def timing_suspect(p50: float | None, p95: float | None) -> bool:
 #: 实测依据：3 epoch 时同一配方的读数摆 ±0.26，12 epoch 时收敛到 ±0.03 并单调上升。
 PLATEAU_TOL = 0.02
 
+
+def _both_at_plateau(cand: dict, base: dict):
+    """两臂都到平台期才返回 True；任一臂缺测返回 None（UNKNOWN，不当通过）。"""
+    if not cand and not base:
+        return None
+    rows = [v for v in list(cand.values()) + list(base.values()) if v]
+    if not rows or any(v.get("at_plateau") is None for v in rows):
+        return None
+    return all(bool(v.get("at_plateau")) for v in rows)
+
+
+def plateau_from_hist(path: Path, *, k: int = 3,
+                      tol: float = PLATEAU_TOL) -> dict:
+    """读一份 ``train_hist.json`` 判平台期；读不到就是 **UNKNOWN**，不猜。"""
+    p = Path(path)
+    if not p.exists():
+        return {"at_plateau": None, "missing": f"没有 {p.name}"}
+    try:
+        return plateau_check(json.loads(p.read_text(encoding="utf-8")),
+                             k=k, tol=tol)
+    except Exception as exc:                          # noqa: BLE001
+        return {"at_plateau": None, "missing": f"hist 读取失败：{exc}"}
 
 def plateau_check(hist: dict, *, k: int = 3, tol: float = PLATEAU_TOL) -> dict:
     """用训练历史判断"是否到平台期"（缺列时如实报 UNKNOWN，不猜）。
@@ -1174,6 +1216,7 @@ def cmd_rounds(args) -> int:
         base_steps: dict = {}
         base_n_train: int = 0
         equal_cap: int = 0
+        plateau_base_by_seed: dict = {}
         cand_epochs = factor_epochs(args.epochs, extra)
         if rnd == 0:
             champ_by_seed: dict = {}
@@ -1193,6 +1236,10 @@ def cmd_rounds(args) -> int:
                 champ_by_seed[str(seed)] = float(
                     m[_key] if m.get(_key) is not None
                     else m.get("line_iou") or 0.0)
+                # 基线臂的平台期也要判：只判候选臂时，"候选更好"可能只是
+                # 候选训得更久（第 5 轮 seed 46 的末段大跳就是这么暴露的）
+                plateau_base_by_seed[str(seed)] = plateau_from_hist(
+                    out / "train_hist.json")
                 ta_b = _ckpt_train_args(out / "checkpoint_last.pt")
                 if ta_b.get("n_train"):
                     base_n_train = max(base_n_train, int(ta_b["n_train"]))
@@ -1324,6 +1371,10 @@ def cmd_rounds(args) -> int:
             _log_give_up(log, args.run_id, cand_id, "seed_mismatch", note)
             print(f"[rounds] 第 {rnd + 1} 轮拒绝判定：{note}")
             return 3
+        # 两臂平台期一起判（在写判定**之前**算好：实测踩到——把它放在判定字典
+        # 之后会在写盘那一行 UnboundLocalError，训练全跑完却拿不到判定）
+        all_at_plateau = _both_at_plateau(plateau_by_seed,
+                                         plateau_base_by_seed)
         champ = [champ_by_seed[str(s)] for s in args.seeds]
         cand = [cand_by_seed[str(s)] for s in args.seeds]
         road_only = bool(getattr(args, "allow_road_only", False))
@@ -1399,10 +1450,11 @@ def cmd_rounds(args) -> int:
                 "eval_checkpoint": "checkpoint_last.pt",
                 "worst_frames_by_seed": worst_by_seed,
                 # 到没到平台期：没到就是"暂行判定"，防止把瞬态读数当结论
+                # plateau_by_seed = 候选臂；plateau_baseline_by_seed = 基线臂。
+                # 两臂都到平台期，这一轮的判定才算"可引用"。
                 "plateau_by_seed": plateau_by_seed,
-                "all_at_plateau": (None if not plateau_by_seed else
-                                   all(bool(v.get("at_plateau"))
-                                       for v in plateau_by_seed.values())),
+                "plateau_baseline_by_seed": plateau_base_by_seed,
+                "all_at_plateau": all_at_plateau,
                 "epochs": int(args.epochs),
                 "road_iou_trivial_all_road": (trivial.get("all_road")
                                               if trivial else None),
@@ -1456,12 +1508,15 @@ def cmd_rounds(args) -> int:
                   f"，候选领先 {_gap}"
                   + ("（差距很小：这不是『学会了路面』的证据）"
                      if (_gap is not None and abs(_gap) < 0.05) else ""))
-        if plateau_by_seed and not all(
-                bool(v.get("at_plateau")) for v in plateau_by_seed.values()):
-            _bad = {s_: v.get("spread") for s_, v in plateau_by_seed.items()
-                    if not v.get("at_plateau")}
-            print(f"[rounds] 警告：未到平台期（最后 {3} 轮验证指标仍在动: {_bad}）"
-                  f"——本轮判定按方案只能算暂行，不能当结论引用")
+        if all_at_plateau is False:
+            _bad_c = {s_: v.get("spread") for s_, v in plateau_by_seed.items()
+                      if not v.get("at_plateau")}
+            _bad_b = {s_: v.get("spread")
+                      for s_, v in plateau_base_by_seed.items()
+                      if not v.get("at_plateau")}
+            print(f"[rounds] 警告：未到平台期——候选臂仍动: {_bad_c}；"
+                  f"基线臂仍动: {_bad_b}——本轮判定按方案只能算暂行，"
+                  f"不能当结论引用（两臂都要到平台期才算可引用）")
         print(f"[rounds] 第 {rnd + 1}/{args.rounds} 轮 {cand_id} -> "
               f"{dec['decision']}（{pair_metric} "
               f"{[round(x, 4) for x in cand]} vs 基线 "
