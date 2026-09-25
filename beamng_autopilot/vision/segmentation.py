@@ -427,13 +427,24 @@ class Segmenter:
     """UNet segmentation over an RGB frame, with mask post-processing."""
 
     def __init__(self, model_path=None, device=None, use_half: bool = True,
-                 temporal_smooth: bool = False):
+                 temporal_smooth: bool = False, line_road_keep_frac=None,
+                 line_road_elongated_frac=None, line_road_ksize=None):
         path = Path(model_path) if model_path else default_model_path()
         if path is None:
             raise FileNotFoundError(
                 "分割模型不存在；先运行 scripts/m5_train_seg.py 训练，"
                 f"或传入 model_path（默认 {config.LOGS_DIR}/m5_seg/"
                 "seg_model/best.pt）")
+        # 标线的"离路约束"阈值可配：实测这批模型 offroad_false_ratio 0.20（门槛 0.10）、
+        # line_precision 0.26（门槛 0.40），而这两个指标恰好由这一步决定。做成可配，
+        # 就能用**同一批 checkpoint** 扫阈值，不必重训。None = 用模块默认。
+        self.line_road_keep_frac = (None if line_road_keep_frac is None
+                                    else float(line_road_keep_frac))
+        self.line_road_elongated_frac = (
+            None if line_road_elongated_frac is None
+            else float(line_road_elongated_frac))
+        self.line_road_ksize = (None if line_road_ksize is None
+                                else int(line_road_ksize))
         # Which checkpoint is loaded decides how every map behaves, so it
         # is kept on the instance: an unpinned run must be attributable
         # instead of silently using whatever happens to be deployed.
@@ -581,7 +592,15 @@ class Segmenter:
         # stroke; texture / shadow specks are small blobs.  A component is
         # kept when it is elongated (major axis much longer than minor) or
         # big enough to be a real marking; scattered specks are dropped.
-        line = constrain_line_to_road(line, road)
+        # 阈值可配（见 __init__）：只影响这一步的判据输入，不动算法。
+        _kw = {}
+        if self.line_road_keep_frac is not None:
+            _kw["keep_frac"] = self.line_road_keep_frac
+        if self.line_road_elongated_frac is not None:
+            _kw["elongated_frac"] = self.line_road_elongated_frac
+        if self.line_road_ksize is not None:
+            _kw["ksize"] = self.line_road_ksize
+        line = constrain_line_to_road(line, road, **_kw)
         line = filter_line_shape(line)
         return road, line
 

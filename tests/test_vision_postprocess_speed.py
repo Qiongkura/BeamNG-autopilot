@@ -165,3 +165,36 @@ def test_the_elongated_stroke_is_still_kept():
     line[10:70, 250:252] = True          # 完全在路面外（y<100 的已知行之外）
     kept = constrain_line_to_road(line, road)
     assert kept.sum() > 0, "路面掩码以外的细长笔画应按第二档保留"
+
+
+def test_segmenter_passes_the_thresholds_through(tmp_path):
+    """离路约束的阈值可配：None = 模块默认（旧行为不变）。
+
+    为什么要可配：硬门里 `offroad_false_ratio` / `line_precision`
+    都由这一步决定，配上才能用**同一批 checkpoint** 扫阈值（不必重训）。
+    实测结论（report.md §19）：跨 seed 方向不一致，所以默认值不动。
+    """
+    import numpy as np
+    import torch
+
+    from beamng_autopilot.vision.segmentation import (
+        LINE_ROAD_ELONGATED_FRAC, LINE_ROAD_KEEP_FRAC, Segmenter, SegUNet,
+    )
+
+    ck = tmp_path / "m.pt"
+    torch.save({"state_dict": SegUNet().state_dict(),
+                "train_args": {"epochs": 1}, "n_classes": 3}, ck)
+    seg = Segmenter(model_path=str(ck), device="cpu", use_half=False)
+    assert seg.line_road_keep_frac is None, "默认不改行为"
+    seg2 = Segmenter(model_path=str(ck), device="cpu", use_half=False,
+                     line_road_keep_frac=0.8, line_road_elongated_frac=None,
+                     line_road_ksize=9)
+    assert seg2.line_road_keep_frac == 0.8
+    assert seg2.line_road_elongated_frac is None
+    assert seg2.line_road_ksize == 9
+    assert (LINE_ROAD_KEEP_FRAC, LINE_ROAD_ELONGATED_FRAC) == (0.5, 0.25), (
+        "模块默认值不能被调参惄改掉")
+    frame = np.zeros((64, 48, 3), np.uint8)
+    road_a, line_a = seg.predict(frame)
+    road_b, line_b = seg2.predict(frame)
+    assert road_a.shape == road_b.shape == (64, 48)
