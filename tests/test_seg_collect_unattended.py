@@ -206,6 +206,9 @@ def test_collect_happy_path_records_gpu_time_and_a_data_factor(loop,
     assert Path(add[0]).name == "front_main"
     assert rec["review_queue"] and Path(rec["review_queue"]).exists(), \
         "要给出'先修哪几帧'的复核队列"
+    rq = json.loads(Path(rec["review_queue"]).read_text(encoding="utf-8"))
+    assert rq["per_view"] >= 1, "队列要按视角各取前 N 帧"
+    assert {f["view"] for f in rq["frames"]} == {"front_main", "pillar_left"}
     st = [e["status"] for e in _events(loop, "c3")]
     assert "collecting" in st and "collect_ok" in st, st
 

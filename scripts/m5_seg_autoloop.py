@@ -446,13 +446,17 @@ def collect_once(args, cfg, *, log) -> tuple:
     meta_p = Path(rep["meta_path"])
     if meta_p.exists():
         try:
-            prio = paint_frame_priority(
-                json.loads(meta_p.read_text(encoding="utf-8")), top=30)
+            # 每个视角各取漆线像素最多的 15 帧：只看总榜会被前向视角占满，
+            # 而左右侧视角是"标线两侧"证据的来源（横向研究要用）。
+            _meta = json.loads(meta_p.read_text(encoding="utf-8"))
+            prio: list = []
+            for _v in spec.roles:
+                prio += paint_frame_priority(_meta, top=15, view=_v)
             rq = exp_dir(run_id) / f"review_queue_collect_{stamp}.json"
             rq.write_text(json.dumps(
-                {"why": "漆线像素最多的帧：人工修订从这里开始。引擎不给 line "
-                        "类，但「哪里看得见漆线」是实测的",
-                 "out_dir": str(out_dir), "frames": prio},
+                {"why": "各视角按漆线像素降序取前 15 帧：人工修订从这里开始。"
+                        "引擎不给 line 类，但「哪里看得见漆线」是实测的",
+                 "out_dir": str(out_dir), "per_view": 15, "frames": prio},
                 indent=1, ensure_ascii=False), encoding="utf-8")
             print(f"[collect] 复核队列（漆线像素最多 30 帧）-> {rq}")
             rep["review_queue"] = str(rq)
