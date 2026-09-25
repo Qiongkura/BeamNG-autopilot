@@ -394,3 +394,38 @@ class TestThresholdProtocol:
         assert "measured" in ok["basis"]
         assert t.resume_within_tolerance(t.resume_max_rel_diff * 5)[
             "within_tolerance"] is False
+
+
+class TestE0Baseline:
+    """E0 基线工具：最差场景的方向不能搞反（越小越好的指标取最大值）。"""
+
+    def _tool(self):
+        import importlib.util
+        import sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "m5_e0_baseline", root / "scripts" / "m5_e0_baseline.py")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["m5_e0_baseline"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_worst_scene_takes_the_right_direction(self):
+        tool = self._tool()
+        seeds = [
+            {"seed": 42, "eval": {"per_scene": {
+                "a": {"line_recall": 0.9, "offroad_false_frac_of_pred": 0.02},
+                "b": {"line_recall": 0.3, "offroad_false_frac_of_pred": 0.7}}}},
+            {"seed": 43, "eval": {"per_scene": {
+                "a": {"line_recall": 0.5, "offroad_false_frac_of_pred": 0.01}}}},
+        ]
+        w = tool.worst_scene_table(seeds)
+        # 召回越低越差 -> 取最小
+        assert w["line_recall"]["value"] == 0.3 and w["line_recall"]["scene"] == "b"
+        # 路外假线比例越高越差 -> 取**最大**（实测踩到：0.0018 被报成最差）
+        assert w["offroad_false_frac_of_pred"]["value"] == 0.7, w
+        assert w["offroad_false_frac_of_pred"]["lower_is_better"] is True
+        # 缺测不参与（不能把"没测"当成最差或最好）
+        seeds[0]["eval"]["per_scene"]["b"]["line_precision"] = None
+        assert "line_precision" not in tool.worst_scene_table(seeds)
