@@ -878,7 +878,10 @@ def rounds_args_from(cfg, run_id: str, *, device: str = "cuda",
 
 #: 任务主指标（与 gates.PRIMARY_ORDER 同定义）：晋级判定必须看到它们。
 TASK_METRICS = ("candidate_identity_rate", "line_recall", "line_precision",
-                "offroad_false_line_px", "inference_ms_p95")
+                "offroad_false_line_px", "inference_ms_p95",
+                # G09：候选匹配的新口径（分母不同，必须分开报）
+                "candidate_reference_coverage",
+                "left_right_role_agreement")
 #: 越小越好的任务指标（路外假线计数、推理延迟）
 LOWER_IS_BETTER = ("offroad_false_line_px", "inference_ms_p95")
 
@@ -889,8 +892,9 @@ def task_metric_value(name: str, metrics: dict, identity: float | None):
     实测口径（方案 G05）：原来只把 IoU 送进判定器，而判定要求**任务主指标**
     有可信改善 —— 于是任何候选都不可能晋级（"IoU 改善"在判定里是辅助指标）。
     """
-    if name == "candidate_identity_rate":
-        return identity
+    if name in IDENTITY_FIELDS:
+        # G09：身份类指标全部来自 identity 口径（分母各自不同）
+        return None if not isinstance(identity, dict) else identity.get(name)
     if name == "offroad_false_line_px":
         return metrics.get("offroad_false_line_px")
     return metrics.get(name)
@@ -930,8 +934,79 @@ def _pixel_eval(model_path: Path, eval_runs: list, device: str) -> dict:
     return em.evaluate_model(model_path, frames, device=device)
 
 
+#: 候选匹配的新口径（方案 G09）：冻结口径之外，还要报
+#: 可测候选覆盖率与左右角色一致率（分母不同不能混比）。
+IDENTITY_FIELDS = ("candidate_identity_rate",
+                   "candidate_identity_rate_with_reference",
+                   "candidate_reference_coverage",
+                   "left_right_role_agreement",
+                   "candidate_paint_recall",
+                   "n_candidates", "n_candidates_with_reference")
+#: 覆盖率门槛尚未标定：标记为**未冻结**，阻止相应晋级
+#: （方案 §10.2：新硬门未完成基线标定前不得当通过）。
+COVERAGE_GATE_FROZEN = False
+
+
+def identity_metrics(model_path: Path, eval_runs: list, *,
+                     probe_fn=None) -> dict:
+    """候选匹配的全口径：冻结匹配率 + 覆盖率 + 角色一致率。
+
+    方案 G09 点名：原来只读原始 ``match_rate``，而它的分母里混着
+    "该侧没有参考"的候选（实测约 38%）——那些候选应记 UNKNOWN，
+    不能当"未确认/假线"。本函数把全部口径一起取回来（多段路取均值），
+    缺测的字段一律 None。
+    """
+    # 探针在 scripts/ 下：测试或别的入口直接调本函数时，sys.path 里可能没有它
+    import sys as _sys
+    _sd = str(Path(__file__).resolve().parent)
+    if _sd not in _sys.path:
+        _sys.path.insert(0, _sd)
+    import m5_marking_identity_probe as ip
+    probe_fn = probe_fn or ip.probe
+    acc: dict = {k: [] for k in IDENTITY_FIELDS}
+    for r in eval_runs:
+        run = Path(r)
+        meta = run / "meta.json"
+        if not meta.exists() and (run.parent / "meta.json").exists():
+            meta = run.parent / "meta.json"
+        if not meta.exists():
+            continue
+        try:
+            res = probe_fn(run, json.loads(meta.read_text(encoding="utf-8")),
+                           view=run.name, model_path=str(model_path))
+        except Exception:                             # noqa: BLE001
+            continue
+        # 探针把 match_rate_with_reference 的字段**内联在 summary 里**
+        # （`**match_rate_with_reference(rows)`），所以这里直接读 summary。
+        summary = res.get("summary") or {}
+        n_cand = summary.get("n_candidates")
+        n_ref = summary.get("n_candidates_with_reference")
+        vals = {
+            "candidate_identity_rate": summary.get("match_rate"),
+            "candidate_identity_rate_with_reference": summary.get(
+                "match_rate_with_reference"),
+            "candidate_reference_coverage": (
+                None if not n_cand else round(float(n_ref or 0) / n_cand, 4)),
+            "left_right_role_agreement": summary.get("role_agreement_rate"),
+            "candidate_paint_recall": summary.get("candidate_paint_recall"),
+            "n_candidates": n_cand,
+            "n_candidates_with_reference": n_ref,
+        }
+        for k, v in vals.items():
+            if v is not None:
+                acc[k].append(float(v))
+    out = {k: (round(sum(v) / len(v), 4) if v else None)
+           for k, v in acc.items()}
+    return out
+
+
 def _identity_rate(model_path: Path, eval_runs: list) -> float | None:
     """候选身份确认率：identity probe 的匹配率（多段路取均值）；测不到返回 None。"""
+    # 探针在 scripts/ 下：测试或别的入口直接调本函数时，sys.path 里可能没有它
+    import sys as _sys
+    _sd = str(Path(__file__).resolve().parent)
+    if _sd not in _sys.path:
+        _sys.path.insert(0, _sd)
     import m5_marking_identity_probe as ip
     rates = []
     for r in eval_runs:
@@ -1591,8 +1666,8 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
                     else m.get("line_iou") or 0.0)
                 # 任务主指标也逐 seed 收（方案 G05）：判定要求主指标有可信改善，
                 # 只送 IoU 等于让任何候选都晋不了级。
-                _idb = _identity_rate(out / "checkpoint_last.pt",
-                                      args.eval_runs)
+                _idb = identity_metrics(out / "checkpoint_last.pt",
+                                        args.eval_runs)
                 champ_task[str(seed)] = {
                     name: task_metric_value(name, m, _idb)
                     for name in TASK_METRICS}
@@ -1673,7 +1748,8 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
             cand_by_seed[str(seed)] = float(
                 metrics[_key] if metrics.get(_key) is not None
                 else metrics.get("line_iou") or 0.0)
-            _idc = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
+            _idc = identity_metrics(out / "checkpoint_last.pt",
+                                    args.eval_runs)
             cand_task[str(seed)] = {
                 name: task_metric_value(name, metrics, _idc)
                 for name in TASK_METRICS}
@@ -1726,9 +1802,11 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
                                         f"{TIMING_SUSPECT_RATIO:g}×：计时很可能"
                                         "被并发负载污染（实测 158ms vs 安静时 "
                                         "16.7ms）。该 p95 不作为模型属性引用"}})
-            ident = _identity_rate(out / "checkpoint_last.pt", args.eval_runs)
-            if ident is not None:
-                idents.append(ident)
+            # 与配对用的任务指标**同一次**探针结果：两处各探一次会让
+            # 判定文件里出现两个身份数字（也白跑一遍推理）。
+            _ident = _idc.get("candidate_identity_rate")
+            if _ident is not None:
+                idents.append(_ident)
         # 按 **seed** 配对：顺序/数量不一致说明对照不完整，拒绝而不是截断
         missing = [str(s) for s in args.seeds if str(s) not in champ_by_seed]
         if missing:
@@ -1798,9 +1876,16 @@ def _cmd_rounds_inner(args, cfg, log) -> int:
             print(f"[rounds] 来源凭证：{_n}")
         for _r in _src_res["reasons"]:
             print(f"[rounds] 来源资格：{_r}")
+        _missing = [k for k, v in paired.items() if not v.get("n")]
+        # G09：可测候选覆盖率本身必须过门，但它的阈值尚未标定
+        # （方案 §10.2：新硬门未完成基线标定前不得当通过）——标记为未冻结
+        # 并阻止晋级，直到在独立数据上标定后写进协议。
+        if not COVERAGE_GATE_FROZEN and any(
+                v.get("n") for k, v in paired.items()
+                if k == "candidate_reference_coverage"):
+            _missing.append("candidate_reference_coverage: gate not calibrated (unfrozen)")
         dec = decide(pairings=paired, thresholds=t,
-                     missing_metrics=[k for k, v in paired.items()
-                                      if not v.get("n")],
+                     missing_metrics=_missing,
                      hard_gate_violations=threshold_violations(hard, t))
         dec = _block_research_promotion(dec, _research)
         blob = {"candidate_id": cand_id,

@@ -890,29 +890,90 @@ def test_the_audit_refuses_a_same_place_recollection(tmp_path):
     assert not (d / "round0").exists(), "拒绝后不得训练"
 
 
+
+
+
 def test_a_sealed_final_set_may_not_be_read_by_the_loop(tmp_path):
+
     """最终集只允许确认程序读（方案 §7/§10.3）。
 
+
+
     搜索/训练入口读到带封存文件的目录必须**拒训**（否则"独立最终集"就只是一句话）。
+
+    """
+
+    loop = _load()
+
+    train = _frames(tmp_path, "coll_final")
+
+    dev = _frames(tmp_path, "coll_dev_final")
+
+    (train / "final_set_seal.json").write_text(json.dumps({
+
+        "name": "f", "digest": "x", "protocol_hash": "p"}),
+
+        encoding="utf-8")
+
+    p = _proposal(tmp_path, {"line_tversky_weight": 2.0})
+
+    r = _run(["rounds", "--run-id", "rw_final", "--rounds", "1",
+
+              "--runs", str(train), "--eval-runs", str(dev),
+
+              "--allow-road-only", "--proposals", str(p),
+
+              "--seeds", "42", "--plan-only"], tmp_path, expect=0)
+
+    assert r.returncode == 0
+
+    r2 = _run(["rounds", "--run-id", "rw_final2", "--rounds", "1",
+
+               "--runs", str(train), "--eval-runs", str(dev),
+
+               "--allow-road-only", "--proposals", str(p),
+
+               "--seeds", "42", "--epochs", "24", "--device", "cpu",
+
+               "--trainer-script", str(ROOT / "tests" / "_stub_trainer_e2e.py")],
+
+              tmp_path, expect=3)
+
+    assert "最终集" in r2.stdout, r2.stdout[-500:]
+
+    d = tmp_path / "logs" / "experiments" / "rw_final2"
+
+    assert not (d / "round0").exists(), "拒绝后不得训练"
+
+
+def test_identity_metrics_report_coverage_and_roles(tmp_path):
+    """G09：候选匹配要**分口径报**（冻结匹配率 / 带参考匹配率 /
+
+    可测候选覆盖率 / 左右角色一致率）——旧口径的分母里混着
+    "该侧没有参考"的候选（实测约 38%），那些应记 UNKNOWN。
     """
     loop = _load()
-    train = _frames(tmp_path, "coll_final")
-    dev = _frames(tmp_path, "coll_dev_final")
-    (train / "final_set_seal.json").write_text(json.dumps({
-        "name": "f", "digest": "x", "protocol_hash": "p"}),
-        encoding="utf-8")
-    p = _proposal(tmp_path, {"line_tversky_weight": 2.0})
-    r = _run(["rounds", "--run-id", "rw_final", "--rounds", "1",
-              "--runs", str(train), "--eval-runs", str(dev),
-              "--allow-road-only", "--proposals", str(p),
-              "--seeds", "42", "--plan-only"], tmp_path, expect=0)
-    assert r.returncode == 0
-    r2 = _run(["rounds", "--run-id", "rw_final2", "--rounds", "1",
-               "--runs", str(train), "--eval-runs", str(dev),
-               "--allow-road-only", "--proposals", str(p),
-               "--seeds", "42", "--epochs", "24", "--device", "cpu",
-               "--trainer-script", str(ROOT / "tests" / "_stub_trainer_e2e.py")],
-              tmp_path, expect=3)
-    assert "最终集" in r2.stdout, r2.stdout[-500:]
-    d = tmp_path / "logs" / "experiments" / "rw_final2"
-    assert not (d / "round0").exists(), "拒绝后不得训练"
+    d = _located_frames(tmp_path, "coll_id", source_id="ring_i",
+                        pos=(900.0, 900.0))
+
+    def fake(run, meta, *, view, model_path):
+        return {"summary": {"match_rate": 0.15,
+                            "match_rate_with_reference": 0.28,
+                            "role_agreement_rate": 0.42,
+                            "candidate_paint_recall": 0.31,
+                            "n_candidates": 100,
+                            "n_candidates_with_reference": 62}}
+
+    got = loop.identity_metrics(Path("ck.pt"), [str(d)], probe_fn=fake)
+    assert got["candidate_identity_rate"] == 0.15, got
+    assert got["candidate_identity_rate_with_reference"] == 0.28
+    assert got["candidate_reference_coverage"] == 0.62, got
+    assert got["left_right_role_agreement"] == 0.42
+    assert got["n_candidates"] == 100.0
+    # 测不到（没有 meta / 没有帧）就是 None，不写 0
+    got2 = loop.identity_metrics(Path("ck.pt"),
+                                 [str(tmp_path / "nope")], probe_fn=fake)
+    assert got2["candidate_identity_rate"] is None
+    assert got2["candidate_reference_coverage"] is None
+    # 覆盖率门槛尚未标定：阻止相应晋级（方案 §10.2）
+    assert loop.COVERAGE_GATE_FROZEN is False
