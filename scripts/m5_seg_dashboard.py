@@ -155,7 +155,9 @@ main { display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
 .card h3 { margin: 0 0 2px; font-size: 13px; font-weight: 600; }
 .card .sub { color: var(--muted); font-size: 12px; margin-bottom: 4px; }
 .cv { position: relative; width: 100%; min-height: 150px; }
-.cv svg { display: block; width: 100%; height: auto; border: 0; }
+.cv svg { display: block; border: 0; }
+.cv svg.fluid { width: 100%; height: auto; }   /* 只有"整卡大图"才铺满 */
+svg.spark { width: 150px; height: 34px; }      /* 汇总页的迷你曲线保持固定尺寸 */
 .stats { color: var(--muted); font-size: 12px; padding-top: 2px; }
 table { border-collapse: collapse; width: 100%; margin: 2px 0 2px; }
 th, td { border-bottom: 1px solid var(--line); padding: 3px 6px;
@@ -351,8 +353,8 @@ def _sparkline(points, *, w: int = 130, h: int = 30, colour: str = "#2f6df6",
                      f'stroke-width="1.4"/>')
     dot = (f'<circle cx="{sx(vals[-1][0]):.1f}" cy="{sy(vals[-1][1]):.1f}" '
            f'r="1.9" fill="{colour}"/>')
-    return (f'<svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img">'
-            f'{"".join(paths)}{dot}</svg>')
+    return (f'<svg class="spark" viewBox="0 0 {w} {h}" width="{w}" '
+            f'height="{h}" role="img">{"".join(paths)}{dot}</svg>')
 
 
 def _fmt_point(value: float) -> str:
@@ -391,7 +393,8 @@ def _svg_series(series: Series, *, width: int = 470, height: int = 205,
     colour = _series_colour(series.name + series.metric)
     size_attr = ('width="100%" height="auto" style="max-height:230px"'
                  if fluid else f'width="{width}" height="{height}"')
-    out = [f'<svg viewBox="0 0 {width} {height}" {size_attr} role="img">',
+    out = [f'<svg class="{"fluid" if fluid else ""}" '
+           f'viewBox="0 0 {width} {height}" {size_attr} role="img">',
            f"<title>{_esc(series.name)} · {_esc(series.metric)}</title>",
            f'<rect x="{pad_l}" y="{pad_t}" width="{plot_w}" height="{plot_h}" '
            f'fill="#fbfcfe" stroke="#e3e6ec"/>']
@@ -1923,8 +1926,11 @@ def _status_items(ctx: dict) -> str:
     last = ev.get("last") if ev.get("readable") else None
     dec = (ctx.get("decisions") or {})
     mf = ctx.get("manifest") or {}
+    _rn = root.name if root else "未指定"
     items = [('<span class="item"><span class="k">运行</span>'
-              f'<span class="v">{_esc(root.name if root else "未指定")}</span></span>')]
+              f'<span class="v">{_esc(_rn)}'
+              + (f"（{_esc(_run_label_cn(_rn))}）" if root is not None else "")
+              + "</span></span>")]
     if last is not None:
         items.append('<span class="item"><span class="k">阶段</span>'
                      f'<span class="pill {_esc(last.phase)}">'
@@ -2061,7 +2067,6 @@ def _cards_view(ctx: dict) -> str:
     for sec in (_decisions_view(ctx), _dl_params_view(ctx), _data_view(ctx),
                 _resources_view(ctx), _final_view(ctx), _paths_view(ctx)):
         cards.append(_card_wide_from_section(sec))
-    cards.append(_runs_card(ctx))          # 一个入口页：运行 ID 配人读标签
     return "<main>" + "".join(cards) + "</main>"
 
 
@@ -2126,6 +2131,357 @@ def _card_wide_from_section(html: str) -> str:
     return (f'<div class="card wide"><h3>{title}</h3>'
             + (f'<div class="sub">{sub}</div>' if sub else "")
             + f'<div>{body}</div></div>')
+
+
+#: 汇总页的读取上限（诚实注明截断，不做无界扫描）。
+ALL_MAX_CKPTS = 24
+ALL_MAX_OVERLAYS = 12
+
+
+def _scan_all_runs(runs_root: Path) -> dict:
+    """有界扫描运行目录：历史/指标/判定/数据版本/账本/checkpoint。"""
+    out = {"root": str(runs_root), "runs": [], "hist": [], "metrics": [],
+           "decisions": [], "datasets": [], "gpu": [], "ckpts": [],
+           "n_ckpt_total": 0}
+    if not runs_root.exists():
+        return out
+    for rd in sorted(x for x in runs_root.iterdir() if x.is_dir()):
+        hists = sorted(rd.glob("**/train_hist.json"))
+        mets = sorted(rd.glob("metrics.jsonl")) + sorted(
+            runs_root.glob(rd.name + "-*/metrics.jsonl"))
+        decs = sorted(rd.glob("**/decision_*.json"))
+        ds = sorted(rd.glob("**/rounds_dataset.json"))
+        gpu = sorted(rd.glob("**/gpu_minutes.json"))
+        cks = sorted(rd.glob("*/seed*/checkpoint_last.pt")) + sorted(
+            rd.glob("seed*/checkpoint_last.pt"))
+        if not (hists or mets or decs or ds or cks):
+            continue
+        out["runs"].append(rd.name)
+        for h in hists:
+            out["hist"].append({"run": rd.name, "path": h,
+                                "tag": _rel_tag(h.parent, rd)})
+        out["metrics"] += [{"run": rd.name, "path": m} for m in mets]
+        out["decisions"] += [{"run": rd.name, "path": d} for d in decs]
+        out["datasets"] += [{"run": rd.name, "path": d} for d in ds]
+        out["gpu"] += [{"run": rd.name, "path": g} for g in gpu]
+        out["n_ckpt_total"] += len(cks)
+        for c in cks[:max(0, ALL_MAX_CKPTS - len(out["ckpts"]))]:
+            out["ckpts"].append({"run": rd.name, "path": c})
+    return out
+
+
+def _rel_tag(d: Path, run_dir: Path) -> str:
+    try:
+        return str(d.relative_to(run_dir)).replace("\\", "/")
+    except Exception:                                     # noqa: BLE001
+        return d.name
+
+
+def _hist_series(path: Path, run: str, tag: str) -> list:
+    """读一份 train_hist.json → 系列（与单运行视图同一口径）。"""
+    try:
+        blob = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:                                     # noqa: BLE001
+        return []
+    epochs = blob.get("epoch") or []
+    out = []
+    for metric, values in sorted(blob.items()):
+        if metric in ("epoch", "lr", "line_ignored_frames") \
+                or not isinstance(values, list):
+            continue
+        pts = [(float(e), (None if i >= len(values) or values[i] is None
+                           else float(values[i])))
+               for i, e in enumerate(epochs)]
+        if not pts:
+            continue
+        out.append(Series(name=f"{run}/{tag}", metric=str(metric), unit="",
+                          level=(LEVEL_DEV if str(metric).startswith("val")
+                                 else LEVEL_TRAIN),
+                          source=f"{run}/{tag}/train_hist.json", points=pts,
+                          missing=[]))
+    return out
+
+
+def _metrics_summary(path: Path) -> dict:
+    """读一份 metrics.jsonl → lr/梯度/吞吐摘要（没有的项留 None=未测）。"""
+    steps, hdr = [], {}
+    try:
+        for line in path.read_text(encoding="utf-8",
+                                   errors="replace").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get("kind") == "task":
+                for k, v in rec.items():
+                    if v is not None and (k not in hdr or hdr[k] is None):
+                        hdr[k] = v
+            elif rec.get("kind") == "train":
+                steps.append(rec)
+    except Exception:                                     # noqa: BLE001
+        return {}
+
+    def _pct(vals, q):
+        v = sorted(float(x) for x in vals if x is not None)
+        if not v:
+            return None
+        i = min(len(v) - 1, max(0, int(round(q * (len(v) - 1)))))
+        return round(v[i], 5)
+    lrs = [x.get("lr") for x in steps]
+    gns = [x.get("grad_norm") for x in steps]
+    sts = [x.get("step_s") for x in steps]
+    p50 = _pct(sts, 0.5)
+    return {"n_steps": len(steps), "total_steps": hdr.get("total_steps"),
+            "lr_first": _pct(lrs, 0.0), "lr_last": _pct(lrs, 1.0),
+            "grad_p50": _pct(gns, 0.5), "grad_p95": _pct(gns, 0.95),
+            "step_s_p50": p50,
+            "steps_per_s": (None if not p50 else round(1.0 / p50, 3)),
+            "seed": hdr.get("seed"), "batch": hdr.get("batch"),
+            "epochs": hdr.get("epochs")}
+
+
+def _all_ctx(runs_root: Path) -> dict:
+    scan = _scan_all_runs(runs_root)
+    series = []
+    for h in scan["hist"]:
+        series += _hist_series(h["path"], h["run"], h["tag"])
+    # 指标总表：每 (run, tag) 一行，末值取自曲线；lr/梯度取自 metrics.jsonl
+    rows: dict = {}
+    for se in series:
+        key = se.name
+        row = rows.setdefault(key, {"run": se.name.split("/")[0], "name": se.name})
+        got = [(x, v) for x, v in se.points if v is not None]
+        if se.metric == "train_loss" and got:
+            row["loss_first"], row["loss_last"] = got[0][1], got[-1][1]
+        if se.metric.startswith("val") and got:
+            if row.get("val_last") is None or se.metric == "val_miou":
+                row["val_metric"] = se.metric
+                row["val_first"], row["val_last"] = got[0][1], got[-1][1]
+    dyn = {}
+    for m in scan["metrics"]:
+        s_ = _metrics_summary(m["path"])
+        if s_:
+            dyn[m["run"]] = s_
+            # 也挂到同名 run/tag（rounds 的每臂每 seed 指标目录名 = <run>-<arm>-s<seed>）
+            for key, row in rows.items():
+                if key.startswith(m["run"] + "-") or key.startswith(m["run"] + "/"):
+                    row["dyn"] = s_
+            rows.setdefault(m["run"], {"run": m["run"], "name": m["run"]})
+            rows[m["run"]]["dyn"] = s_
+    return {"scan": scan, "series": series, "rows": rows, "dyn": dyn}
+
+
+def _all_metrics_table(ctx: dict) -> str:
+    a = ctx.get("all") or {}
+    rows = a.get("rows") or {}
+    if not rows:
+        return '<p class="hint">missing data: 没有训练历史。</p>'
+    out = ["<table><tr><th>运行 / 臂-seed</th><th>train loss 首→末</th>"
+           "<th>开发指标 首→末</th><th>lr 首→末</th><th>|grad| p50/p95</th>"
+           "<th>步/s</th><th>步数</th></tr>"]
+    for key in sorted(rows):
+        r = rows[key]
+        d = r.get("dyn") or {}
+
+        def f(v):
+            return "未测" if v is None else _fmt_point(float(v))
+        loss = (f"{f(r.get('loss_first'))} → {f(r.get('loss_last'))}"
+                if r.get("loss_first") is not None else "未测")
+        val = (f"{r.get('val_metric') or 'val'} {f(r.get('val_first'))} → "
+               f"{f(r.get('val_last'))}" if r.get("val_last") is not None
+               else "未测")
+        lr = (f"{d.get('lr_first')} → {d.get('lr_last')}"
+              if d.get("lr_first") is not None else "未测")
+        gn = (f"{f(d.get('grad_p50'))} / {f(d.get('grad_p95'))}"
+              if d.get("grad_p50") is not None else "未测")
+        out.append(f'<tr><td class="mono">{_esc(key)}</td><td class="mono">{loss}</td>'
+                   f'<td class="mono">{val}</td><td class="mono">{lr}</td>'
+                   f'<td class="mono">{gn}</td>'
+                   f'<td class="mono">{d.get("steps_per_s") or "未测"}</td>'
+                   f'<td class="mono">{d.get("n_steps") or "未测"}</td></tr>')
+    out.append("</table>")
+    return "".join(out)
+
+
+def _all_decisions_table(ctx: dict) -> str:
+    a = ctx.get("all") or {}
+    decs = (a.get("scan") or {}).get("decisions") or []
+    if not decs:
+        return '<p class="hint">missing data: 没有判定文件。</p>'
+    out = ["<table><tr><th>运行</th><th>候选</th><th>指标</th><th>逐 seed（champion / candidate）</th>"
+           "<th>均值 / ci95</th><th>verdict</th><th>判定</th></tr>"]
+    for d in decs:
+        try:
+            b = json.loads(d["path"].read_text(encoding="utf-8"))
+        except Exception:                                 # noqa: BLE001
+            continue
+        pairs = b.get("pairings") or {}
+        dec = (b.get("decision") or {}).get("decision") or ""
+        if not pairs:
+            continue
+        for name, sp in sorted(pairs.items()):
+            out.append(
+                f'<tr><td class="mono">{_esc(d["run"])}</td>'
+                f'<td class="mono">{_esc(str(b.get("candidate_id") or b.get("candidate") or ""))}</td>'
+                f'<td>{_esc(name)}</td>'
+                f'<td class="mono">{_esc(_fmt_list(sp.get("champion")))} / '
+                f'{_esc(_fmt_list(sp.get("candidate")))}</td>'
+                f'<td class="mono">{_esc(_fmt_num(sp.get("mean_delta")))} / '
+                f'{_esc(_fmt_num(sp.get("ci95_halfwidth")))}</td>'
+                f'<td>{_esc(str(sp.get("verdict") or ""))}</td>'
+                f'<td><span class="pill {_esc(dec)}">{_esc(dec)}</span></td></tr>')
+    out.append("</table>")
+    return "".join(out)
+
+
+def _all_datasets_table(ctx: dict) -> str:
+    a = ctx.get("all") or {}
+    items = (a.get("scan") or {}).get("datasets") or []
+    if not items:
+        return '<p class="hint">missing data: 没有数据版本文件。</p>'
+    out = ["<table><tr><th>运行</th><th>dataset_id</th><th>train 组</th>"
+           "<th>dev 组</th><th>trainable</th><th>paint_ok</th>"
+           "<th>被拒帧</th></tr>"]
+    for it in items:
+        try:
+            b = json.loads(it["path"].read_text(encoding="utf-8"))
+        except Exception:                                 # noqa: BLE001
+            continue
+        cov = (b.get("coverage") or {}).get("train", {}) or {}
+        groups = b.get("groups") or {}
+        train_g = [g for g, v in groups.items() if v == "train"]
+        dev_g = [g for g, v in groups.items() if v == "dev"]
+        out.append(
+            f'<tr><td class="mono">{_esc(it["run"])}</td>'
+            f'<td class="mono">{_esc(str(b.get("dataset_id") or "")[:16])}</td>'
+            f'<td class="mono">{_esc(", ".join(train_g)[:60] or "未测")}</td>'
+            f'<td class="mono">{_esc(", ".join(dev_g)[:60] or "未测")}</td>'
+            f'<td class="mono">{_esc(str(cov.get("trainable_frames", "未测")))}</td>'
+            f'<td class="mono">{_esc(str(cov.get("paint_valid_frames", "未测")))}</td>'
+            f'<td class="mono">{_esc(str(len(b.get("rejected") or [])))}</td></tr>')
+    out.append("</table>")
+    return "".join(out)
+
+
+def _all_params_table(ctx: dict) -> str:
+    a = ctx.get("all") or {}
+    cks = (a.get("scan") or {}).get("ckpts") or []
+    total = (a.get("scan") or {}).get("n_ckpt_total") or 0
+    if not cks:
+        return '<p class="hint">missing data: 没有 checkpoint。</p>'
+    out = ["<table><tr><th>运行 / 臂-seed</th><th>arch / 参数</th><th>batch × epochs</th>"
+           "<th>lr → 调度器</th><th>优化器</th><th>类别权重</th>"
+           "<th>数据因子</th><th>数据集 / commit</th></tr>"]
+    for c in cks:
+        try:
+            rows = _ckpt_params(c["path"].parent, limit=1)
+            r0 = rows[0] if rows else {}
+        except Exception:                                 # noqa: BLE001
+            r0 = {}
+        if not r0 or r0.get("error"):
+            continue
+        ta = r0["train_args"]
+        sch, opt = dict(ta.get("scheduler") or {}), dict(ta.get("optimizer") or {})
+        factors = [x for x in (
+            ("line 屏蔽" if ta.get("ignore_line_class") else ""),
+            (f"截帧 {ta['max_train_frames']}" if ta.get("max_train_frames") else ""),
+            (f"run 权重 {ta['run_weights']}" if ta.get("run_weights") else "")) if x]
+        out.append(
+            f'<tr><td class="mono">{_esc(c["run"])}/{_esc(_rel_tag(c["path"].parent, c["path"].parents[1]))}</td>'
+            f'<td class="mono">{_esc(_val_or_missing(ta.get("arch")))} / '
+            f'{_esc(_val_or_missing(ta.get("n_params")))}</td>'
+            f'<td class="mono">{_esc(_val_or_missing(ta.get("batch")))} × '
+            f'{_esc(_val_or_missing(ta.get("epochs")))}</td>'
+            f'<td class="mono">{_esc(_val_or_missing(ta.get("lr")))} → '
+            f'{_esc(str(sch.get("name") or "未测"))}'
+            f'(T_max={_esc(_val_or_missing(sch.get("T_max")))})</td>'
+            f'<td class="mono">{_esc(str(opt.get("name") or "未测"))} '
+            f'betas={_esc(str(opt.get("betas") or "未测"))}</td>'
+            f'<td class="mono">{_esc(str(ta.get("class_weights") or "未测"))}</td>'
+            f'<td class="mono">{_esc("；".join(factors) or "无")}</td>'
+            f'<td class="mono">{_esc(str(r0.get("dataset_id") or "未测"))} / '
+            f'{_esc(str(r0.get("git_commit") or "未测"))}</td></tr>')
+    out.append("</table>")
+    if total > len(cks):
+        out.append(f'<p class="hint">只读前 {len(cks)}/{total} 个 checkpoint'
+                   "（读权重有开销）；要全部请按运行逐个 --run-dir 渲染。</p>")
+    return "".join(out)
+
+
+def _all_gpu_table(ctx: dict) -> str:
+    a = ctx.get("all") or {}
+    items = (a.get("scan") or {}).get("gpu") or []
+    if not items:
+        return '<p class="hint">未测：没有 GPU 账本（只有后台入口运行会写）。</p>'
+    out = ["<table><tr><th>运行</th><th>日期</th><th>分钟</th></tr>"]
+    for it in items:
+        try:
+            b = json.loads(it["path"].read_text(encoding="utf-8"))
+        except Exception:                                 # noqa: BLE001
+            continue
+        for day, slot in sorted(b.items()):
+            out.append(f'<tr><td class="mono">{_esc(it["run"])}</td>'
+                       f'<td class="mono">{_esc(day)}</td>'
+                       f'<td class="mono">{_esc(str((slot or {{}}).get("minutes")))}</td></tr>')
+    out.append("</table>")
+    return "".join(out)
+
+
+def _all_cards(ctx: dict) -> str:
+    """一页全汇总：曲线卡（每 运行/臂-seed 一张）+ 各总表。"""
+    a = ctx.get("all") or {}
+    scan = a.get("scan") or {}
+    series = a.get("series") or []
+    by_name: dict = {}
+    for se in series:
+        by_name.setdefault(se.name, []).append(se)
+    cards = []
+    order = ("train_loss", "val_miou", "val_line_iou", "val_acc")
+    for name in sorted(by_name):
+        sels = sorted([x for x in by_name[name] if x.metric in order],
+                      key=lambda x: order.index(x.metric))
+        if not sels:
+            continue
+        body = "".join(
+            f'<div class="sub">{_esc(x.metric)}</div>{_sparkline(x.points)} '
+            f'<span class="hint">{_esc(_series_stats(x))}</span><br>'
+            for x in sels[:2])
+        cards.append(_card(name, "迷你曲线（蓝=loss，绿=开发指标）", body))
+    tables = [
+        ("所有运行的指标总表", "每 运行/臂-seed 一行；lr/梯度/吞吐来自逐 step 指标",
+         _all_metrics_table(ctx)),
+        ("所有判定（成对比较）", "来自各运行的 decision_*.json", _all_decisions_table(ctx)),
+        ("所有数据版本", "来自各运行的 rounds_dataset.json", _all_datasets_table(ctx)),
+        ("所有训练超参", f"读前 {len(scan.get('ckpts') or [])}/"
+         f"{scan.get('n_ckpt_total') or 0} 个 checkpoint", _all_params_table(ctx)),
+        ("GPU 账本", "跨进程累计", _all_gpu_table(ctx)),
+    ]
+    for title, sub, body in tables:
+        cards.append(f'<div class="card wide"><h3>{_esc(title)}</h3>'
+                     f'<div class="sub">{_esc(sub)}</div>'
+                     f'<div>{body}</div></div>')
+    return ("<main>" + "".join(cards) + "</main>")
+
+
+def _all_status_items(ctx: dict) -> str:
+    a = ctx.get("all") or {}
+    scan = a.get("scan") or {}
+    items = [
+        ('<span class="item"><span class="k">范围</span>'
+         f'<span class="v">{_esc(str(scan.get("root") or ""))}</span></span>'),
+        ('<span class="item"><span class="k">运行</span>'
+         f'<span class="v">{len(scan.get("runs") or [])}</span></span>'),
+        ('<span class="item"><span class="k">曲线</span>'
+         f'<span class="v">{len(a.get("series") or [])}</span></span>'),
+        ('<span class="item"><span class="k">判定</span>'
+         f'<span class="v">{len(scan.get("decisions") or [])}</span></span>'),
+        ('<span class="item"><span class="k">数据版本</span>'
+         f'<span class="v">{len(scan.get("datasets") or [])}</span></span>'),
+        ('<span class="item"><span class="k">checkpoint</span>'
+         f'<span class="v">{scan.get("n_ckpt_total") or 0}</span></span>'),
+        ('<span class="item"><span class="k">生成</span>'
+         f'<span class="v">{_esc(ctx.get("generated_at", ""))}</span></span>'),
+    ]
+    return '<div class="statusbar">' + "".join(items) + "</div>"
 
 
 def _compact_rows(ctx: dict) -> list:
@@ -2752,6 +3108,8 @@ def build_context(args: argparse.Namespace) -> dict:
         "compact": (getattr(args, "view", "compact") or "compact") == "compact",
         "dyn": _train_dynamics(Path(args.run_dir)
                               if getattr(args, "run_dir", None) else None),
+        "all": (_all_ctx(Path(getattr(args, "runs_root", "logs/experiments")))
+                if getattr(args, "all_runs", False) else None),
         "out_path": out_path,
         "champion": getattr(args, "champion", None),
         "events": (merge_event_streams(run_dir) if run_dir is not None
@@ -2779,8 +3137,10 @@ def build_context(args: argparse.Namespace) -> dict:
 
 def render_html(ctx: dict) -> str:
     legend = " ".join(f"{_badge(l)}" for l in LEVELS)
+    all_mode = bool(ctx.get("all"))
     compact = bool(ctx.get("compact"))
-    body_views = ([_cards_view(ctx)] if compact else [
+    body_views = ([_all_cards(ctx)] if all_mode else
+                  [_cards_view(ctx)] if compact else [
         _overview_view(ctx),
         _curves_view(ctx),
         _dl_params_view(ctx),
@@ -2811,7 +3171,8 @@ def render_html(ctx: dict) -> str:
         '<p class="sub">只读：不训练、不连接游戏、不调用 ControlBridge、'
         "不写候选目录。缺测与 UNKNOWN 一律渲染成文字，从不当作 0。</p>",
         "</header>",
-        (_status_items(ctx) + _toolbar(ctx)) if compact else _statusbar(ctx),
+        (_all_status_items(ctx) + _toolbar(ctx)) if all_mode else
+        ((_status_items(ctx) + _toolbar(ctx)) if compact else _statusbar(ctx)),
         *body_views,
         "<footer><p>本页由 scripts/m5_seg_dashboard.py 生成；关闭它不影响"
         "训练。缺少测量时本页只写未测，不写安全通过。</p></footer>",
@@ -3055,6 +3416,10 @@ def main(argv: list[str] | None = None) -> int:
         description="M5/T14 只读学习看板（不训练、不接触游戏、不写候选目录）")
     sub = ap.add_subparsers(dest="cmd", required=True)
     render = sub.add_parser("render", help="渲染一次到 --out")
+    render.add_argument("--all-runs", action="store_true",
+                        help="把所有运行的数据汇总到一个网页（有界扫描）")
+    render.add_argument("--runs-root", default="logs/experiments",
+                        help="--all-runs 的扫描根（默认 logs/experiments）")
     render.add_argument("--view", choices=("compact", "full"), default="compact",
                         help="compact=一页总览（默认）；full=原来 10 个分区的文档视图")
     render.add_argument("--refresh-sec", type=float, default=0.0,
@@ -3062,6 +3427,9 @@ def main(argv: list[str] | None = None) -> int:
     _add_common(render)
     watch = sub.add_parser("watch", help="按 --every 秒反复渲染；Ctrl-C 退出")
     _add_common(watch)
+    watch.add_argument("--all-runs", action="store_true",
+                       help="把所有运行的数据汇总到一个网页（有界扫描）")
+    watch.add_argument("--runs-root", default="logs/experiments")
     watch.add_argument("--view", choices=("compact", "full"), default="compact",
                        help="compact=一页总览（默认）；full=10 分区文档视图")
     watch.add_argument("--refresh-sec", type=float, default=10.0,
