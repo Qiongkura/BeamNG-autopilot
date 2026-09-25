@@ -635,6 +635,10 @@ def main() -> None:
                          "use_deterministic_algorithms + CUBLAS workspace）："
                          "T14 要求『中断续训≈未中断』可验证；默认关闭，因为"
                          "它会让训练变慢，且部分算子没有确定性实现会直接报错")
+    ap.add_argument("--width", type=float, default=1.0,
+                    help="模型通道宽度倍数（容量对照用）：1.0 = 原版（与原"
+                         "checkpoint 逐位一致），2.0 = 通道翻倍（参数约 4 倍）。"
+                         "数据与步数不变时，它单独改变容量")
     ap.add_argument("--vram-frac", type=float, default=0.6,
                     help="max fraction of GPU VRAM training may use; keeps "
                          "headroom for the running game so its rendering "
@@ -871,7 +875,7 @@ def main() -> None:
                                    line_weight=args.line_weight)
     print(f"[train] 类别权重: {weights.tolist()}", flush=True)
 
-    model = SegUNet().to(device)
+    model = SegUNet(width=float(args.width)).to(device)
     if args.init:
         init_ckpt = torch.load(args.init, map_location=device,
                                weights_only=False)
@@ -1201,40 +1205,20 @@ def main() -> None:
                         "line class absent from the validation slice"),
                     "lr": _metric(sched.get_last_lr()[-1], "1"),
                 }))
-        if m_iou > best_miou:
+        _is_best = bool(m_iou > best_miou)
+        if _is_best:
             best_miou = m_iou
-            torch.save({
-                "state_dict": model.state_dict(),
-                "n_classes": N_CLASSES,
-                "class_names": CLASS_NAMES,
+            # 只记"这一轮是最优"，真正的 best.pt 在下面用**与本轮 checkpoint_last
+            # 相同的 payload** 落盘。实测缺陷（2026-09-25）：best.pt 过去只存
+            # state_dict + 一小撮字段，缺 arch_args —— 容量对照（width=2）的
+            # best.pt 因此**根本装不进评估链**（size mismatch），
+            # 而它恰恰是评估口径复核要用的文件。
+            _best_extra = {
                 "val_miou": round(m_iou, 4),
                 "val_ious": [round(float(v), 4) for v in va_ious],
                 "val_acc": round(float(va_acc), 4),
                 "weights": weights.tolist(),
-                # 超参随模型落盘：复现/对比不同 --line-weight 轮次有据可查
-                "train_args": {
-                    "line_weight": args.line_weight,
-                    "line_tversky_weight": args.line_tversky_weight,
-                    "line_cldice_weight": args.line_cldice_weight,
-                    "line_tversky_alpha": args.line_tversky_alpha,
-                    "line_tversky_beta": args.line_tversky_beta,
-                    "line_morph": args.line_morph,
-                    "amp": use_amp,
-                    "epochs": args.epochs,
-                    "batch": args.batch,
-                    "lr": args.lr,
-                    "val_frac": args.val_frac,
-                    "seed": args.seed,
-                    "runs": [str(p) for p in args.runs],
-                    "split": args.split,
-                    "min_line_frac": args.min_line_frac,
-                    "balance_runs": args.balance_runs,
-                    "n_train": len(train_frames),
-                    "n_val": len(val_frames),
-                },
-            }, out_dir / "best.pt")
-            print(f"[train] 保存最优 mIoU={m_iou:.4f} -> "
-                  f"{out_dir / 'best.pt'}", flush=True)
+            }
         if args.save_every_epoch:
             # 逐 epoch 快照：方案要求保存所有被评估过的 epoch（按下游指标重选），
             # 也是"续训到底哪一步开始不同"的定位手段
@@ -1282,6 +1266,7 @@ def main() -> None:
                 "run_weights": dict(run_weights),
                 # ---- 迭代深度学习的关键超参（复现/解释一轮训练必需）----
                 "arch": type(model).__name__,
+                "arch_args": {"width": float(getattr(model, "width", 1.0))},
                 "input_size": [536, 403],
                 "n_params": int(sum(_p.numel() for _p in model.parameters())),
                 "scheduler": {
@@ -1313,6 +1298,13 @@ def main() -> None:
                                 run_id=args.run_id),
         }
         torch.save(ckpt, out_dir / "checkpoint_last.pt")
+        if _is_best:
+            # 与 checkpoint_last 同一份 payload（含 arch_args），再补该轮最优
+            # 的验证读数：两个文件都能被评估链独立加载
+            torch.save({**ckpt, **_best_extra, "checkpoint_kind": "best"},
+                       out_dir / "best.pt")
+            print(f"[train] 保存最优 m_iou={m_iou:.4f} -> "
+                  f"{out_dir / 'best.pt'}", flush=True)
 
         # 任务指标：按成对率（而非 mIoU）保留这一轮权重。评估吃刚落盘的
         # checkpoint_last.pt，因此与最终可复现的权重完全一致。
