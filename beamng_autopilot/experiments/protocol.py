@@ -18,6 +18,8 @@ from __future__ import annotations
 import hashlib
 import json
 
+from .labels import PAINT_SOURCE_RANK
+
 #: 协议版本：定义/覆盖/资格任一处改动都要递增，并写进判定文件
 PROTOCOL_VERSION = "t14-protocol-v1"
 
@@ -155,6 +157,55 @@ def can_promote(ranks) -> tuple:
         return False, [f"paint source rank {r!r} is not admissible as a promotion "
                        f"reference" for r in sorted(set(bad))]
     return True, []
+
+
+def effective_source(declared: str, credential: str | None) -> tuple:
+    """``(source, notes)``：**以凭证为准**，命令行只能降低、不能抬高。
+
+    方案 §6.1 的两条硬要求在这里落地：
+
+    * 没有凭证时声明 ``verified`` **不认**（降级到 ``engine_annotation``，
+      并在 notes 里写明原因）——"在命令行写 human_revision"不能把 agent 数据升格；
+    * 有凭证时凭证优先：凭证说 ``human_revision``（真的逐帧复核过）就按 verified，
+      凭证说 ``agent_revision`` 就按 agent（即使命令行写 human）。
+
+    ``credential=None`` 表示"没有凭证"；``""`` 表示"有凭证文件但没声明来源"。
+    """
+    notes: list = []
+    dec_rank = PAINT_SOURCE_RANK.get(str(declared), "absent")
+    if credential is None:
+        if dec_rank == "verified":
+            notes.append(f"declared {declared!r} without a per-frame credential: "
+                         f"not accepted as verified (downgraded)")
+            return "engine_annotation", notes
+        return str(declared), notes
+    cred = str(credential)
+    if not cred:
+        if dec_rank == "verified":
+            notes.append(f"declared {declared!r} but the credential file does "
+                         f"not declare a source: not accepted as verified")
+            return "engine_annotation", notes
+        return str(declared), notes
+    cred_rank = PAINT_SOURCE_RANK.get(cred, "absent")
+    if dec_rank == "verified" and cred_rank != "verified":
+        notes.append(f"declared {declared!r} but the credential says {cred!r}: "
+                     f"using the credential")
+        return cred, notes
+    if cred_rank == "verified" and dec_rank != "verified":
+        notes.append(f"credential says {cred!r} (verified) while the caller "
+                     f"declared {declared!r}: using the credential")
+        return cred, notes
+    return cred, notes
+
+
+def sources_can_promote(sources) -> tuple:
+    """``(ok, reasons)``：一组**已解析**的来源（名字或 rank）能否作为晋级参考。"""
+    ranks = []
+    for s in sources or ():
+        s = str(s)
+        ranks.append(PAINT_SOURCE_RANK.get(s, s) if s in PAINT_SOURCE_RANK
+                     else s)
+    return can_promote(ranks)
 
 
 def metric_denominator(name: str) -> str:
