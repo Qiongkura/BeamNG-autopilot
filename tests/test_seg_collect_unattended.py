@@ -203,6 +203,13 @@ def test_collect_happy_path_records_gpu_time_and_a_data_factor(loop,
     prop = json.loads(Path(rec["proposal_path"]).read_text(encoding="utf-8"))
     add = prop["proposals"][0]["factor"]["add_runs"]
     assert len(add) == 2 and all(Path(p).exists() for p in add), add
+    # 选样（方案 §7.5–7.7）：本次采集要给出小批选择，并且**未复核的帧不许当负例**
+    sel = json.loads(Path(rec["selection"]).read_text(encoding="utf-8"))
+    assert sel["n_pool"] == 6 and sel["n_items"] == 6, sel
+    assert sel["n_review_only"] == 6 and sel["n_trainable"] == 0, sel
+    assert all(it["route"] == "review" for it in sel["items"]), sel["items"]
+    assert prop["proposals"][0]["selection"]["n_review_only"] == 6, prop
+    assert "复核队列" in prop["note"], prop["note"]
     assert Path(add[0]).name == "front_main"
     assert rec["review_queue"] and Path(rec["review_queue"]).exists(), \
         "要给出'先修哪几帧'的复核队列"

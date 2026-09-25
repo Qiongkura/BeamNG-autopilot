@@ -559,6 +559,55 @@ def collect_once(args, cfg, *, log) -> tuple:
         except Exception as exc:                          # noqa: BLE001
             print(f"[collect] 复核队列生成失败（不掩盖）："
                   f"{type(exc).__name__}: {exc}")
+        # 选样（方案 §7.5–7.7）：给本次采集的帧打分并挑一小批。规则在
+        # experiments/selection.py 里（纯函数、有反例测试）：
+        #   * 未复核的帧只能进复核队列，**不能**当 hard negative；
+        #   * 同组帧数上限（相邻帧不是独立样本）、同相机占比、覆盖兜底。
+        try:
+            import numpy as _np
+            from beamng_autopilot.experiments.selection import (
+                frame_score, pick_batch, pool_from_dirs)
+
+            def _kinds_of(npz_path):
+                """只看**正例**证据：标了漆线像素 -> line。
+
+                绝不产出 ``no_line``：弱标签没画线不等于"确认没有线"
+                （方案 §6.2/A2：未标注区域不是负例）。
+                """
+                try:
+                    z = _np.load(npz_path)
+                    lab = _np.asarray(z["label"])
+                    return ["line"] if bool((lab == 2).any()) else []
+                except Exception:                        # noqa: BLE001
+                    return []
+
+            _pool = pool_from_dirs([out_dir / r for r in spec.roles],
+                                   kinds_of=_kinds_of)
+            _scored = [frame_score(r) for r in _pool]
+            _batch = pick_batch(_scored)
+            _sel_p = exp_dir(run_id) / f"selection_collect_{stamp}.json"
+            _sel_p.write_text(json.dumps(
+                {**_batch, "why": "选样评分：未知程度/模型分歧/已验证错误/场景缺口；"
+                                  "未复核帧只进复核队列，不教负例",
+                 "pool_from": [str(out_dir / r) for r in spec.roles]},
+                indent=1, ensure_ascii=False), encoding="utf-8")
+            rep["selection"] = str(_sel_p)
+            rep["_selection_blob"] = {
+                "n_items": _batch["n_items"], "n_pool": _batch["n_pool"],
+                "n_trainable": _batch["n_trainable"],
+                "n_review_only": _batch["n_review_only"],
+                "reasons": _batch["reasons"],
+                "items": [{"frame": it["frame"], "view": it["view"],
+                           "group": it["group"], "score": it["score"],
+                           "route": it["route"]} for it in _batch["items"]]}
+            print(f"[collect] 选样：池 {_batch['n_pool']} 帧 -> 本批 "
+                  f"{_batch['n_items']} 帧（可训练 {_batch['n_trainable']}，"
+                  f"仅复核 {_batch['n_review_only']}）-> {_sel_p}")
+            for _r in _batch["reasons"]:
+                print(f"[collect]   选样：{_r}")
+        except Exception as exc:                          # noqa: BLE001
+            print(f"[collect] 选样失败（不掩盖，不阻塞采集）："
+                  f"{type(exc).__name__}: {exc}")
     if rc != 0:
         log.append(_ev(run_id, "auditing", "collect_failed",
                        note=f"采集进程 rc={rc}：{tail[-120:]}"[:200]))
@@ -568,7 +617,8 @@ def collect_once(args, cfg, *, log) -> tuple:
     else:
         prop = collection_proposal(
             role_dirs=[out_dir / r for r in spec.roles],
-            candidate_id=f"collect-{stamp}", stamp=stamp)
+            candidate_id=f"collect-{stamp}", stamp=stamp,
+            selection=(rep.get("_selection_blob") or None))
         pp = exp_dir(run_id) / f"proposals_collect_{stamp}.json"
         pp.write_text(json.dumps(prop, indent=1, ensure_ascii=False),
                       encoding="utf-8")
