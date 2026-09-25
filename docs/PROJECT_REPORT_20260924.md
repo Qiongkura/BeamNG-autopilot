@@ -328,6 +328,8 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 
 | 33 | **每日 GPU 上限按 run 记账，换 run-id 就归零** | 今日实测：同一个 run-id 三次尝试累计 60.7 min，而另一个 run-id 看自己的账本是 0 —— "这台机器今天跑了多少"从来没被约束过 | `add_gpu_minutes` 同时写**机器级账本** `logs/experiments/gpu_ledger_machine.json`（含各 run 分项）；资源门取 `max(命令行, 本 run, 机器合计)`，并在入口打印两者；加测试（跨 run 累加、机器合计超限即拒绝训练） |
 
+| 34 | **后处理延迟取决于预测内容，p95 被「碎掩码」帧撑爆** | 逐 stage 实测：`constrain_line_to_road` 对每个连通域做 `labels == i`（每块扫全帧）→ 掩码碎成上千块的帧上 59 ms/帧、整条链 p95 121.7 ms；同架构不同 seed 的 p95 差 8.7 倍 | 判据不动，换成一次 `np.bincount` 直方图 + LUT（包围盒取连通域 stats）：1118 块上 181→**3.3 ms**、端到端 p95 121.7→**14.4 ms**、跨 seed 离散 8.7×→**1.03×**；与参考实现逐位一致（含 `elongated_frac=None/0.0` 两个语义）+ 回归测试 |
+
 ### 10.5 配方确定性与 OOM（计划 §7 第 4 条，已做完）
 
 * **CUDA + `--deterministic` 直接失败**（不是变慢）：`nll_loss2d_forward_out_cuda_template
@@ -352,11 +354,11 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
    要切换得先做成显式开关，不能顺手改（改了与前 6 轮不可比）。
 3. **跨 seed 稳定性**（0.8927–0.9283）：同配方跨 seed 散布仍未解；需要"最差 seed 报告"
    口径与更多路段的训练数据。
-4. **计时协议（已重测，结论更新）**：静默机器上按协议重测（`scripts/m5_seg_timing_retest.py`，
-   每个 checkpoint 重复 3 次取较小值，同 seed 内离散 ≤1.3 倍）后，跨 seed 仍差 **9.7 倍**
-   （12.5–121.7 ms）——不是负载污染，而是**后处理**：纯前向在所有 seed 上都是
-   4.2–4.3 ms，后处理从 1.43 ms 到 **101 ms**（取决于模型预测出的掩码形状）。
-   → 硬门里的 `inference_ms_p95` 不是架构的稳定属性；要压延迟应压后处理。
+4. **延迟：已定位并修掉（见 §10.4 缺陷 34）**。静默协议重测证明了跨 seed 9.7 倍的漂移
+   是真的（同 seed 三次重复 ≤1.3 倍），逐 stage 拆开发现全在**后处理**：纯前向所有 seed
+   都是 4.2–4.3 ms，而 `constrain_line_to_road` 对每个连通域做 `labels == i`（每块扫全帧），
+   碎掩码帧上 59 ms/帧。向量化（直方图 + LUT，判据逐位不变）后端到端 p95
+   **121.7 → 14.4 ms**、跨 seed 离散 **8.7× → 1.03×**——延迟不再取决于模型预测得多碎。
    另：采集后**必须关掉自己启动的游戏**（缺陷 29），否则游戏会一直占 GPU 并污染后续计时。
 5. 采集若继续跑：每轮换一段没采过的路（起点取上一轮终点），并把"哪些路段的什么数据
    能提升"做成可比较的序列，而不是单点结论。
