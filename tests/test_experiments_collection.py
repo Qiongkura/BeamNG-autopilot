@@ -258,3 +258,91 @@ def test_game_probe_treats_unreadable_output_as_not_running(monkeypatch):
 
     monkeypatch.setattr(sp, "run", lambda *a, **k: R3())
     assert game_running_probe() is None, "返回码非 0 时不敢说'没在跑'"
+
+
+def test_game_pids_parses_tasklist_and_refuses_to_guess(monkeypatch):
+    """进程列表：看清了才敢给集合，看不清就返 None。
+
+    实测坑：中文 Windows 的 tasklist 输出不是 UTF-8，读空了当成"没进程"
+    会把正在驾驶的会话当成可以杀的对象。
+    """
+    import subprocess as sp
+
+    from beamng_autopilot.experiments import collection as col
+
+    class R:
+        returncode = 0
+        stdout = ("BeamNG.tech.x64.exe        4242 Console"
+                  "                    1  4,400,000 K")
+
+    monkeypatch.setattr(sp, "run", lambda *a, **k: R())
+    assert col.game_pids() == {4242}
+
+    class RNone:
+        returncode = 0
+        stdout = "信息: 没有运行的任务匹配指定的标准。"
+
+    monkeypatch.setattr(sp, "run", lambda *a, **k: RNone())
+    assert col.game_pids() == set()
+
+    class RBad:
+        returncode = 1
+        stdout = ""
+
+    monkeypatch.setattr(sp, "run", lambda *a, **k: RBad())
+    assert col.game_pids() is None, "探测失败不能当成空集合"
+
+
+def test_close_started_game_kills_only_the_new_pids(monkeypatch):
+    """只杀本次采集新出现的游戏进程：用户自己开着的会话永远不在差集里。"""
+    import subprocess as sp
+
+    from beamng_autopilot.experiments import collection as col
+
+    calls: list = []
+
+    class R:
+        returncode = 0
+        stdout = ""
+
+    def fake_run(cmd, **kw):
+        calls.append(list(cmd))
+        return R()
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    # 调用顺序：先看到 {7,8,9}，杀完再看到 {7}（实现里就是这么校验的）
+    seq = [{7, 8, 9}, {7}]
+    monkeypatch.setattr(col, "game_pids", lambda *a, **k: seq.pop(0))
+    got = col.close_started_game({7})
+    assert got["closed"] is True and got["killed"] == [8, 9], got
+    killed = [c[c.index("/PID") + 1] for c in calls if "/PID" in c]
+    assert killed == ["8", "9"], "不能动已存在的 pid 7"
+
+
+def test_close_started_game_never_guesses(monkeypatch):
+    from beamng_autopilot.experiments import collection as col
+
+    called = []
+    monkeypatch.setattr(col.subprocess, "run",
+                        lambda *a, **k: called.append(a))
+    got = col.close_started_game(None)
+    assert got["closed"] is False and "reason" in got
+    assert not called, "不确定时不许发任何杀进程命令"
+    monkeypatch.setattr(col, "game_pids", lambda *a, **k: None)
+    got2 = col.close_started_game({1, 2})
+    assert got2["closed"] is False and not called
+
+
+def test_close_started_game_reports_what_is_still_running(monkeypatch):
+    from beamng_autopilot.experiments import collection as col
+
+    class R:
+        returncode = 0
+        stdout = ""
+
+    monkeypatch.setattr(col.subprocess, "run", lambda *a, **k: R())
+    seq = [{5, 6}, {6}]        # 杀前看到 5/6，杀后 6 还在
+    monkeypatch.setattr(col, "game_pids", lambda *a, **k: seq.pop(0))
+    got = col.close_started_game({4})
+    assert got["closed"] is False and got["still_running"] == [6], got
+    assert "GPU 仍在被占用" in got["reason"], got

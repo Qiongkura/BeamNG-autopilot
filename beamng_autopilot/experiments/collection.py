@@ -146,6 +146,71 @@ def collect_command(*, python: str, script: str | Path, spec: CollectSpec,
     return cmd
 
 
+def game_pids(images: tuple = GAME_IMAGES) -> set | None:
+    """当前游戏进程的 pid 集合；探测失败返回 ``None``（不确定就不敢杀）。"""
+    out: set = set()
+    for img in images:
+        try:
+            r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {img}",
+                                "/NH"],
+                               capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
+                               timeout=20)
+        except Exception:                            # noqa: BLE001
+            return None
+        if r.returncode != 0:
+            return None
+        for line in (r.stdout or "").splitlines():
+            low = line.lower()
+            if img.lower() not in low:
+                continue
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                out.add(int(parts[1]))
+    return out
+
+
+def close_started_game(pids_before, *, images: tuple = GAME_IMAGES,
+                       timeout_s: int = 30) -> dict:
+    """结束**本次采集期间新出现**的游戏进程；已存在的会话一律不碰。
+
+    实测缺陷（2026-09-25）：无人值守采集结束后游戏还在跑——采集器只关了连接，
+    进程留着。后果两条：① 它一直占 GPU，而"游戏时间"只在采集那几分钟记账，
+    后面的实验都在被污染的机器上跑；② 第 3 轮那批推理 p95（10.6–80.2 ms，
+    7.6 倍漂移）就是它在跑的时候测的。所以采集收尾必须把**自己起的**游戏关掉。
+    只杀 ``after - before`` 的差集：用户自己开着的会话不在差集里，永远不会被误杀。
+    """
+    if pids_before is None:
+        return {"closed": False, "killed": [],
+                "reason": "采集前没能可靠列出游戏进程：不猜、不乱杀"}
+    after = game_pids(images)
+    if after is None:
+        return {"closed": False, "killed": [],
+                "reason": "采集后没能可靠列出游戏进程：不猜、不乱杀"}
+    started = sorted(after - set(int(p) for p in pids_before))
+    if not started:
+        return {"closed": True, "killed": [],
+                "note": "采集没有留下新的游戏进程"}
+    killed, failed = [], []
+    for pid in started:
+        try:
+            r = subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                               capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
+                               timeout=int(timeout_s))
+            (killed if r.returncode == 0 else failed).append(pid)
+        except Exception as exc:                     # noqa: BLE001
+            failed.append(pid)
+            _ = exc
+    left = game_pids(images)
+    still = sorted((set(int(p) for p in left) if left is not None else set())
+                   & set(started))
+    return {"closed": not still, "killed": killed, "failed": failed,
+            "still_running": still,
+            "reason": ("" if not still else
+                       f"仍在运行：{still}（GPU 仍在被占用，后续计时会被污染）")}
+
+
 def preflight(*, spec: CollectSpec, game_running: bool | None,
               free_vram_mb: float, free_disk_gb: float,
               min_free_vram_mb: float = 2048.0,
