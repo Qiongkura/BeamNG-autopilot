@@ -292,6 +292,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 | 3 | 同第 2 轮，补 seed | 5 | 24 | 120/120 | 是 | +0.00476（ci95 ±0.0079） | 同上（要 **14** 个 seed 才判得出） |
 | 4 | **训练预算 24→48 epoch**（数据不动） | 5 | 24/48 | 120/240 | 是 | **+0.0092**（ci95 ±0.0078，5/5 非负） | `candidate_better`（**可引用**；硬门仍 UNKNOWN 故正式判定 rejected） |
 | 5 | **训练预算 48→96 epoch**（数据不动） | 5 | 48/96 | 240/480 | **否**（seed46 spread 0.33） | +0.0042（ci95 ±0.0078） | `inconclusive`（需 18 个 seed；**暂行**） |
+| 6 | **容量 width 1.0→2.0**（数据/步数/lr 都不动，参数 ×3.99） | 5 | 48/48 | 240/240 | — | +0.0039（ci95 ±0.0135）/ best 口径 −0.0057 | `inconclusive`（需 61 / 10 个 seed；两口径均值**符号相反**） |
 
 **结论（可引用）**：
 
@@ -319,6 +320,11 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 | 27 | **看板把"没有帧"写成 0** | 被拒收的采集（0 帧）漆线帧列显示 `0`，而 0 帧是**未测** | 三态：有帧无漆线写 `0（有帧但都没有漆线像素）`；一帧都没有写 `未测（一个帧都没有，不是 0）`；加看板测试 |
 | 28 | **因子改了轮数，判定却写基线轮数** | `epochs` 属 `TRAINER_FLAG_FACTORS`，候选臂实际跑 48 而判定文件写 24（记录与实际不一致） | `factor_epochs()` 从旗标里取实际值进判定；加测试 |
 
+| 29 | **采集结束后自己启动的游戏没关** | 采集器只关连接、进程留着：一局游戏 4.4 GB 显存从 12:17 挂到 13:50，期间第 3/4/5/6 轮的吞吐被拖慢一个量级、推理 p95 被污染，而那段时间不计 GPU 账 | `close_started_game()`：只结束**本次采集期间新出现**的游戏进程（差集，用户自己的会话永远不在里面）；进程列表探测不确定时**拒绝杀**并记原因；`game_pids_before`/`game_after_collect` 进产物（提交见 §10.7） |
+| 30 | **容量臂的 checkpoint 装不进评估链** | ① `Segmenter` 按默认宽度建 `SegUNet`，width=2 的权重一片 size mismatch → 整轮判定崩在写盘前；② `best.pt` 只存 state_dict + 一小撮字段，**缺 `arch_args`**，所以 width=2 的 best.pt 根本无法加载 | ① 评估链从 `train_args.arch_args.width` 建模型（缺字段按 1.0，与老权重逐位一致），结构不符给清楚报错；② 训练器 `best.pt` 改为与本轮 `checkpoint_last.pt` **同一份 payload** + `checkpoint_kind: best` + 该轮验证读数 |
+| 31 | **平台期结论在写判定时未定义** | `all_at_plateau` 的赋值被放在判定字典**之后** → 写盘那行 `UnboundLocalError`：训练全跑完却拿不到判定（第 6 轮白花 15 min GPU） | 赋值提到写判定之前；新增"整轮真的走到写判定"的回归（`tests/_stub_trainer_e2e.py` 桩训练器写合法 checkpoint + hist） |
+| 32 | **平台期守卫只看候选臂** | 只判候选臂时，"候选更好"可能只是候选训得更久（第 5 轮 96-epoch 臂 seed46 末段 spread 0.33 就是这种不稳定） | 两臂都判：`plateau_baseline_by_seed` 进判定；`all_at_plateau` 需两臂都过（缺测记 UNKNOWN，不当通过）；警告分别列出两臂仍动的 seed |
+
 ### 10.5 配方确定性与 OOM（计划 §7 第 4 条，已做完）
 
 * **CUDA + `--deterministic` 直接失败**（不是变慢）：`nll_loss2d_forward_out_cuda_template
@@ -332,14 +338,23 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 1. **人工修订标线真值**（唯一能解锁晋级的动作）：任务包
    `logs/m5_seg/annotate_pkg_20260925/`（32 帧 = 4 视角 × 8，身份齐全，两条命令即可开工）。
    画完就能第一次**测**标线指标，硬门才会有实数。
-2. **动结构，不再动步数**：预算线已经走完——120→240 步有回报（+0.0092 可判定）、
-   240→480 步没有（+0.0042，需 18 seed）。数据因子线也没有回报（<1 点、跨 0、需 14 seed）。
-   → 下一步是**容量/结构**（更宽/更多输入）或**标线通道的数据与标签**。
-   评估口径（`checkpoint_last.pt` vs `best.pt`）要单独定，不能顺手改（改了与前四轮不可比）。
+2. **模型侧三条杠杆都已测到边界，下一步换方向**：单段新数据 +0.005（需 14 seed）、
+   预算 120→240 步 **+0.0092（可判定）**、240→480 步 +0.004（需 18 seed）、
+   容量 width×2 +0.004/−0.006（需 61/10 seed，两口径符号相反）。
+   → 可判定的只有"把预算从 120 步翻到 240 步"这一条；**再调这三个旋钮都是给噪声烧 GPU**。
+   下一步要么补标线真值（换指标口径，也是晋级的唯一出路），要么换**输入/任务**
+   （多视角、时序），而不是继续调数据量/步数/宽度。
+3. **评估口径已复核并维持 `last`**：两种口径在两个 run 上判定一致；`best` 会按训练内
+   验证集逐臂选 epoch（多一层选择自由度，且 ci95 变小是选择带来的方差收缩，不是测得更准）。
+   要切换得先做成显式开关，不能顺手改（改了与前 6 轮不可比）。
 3. **跨 seed 稳定性**（0.8927–0.9283）：同配方跨 seed 散布仍未解；需要"最差 seed 报告"
    口径与更多路段的训练数据。
-4. **计时协议**：第 3 轮的推理 p95 跨 seed 差 7.6 倍（10.6–80.2 ms），且当时并发跑过
-   小测试 → 那批延迟数字**不可引用**，要引用先在静默机器上按协议重测。
+4. **计时协议（已重测，结论更新）**：静默机器上按协议重测（`scripts/m5_seg_timing_retest.py`，
+   每个 checkpoint 重复 3 次取较小值，同 seed 内离散 ≤1.3 倍）后，跨 seed 仍差 **9.7 倍**
+   （12.5–121.7 ms）——不是负载污染，而是**后处理**：纯前向在所有 seed 上都是
+   4.2–4.3 ms，后处理从 1.43 ms 到 **101 ms**（取决于模型预测出的掩码形状）。
+   → 硬门里的 `inference_ms_p95` 不是架构的稳定属性；要压延迟应压后处理。
+   另：采集后**必须关掉自己启动的游戏**（缺陷 29），否则游戏会一直占 GPU 并污染后续计时。
 5. 采集若继续跑：每轮换一段没采过的路（起点取上一轮终点），并把"哪些路段的什么数据
    能提升"做成可比较的序列，而不是单点结论。
 
@@ -353,3 +368,6 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\dev_validate.ps1
 | 采集/训练代码与测试 | `beamng_autopilot/experiments/collection.py`、`scripts/m5_seg_autoloop.py`、`scripts/m5_annotate_package.py`、`tests/test_experiments_collection.py`、`tests/test_seg_collect_unattended.py`、`tests/test_annotate_package.py` |
 | 确定性/速度实测 | `logs/experiments/t14_perf_det/`（`train_on.log` 的 RuntimeError、CPU 两次计时） |
 | 人工修订任务包 | `logs/m5_seg/annotate_pkg_20260925/`（README + 32 帧） |
+| 容量对照（width 1.0 vs 2.0） | `logs/experiments/t14_auto_20260925_width2/`（`eval_criterion.json`、两臂 checkpoint 的 `arch_args.width`） |
+| 计时复核（静默协议 + 后处理分解） | `logs/experiments/t14_auto_20260925/timing_retest_round3.json`、`report.md` §12 |
+| 评估口径对照（last vs best） | `logs/experiments/t14_auto_20260925_width2/eval_criterion.json`、`..._steps96/eval_criterion.json`、`report.md` §14 |
