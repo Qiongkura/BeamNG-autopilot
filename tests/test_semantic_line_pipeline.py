@@ -572,3 +572,257 @@ class TestOptionalSurfaceGate:
                                                 surface_gate=True)
         assert len(kept) == 1 and not dropped, "路面未知时不得据此丢弃"
         assert mk.meta["surface_frac"] is None
+
+
+# ------------------------------------------------- 同侧近邻候选合并（路线 b）
+
+def test_merge_close_candidates_same_side_only():
+    """同侧 <1.5 m 合并成一条（并集），异侧/远距不动，可关。
+
+    实测依据（T16 §18.5 路线 b）：未匹配候选里 15–23% 与**同侧 1.5 m 内的已匹配
+    候选**成对出现（同一根线被切成两条），合并是**参考无关**的，离线账面身份率
+    +0.040…+0.065 且已匹配候选一条不丢。真线间距 ≥2.5 m（车道宽），
+    1.5 m 半径不会把两根真线并成一根。
+    """
+    import numpy as np
+    from beamng_autopilot.vision.segmentation import merge_close_candidates
+    from beamng_autopilot.vision.lanes import LaneMarking
+
+    def mk(lat, n=5):
+        return LaneMarking(world=np.array([[0.0, float(lat)]] * n),
+                           pixels=np.zeros((n, 2)), color="white",
+                           kind="thin", confidence=0.5)
+
+    # 生产默认半径 1.0 m（实测选定，§20：6/6 arm 过角色门）：0.8 m 的两条并成一条
+    out, info = merge_close_candidates([mk(1.7), mk(2.5)], pos=(0.0, 0.0, 0.0),
+                                       heading=0.0)
+    assert len(out) == 1 and info["merged"] == 1
+    assert out[0].meta["merged_from"] == 2
+    assert len(out[0].world) == 10          # 并集：信息只增不减
+    # 同侧 1.2 m：超过默认半径 -> 不合并（真线近/远档可以只差 1.0–1.5 m）
+    assert len(merge_close_candidates([mk(1.7), mk(2.9)], pos=(0.0, 0.0, 0.0),
+                                      heading=0.0)[0]) == 2
+    # 小半径（测量用，§19 的 0.5 m 档）：0.8 m 也不合并
+    small, _ = merge_close_candidates([mk(1.7), mk(2.5)],
+                                      pos=(0.0, 0.0, 0.0), heading=0.0,
+                                      max_gap_m=0.5)
+    assert len(small) == 2
+    # 同侧 2.5 m（真线间距量级）：不合并
+    assert len(merge_close_candidates([mk(1.7), mk(4.2)], pos=(0.0, 0.0, 0.0),
+                                      heading=0.0)[0]) == 2
+    # 异侧 1.2 m：不合并（横向符号不同）
+    assert len(merge_close_candidates([mk(1.7), mk(-1.7)], pos=(0.0, 0.0, 0.0),
+                                      heading=0.0)[0]) == 2
+    # 关掉：原样返回
+    off, info_off = merge_close_candidates([mk(1.7), mk(2.0)],
+                                           pos=(0.0, 0.0, 0.0), heading=0.0,
+                                           enable=False)
+    assert len(off) == 2 and info_off["enabled"] is False
+    # 缺 world 的候选（无法定位）：保留、不参与合并
+    bad = LaneMarking(world=np.zeros((0, 2)), pixels=np.zeros((3, 2)))
+    out2, _ = merge_close_candidates([mk(1.7), mk(2.0), bad],
+                                     pos=(0.0, 0.0, 0.0), heading=0.0)
+    assert len(out2) == 2
+
+
+def test_scope_lateral_candidates_drops_only_beyond_limit():
+    """横向口径门（单因子开关，默认关）：只丢 |lat| 超限的；world 缺失的保留
+    （判不了不丢）；关掉/非正值是 no-op；debug 里能看到计数。
+
+    实测依据（R3 第二轮 + 离线扫描，seed 42）：丢 |lat|>3 m 的候选，
+    dev 身份 0.4396→0.7129（M 160→72）、R3 0.3989→0.7576（M 恒 75）——
+    代价在召回，改默认必须先过像素级门。
+    """
+    import numpy as np
+    from beamng_autopilot.vision.segmentation import (
+        scope_lateral_candidates)
+    from beamng_autopilot.vision.lanes import LaneMarking
+
+    def mk(lat, n=5):
+        return LaneMarking(world=np.array([[0.0, float(lat)]] * n),
+                           pixels=np.zeros((n, 2)), color="white",
+                           kind="thin", confidence=0.5)
+
+    debug = {}
+    out, info = scope_lateral_candidates(
+        [mk(1.7), mk(-6.0), mk(7.5), mk(-2.0)], pos=(0.0, 0.0, 0.0),
+        heading=0.0, max_lat_m=3.0, enable=True, debug=debug)
+    assert sorted(float(np.median(m.world[:, 1])) for m in out) == [-2.0, 1.7]
+    assert info["dropped"] == 2 and info["unknown_kept"] == 0
+    assert debug["line_candidate_lat_scope"]["dropped"] == 2
+    # world 缺失：保留（判不了不丢）
+    bad = LaneMarking(world=None, pixels=np.zeros((3, 2)), color="white",
+                      kind="thin", confidence=0.5)
+    out, info = scope_lateral_candidates([bad, mk(9.0)], pos=(0.0, 0.0, 0.0),
+                                         heading=0.0, max_lat_m=3.0,
+                                         enable=True)
+    assert len(out) == 1 and info["unknown_kept"] == 1 and info["dropped"] == 1
+    # 默认关 / 非正值：no-op（候选集属冻结口径，改默认要走协议新版）
+    for kw in ({"enable": False, "max_lat_m": 3.0},
+               {"enable": True, "max_lat_m": 0.0}):
+        out, info = scope_lateral_candidates([mk(1.7), mk(9.0)],
+                                             pos=(0.0, 0.0, 0.0), heading=0.0,
+                                             **kw)
+        assert len(out) == 2 and info["dropped"] == 0
+
+def test_head_final_candidate_scope_call_sites():
+    """head 的最终候选集处理：合并补齐与横向口径门必须都在**写 meta 之前**，
+    且默认关、debug 键不互相覆盖（两处都实测踩过）。
+
+    实测（2026-10-04）：
+    * 把门接在 detect_lines 里只覆盖一个贡献者（门只丢 30/227，离线扫描应丢
+      100/227）——黄臂补候选/经典回退发生在 detect_lines 之后；
+    * 最终合并若复用 `line_candidate_merge` 键会覆盖提取器那次的 in/out。
+    """
+    from pathlib import Path as _P
+    src = (_P(__file__).resolve().parents[1] / "beamng_autopilot" / "vision"
+           / "heads" / "semantic.py").read_text(encoding="utf-8")
+    # 三项开关收在 line_scope（协议级）；head/segmentation 只问它，不自己读 env
+    assert "line_scope.merge_final_enabled()" in src, "合并补齐必须走协议开关"
+    assert "line_candidate_merge_final" in src, "最终合并要单独记，不覆盖提取器那次"
+    assert "scope_lateral_candidates(" in src
+    i_merge = src.index("merge_close_candidates(")
+    i_gate = src.index("scope_lateral_candidates(")
+    i_store = src.index('out.meta["markings"] = markings')
+    assert i_merge < i_gate < i_store, "顺序必须是：合并补齐 -> 横向门 -> 写 meta"
+    seg = (_P(__file__).resolve().parents[1] / "beamng_autopilot" / "vision"
+           / "segmentation.py").read_text(encoding="utf-8")
+    assert "line_scope.lat_max_m()" in seg, "横向门默认值必须来自协议开关"
+    assert "line_scope.appearance_gate_enabled()" in seg, "外观门必须走协议开关"
+
+def test_paint_like_mask_and_appearance_gate(monkeypatch):
+    """外观判据：白/暖白/黄像漆，灰/彩色不像；形状错抛错（不静默全 False）。
+
+    掩码门是**单调**的：`line & 像漆` 只删不加；env 默认关（掩码口径属冻结
+    范围）。实测依据见 `docs/T16_NEXT_FACTOR_FAR_OFFROAD_PROPOSAL_20261004.md` §9。
+    """
+    import numpy as np
+    from beamng_autopilot.vision.paint_appearance import paint_like_mask
+    from beamng_autopilot.vision.segmentation import Segmenter
+
+    rgb = np.zeros((3, 4, 3), np.uint8)
+    rgb[0, 0] = (230, 232, 228)      # 白漆：亮、无彩
+    rgb[0, 1] = (200, 180, 150)      # 暖白：r-b = 50
+    rgb[0, 2] = (200, 190, 60)       # 黄漆
+    rgb[1, 0] = (120, 120, 120)      # 中灰（沥青/阴影边界）不像漆
+    rgb[1, 1] = (150, 60, 40)        # 橙棕不像漆
+    rgb[1, 2] = (100, 180, 60)       # 饱和绿（植被）不像漆：r < 135 且不亮
+    m = paint_like_mask(rgb)
+    assert m[0, 0] and m[0, 1] and m[0, 2]
+    assert not m[1, 0] and not m[1, 1] and not m[1, 2]
+    # 已知的**宽松**处（实测记录，别当 bug 修）：黄绿植被 (200,240,60) 会命中
+    # 黄漆规则——这正是"外观判据不能当真值判据"的原因（负例上 13k–68k px）。
+    # 作门用没问题（单调过滤，只是不删这些像素）。
+    yg = np.zeros((1, 1, 3), np.uint8)
+    yg[0, 0] = (200, 240, 60)
+    assert paint_like_mask(yg)[0, 0], "黄绿命中黄漆规则：文档化的宽松边界"
+    try:
+        paint_like_mask(np.zeros((3, 4), np.uint8))
+        raise AssertionError("形状不对必须抛错")
+    except ValueError:
+        pass
+    # 门：v8 生效后**默认开**；显式单项 env 与协议 v7 都能关；开着只删不加
+    seg = Segmenter.__new__(Segmenter)
+    line = np.zeros((3, 4), bool)
+    line[0, 0] = line[1, 0] = True    # 一个像漆、一个不像
+    monkeypatch.delenv("BEAMNG_LINE_APPEARANCE_GATE", raising=False)
+    monkeypatch.delenv("BEAMNG_PROTOCOL", raising=False)
+    out = seg._appearance_gate_line(line, rgb)
+    assert int(out.sum()) == 1, "v8 默认：门开着，只留像漆的像素"
+    monkeypatch.setenv("BEAMNG_LINE_APPEARANCE_GATE", "0")
+    assert int(seg._appearance_gate_line(line, rgb).sum()) == 2,         "单项 env 关掉后原样返回"
+    monkeypatch.delenv("BEAMNG_LINE_APPEARANCE_GATE", raising=False)
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v7")
+    assert int(seg._appearance_gate_line(line, rgb).sum()) == 2,         "协议 v7 下门默认关"
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v8")
+    out = seg._appearance_gate_line(line, rgb)
+    assert out[0, 0] and not out[1, 0], "只保留像漆的像素"
+    assert not seg._appearance_gate_line(line, rgb)[1, 0], "只删不加（单调）"
+
+def test_line_scope_protocol_switch(monkeypatch):
+    """协议开关：**默认 v8**（2026-10-05 采纳生效）三项全开、L=5.5（=配对可达
+    边界）；`BEAMNG_PROTOCOL=v7` 回到三项全关；单项 env 优先于协议默认（测量/消融）。
+
+    为什么要它：三项变更散在三个模块，采纳时"切默认"靠手改容易只改一半
+    （本项目踩过"改了一半的口径"的坑）。这里把开关收成一处并锁住语义。
+    """
+    from beamng_autopilot.lane.constants import LANE_PAIR_NEAR_MAX_M
+    from beamng_autopilot.vision import line_scope
+    for k in ("BEAMNG_PROTOCOL", "BEAMNG_LINE_LAT_MAX_M",
+              "BEAMNG_LINE_MERGE_FINAL", "BEAMNG_LINE_APPEARANCE_GATE"):
+        monkeypatch.delenv(k, raising=False)
+    # **默认 v8（2026-10-05 生效）**：三项全开，L 取配对可达边界
+    assert line_scope.protocol() == "v8"
+    assert line_scope.lat_max_m() == float(LANE_PAIR_NEAR_MAX_M) == 5.5
+    assert line_scope.merge_final_enabled()
+    assert line_scope.appearance_gate_enabled()
+    # 显式 v7：回到三项全关（历史判定口径仍可按需复现）
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v7")
+    assert line_scope.protocol() == "v7"
+    assert line_scope.lat_max_m() == 0.0
+    assert not line_scope.merge_final_enabled()
+    assert not line_scope.appearance_gate_enabled()
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v8")
+    # 单项 env 优先（消融：v8 下单独关掉外观门）
+    monkeypatch.setenv("BEAMNG_LINE_APPEARANCE_GATE", "0")
+    assert not line_scope.appearance_gate_enabled()
+    assert line_scope.lat_max_m() == 5.5
+    # 未知协议值按**默认**处理，不猜（默认现在是 v8）
+    monkeypatch.delenv("BEAMNG_LINE_APPEARANCE_GATE", raising=False)
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v9")
+    assert line_scope.protocol() == "v8" and line_scope.lat_max_m() == 5.5
+    # 生效版本号跟着开关走（记录必须反映实际口径）
+    from beamng_autopilot.experiments.protocol import (
+        PROTOCOL_VERSION, PROTOCOL_VERSION_V8, active_protocol_version)
+    # 默认已是 v8（2026-10-05 采纳）-> 生效版本号随之；显式 v7 时回到冻结常量
+    assert active_protocol_version() == PROTOCOL_VERSION_V8
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v7")
+    assert active_protocol_version() == PROTOCOL_VERSION
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v8")
+    assert active_protocol_version() == PROTOCOL_VERSION_V8
+
+
+def test_lateral_scope_honours_protocol_switch(monkeypatch):
+    """横向门在 v8 下默认生效（L=5.5）：5.0 m 留、6.0 m 丢。"""
+    import numpy as np
+    from beamng_autopilot.vision.segmentation import scope_lateral_candidates
+    from beamng_autopilot.vision.lanes import LaneMarking
+
+    def mk(lat):
+        return LaneMarking(world=np.array([[0.0, float(lat)]] * 3),
+                           pixels=np.zeros((3, 2)), color="white",
+                           kind="thin", confidence=0.5)
+
+    monkeypatch.delenv("BEAMNG_LINE_LAT_MAX_M", raising=False)
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v8")
+    out, info = scope_lateral_candidates([mk(5.0), mk(6.0)],
+                                         pos=(0.0, 0.0, 0.0), heading=0.0)
+    assert len(out) == 1 and info["dropped"] == 1 and info["max_lat_m"] == 5.5
+
+def test_dilate_line_stage(monkeypatch):
+    """掩码膨胀阶段（默认 0 = 关）：只增不减、半径受 env 控制、非正值/坏值不崩。
+
+    实测依据：白漆门之后 +1 px 膨胀把召回 0.607→0.789、IoU 基本不变；
+    但 v7 默认（无外观门）下膨胀有害（IoU 0.214→0.110）——所以它**不跟
+    协议开关联动**，只读单项 env，协议默认变化不会悄悄打开它。
+    """
+    import numpy as np
+    from beamng_autopilot.vision import line_scope
+    from beamng_autopilot.vision.segmentation import Segmenter
+
+    seg = Segmenter.__new__(Segmenter)
+    line = np.zeros((7, 7), bool)
+    line[3, 3] = True
+    monkeypatch.delenv("BEAMNG_LINE_DILATE_PX", raising=False)
+    assert line_scope.dilate_px() == 0
+    assert int(seg._dilate_line(line).sum()) == 1, "默认关必须原样"
+    monkeypatch.setenv("BEAMNG_LINE_DILATE_PX", "1")
+    out = seg._dilate_line(line)
+    assert int(out.sum()) == 9, "1 px 膨胀应把单像素扩成 3x3"
+    assert out[3, 3] and out[2, 2], "只增不减（原像素保留）"
+    monkeypatch.setenv("BEAMNG_LINE_DILATE_PX", "bad")
+    assert line_scope.dilate_px() == 0, "坏值按关处理，不崩"
+    # 协议开关不会打开膨胀（v8 三项不含它）
+    monkeypatch.setenv("BEAMNG_PROTOCOL", "v8")
+    monkeypatch.delenv("BEAMNG_LINE_DILATE_PX", raising=False)
+    assert line_scope.dilate_px() == 0, "v8 不应默认开膨胀"
