@@ -181,6 +181,47 @@ def test_line_nodes_follow_the_site_direction_and_lateral_sign():
     assert all(abs(x - 1.0) < 1e-6 for x in d), d
 
 
+def test_line_nodes_outlive_the_capture_span():
+    """线必须比**采集里程**长，否则末站 ego 站在线末端、跨度撞 10m 门。
+
+    2026-11-08 实测根因：节点铺到 s=34、采集走到 s=30，逐帧最大可见深度
+    精确等于 ``34 - s``（S3/noon_clear：30.04 → 29.03 → …），kept=15 与
+    "s<=18 才够 10m" 逐帧吻合。全池 ``*_component_span_or_missing``
+    887/1080 帧，是最大的单一拒帧来源。
+
+    约束：``LINE_NODE_SPAN_M - CAPTURE_SPAN_M`` 必须 >= 跨度门 + 近场截断
+    余量，保证**末站**仍有足够的可见线。
+    """
+    m = _load()
+    capture_span = 30.0          # --kinematic-span-m 默认值
+    near_cutoff = 6.0            # 实测右线近场截断 5.78m（最差一侧）
+    span_gate = 10.0             # m5_proving_export.COMPONENT_SPAN_MIN_M
+    visible_at_last_station = (m.LINE_NODE_SPAN_M - capture_span - near_cutoff)
+    assert visible_at_last_station >= span_gate, (
+        f"末站可见跨度 {visible_at_last_station:.1f}m < 门 {span_gate}m；"
+        f"LINE_NODE_SPAN_M={m.LINE_NODE_SPAN_M} 太短")
+    # 节点链的实际末端也要对得上（_line_nodes 从 s=4 起）
+    site = {"mid": [0.0, 0.0, 1.0], "dir": [1.0, 0.0, 0.0],
+            "half_width_m": 4.0}
+    nodes = m._line_nodes(site, 0.0)
+    assert abs(nodes[-1][0] - m.LINE_NODE_SPAN_M) < 1.01, nodes[-1]
+
+
+def test_ground_profile_covers_the_line_nodes():
+    """地面剖面必须覆盖线节点链，否则坡道上线会脱离路面。
+
+    剖面采样到 36m 而线铺到 50m 时，``_z_at`` 对超出部分取末值——坡道上
+    最后一个采样点之后线被拉成水平，真值飘出路面（S3 土丘 2.87m 起伏
+    正是这么埋掉整段贴花的）。
+    """
+    m = _load()
+    import inspect
+    sig = inspect.signature(m._sample_ground_profile)
+    prof_span = float(sig.parameters["span_m"].default)
+    assert prof_span >= m.LINE_NODE_SPAN_M, (
+        f"剖面只采到 {prof_span}m，线铺到 {m.LINE_NODE_SPAN_M}m")
+
+
 def test_scene_roles_follow_the_lateral_sign_convention():
     """role 的横向符号：**正 = 左**。实测踩到反号 -> 翻转审计报 CAMERA_FLIP。"""
     m = _load()

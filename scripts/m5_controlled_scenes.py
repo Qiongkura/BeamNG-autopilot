@@ -749,7 +749,7 @@ def right_lane_lats(half_width_m: float,
     return left_lat, right_lat
 
 
-def _sample_ground_profile(conn, site: dict, *, span_m: float = 36.0,
+def _sample_ground_profile(conn, site: dict, *, span_m: float = 52.0,
                            step_m: float = 2.0) -> dict:
     """沿站点中心线采样地面高度，写入 ``site["z_profile"]``。
 
@@ -798,7 +798,22 @@ def _sample_ground_profile(conn, site: dict, *, span_m: float = 36.0,
     return site
 
 
-def _line_nodes(site: dict, lat_m: float, *, span_m: float = 34.0,
+#: 线节点链的**世界延伸**（自站点 mid 起算的里程上界）。
+#:
+#: 2026-11-08 根因修正：原值 34.0 与采集里程（s=4..30）几乎等长，导致
+#: 末站 ego 已站在线的末端——末几帧可见跨度只剩 1–6 m，直接撞
+#: ``COMPONENT_SPAN_MIN_M=10`` 门。实测 S3/noon_clear 逐帧最大可见深度
+#: 精确等于 ``34 - s``（30.04 → 29.03 → …），kept=15 与
+#: "s<=18 才够 10 m" 逐帧吻合。**这是全池最大的单一拒帧来源**
+#: （``*_component_span_or_missing`` 887/1080 帧）。
+#:
+#: 取 50.0：末站 s=30 时前方仍有 20 m 线，扣掉近场截断（左 4.1 m、
+#: 右 5.8 m）后跨度 14–16 m，稳过 10 m 门。地形剖面按 ``_z_at`` 外推
+#: （超出剖面取末值），平地站点不受影响。
+LINE_NODE_SPAN_M = 50.0
+
+
+def _line_nodes(site: dict, lat_m: float, *, span_m: float = LINE_NODE_SPAN_M,
                 step_m: float = 1.0) -> list[list[float]]:
     """一条线/铺装的节点链：沿站点方向按 ``step_m`` 前推，横向 ``lat_m``，
     z 取该里程处的**路面高程**（坡道上必须跟着爬，否则真值点飘出路面）。"""
