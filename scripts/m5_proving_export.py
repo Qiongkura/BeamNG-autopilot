@@ -44,6 +44,11 @@ CAP_DIR = ROOT / "logs" / "m5_seg" / "proving_capture"
 POOL_DIR = ROOT / "logs" / "m5_seg" / "proving_pool"
 SITES_DIR = ROOT / "logs" / "m5_seg" / "proving_sites"
 
+#: 采集站点（与 ``m5_proving_capture.SITES`` 保持一致）。
+#: 本模块是底层库，不 import 采集脚本（避免循环依赖），故在此单列；
+#: v2 扩量新增 S4-S9（预注册修订 T16_PROVING_CAPTURE_PREREG_V2_20261108）。
+KNOWN_SITES = ("S1", "S2", "S3", "P", "S4", "S5", "S6", "S7", "S8", "S9")
+
 LINE_WIDTH_M = 0.15
 LINE_SPAN_M = 34.0
 LINE_STEP_M = 1.0
@@ -772,7 +777,7 @@ def export_cell(site: str, cell: str, built_path: str, *,
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--site", required=True, choices=("S1", "S2", "S3", "P"))
+    ap.add_argument("--site", required=True, choices=KNOWN_SITES)
     ap.add_argument("--cell", required=True)
     ap.add_argument("--built", required=True,
                     help="probe.built.json 路径（几何真值源，不重算）")

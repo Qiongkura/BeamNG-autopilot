@@ -46,6 +46,28 @@ SITES = {
            "edge_margin_m": 1.2, "split": "train"},
     "P": {"mid": [600.0, 800.0, 100.0], "dir": [0.0, 1.0, 0.0],
           "edge_margin_m": 0.6, "split": "holdout"},
+    # ── v2 扩量站点（预注册修订 T16_PROVING_CAPTURE_PREREG_V2_20261108）──
+    # 12 格矩阵实测物理上限 236 帧（12 fog 格 + 8 非 noon rain 格全 0），
+    # 要突破只能加站点。以下 6 站全部选在**实测平地**（m5_terrain_probe.py
+    # 网格 cast ray 143 点，x 300-900 / y 600-1100，这 6 点 span=0.000m），
+    # 且逐点核实：
+    #   - 距评测试车场 (500,500) >= 250m（最小 S9 602m）
+    #   - 距已有采集站 >= 100m（最小 S7 206m）
+    #   - 新站两两 >= 100m（最小 111.8m，S4/S8）
+    #   - 方向覆盖 +x/-x/+y/-y 四种，edge_margin 0.8-1.2 轮转
+    # 已排除候选：(550,750) 距 S1 仅 71m；(350,1000)/(450,800) 互距 70.7m。
+    "S4": {"mid": [450.0, 1100.0, 100.0], "dir": [1.0, 0.0, 0.0],
+           "edge_margin_m": 0.8, "split": "train"},
+    "S5": {"mid": [600.0, 1100.0, 100.0], "dir": [0.0, 1.0, 0.0],
+           "edge_margin_m": 1.0, "split": "train"},
+    "S6": {"mid": [750.0, 1100.0, 100.0], "dir": [1.0, 0.0, 0.0],
+           "edge_margin_m": 1.2, "split": "train"},
+    "S7": {"mid": [300.0, 1100.0, 100.0], "dir": [0.0, -1.0, 0.0],
+           "edge_margin_m": 0.8, "split": "train"},
+    "S8": {"mid": [850.0, 1000.0, 100.0], "dir": [0.0, 1.0, 0.0],
+           "edge_margin_m": 1.0, "split": "train"},
+    "S9": {"mid": [900.0, 1100.0, 100.0], "dir": [1.0, 0.0, 0.0],
+           "edge_margin_m": 1.2, "split": "train"},
 }
 
 TODS = {"dawn": "06:30", "noon": "12:00", "dusk": "18:30", "night": "21:30"}
@@ -68,6 +90,15 @@ def cells() -> list[str]:
 
 #: P 留出站只采预注册 §2.1 的 4 格
 P_CELLS = ("noon_clear", "noon_rain", "dusk_clear", "night_clear")
+
+#: v2 扩量只采**实测有产出**的 5 格（预注册修订 §1.2）。
+#: 移除 4 个 fog（0 产出，物理不可用）与 3 个非 noon rain（0 产出，
+#: 雨滴橙色噪点碎片化）。已有数据保留在 pool 里作为负证据，不删除。
+CELLS_V2 = ("noon_clear", "noon_rain", "dawn_clear",
+            "night_clear", "dusk_clear")
+
+#: v2 新增的训练站点（预注册修订 §1.1）。这些站只采 ``CELLS_V2``。
+V2_SITES = ("S4", "S5", "S6", "S7", "S8", "S9")
 
 CELLS_PER_SITE = 12
 
@@ -566,6 +597,10 @@ def run_site(site: str, only: tuple[str, ...] | None = None,
     if site not in SITES:
         raise SystemExit(f"未知站点 {site!r}（可选 {sorted(SITES)}）")
     todo = only or (P_CELLS if site == "P" else tuple(cells()))
+    if only is None and site in V2_SITES:
+        # v2 扩量站只采 5 个实测有产出的格（预注册修订 §1.2）；12 格里的
+        # 4 fog + 3 非 noon rain 已知 0 产出，不再浪费采集时间。
+        todo = CELLS_V2
     failed = False
     for cell in todo:
         summary = CAP_DIR / site / cell / "capture.json"

@@ -151,8 +151,12 @@ def test_frame_manifest_rejects_missing_and_malformed_digest(tmp_path):
 
 def test_sites_exclude_eval_geometry():
     m = _mod()
-    assert set(m.SITES) == {"S1", "S2", "S3", "P"}
+    # v1 四站 + v2 扩量六站（预注册修订 T16_PROVING_CAPTURE_PREREG_V2）
+    assert set(m.SITES) == {"S1", "S2", "S3", "P",
+                            "S4", "S5", "S6", "S7", "S8", "S9"}
     assert m.SITES["P"]["split"] == "holdout"
+    # 只有 P 是 holdout；其余全部 train
+    assert {n for n, s in m.SITES.items() if s["split"] == "holdout"} == {"P"}
     # 评测站点 (500,500) 不得出现在采集站里
     assert all([500.0, 500.0, 100.0] != s["mid"] for s in m.SITES.values())
 
@@ -655,3 +659,68 @@ def test_run_probe_attempt_timeout_kills_tree(tmp_path):
     listing = sp.run(["tasklist", "/FI", f"PID eq {pid}"],
                      capture_output=True, text=True, errors="replace").stdout
     assert str(pid) not in listing
+
+
+# ── v2 扩量（预注册修订 T16_PROVING_CAPTURE_PREREG_V2_20261108）─────────
+
+def test_v2_sites_are_registered_and_flat():
+    """v2 新增 6 站必须：train 划分、平地 z、方向为单位向量、间距达标。"""
+    import math
+    m = _mod()
+    v2 = ("S4", "S5", "S6", "S7", "S8", "S9")
+    assert tuple(m.V2_SITES) == v2
+    for name in v2:
+        s = m.SITES[name]
+        assert s["split"] == "train", name
+        assert abs(float(s["mid"][2]) - 100.0) < 1e-6, name
+        d = s["dir"]
+        assert abs(math.hypot(d[0], d[1]) - 1.0) < 1e-9, name
+        assert 0.8 <= float(s["edge_margin_m"]) <= 1.2, name
+
+    # 与评测试车场 (500,500) >= 250m；与已有采集站 >= 100m；新站互距 >= 100m
+    eval_site = (500.0, 500.0)
+    existing = [(300.0, 700.0), (700.0, 300.0), (500.0, 900.0), (600.0, 800.0)]
+    pts = [(float(m.SITES[n]["mid"][0]), float(m.SITES[n]["mid"][1]))
+           for n in v2]
+    for name, p in zip(v2, pts):
+        assert math.dist(p, eval_site) >= 250.0, (name, math.dist(p, eval_site))
+        assert min(math.dist(p, e) for e in existing) >= 100.0, name
+        others = [q for q in pts if q != p]
+        assert min(math.dist(p, q) for q in others) >= 100.0, name
+
+
+def test_v2_cells_are_the_five_with_measured_yield():
+    """v2 只采实测有产出的 5 格；4 fog + 3 非 noon rain 已证 0 产出。"""
+    m = _mod()
+    assert tuple(m.CELLS_V2) == ("noon_clear", "noon_rain", "dawn_clear",
+                                 "night_clear", "dusk_clear")
+    for cell in m.CELLS_V2:
+        assert cell in m.cells(), cell
+    removed = set(m.cells()) - set(m.CELLS_V2)
+    assert removed == {"dawn_fog", "dusk_fog", "night_fog", "noon_fog",
+                       "dawn_rain", "dusk_rain", "night_rain"}, removed
+
+
+def test_v2_sites_run_only_v2_cells(monkeypatch):
+    """run_site 对 v2 站只跑 5 格（不浪费时间在已证 0 产出的格上）。"""
+    m = _mod()
+    seen = []
+    monkeypatch.setattr(m, "wait_engine_gone", lambda: True)
+    monkeypatch.setattr(m, "capture",
+                        lambda site, cell, **k: seen.append((site, cell)) or 0)
+    monkeypatch.setattr(m, "CAP_DIR", Path("__nonexistent__"))
+    m.run_site("S4")
+    assert [c for _, c in seen] == list(m.CELLS_V2), seen
+
+
+def test_export_known_sites_matches_capture_sites():
+    """导出侧 KNOWN_SITES 必须与采集侧 SITES 完全一致（防加站漏改）。"""
+    import importlib.util as iu
+    root = Path(__file__).resolve().parents[1]
+    spec = iu.spec_from_file_location("mpe_sites",
+                                      str(root / "scripts" / "m5_proving_export.py"))
+    exp = iu.module_from_spec(spec)
+    spec.loader.exec_module(exp)
+    cap = _mod()
+    assert set(exp.KNOWN_SITES) == set(cap.SITES), (
+        set(exp.KNOWN_SITES) ^ set(cap.SITES))

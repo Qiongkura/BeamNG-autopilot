@@ -19,11 +19,13 @@ if str(ROOT) not in sys.path:
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import m5_proving_export as X  # noqa: E402
+import m5_proving_capture as C  # noqa: E402
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--site", required=True, choices=("S1", "S2", "S3", "P"))
+    # 站点列表从采集侧单一来源取（v2 扩量加了 S4-S9；硬编码列表会漏站）
+    ap.add_argument("--site", required=True, choices=tuple(C.SITES))
     ap.add_argument("--cell", default=None,
                     help="只导一格；缺省导该站点全部有 capture.json 的格")
     ap.add_argument("--target-frames", type=int, default=30)
