@@ -1793,3 +1793,54 @@ def test_thin_span_relax2_scope():
     src = (root / "beamng_autopilot" / "lane" / "pairing.py").read_text("utf-8")
     assert '"relax", "relax2"' in src
     assert "1.0 if _span_mode == \"relax\" else 0.8" in src
+
+
+def test_ground_profile_sampled_when_site_declares_none():
+    """回归 2026-11-08：S3 地形起伏 2.87m 而建线 z 写死 mid[2]。
+
+    proving_lane 站点规格没有 z_profile，_z_at 退回恒定 mid[2]=100——
+    贴花被拉成一张平面，土丘把它整段埋掉（近场残差 0.49m、中距 2.28m，
+    12 格 324 帧全废，占矩阵 30%）。建线前必须沿中心线采地面高程。
+    """
+    m = _load()
+
+    class Conn:
+        # 模拟 S3：s=0..36m 上一个 2.87m 的土丘，峰值在 s≈10m
+        def ground_z_at(self, x, y):
+            s = 900.0 - y  # dir=(0,-1)，mid=(500,900)
+            return 100.0 + 2.87 * max(0.0, 1.0 - abs(s - 10.0) / 12.0)
+
+    site = {"mid": [500.0, 900.0, 100.0], "dir": [0.0, -1.0, 0.0]}
+    m._sample_ground_profile(Conn(), site)
+    assert site["ground_profile"]["status"] == "measured"
+    assert site["ground_profile"]["z_span_m"] > 2.0
+    assert site["z_profile"], "z_profile 必须写入，否则 _z_at 仍退回平地"
+    # 建线节点必须跟着地形爬（峰值处明显高于 mid[2]）
+    nodes = m._line_nodes(site, 0.0)
+    zs = [n[2] for n in nodes]
+    assert max(zs) - min(zs) > 2.0, "节点 z 未跟随地形"
+    assert max(zs) > 102.0
+
+
+def test_ground_profile_unknown_is_not_treated_as_flat():
+    """cast ray 全失败时不得写 z_profile（UNKNOWN != 平地）。"""
+    m = _load()
+
+    class Conn:
+        def ground_z_at(self, x, y):
+            return None
+
+    site = {"mid": [500.0, 900.0, 100.0], "dir": [0.0, -1.0, 0.0]}
+    m._sample_ground_profile(Conn(), site)
+    assert site["ground_profile"]["status"] == "unknown"
+    assert "z_profile" not in site
+    # 退回原行为（恒定 mid z），但状态已记录为 unknown
+    assert m._z_at(site, 10.0) == pytest.approx(100.0)
+
+
+def test_build_scenario_samples_ground_only_for_sites_without_profile():
+    root = Path(__file__).resolve().parents[1]
+    src = (root / "scripts" / "m5_controlled_scenes.py").read_text("utf-8")
+    # 已有 z_profile（road network 规划）的站点不得被 cast ray 覆盖
+    assert 'if not (_site.get("z_profile") or []):' in src
+    assert "_sample_ground_profile(conn, _site)" in src

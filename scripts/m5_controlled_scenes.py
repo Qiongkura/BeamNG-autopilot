@@ -268,11 +268,18 @@ SCENES: dict[str, dict] = {
     # 纯 GridMap 浅色地面 + BEAMNG_CV_WHITE=0 反而给出两条 30m+ solid、
     # 12/12 双侧 pair。`pave_width_m` 仍保留为可选（默认不设），但默认
     # 试车场不铺装；需要时由场景规格显式打开。
-    "proving_lane": {"lines": [("white", +1, "left"), ("yellow", -1, "right")]},
+    # line_width_m：实测渲染宽度（2026-11-08）。line_yellow_double 在
+    # 0.15m 声明下渲染出 0.225m 实心条带（2181 样本，5-20m 反投影，
+    # med=0.2248 / p25=0.178 / p75=0.244）——标签若仍按 0.15 合成，
+    # 就只覆盖真实漆线的 2/3，模型被教成"画细线"。线宽是场景规格适配
+    # （与 east/utah 的 0.40m 同理），不是降门。
+    "proving_lane": {"lines": [("white", +1, "left"), ("yellow", -1, "right")],
+                     "line_width_m": 0.225},
     # 仅左线的试车场变体（预注册 A1 对照实验①）：几何/约定与 proving_lane
     # 完全一致，但不生成右线——用于判定两线场景里右线位置的橙色是否真的
     # 由右线节点生成。诊断用途，不进认证/训练池。
-    "proving_lane_left": {"lines": [("white", +1, "left")]},
+    "proving_lane_left": {"lines": [("white", +1, "left")],
+                          "line_width_m": 0.225},
     "known_no_line": {"lines": []},
     "occluded_line": {"lines": [("white", +1, "left")], "occluder": True},
     "slope_curve": {"lines": [("white", +1, "left"), ("yellow", -1, "right")]},
@@ -724,6 +731,55 @@ def right_lane_lats(half_width_m: float,
     return left_lat, right_lat
 
 
+def _sample_ground_profile(conn, site: dict, *, span_m: float = 36.0,
+                           step_m: float = 2.0) -> dict:
+    """沿站点中心线采样地面高度，写入 ``site["z_profile"]``。
+
+    **为什么需要**（2026-11-08 实测）：S3 站点 (500,900) 处地形有 2.87 m
+    起伏（峰值在 s≈10m），而 ``proving_lane`` 的站点规格没有 z_profile，
+    ``_z_at`` 退回恒定 ``mid[2]=100``——贴花被拉成一张平面，土丘把它整段
+    埋掉。后果是近场真值残差 0.49 m、中距 2.28 m，12 格 324 帧全废（占
+    矩阵 30%）。这不是门的问题，是"真值线不在路面上"。
+
+    采样失败（cast ray 返回 nil / 无连接）时**不写** z_profile，保持原
+    行为并记录 `ground_profile.status="unknown"`——UNKNOWN 不当作平地。
+    """
+    mid = np.asarray(site["mid"], dtype=float)
+    if mid.size < 3:
+        site["ground_profile"] = {"status": "unknown", "why": "mid.z missing"}
+        return site
+    d = _unit(site["dir"])
+    prof: list[list[float]] = []
+    failed = 0
+    s = 0.0
+    while s <= span_m:
+        x = float(mid[0] + d[0] * s)
+        y = float(mid[1] + d[1] * s)
+        try:
+            gz = conn.ground_z_at(x, y)
+        except Exception:  # noqa: BLE001
+            gz = None
+        if gz is None or not np.isfinite(float(gz)):
+            failed += 1
+        else:
+            prof.append([round(s, 3), float(gz)])
+        s += step_m
+    if not prof:
+        site["ground_profile"] = {"status": "unknown",
+                                  "why": "no finite ground sample",
+                                  "samples_failed": failed}
+        return site
+    site["z_profile"] = prof
+    zs = [p[1] for p in prof]
+    site["ground_profile"] = {
+        "status": "measured", "samples": len(prof),
+        "samples_failed": failed, "span_m": span_m, "step_m": step_m,
+        "z_min": round(min(zs), 3), "z_max": round(max(zs), 3),
+        "z_span_m": round(max(zs) - min(zs), 3),
+    }
+    return site
+
+
 def _line_nodes(site: dict, lat_m: float, *, span_m: float = 34.0,
                 step_m: float = 1.0) -> list[list[float]]:
     """一条线/铺装的节点链：沿站点方向按 ``step_m`` 前推，横向 ``lat_m``，
@@ -795,6 +851,14 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
     record: dict = {"sites": {}, "line_instances": [], "vehicles": {}}
     occ_site = next((sites[k] for k, t in enumerate(scene_types)
                      if t == "occluded_line"), None)
+
+    # 没有 z_profile 的站点先沿中心线采地面高程（2026-11-08：S3 地形起伏
+    # 2.87m 而建线 z 写死 100.0，贴花被土丘埋掉，12 格 324 帧全废）。
+    # 已有 z_profile 的站点（road network 规划出来的）不动——它们的高程
+    # 来自真实路网，比 cast ray 更权威。
+    for _site in sites:
+        if not (_site.get("z_profile") or []):
+            _sample_ground_profile(conn, _site)
 
     def _add_road(material: str, rid: str, nodes: list, width: float,
                   priority: int) -> None:
@@ -898,10 +962,12 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                 nodes = [[float(x), float(y), float(z) + _lz]
                          for x, y, z in nodes]
             rid = f"m5_line_{name}_{role}"
-            _add_road(_MAT[kind], rid, nodes, LINE_WIDTH_M, 30 + k)
+            # 场景级线宽优先（实测渲染宽度）；未声明则用地图档案/合同宽度
+            _lw = float(spec.get("line_width_m") or LINE_WIDTH_M)
+            _add_road(_MAT[kind], rid, nodes, _lw, 30 + k)
             rec["materials"][rid] = _MAT[kind]
             inst = {"id": rid, "role": role, "material": _MAT[kind],
-                    "width_m": LINE_WIDTH_M, "lateral_m": round(lat, 3),
+                    "width_m": _lw, "lateral_m": round(lat, 3),
                     "nodes": nodes, "truth_points": _line_truth(nodes, role)}
             if _lc in ("devdist", "pairfar"):
                 # 声明线位 vs 实际线位：窄路上远线被夹回近线带时必须可见
