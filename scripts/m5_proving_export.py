@@ -385,10 +385,19 @@ def _component_scan(cam, pos, heading, line, pixels, *,
         # 2026-11-08 实测 IndexError: index 105 out of bounds for size 7——
         # 近处链点被 _project 判为 depth<=0.1 时进入退化分支即崩）
         p90 = float(np.percentile(dists, 90))
+        # **可核对带内的 p90（2026-11-08）**：整组件 p90 由近场主导——
+        # 一条从 3m 延伸到 25m 的线，近端线宽 40+px 把 p90 拉到 85–95px，
+        # 直接撞 25px 厚度门（S3 旧 12 格全灭的次因）。只在
+        # CHECK_MIN_M..CHECK_MAX_M 内取 p90，测的才是标签要覆盖的宽度。
+        px_depth = np.asarray(depth[j], float)
+        band = (px_depth >= CHECK_MIN_M) & (px_depth <= CHECK_MAX_M)
+        p90_band = (float(np.percentile(dists[band], 90))
+                    if int(band.sum()) >= 40 else None)
         if best is None or med < best["median_dist_px"]:
             best = {"delta_m": round(float(delta), 3),
                     "median_dist_px": med,
                     "dist_p90_px": p90,
+                    "dist_p90_band_px": p90_band,
                     "depths": depth[j]}
     return best if best is not None else {"delta_m": None,
                                           "median_dist_px": None,
@@ -428,6 +437,12 @@ def _assign_paint_components(paint: np.ndarray, cam, pos, heading,
         # 宽条带测成一半宽（31px 条带被测成 16px 而漏过 25px 门）
         thickness_px = 2.0 * float(best.get("dist_p90_px")
                                    or best["median_dist_px"])
+        # 带内厚度：只在可核对距离带取 p90（见 _component_scan 注释）。
+        # 带内样本不足时退回整组件值，并记 band=False 供审计。
+        _band_p90 = best.get("dist_p90_band_px")
+        band_ok = _band_p90 is not None
+        thickness_band_px = (2.0 * float(_band_p90) if band_ok
+                             else thickness_px)
         depths = best["depths"]
         span_m = (float(np.max(depths) - np.min(depths))
                   if depths is not None and len(depths) else 0.0)
@@ -435,6 +450,8 @@ def _assign_paint_components(paint: np.ndarray, cam, pos, heading,
                            "delta_m": best["delta_m"],
                            "median_dist_px": best["median_dist_px"],
                            "thickness_px": thickness_px,
+                           "thickness_band_px": thickness_band_px,
+                           "thickness_band_measured": band_ok,
                            "span_m": span_m})
     return {"components": components, "unassigned": unassigned}
 
@@ -456,8 +473,11 @@ def label_and_gate_frame(rgb, cam, pos, heading, geom) -> dict:
     # 每侧：厚度门内组件入标签；跨度门与偏移门（A1 §3）
     for role in ("left", "right"):
         comps = [c for c in assign["components"] if c["role"] == role]
+        # 厚度判据用**带内**值（只在可核对距离带取 p90）：整组件 p90 被
+        # 近场宽线主导，一条 3–25m 的线会测出 85–95px 而撞 25px 门。
+        # 带内样本不足的组件退回整组件值（thickness_band_measured=False）。
         good = [c for c in comps
-                if COMPONENT_THICKNESS_MIN_PX <= c["thickness_px"]
+                if COMPONENT_THICKNESS_MIN_PX <= c["thickness_band_px"]
                 <= COMPONENT_THICKNESS_MAX_PX]
         rejected_thick = len(comps) - len(good)
         if (not good
