@@ -288,6 +288,16 @@ SCENES: dict[str, dict] = {
     # 由右线节点生成。诊断用途，不进认证/训练池。
     "proving_lane_left": {"lines": [("white", +1, "left")],
                           "line_width_m": 0.225},
+    # 两线隔离实验（2026-11-08）：单线场景左线偏移精确为 0、双线 -0.158m，
+    # 指向"两条 DecalRoad 被引擎当成同一条路的两侧边界"。此变体保持双线
+    # 几何/材质/宽度完全不变，只把 drivability 与 render_priority 拉开——
+    # 若偏移消失，则根因确认且修法可用（仍是双线配对场景，不改预注册）。
+    # 诊断用途，不进认证/训练池。
+    "proving_lane_iso": {"lines": [("white", +1, "left"),
+                                   ("yellow", -1, "right")],
+                         "line_width_m": 0.225,
+                         "drivability_by_role": {"left": 1, "right": 2},
+                         "priority_by_role": {"left": 20, "right": 60}},
     "known_no_line": {"lines": []},
     "occluded_line": {"lines": [("white", +1, "left")], "occluder": True},
     "slope_curve": {"lines": [("white", +1, "left"), ("yellow", -1, "right")]},
@@ -869,12 +879,13 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
             _sample_ground_profile(conn, _site)
 
     def _add_road(material: str, rid: str, nodes: list, width: float,
-                  priority: int) -> None:
+                  priority: int, drivability: int = 1) -> None:
         # interpolate=False：贴花按节点间的**直线段**渲染。实测踩到——用
         # Catmull-Rom 插值时渲染线在节点之间鼓出，与"节点连线"的真值点错开
         # 2 px 以上，判定全成 PROJECTION_MISMATCH。关掉插值后定义与渲染一致。
         road = Road(material=material, rid=rid, interpolate=False,
-                    default_width=float(width), render_priority=int(priority))
+                    default_width=float(width), render_priority=int(priority),
+                    drivability=int(drivability))
         road.add_nodes(*[tuple(n) for n in nodes])
         scen.add_road(road)
 
@@ -972,10 +983,17 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
             rid = f"m5_line_{name}_{role}"
             # 场景级线宽优先（实测渲染宽度）；未声明则用地图档案/合同宽度
             _lw = float(spec.get("line_width_m") or LINE_WIDTH_M)
-            _add_road(_MAT[kind], rid, nodes, _lw, 30 + k)
+            # drivability / render_priority 可按角色覆盖（2026-11-08）：
+            # 单线场景左线偏移精确为 0、双线场景 -0.158m，指向"两条
+            # DecalRoad 被引擎当成同一条路的两侧边界"。这两个属性是
+            # 唯一还没试过的区分维度。
+            _drv = int((spec.get("drivability_by_role") or {}).get(role, 1))
+            _pri = int((spec.get("priority_by_role") or {}).get(role, 30 + k))
+            _add_road(_MAT[kind], rid, nodes, _lw, _pri, _drv)
             rec["materials"][rid] = _MAT[kind]
             inst = {"id": rid, "role": role, "material": _MAT[kind],
                     "width_m": _lw, "lateral_m": round(lat, 3),
+                    "drivability": _drv, "render_priority": _pri,
                     "nodes": nodes, "truth_points": _line_truth(nodes, role)}
             if _lc in ("devdist", "pairfar"):
                 # 声明线位 vs 实际线位：窄路上远线被夹回近线带时必须可见

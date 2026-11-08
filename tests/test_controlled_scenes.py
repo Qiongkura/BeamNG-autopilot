@@ -128,7 +128,11 @@ def test_five_scene_classes_are_specified():
                              # 2026-11-04：试车场（先铺装、再画线）
                              "proving_lane",
                              # 2026-11-07：A1 对照①（只画左线，验右线无幽灵）
-                             "proving_lane_left"}
+                             "proving_lane_left",
+                             # 2026-11-08：两线隔离实验（drivability /
+                             # render_priority 拉开，验偏移是否由两线被
+                             # 当成同一条路的两侧边界导致）
+                             "proving_lane_iso"}
     assert m.SCENES["known_no_line"]["lines"] == []
     assert m.SCENES["occluded_line"].get("occluder") is True
     assert m.SCENES["material_mix"].get("gravel") is True
