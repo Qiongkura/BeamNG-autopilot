@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -97,10 +98,27 @@ def main() -> int:
                   f"span={d[1]['span']:.3f}m z={d[1]['z_min']:.2f}")
         print(f"[terrain] -> {dst}")
     finally:
+        # 必须连引擎一起杀：conn.close() 只断开 RPC，不结束 Tech 进程。
+        # 2026-11-08 实测：探测跑完后残留 5 个 BeamNG 进程，下一次采集
+        # 直接判 "engine state unknown before attempt; refusing"。
         try:
             conn.close()
         except Exception:  # noqa: BLE001
             pass
+        if pid:
+            subprocess.run(["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
+            deadline = time.monotonic() + 60.0
+            while time.monotonic() < deadline:
+                out = subprocess.run(["tasklist"], capture_output=True,
+                                     text=True, encoding="utf-8",
+                                     errors="replace").stdout
+                if "beamng" not in out.lower():
+                    break
+                time.sleep(1.0)
+            print(f"[terrain] engine cleanup done "
+                  f"(gone={'beamng' not in out.lower()})", flush=True)
     return 0
 
 
