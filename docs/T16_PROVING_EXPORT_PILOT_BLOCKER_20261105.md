@@ -1092,3 +1092,49 @@ dusk/night 产出率低（17.8% / 30.0%），主拒因是
 `--force` 重导出才会写入。分区目前可由 `m5_proving_pool_report.py`
 按站点名恢复（SITE_SPLIT），但**训练消费前必须重导出一次**，让
 manifest 自身带分区，不能依赖"读的时候再猜"。
+
+### 33. v2 混练实验已起跑（fold A / seed 42）
+
+数据侧全部就绪，按预注册 §2 起跑第一臂。
+
+**数据集（`logs/m5_seg/trainset_t16v2/`）**
+
+| 集 | 帧数 | 来源 | 标记 |
+| --- | --- | --- | --- |
+| `proving_v2/` | **737** | 9 个 train 站 × 5 格，池 manifest 逐帧哈希核对 | `split=train` |
+| `holdout_p/` | **24** | P 站 holdout（noon_clear 10 / noon_rain 11 / night_clear 3 / dusk_clear 0） | `purpose=eval, split=holdout` |
+
+转换器 `m5_proving_trainset.py`：只收对应分区、逐帧 sha256 与池
+manifest 核对、输出 label 仅 0/1/2（line 优先于 road）。train 平铺
+（一个域 = 一个 run 目录），eval 按格分目录（P 折要能取三格子集）。
+
+**混练配方（与预注册逐项对齐，无调参）**
+
+| 项 | 值 |
+| --- | --- |
+| init | `seg_model_v28_sslA/best.pt`（sha256 `8163847d…`） |
+| 原池 run | fold A 训练部分 **56 dirs / 168 帧** |
+| proving run | 1 dir / 737 帧 |
+| 域等量 1:1 | `--run-weights` 原池各 1.0、proving = 56.0（配额∝权重） |
+| epoch / batch / lr / line-weight | 40 / 8 / 1e-3 / 2.0（冻结） |
+| split | `per-run`（理由见 §34） |
+| seed | 42 |
+| 输出 | `logs/m5_seg/seg_model_t16v2_foldA_s42/` |
+
+**基线（同一命令、同一数据、`v28_sslA`）**
+
+| 目标 | line IoU（近场） | 帧数 |
+| --- | --- | --- |
+| fold A 留出（原池） | 0.2643 | 50 |
+| P 折（noon_clear + night_clear） | 0.1568 | 13 |
+
+P 折基线只有 0.157 —— 基线模型在**未见站点的贴地近景标线**上几乎不
+工作，正是这次扩量要解决的域差。S1 转换集上基线 line IoU=0.1311。
+
+**状态**：22:47 起跑，~5 min/epoch，预计 3–4 h。seed 43 与 B/C/W 折
+按预注册要求也应各跑一臂（共 8 臂），是否全跑等第一臂的方向性结果。
+
+**注意**：预注册 §5.2 写的"宏平均 A/B/C ≥ 0.539246 − 0.005"与现有
+基线产物对不上——`eval_fold{A,B,C}.json` 的 line IoU 是
+0.2638/0.7457/0.4261，宏平均 0.4785。该阈值出处待查（可能是另一套
+评测器/指标），**在查清之前只报逐折 delta，不引用这个阈值下结论**。
