@@ -1,0 +1,103 @@
+# -*- coding: utf-8 -*-
+"""proving 池 → 训练集转换：分区硬门、标签映射、哈希核对。"""
+import importlib.util
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+def _mod():
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "mpp_trainset", str(root / "scripts" / "m5_proving_trainset.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_cell(root: Path, site: str, cell: str, *, split="train", n=2,
+               line_value=2, road_value=1):
+    d = root / site / cell
+    d.mkdir(parents=True, exist_ok=True)
+    frames = []
+    for i in range(n):
+        rgb = np.zeros((8, 6, 3), np.uint8)
+        line = np.zeros((8, 6), np.uint8)
+        road = np.zeros((8, 6), np.uint8)
+        line[2, 2] = line_value
+        road[:, :4] = road_value
+        name = f"{site}_{cell}_{i:04d}.npz"
+        np.savez_compressed(d / name, rgb=rgb, line=line, road=road)
+        frames.append({"file": name, "sha256": _sha(d / name)})
+    (d / "manifest.json").write_text(json.dumps({
+        "schema": "proving_pool_v2", "site": site, "cell": cell,
+        "split": split, "frames": frames}), encoding="utf-8")
+    return d
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.fixture()
+def pool(tmp_path, monkeypatch):
+    m = _mod()
+    monkeypatch.setattr(m, "POOL_DIR", tmp_path)
+    monkeypatch.setattr(m, "expected_cells", lambda site: ("noon_clear",))
+    return m, tmp_path
+
+
+def test_convert_label_mapping(pool, tmp_path):
+    m, root = pool
+    d = _make_cell(root, "S1", "noon_clear")
+    items, _skipped, problems = m.collect_frames(["S1"])
+    assert problems == []
+    assert len(items) == 2
+    out = m.convert(items[0], tmp_path / "out.npz")
+    z = np.load(tmp_path / "out.npz", allow_pickle=True)
+    label = z["label"]
+    assert set(np.unique(label).tolist()) <= {0, 1, 2}
+    assert label[2, 2] == 2          # line wins over road
+    assert label[0, 0] == 1          # road
+    assert label[0, 5] == 0          # neither
+    assert z["site"] == "S1" and z["cell"] == "noon_clear"
+    assert out["line_px"] == 1
+
+
+def test_holdout_site_is_refused(pool):
+    m, root = pool
+    _make_cell(root, "P", "noon_clear")
+    _items, _skipped, problems = m.collect_frames(["P"])
+    assert any("不是 train 分区" in p for p in problems)
+
+
+def test_missing_split_is_refused(pool):
+    """缺 split 说明还没重导出——不能猜，直接拒绝。"""
+    m, root = pool
+    _make_cell(root, "S1", "noon_clear", split=None)
+    _items, _skipped, problems = m.collect_frames(["S1"])
+    assert any("split=None" in p for p in problems)
+
+
+def test_hash_mismatch_is_refused(pool):
+    m, root = pool
+    d = _make_cell(root, "S1", "noon_clear")
+    doc = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
+    doc["frames"][0]["sha256"] = "0" * 64
+    (d / "manifest.json").write_text(json.dumps(doc), encoding="utf-8")
+    _items, _skipped, problems = m.collect_frames(["S1"])
+    assert any("sha256 不符" in p for p in problems)
+
+
+def test_cli_refuses_nonempty_out(pool, tmp_path, monkeypatch):
+    m, root = pool
+    _make_cell(root, "S1", "noon_clear")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "frame_00000.npz").write_bytes(b"x")
+    monkeypatch.setattr("sys.argv", ["x", "--out", str(out)])
+    with pytest.raises(SystemExit):
+        m.main()
