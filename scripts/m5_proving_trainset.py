@@ -111,6 +111,18 @@ def collect_frames(sites=None, *, purpose="train") -> tuple[list, list, list]:
     return items, skipped, problems
 
 
+def output_path(out: Path, purpose: str, site: str, cell: str,
+                index: int) -> Path:
+    """输出路径：train 平铺（一个域 = 一个 run 目录），eval 按格分目录。
+
+    eval 必须能按格取子集（预注册 §5.3 的 P 折只取 noon_clear +
+    dusk_clear + night_clear，不含 noon_rain），平铺就做不到。
+    """
+    if purpose == "eval":
+        return out / site / cell / f"frame_{index:05d}.npz"
+    return out / f"frame_{index:05d}.npz"
+
+
 def convert(item, dst: Path) -> dict:
     """单帧转换 + 校验。返回写入后的元信息。"""
     site, cell, path, entry = item
@@ -149,7 +161,7 @@ def main() -> int:
     args = ap.parse_args()
 
     out = Path(args.out)
-    if out.exists() and any(out.glob("frame_*.npz")) and not args.force:
+    if out.exists() and any(out.rglob("frame_*.npz")) and not args.force:
         raise SystemExit(f"{out} 已有帧；重转请加 --force")
     items, skipped, problems = collect_frames(args.sites, purpose=args.purpose)
     if problems:
@@ -164,8 +176,12 @@ def main() -> int:
         items = items[:args.limit]
     out.mkdir(parents=True, exist_ok=True)
     rows = []
-    for i, item in enumerate(items):
-        rows.append(convert(item, out / f"frame_{i:05d}.npz"))
+    per_cell_idx: dict = {}
+    for item in items:
+        site, cell = item[0], item[1]
+        i = per_cell_idx.get((site, cell), 0)
+        per_cell_idx[(site, cell)] = i + 1
+        rows.append(convert(item, output_path(out, args.purpose, site, cell, i)))
     by_cell: dict = {}
     for r in rows:
         key = f"{r['site']}/{r['cell']}"

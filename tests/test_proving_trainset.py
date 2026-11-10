@@ -113,3 +113,12 @@ def test_eval_purpose_takes_holdout_only(pool):
     assert {it[0] for it in items} == {"P"}
     _items, _skipped, problems = m.collect_frames(["S1"], purpose="eval")
     assert any("不是 holdout 分区" in p for p in problems)
+
+
+def test_output_layout_train_flat_eval_per_cell(tmp_path):
+    """train 一域一个 run 目录（1:1 权重靠这个）；eval 按格分目录可取子集。"""
+    m = _mod()
+    flat = m.output_path(tmp_path, "train", "S1", "noon_clear", 3)
+    assert flat == tmp_path / "frame_00003.npz"
+    nested = m.output_path(tmp_path, "eval", "P", "night_clear", 3)
+    assert nested == tmp_path / "P" / "night_clear" / "frame_00003.npz"
