@@ -48,6 +48,12 @@ def main() -> None:
                     help="enable Segmenter temporal line-mask smoothing "
                          "(component hysteresis; ablation: slightly "
                          "negative on pixel line IoU)")
+    ap.add_argument("--line-gate-road", choices=("stripped", "raw"),
+                    default="stripped",
+                    help="标线\"必须在路面上\"用哪份路面掩码：stripped=现行"
+                         "（剥土后，夜间会把路面删到个位数百分比进而删光标线）"
+                         "；raw=模型原始路面预测（预注册 "
+                         "T16_NIGHT_SOIL_STRIP_PREREG 的实验臂）")
     ap.add_argument("--ensemble-weights", default=None,
                     help="逗号分隔的集成权重（需与成员数一致；默认等权）")
     ap.add_argument("--model3", default=None,
@@ -103,19 +109,23 @@ def main() -> None:
             _w = [float(x) for x in str(args.ensemble_weights).split(",")
                   if x.strip()]
         seg = EnsembleSegmenter(model_paths=_paths, device=args.device,
-                                weights=_w)
+                                weights=_w,
+                                line_gate_road=args.line_gate_road)
         print(f"[eval] 部署集成加载: {seg.model_path}")
     else:
         seg = Segmenter(model_path=args.model, device=args.device,
-                        temporal_smooth=args.temporal)
+                        temporal_smooth=args.temporal,
+                        line_gate_road=args.line_gate_road)
         print(f"[eval] 模型加载完成: {args.model} "
-              f"(temporal_smooth={args.temporal})")
+              f"(temporal_smooth={args.temporal}, "
+              f"line_gate_road={args.line_gate_road})")
     seg2 = None
     if args.tta == "ens":
         if not args.model2:
             raise SystemExit("--tta ens 需要 --model2")
         seg2 = Segmenter(model_path=args.model2, device=args.device,
-                         temporal_smooth=args.temporal)
+                         temporal_smooth=args.temporal,
+                         line_gate_road=args.line_gate_road)
         print(f"[eval] 集成第二模型: {args.model2}")
 
     save_dir = config.LOGS_DIR / "m5_seg" / "eval"

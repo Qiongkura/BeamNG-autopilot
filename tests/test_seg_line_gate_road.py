@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -121,3 +122,12 @@ def test_raw_mode_does_not_change_the_drivable_mask():
     road_s, _ = _bare_seg("stripped")._postprocess_core(frame, road, line)
     road_r, _ = _bare_seg("raw")._postprocess_core(frame, road, line)
     assert np.array_equal(road_s, road_r)
+
+
+def test_eval_cli_exposes_the_switch_on_every_path():
+    """评估入口三条构造路径（主模型 / 部署集成 / tta 第二模型）都要接线。"""
+    root = Path(__file__).resolve().parents[1]
+    ev = (root / "scripts" / "m5_eval_seg.py").read_text(encoding="utf-8")
+    assert '"--line-gate-road"' in ev
+    assert ev.count("line_gate_road=args.line_gate_road") == 3
+    assert "line_gate_road={args.line_gate_road}" in ev   # 日志里能看出是哪臂
