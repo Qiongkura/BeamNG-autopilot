@@ -519,6 +519,34 @@ def test_capture_no_pid_leaked_engine_is_swept_by_diff(tmp_path, monkeypatch):
     assert sorted(state["killed_pids"]) == [999, 1000]
 
 
+def test_capture_retries_incomplete_summary_without_reclaim(tmp_path, monkeypatch):
+    """INCOMPLETE 的格不带 --reclaim 也应开新 attempt（run_site 的重试语义）。"""
+    fake_run, state = _fake_probe_run_factory(tmp_path)
+    m = _wire_capture(tmp_path, monkeypatch, fake_run, state)
+    cell = tmp_path / "cap" / "S1" / "noon_rain"
+    cell.mkdir(parents=True)
+    (cell / "capture.json").write_text(
+        json.dumps({"schema": "proving_capture_v2", "status": "INCOMPLETE"}),
+        encoding="utf-8")
+    assert m.capture("S1", "noon_rain") == 0
+    attempts = [p for p in cell.iterdir() if p.is_dir()]
+    assert len(attempts) == 1
+    assert json.loads((cell / "capture.json").read_text("utf-8"))["status"] == "ok"
+
+
+def test_capture_skips_ok_summary_without_reclaim(tmp_path, monkeypatch):
+    """status=ok 的历史证据默认受保护，不得被无声重采覆盖。"""
+    fake_run, state = _fake_probe_run_factory(tmp_path)
+    m = _wire_capture(tmp_path, monkeypatch, fake_run, state)
+    cell = tmp_path / "cap" / "S1" / "noon_rain"
+    cell.mkdir(parents=True)
+    (cell / "capture.json").write_text(
+        json.dumps({"schema": "proving_capture_v2", "status": "ok"}),
+        encoding="utf-8")
+    assert m.capture("S1", "noon_rain") == 1
+    assert not [p for p in cell.iterdir() if p.is_dir()]
+
+
 def test_capture_unknown_engine_enumeration_is_ownership_unverified(
         tmp_path, monkeypatch):
     """进程枚举未知（None）→ 不能建立差分基线 → 拒绝发起。"""
@@ -604,6 +632,82 @@ def test_kill_pid_tree_uses_recorded_pid(tmp_path, monkeypatch):
     assert m._kill_pid_tree(4242) is True
     assert seen["cmd"] == ["taskkill", "/PID", "4242", "/T", "/F"]
     assert seen["errors"] == "replace"
+
+
+def test_kill_pid_tree_not_found_is_success(monkeypatch):
+    """rc=128 = 进程已不存在，清理目的已达成（不是失败）。"""
+    import subprocess as sp
+    m = _mod()
+    monkeypatch.setattr(sp, "run", lambda cmd, **k: sp.CompletedProcess(
+        cmd, 128, stdout="", stderr="ERROR: not found"))
+    assert m._kill_pid_tree(4242) is True
+
+
+def test_wait_engine_gone_retries_transient_unknown(monkeypatch):
+    """一次枚举未知不得当终局；窗口内重试到明确空集合。"""
+    m = _mod()
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        return None if calls["n"] == 1 else set()
+
+    monkeypatch.setattr(m, "_game_pids", flaky)
+    assert m.wait_engine_gone(2.0) is True
+    assert calls["n"] == 2
+
+
+def test_reclaim_only_kills_recorded_leaks(tmp_path, monkeypatch):
+    """只清有归属记录的残留 PID；未记录的活进程一个都不碰。"""
+    m = _mod()
+    att = tmp_path / "S7" / "dawn_clear" / "attempt_x"
+    att.mkdir(parents=True)
+    (att / "attempt_result.json").write_text(json.dumps({
+        "engine_pid": 111, "engine_gone": False}), encoding="utf-8")
+    att2 = tmp_path / "S7" / "noon_clear" / "attempt_y"
+    att2.mkdir(parents=True)
+    (att2 / "attempt_result.json").write_text(json.dumps({
+        "engine_pid": 222, "engine_gone": True}), encoding="utf-8")
+
+    monkeypatch.setattr(m, "CAP_DIR", tmp_path)
+    live = {"now": {111, 222, 999}}
+    monkeypatch.setattr(m, "_game_pids", lambda: live["now"])
+    killed = []
+    monkeypatch.setattr(m, "_kill_pid_tree", lambda pid: killed.append(pid) or True)
+    def fake_wait(*a, **k):
+        live["now"] = set()
+        return True
+    monkeypatch.setattr(m, "wait_engine_gone", fake_wait)
+
+    assert m.reclaim_recorded_engines() is True
+    assert killed == [111]  # 222 记录为已清理、999 无记录：都不动
+
+
+def test_reclaim_never_guesses_without_live_evidence(tmp_path, monkeypatch):
+    """枚举未知 / 无匹配记录时不得动手。"""
+    m = _mod()
+    monkeypatch.setattr(m, "CAP_DIR", tmp_path)
+    monkeypatch.setattr(m, "_game_pids", lambda: None)
+    monkeypatch.setattr(m, "_kill_pid_tree", lambda pid: pytest.fail(
+        "must not kill when enumeration is unknown"))
+    assert m.reclaim_recorded_engines() is False
+
+    monkeypatch.setattr(m, "_game_pids", lambda: {555})
+    assert m.reclaim_recorded_engines() is False
+
+
+def test_engine_ready_needs_check_after_reclaim(monkeypatch):
+    """清理后必须**重新证明**为空；清理结果本身不抵充判定。"""
+    m = _mod()
+    monkeypatch.setattr(m, "wait_engine_gone", lambda *a, **k: False)
+    monkeypatch.setattr(m, "reclaim_recorded_engines", lambda **k: True)
+    assert m._engine_ready() is False
+
+    monkeypatch.setattr(m, "reclaim_recorded_engines", lambda **k: False)
+    assert m._engine_ready() is False
+
+    monkeypatch.setattr(m, "wait_engine_gone", lambda *a, **k: True)
+    assert m._engine_ready() is True
 
 
 def test_run_probe_attempt_survives_grandchild_holding_stdout(tmp_path):

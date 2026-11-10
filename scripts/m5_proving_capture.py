@@ -352,7 +352,12 @@ def _kill_pid_tree(pid: int) -> bool:
             ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=60)
-        return proc.returncode == 0
+        # rc=128 是 taskkill 的 "process not found"：目标已经不在了，
+        # 清理目的已达成。把它当失败会让"刚杀掉、枚举时还看得见"的引擎
+        # 在紧跟的 diff 清扫里被判失败（S7/dawn_clear 实测：记录 PID
+        # 38676 清理 rc=0，但清扫阶段同一 PID 已消失 → rc=128 →
+        # sweep_ok=False → ownership_unverified → 整格作废）。
+        return proc.returncode in (0, 128)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"[capture] pid-tree cleanup failed: {type(exc).__name__}: {exc}",
               flush=True)
@@ -392,17 +397,86 @@ def _write_attempt_result(attempt_dir: Path, result: dict) -> Path:
 
 
 def wait_engine_gone(timeout_s: float = 30.0) -> bool:
-    """只有明确读到空集合才返回 True；未知或超时返回 False。"""
+    """只有明确读到空集合才返回 True；未知或超时返回 False。
+
+    2026-11-10 修正：枚举偶发返回 ``None``（PowerShell ``Get-Process``
+    抖动）时旧实现**立即**判 False。一次瞬时未知就足以让后续每格的
+    预检全部拒绝（S7/dawn_clear 之后 10 格连锁 "engine state unknown"，
+    331/540 帧的批次就这么断的）。改为在超时窗口内重试：安全性不变——
+    仍然只认**明确读到**的空集合，绝不把 ``None`` 当空；只是不再把
+    一次瞬时未知当终局。
+    """
     deadline = time.monotonic() + max(0.0, float(timeout_s))
     while True:
         pids = _game_pids()
-        if pids is None:
-            return False
-        if not pids:
+        if pids is not None and not pids:
             return True
         if time.monotonic() >= deadline:
             return False
         time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+
+
+def _recorded_leaked_engines() -> set[int] | None:
+    """从历史 attempt 记录里取出**已知未清干净**的引擎 PID。
+
+    归属链：该 PID 由我们自己的探针写入 ``attempt_result.json``，且当时
+    明确记录了 ``engine_gone: false``。这不是按映像名猜测——记录本身
+    就是归属证据。读取失败返回 ``None``（不确定就不动）。
+    """
+    recorded: set[int] = set()
+    try:
+        attempts = sorted(CAP_DIR.glob("*/**/attempt_*/attempt_result.json"))
+        for path in attempts:
+            try:
+                rec = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            pid = rec.get("engine_pid")
+            if pid is None or rec.get("engine_gone") is not False:
+                continue
+            try:
+                recorded.add(int(pid))
+            except (TypeError, ValueError):
+                continue
+    except OSError:
+        return None
+    return recorded
+
+
+def reclaim_recorded_engines(*, settle_s: float = 20.0) -> bool:
+    """清理有归属记录的残留引擎；返回"此刻引擎是否确定已空"。
+
+    只杀 ``_recorded_leaked_engines()`` 里出现、且当前**仍然存活**的 PID。
+    按映像名盲杀依旧禁止（``_kill_games`` 保持 BLOCKED）。
+    """
+    live = _game_pids()
+    if live is None:
+        return False
+    if not live:
+        return True
+    recorded = _recorded_leaked_engines()
+    if recorded is None:
+        return False
+    targets = sorted(live & recorded)
+    for pid in targets:
+        print(f"[reclaim] killing recorded leaked engine pid={pid}", flush=True)
+        _kill_pid_tree(pid)
+    if not targets:
+        return False
+    return wait_engine_gone(settle_s)
+
+
+def _engine_ready() -> bool:
+    """此刻引擎状态是否**可证明**为空。
+
+    未知/占用时先尝试清理有归属记录的残留，清理后必须重新证明为空。
+    两次判定都走 ``wait_engine_gone``，不拿别的证据抵充。
+    """
+    if wait_engine_gone():
+        return True
+    if not reclaim_recorded_engines():
+        return False
+    return wait_engine_gone()
 
 
 def run_probe_attempt(cmd: list[str], log_path: Path,
@@ -455,12 +529,24 @@ def capture(site: str, cell: str, *, frames: int = 60,
     cell_dir = CAP_DIR / site / cell
     legacy_summary = cell_dir / "capture.json"
     if legacy_summary.exists() and not reclaim:
-        print(f"[audit] {site}/{cell}: 存在历史 capture.json，"
-              "默认跳过（--reclaim 显式重采，历史证据保留）", flush=True)
-        return 1
+        # 只有 status=ok 的历史证据默认受保护；INCOMPLETE 的格本来就是要
+        # 重试的（2026-11-10 实测：run_site 判定 dawn_clear 需重试，到了
+        # 这里却被"存在 capture.json"一刀切挡住，永远无法自愈）。
+        # 重试仍写新 attempt 目录；summary 只在 EVIDENCE_READY 时更新。
+        try:
+            prior = json.loads(legacy_summary.read_text(
+                encoding="utf-8")).get("status")
+        except (OSError, ValueError):
+            prior = None
+        if prior == "ok":
+            print(f"[audit] {site}/{cell}: 存在 status=ok 的 capture.json，"
+                  "默认跳过（--reclaim 显式重采，历史证据保留）", flush=True)
+            return 1
+        print(f"[retry] {site}/{cell}: 历史 status={prior!r}，"
+              "开新 attempt 重试（旧证据保留）", flush=True)
     # 差分归属基线：此刻引擎集合必须为空（wait_engine_gone 已由调用侧保证；
     # 单格 CLI 途径这里再查一次，未知/残留直接拒绝，不建立含糊基线）
-    if not wait_engine_gone():
+    if not _engine_ready():
         print("[FAIL] engine state unknown before attempt; refusing", flush=True)
         return 1
     pre_pids = _game_pids()
@@ -618,7 +704,7 @@ def run_site(site: str, only: tuple[str, ...] | None = None,
                 continue
             print(f"[retry] {site}/{cell}: status={status!r}，"
                   "开新 attempt 重试", flush=True)
-        if not wait_engine_gone():
+        if not _engine_ready():
             # An unknown process state is not permission to attach or kill.
             print(f"[FAIL] {site}/{cell}: engine state unknown or busy", flush=True)
             failed = True
