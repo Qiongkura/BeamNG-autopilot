@@ -119,3 +119,30 @@
   P 折数字不可混报。
 - `paint_appearance` 的三个消费者里，只有掩码门（本文件）改变行为；
   自动真值外观证据与导出器一致门保持原样（它们用的是白天数据口径）。
+
+## 8. 实施与验收进度（2026-11-10 收尾时）
+
+实现（两个开关都**默认关闭**，逐位保持现行行为）：
+`Segmenter(appearance_gate_rel=...)` +
+`paint_appearance.paint_like_mask(rgb, reference_mx=...)`；
+评估入口 `m5_eval_seg --appearance-gate-rel`（三条构造路径都接线）。
+
+已完成：
+
+| 项 | 结果 | 判据 |
+| --- | --- | --- |
+| P/night_clear，fold A 处理臂，两开关 | **line IoU 0.3864**（near 0.3864） | 1（≥0.25）**过** |
+| 黑盒等价性 | 开关默认值时 `paint_like_mask` 与历史逐位一致 | — |
+| 单测 | 9 项（含夜间留线/白天一致/结构条件不放宽/无参考不启用） | — |
+
+未完成（**判据 1–3 尚未全部判定，因此两个开关都还不能改成默认**）：
+1. S8/dawn、S8/dusk、S8/night 三格的判据 1（验收脚本运行到一半被中止，
+   未落盘）；
+2. 判据 2/3 需要四折处理臂模型，而 fold B 对照、fold C 处理臂
+   **在训练期间源码被改动**（`train_hist.source_unchanged=False`，
+   trainer 按设计拒绝晋级），必须重跑；fold C 对照、fold W 两臂被中止。
+   这些 run 的 checkpoint 存在但**不得用作任何证据**。
+
+重跑清单（源码稳定后一次性跑）：B 对照、C 处理、C 对照、W 处理、W 对照，
+然后 A/B/C/W 四折 × 两臂做判据 2/3。
+
