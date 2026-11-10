@@ -976,3 +976,119 @@ S3/noon_fog 一致：雾把远端线衰减到 `paint_mask` 阈值以下，可见
 - `81bb4da` S3 方向修正
 - `8744ee5` 地形跟随
 - `4c99e90` 深度分层诊断工具
+
+### 29. v2 扩量第一批：引擎泄漏连锁废掉 10/30 格
+
+按 `T16_PROVING_CAPTURE_PREREG_V2_20261108.md` §1 跑 S4–S9 共 30 格，
+第一批只成 20 格 / 331 帧。S7/dawn_clear 之后**连续 10 格**全部：
+
+```
+[FAIL] engine state unknown before attempt; refusing
+```
+
+三处根因（`30e05bc` 全部修掉，+5 回归测试）：
+
+1. `wait_engine_gone()` 对 `_game_pids()` 返回 `None`（PowerShell
+   `Get-Process` 偶发抖动）**立即**判 False。一次瞬时未知 = 之后每格
+   预检拒绝。改为超时窗口内重试，仍只认明确读到的空集合。
+2. `_kill_pid_tree()` 把 taskkill **rc=128**（process not found）当失败。
+   S7/dawn_clear 的记录 PID 38676 清理 rc=0，紧跟的 diff 清扫再看到同一
+   PID 已消失 → rc=128 → `sweep_ok=False` → `ownership_unverified` →
+   整格作废（27 帧内容本来是好的）。已清就是已清。
+3. `capture()` 见到任何 `capture.json` 就跳过，**连 INCOMPLETE 也跳过**。
+   于是 `run_site` 判定要重试的格在下一层被永久挡死，无法自愈。
+
+另加 `reclaim_recorded_engines()`：只清 `attempt_result.json` 里记录过
+`engine_pid` 且 `engine_gone=false` 的残留 PID（归属可证），清完必须
+重新证明为空才放行；按映像名盲杀仍然 BLOCKED。
+
+**修复后补采 10/10 格全部 `status=ok`**，包括此前失败的 S8 全站
+（5 格一次通过）。结论：批次失败是编排层缺陷，不是场景/采集缺陷。
+
+### 30. v2 扩量完成：train 池 737 帧（目标 710 达成）
+
+补采全部完成后（9 训练站 × 5 格 + P × 4 格 = 49 格 / 1323 源帧）：
+
+| 站点 | 分区 | 产出 | 产出率 |
+| --- | --- | --- | --- |
+| S1 | train | 57/135 | 42.2% |
+| S2 | train | 88/135 | 65.2% |
+| S3 | train | 91/135 | 67.4% |
+| S4 | train | 55/135 | 40.7% |
+| S5 | train | 101/135 | 74.8% |
+| S6 | train | 97/135 | 71.9% |
+| S7 | train | 59/135 | 43.7% |
+| S8 | train | 92/135 | 68.1% |
+| S9 | train | 97/135 | 71.9% |
+| **train 合计** | | **737/1215** | **60.7%** |
+| P | holdout | 24/108 | 22.2% |
+| **合计** | | **761/1323** | **57.5%** |
+
+按格：
+
+| 格 | 产出 | 产出率 |
+| --- | --- | --- |
+| dawn_clear | 196/243 | 80.7% |
+| noon_clear | 220/270 | 81.5% |
+| noon_rain | 216/270 | 80.0% |
+| night_clear | 81/270 | 30.0% |
+| dusk_clear | 48/270 | 17.8% |
+
+**v2 §1.4 的第一阶段目标 710 帧达成（train 737）。**
+但按同一节的规定，**`training_qualified` 仍为 false**：710 不等 1080，
+池子要可用还得走完 §2 训练协议与 §3 评测判据。该字段由
+`m5_proving_export.py` 硬编码为 false，未改。
+
+站点间产出率差异（40.7%–74.8%）与格的构成一致：S7/S4/S1 低是因为
+地形剖面与末段可见跨度，不是站点缺陷。
+
+### 31. 低照度是**物理上限**，不是掩码阈值（负结果）
+
+dusk/night 产出率低（17.8% / 30.0%），主拒因是
+`right_component_span_or_missing`（dusk 172 次、night 120 次）。
+先确认它是不是掩码阈值问题——若是，就是可直接修的召回缺口。
+
+**同一几何、不同光照下检测到的线跨度中位（全池 manifest）**：
+
+| 格 | 右线跨度 | 左线跨度 |
+| --- | --- | --- |
+| noon_clear | 23.82 m | 29.04 m |
+| dawn_clear | 18.29 m | 27.19 m |
+| dusk_clear | **9.52 m** | 12.42 m |
+| night_clear | **10.26 m** | 12.25 m |
+
+几何完全一致（同站同 dir），跨度却差 2.3 倍——纯检测损失。于是用
+三组更宽的色相/饱和度窗重跑 `label_and_gate_frame`（S8/night_clear，
+27 帧，诊断产物不进训练池）：
+
+| 掩码 | kept | 左跨度中位 | 右跨度中位 |
+| --- | --- | --- | --- |
+| baseline（s≥120,v≥30,r−b≥80） | 8/27 | 12.86 m | 11.73 m |
+| v1（s≥90,v≥20） | 8/27 | 12.86 m | 11.73 m |
+| v2（s≥80,v≥15,r−b≥60） | 12/27 | 12.92 m | 12.19 m |
+| v3（s≥70,v≥12,r−b≥50） | 12/27 | 12.92 m | 12.19 m |
+
+**放宽阈值只把 kept 从 8 抬到 12，跨度几乎不动（+0.1~0.5 m）。**
+说明远场丢的不是"颜色不达阈值的漆"，而是**漆本身在低照度下就不可见**
+（车灯/环境光衰减）。要提产出只能改光照（车灯、曝光），那会改变数据
+分布，属协议决策，不在本批范围。
+
+**这条要记住：以后不必再尝试调 `paint_mask` 阈值提升 night/dusk 产出。**
+
+### 32. pool manifest 的 `split` 曾是 null（已修）
+
+`capture.json` 只在 attempt 清单里写过 `split`，格级 summary 从来没写；
+导出读 `cap.get("split")` 得到 `None`，于是**全部** pool manifest 的
+`split=null`——预注册的 train/holdout 分区在池子里丢失。
+
+修法（`509feb6`）：
+- `capture()` 的格级 summary 补写 `split`；
+- 导出侧加 `SITE_SPLIT` 兜底（P=holdout，其余 train），让已产出的
+  manifest 重导出时能恢复分区；未知站点仍为 `None`（fail-closed）；
+- 新增 `m5_proving_pool_report.py`：按预注册矩阵逐站逐格核对，
+  缺格/schema 不符/split 与站点冲突全部显式列出并计数。
+
+**注意**：现有 49 个 manifest 里的 `split` 仍是 null，要等下一次
+`--force` 重导出才会写入。分区目前可由 `m5_proving_pool_report.py`
+按站点名恢复（SITE_SPLIT），但**训练消费前必须重导出一次**，让
+manifest 自身带分区，不能依赖"读的时候再猜"。
