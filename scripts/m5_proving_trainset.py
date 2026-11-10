@@ -22,6 +22,11 @@
 
     python scripts/m5_proving_trainset.py --out logs/m5_seg/trainset_t16v2/proving_v2
     python scripts/m5_proving_trainset.py --out /tmp/x --limit 5   # 冒烟
+    python scripts/m5_proving_trainset.py --purpose eval         --out logs/m5_seg/trainset_t16v2/holdout_p    # P 折评测集
+
+``--purpose eval`` 是 P 站（holdout）**评测**专用的转换：它只接受
+holdout 分区、产出目录带 ``purpose=eval`` 标记。训练驱动的前置门要求
+输入 manifest ``split=train``，所以评测集不可能被当训练集用。
 """
 from __future__ import annotations
 
@@ -58,20 +63,22 @@ def expected_cells(site: str) -> tuple[str, ...]:
     return tuple(C.P_CELLS) if site == "P" else tuple(C.CELLS_V2)
 
 
-def collect_frames(sites=None) -> tuple[list, list, list]:
-    """收集 train 分区的 (site, cell, path, manifest_entry)。
+def collect_frames(sites=None, *, purpose="train") -> tuple[list, list, list]:
+    """收集指定分区的 (site, cell, path, manifest_entry)。
 
-    返回 ``(items, skipped, problems)``。``problems`` 非空时调用方必须
-    失败——包括 holdout 站点、缺 split、manifest 与磁盘不一致。
+    ``purpose="train"`` 只收 train 分区；``purpose="eval"`` 只收 holdout
+    分区（P 折评测）。返回 ``(items, skipped, problems)``；``problems``
+    非空时调用方必须失败——包括分区不符、缺 split、manifest 与磁盘不一致。
     """
+    want_split = "train" if purpose == "train" else "holdout"
     items: list = []
     skipped: list = []
     problems: list = []
     wanted = tuple(sites) if sites else tuple(
-        s for s in C.SITES if C.SITES[s]["split"] == "train")
+        s for s in C.SITES if C.SITES[s]["split"] == want_split)
     for site in wanted:
-        if C.SITES[site]["split"] != "train":
-            problems.append(f"{site}: 不是 train 分区，拒绝转换")
+        if C.SITES[site]["split"] != want_split:
+            problems.append(f"{site}: 不是 {want_split} 分区，拒绝转换")
             continue
         for cell in expected_cells(site):
             manifest = POOL_DIR / site / cell / "manifest.json"
@@ -84,9 +91,9 @@ def collect_frames(sites=None) -> tuple[list, list, list]:
                 problems.append(f"{site}/{cell}: manifest 不可读 {exc}")
                 continue
             split = doc.get("split")
-            if split != "train":
+            if split != want_split:
                 problems.append(
-                    f"{site}/{cell}: split={split!r}（要求 train；"
+                    f"{site}/{cell}: split={split!r}（要求 {want_split}；"
                     f"缺 split 说明还没重导出）")
                 continue
             for entry in doc.get("frames") or []:
@@ -137,12 +144,14 @@ def main() -> int:
                     help="只转这些站点（默认全部 train 站点）")
     ap.add_argument("--limit", type=int, default=0, help="只转前 N 帧（冒烟）")
     ap.add_argument("--force", action="store_true", help="允许写非空目录")
+    ap.add_argument("--purpose", choices=("train", "eval"), default="train",
+                    help="train=只收 train 分区；eval=只收 holdout（P 折）")
     args = ap.parse_args()
 
     out = Path(args.out)
     if out.exists() and any(out.glob("frame_*.npz")) and not args.force:
         raise SystemExit(f"{out} 已有帧；重转请加 --force")
-    items, skipped, problems = collect_frames(args.sites)
+    items, skipped, problems = collect_frames(args.sites, purpose=args.purpose)
     if problems:
         print("[FAIL] 转换前置检查未通过：")
         for p in problems[:20]:
@@ -167,7 +176,8 @@ def main() -> int:
         "schema": SCHEMA,
         "out": str(out),
         "domain": "proving_v2",
-        "split": "train",
+        "purpose": args.purpose,
+        "split": "train" if args.purpose == "train" else "holdout",
         "frames": len(rows),
         "label_map": {"2": "line (pool line==2)",
                       "1": "road (pool road==1, not line)",

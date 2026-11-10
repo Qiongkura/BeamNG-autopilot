@@ -101,3 +101,15 @@ def test_cli_refuses_nonempty_out(pool, tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["x", "--out", str(out)])
     with pytest.raises(SystemExit):
         m.main()
+
+
+def test_eval_purpose_takes_holdout_only(pool):
+    """P 折评测集：只收 holdout，train 站点不得混入。"""
+    m, root = pool
+    _make_cell(root, "P", "noon_clear", split="holdout")
+    _make_cell(root, "S1", "noon_clear", split="train")
+    items, _skipped, problems = m.collect_frames(["P"], purpose="eval")
+    assert problems == []
+    assert {it[0] for it in items} == {"P"}
+    _items, _skipped, problems = m.collect_frames(["S1"], purpose="eval")
+    assert any("不是 holdout 分区" in p for p in problems)
