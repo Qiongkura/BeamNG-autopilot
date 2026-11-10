@@ -122,3 +122,21 @@ def test_output_layout_train_flat_eval_per_cell(tmp_path):
     assert flat == tmp_path / "frame_00003.npz"
     nested = m.output_path(tmp_path, "eval", "P", "night_clear", 3)
     assert nested == tmp_path / "P" / "night_clear" / "frame_00003.npz"
+
+
+def test_flat_layout_does_not_collide_across_cells(pool, tmp_path, monkeypatch):
+    """回归：平铺布局按格重置下标会让两个格写同名文件（57→18 帧）。
+
+    用 CLI 路径跑两个格，必须得到 2+2=4 个不同文件名。
+    """
+    m, root = pool
+    monkeypatch.setattr(m, "expected_cells", lambda site: ("noon_clear", "noon_rain"))
+    _make_cell(root, "S1", "noon_clear", n=2)
+    _make_cell(root, "S1", "noon_rain", n=2)
+    out = tmp_path / "out"
+    monkeypatch.setattr("sys.argv", ["x", "--out", str(out), "--sites", "S1"])
+    assert m.main() == 0
+    files = sorted(p.name for p in out.glob("frame_*.npz"))
+    assert len(files) == 4, files
+    doc = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert len({it["file"] for it in doc["items"]}) == 4

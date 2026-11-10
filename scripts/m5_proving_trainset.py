@@ -141,7 +141,7 @@ def convert(item, dst: Path) -> dict:
                         site=site, cell=cell,
                         source=path.name,
                         source_sha256=entry.get("sha256", ""))
-    return {"file": dst.name, "site": site, "cell": cell,
+    return {"file": dst.name, "rel": str(dst), "site": site, "cell": cell,
             "source": path.name, "source_sha256": entry.get("sha256"),
             "out_sha256": _sha256_file(dst),
             "line_px": int((label == 2).sum()),
@@ -177,11 +177,25 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     rows = []
     per_cell_idx: dict = {}
+    global_idx = 0
     for item in items:
         site, cell = item[0], item[1]
-        i = per_cell_idx.get((site, cell), 0)
-        per_cell_idx[(site, cell)] = i + 1
-        rows.append(convert(item, output_path(out, args.purpose, site, cell, i)))
+        if args.purpose == "eval":
+            i = per_cell_idx.get((site, cell), 0)
+            per_cell_idx[(site, cell)] = i + 1
+            dst = output_path(out, "eval", site, cell, i)
+        else:
+            # 平铺布局必须用**全局**下标：按格重置会让多个格写同名文件，
+            # 后写的覆盖先写的（2026-11-10 实测：S1 五格 57 帧只剩 18 个
+            # 文件，manifest 却记了 57 条）。
+            dst = output_path(out, "train", site, cell, global_idx)
+            global_idx += 1
+        rows.append(convert(item, dst))
+    names = [r["file"] for r in rows]
+    if len(set(names)) != len(names):
+        dupes = len(names) - len(set(names))
+        print(f"[FAIL] 输出文件名重复 {dupes} 条，拒绝写 manifest（会互相覆盖）")
+        return 1
     by_cell: dict = {}
     for r in rows:
         key = f"{r['site']}/{r['cell']}"
