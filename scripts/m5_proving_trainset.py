@@ -134,6 +134,7 @@ def convert(item, dst: Path) -> dict:
         raise ValueError(f"{path}: rgb{ rgb.shape[:2] } 与 "
                          f"line{line.shape[:2]}/road{road.shape[:2]} 不一致")
     label = np.where(line == 2, 2, np.where(road == 1, 1, 0)).astype(np.uint8)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     bad = sorted({int(v) for v in np.unique(label)} - {0, 1, 2})
     if bad:
         raise ValueError(f"{path}: 非法标签 {bad}")
@@ -191,7 +192,9 @@ def main() -> int:
             dst = output_path(out, "train", site, cell, global_idx)
             global_idx += 1
         rows.append(convert(item, dst))
-    names = [r["file"] for r in rows]
+    # 唯一性看**相对路径**：eval 每个格都从 frame_00000 起编号，文件名
+    # 跨格重名是正常的；train 平铺布局才是同目录不能重名。
+    names = [r["rel"] for r in rows]
     if len(set(names)) != len(names):
         dupes = len(names) - len(set(names))
         print(f"[FAIL] 输出文件名重复 {dupes} 条，拒绝写 manifest（会互相覆盖）")

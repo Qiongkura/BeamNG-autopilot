@@ -140,3 +140,20 @@ def test_flat_layout_does_not_collide_across_cells(pool, tmp_path, monkeypatch):
     assert len(files) == 4, files
     doc = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert len({it["file"] for it in doc["items"]}) == 4
+
+
+def test_eval_layout_writes_nested_and_allows_same_basename(pool, tmp_path, monkeypatch):
+    """eval 每格从 0 编号、文件名跨格重名是正常的，唯一性看相对路径。"""
+    m, root = pool
+    monkeypatch.setattr(m, "expected_cells", lambda site: ("noon_rain", "night_clear"))
+    _make_cell(root, "P", "noon_rain", n=2, split="holdout")
+    _make_cell(root, "P", "night_clear", n=1, split="holdout")
+    out = tmp_path / "evalout"
+    monkeypatch.setattr("sys.argv", ["x", "--out", str(out), "--sites", "P",
+                                     "--purpose", "eval"])
+    assert m.main() == 0
+    assert (out / "P" / "noon_rain" / "frame_00000.npz").is_file()
+    assert (out / "P" / "night_clear" / "frame_00000.npz").is_file()
+    doc = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert doc["purpose"] == "eval" and doc["split"] == "holdout"
+    assert len({it["rel"] for it in doc["items"]}) == 3
