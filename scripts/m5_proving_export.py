@@ -49,6 +49,13 @@ SITES_DIR = ROOT / "logs" / "m5_seg" / "proving_sites"
 #: v2 扩量新增 S4-S9（预注册修订 T16_PROVING_CAPTURE_PREREG_V2_20261108）。
 KNOWN_SITES = ("S1", "S2", "S3", "P", "S4", "S5", "S6", "S7", "S8", "S9")
 
+#: 站点 → 预注册分区（P 是唯一 holdout，其余 train）。
+#: 早期 capture.json 没有 split 字段（只写进 attempt 清单），导出侧会得到
+#: ``split=None``，池子就无法按预注册分区消费。缺失时按站点恢复，
+#: 未知站点仍为 None（fail-closed，不猜）。
+SITE_SPLIT = {name: ("holdout" if name == "P" else "train")
+              for name in KNOWN_SITES}
+
 LINE_WIDTH_M = 0.15
 LINE_SPAN_M = 34.0
 LINE_STEP_M = 1.0
@@ -731,7 +738,7 @@ def export_cell(site: str, cell: str, built_path: str, *,
     manifest = {
         "schema": "proving_pool_v2",
         "site": site, "cell": cell,
-        "split": cap.get("split"),
+        "split": cap.get("split") or SITE_SPLIT.get(site),
         "pool_status": "pilot",
         "training_qualified": False,
         "qualification_note": "pool consumption gated by T16 §6.2 repairs "

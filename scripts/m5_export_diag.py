@@ -192,7 +192,7 @@ def _built_for(site: str, cell: str) -> Path:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--site", choices=("S1", "S2", "S3", "P"))
+    ap.add_argument("--site", choices=tuple(X.KNOWN_SITES))
     ap.add_argument("--cell")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--built", default=None)

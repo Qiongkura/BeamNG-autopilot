@@ -828,3 +828,15 @@ def test_export_known_sites_matches_capture_sites():
     cap = _mod()
     assert set(exp.KNOWN_SITES) == set(cap.SITES), (
         set(exp.KNOWN_SITES) ^ set(cap.SITES))
+    # 分区映射必须与采集侧一致：唯一 holdout 是 P，其余全部 train。
+    assert exp.SITE_SPLIT == {s: cap.SITES[s]["split"] for s in cap.SITES}
+
+
+def test_capture_summary_records_split(tmp_path, monkeypatch):
+    """格级 summary 必须带预注册分区，否则导出侧只能看到 split=null。"""
+    fake_run, state = _fake_probe_run_factory(tmp_path)
+    m = _wire_capture(tmp_path, monkeypatch, fake_run, state)
+    assert m.capture("S1", "noon_rain") == 0
+    summary = json.loads((tmp_path / "cap" / "S1" / "noon_rain" / "capture.json")
+                         .read_text(encoding="utf-8"))
+    assert summary["split"] == "train"

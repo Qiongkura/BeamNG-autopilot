@@ -637,6 +637,10 @@ def capture(site: str, cell: str, *, frames: int = 60,
     new_summary = {
         "schema": "proving_capture_v2",
         "site": site, "cell": cell,
+        # split 是预注册的**分区依据**（P=holdout，其余 train）。早期 summary
+        # 只把它写进 attempt 清单，导出侧读不到 → pool manifest 里
+        # split=null，池子无法按预注册分区。这里补写。
+        "split": SITES[site]["split"],
         "status": ("ok" if result["status"] == "EVIDENCE_READY"
                    else "INCOMPLETE"),
         "attempt": attempt.name,
