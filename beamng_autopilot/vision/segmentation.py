@@ -647,7 +647,8 @@ class Segmenter:
     def __init__(self, model_path=None, device=None, use_half: bool = True,
                  temporal_smooth: bool = False, line_road_keep_frac=None,
                  line_road_elongated_frac=None, line_road_ksize=None,
-                 post_norm_width: int | None = None):
+                 post_norm_width: int | None = None,
+                 line_gate_road: str = "stripped"):
         path = Path(model_path) if model_path else default_model_path()
         if path is None:
             raise FileNotFoundError(
@@ -668,6 +669,16 @@ class Segmenter:
         # 后处理在固定宽度上运行，核大小不再随输入分辨率漂移。
         self.post_norm_width = (None if post_norm_width is None
                                 else int(post_norm_width))
+        # 标线"必须在路面上"约束用哪一份路面掩码（预注册
+        # T16_NIGHT_SOIL_STRIP_PREREG，默认 "stripped" = 现行行为）：
+        # "stripped" 用剥土后的（夜间路面整块落进土色窗口 → 路面剩 4% →
+        # 标线全被删）；"raw" 用模型原始路面预测，土肩假线交给形状门与
+        # 外观门兜底。可行驶路面掩码两种取值都一样（仍是剥过土的）。
+        if line_gate_road not in ("stripped", "raw"):
+            raise ValueError(
+                f"line_gate_road 只能是 'stripped' 或 'raw'，收到 "
+                f"{line_gate_road!r}")
+        self.line_gate_road = line_gate_road
         # Which checkpoint is loaded decides how every map behaves, so it
         # is kept on the instance: an unpinned run must be attributable
         # instead of silently using whatever happens to be deployed.
@@ -875,6 +886,7 @@ class Segmenter:
         # 铺装面上，所以在"确实是铺装路"时把土色像素从可行驶掩码里去掉；
         # 全土路（剥完不足 80%）保持原样 —— 那里土就是路面。见
         # ``strip_soil_from_road``。
+        road_raw = road
         road = strip_soil_from_road(
             road, frame_rgb,
             route_is_dirt=self.route_is_dirt)
@@ -904,7 +916,11 @@ class Segmenter:
             _kw["elongated_frac"] = self.line_road_elongated_frac
         if self.line_road_ksize is not None:
             _kw["ksize"] = self.line_road_ksize
-        line = constrain_line_to_road(line, road, **_kw)
+        # 约束输入的选择见 ``line_gate_road``（默认用剥土后的路面）。
+        # 夜间路面 HSV 落在土色窗口内，剥土会删掉 95%+ 的路面，再用它
+        # 约束就把标线整段删光（P/night 实测 line IoU 0.0000 → 0.3175）。
+        gate_road = road if self.line_gate_road == "stripped" else road_raw
+        line = constrain_line_to_road(line, gate_road, **_kw)
         line = filter_line_shape(line)
         line = self._appearance_gate_line(line, frame_rgb)
         line = self._dilate_line(line)
@@ -1259,13 +1275,15 @@ class EnsembleSegmenter:
     def __init__(self, model_paths: list[str] | None = None, *,
                  segmenters: list | None = None, device=None,
                  use_half: bool = True, post_norm_width: int | None = None,
-                 weights: list[float] | None = None):
+                 weights: list[float] | None = None,
+                 line_gate_road: str = "stripped"):
         if segmenters is None:
             if not model_paths or len(model_paths) < 2:
                 raise ValueError("EnsembleSegmenter 需要至少两个模型")
             segmenters = [
                 Segmenter(model_path=p, device=device, use_half=use_half,
-                          post_norm_width=post_norm_width)
+                          post_norm_width=post_norm_width,
+                          line_gate_road=line_gate_road)
                 for p in model_paths]
         self.segmenters = list(segmenters)
         if len(self.segmenters) < 2:
@@ -1290,6 +1308,8 @@ class EnsembleSegmenter:
             getattr(self.segmenters[0], "temporal_smooth", False))
         self.post_norm_width = getattr(
             self.segmenters[0], "post_norm_width", None)
+        self.line_gate_road = getattr(
+            self.segmenters[0], "line_gate_road", "stripped")
         self.last_timing_ms: dict = {}
         self.last_reset_errors: list[str] = []
         self.route_is_dirt = False
