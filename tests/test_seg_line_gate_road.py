@@ -131,3 +131,10 @@ def test_eval_cli_exposes_the_switch_on_every_path():
     assert '"--line-gate-road"' in ev
     assert ev.count("line_gate_road=args.line_gate_road") == 3
     assert "line_gate_road={args.line_gate_road}" in ev   # 日志里能看出是哪臂
+
+
+def test_eval_cli_exposes_the_lowlight_gate_too():
+    root = Path(__file__).resolve().parents[1]
+    ev = (root / "scripts" / "m5_eval_seg.py").read_text(encoding="utf-8")
+    assert '"--appearance-gate-rel"' in ev
+    assert ev.count("appearance_gate_rel=args.appearance_gate_rel") == 3

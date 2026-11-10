@@ -54,6 +54,9 @@ def main() -> None:
                          "（剥土后，夜间会把路面删到个位数百分比进而删光标线）"
                          "；raw=模型原始路面预测（预注册 "
                          "T16_NIGHT_SOIL_STRIP_PREREG 的实验臂）")
+    ap.add_argument("--appearance-gate-rel", action="store_true",
+                    help="低光外观门：额外接受「相对路面亮度够亮的暖白」"
+                         "（预注册 T16_APPEARANCE_GATE_LOWLIGHT_PREREG）")
     ap.add_argument("--ensemble-weights", default=None,
                     help="逗号分隔的集成权重（需与成员数一致；默认等权）")
     ap.add_argument("--model3", default=None,
@@ -110,22 +113,26 @@ def main() -> None:
                   if x.strip()]
         seg = EnsembleSegmenter(model_paths=_paths, device=args.device,
                                 weights=_w,
-                                line_gate_road=args.line_gate_road)
+                                line_gate_road=args.line_gate_road,
+                                appearance_gate_rel=args.appearance_gate_rel)
         print(f"[eval] 部署集成加载: {seg.model_path}")
     else:
         seg = Segmenter(model_path=args.model, device=args.device,
                         temporal_smooth=args.temporal,
-                        line_gate_road=args.line_gate_road)
+                        line_gate_road=args.line_gate_road,
+                        appearance_gate_rel=args.appearance_gate_rel)
         print(f"[eval] 模型加载完成: {args.model} "
               f"(temporal_smooth={args.temporal}, "
-              f"line_gate_road={args.line_gate_road})")
+              f"line_gate_road={args.line_gate_road}, "
+              f"appearance_gate_rel={args.appearance_gate_rel})")
     seg2 = None
     if args.tta == "ens":
         if not args.model2:
             raise SystemExit("--tta ens 需要 --model2")
         seg2 = Segmenter(model_path=args.model2, device=args.device,
                          temporal_smooth=args.temporal,
-                         line_gate_road=args.line_gate_road)
+                         line_gate_road=args.line_gate_road,
+                         appearance_gate_rel=args.appearance_gate_rel)
         print(f"[eval] 集成第二模型: {args.model2}")
 
     save_dir = config.LOGS_DIR / "m5_seg" / "eval"
