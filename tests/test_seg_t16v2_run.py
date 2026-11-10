@@ -76,3 +76,20 @@ def test_build_cmd_keeps_recipe_frozen(tmp_path):
     for flag in ("--aug-scale", "--line-morph", "--thin-line-labels",
                  "--arch", "--width"):
         assert flag not in joined
+
+
+def test_control_arm_uses_step_budget_and_no_weights(tmp_path):
+    """对照臂（无 proving）必须锁步数、且不带域权重。"""
+    m = _mod()
+    cmd = m.build_cmd([tmp_path / "o"], None, tmp_path / "i.pt",
+                      tmp_path / "out", 42, steps=3520)
+    joined = " ".join(cmd)
+    assert "--total-steps 3520" in joined
+    assert "--run-weights" not in joined
+    assert "--epochs 40" in joined
+    # 处理臂反过来：有域权重、无步数预算
+    cmd2 = m.build_cmd([tmp_path / "o"], tmp_path / "p", tmp_path / "i.pt",
+                       tmp_path / "out", 42, steps=3520)
+    joined2 = " ".join(cmd2)
+    assert "--run-weights 0=1.0,1=1.0" in joined2
+    assert "--total-steps" not in joined2

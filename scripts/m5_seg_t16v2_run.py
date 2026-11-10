@@ -97,7 +97,7 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def preflight(runs: list[Path], proving: Path, init: Path) -> list[str]:
+def preflight(runs: list[Path], proving: Path | None, init: Path) -> list[str]:
     """返回问题列表；非空即拒绝起跑。"""
     problems = []
     for rd in runs:
@@ -105,6 +105,10 @@ def preflight(runs: list[Path], proving: Path, init: Path) -> list[str]:
             problems.append(f"原池目录不存在: {rd}")
         elif not any(rd.glob("frame_*.npz")):
             problems.append(f"原池目录没有 frame_*.npz: {rd}")
+    if proving is None:
+        if not init.is_file():
+            problems.append(f"init checkpoint 不存在: {init}")
+        return problems
     manifest = proving / "manifest.json"
     if not manifest.is_file():
         problems.append(f"proving 池缺 manifest: {manifest}")
@@ -131,21 +135,31 @@ def preflight(runs: list[Path], proving: Path, init: Path) -> list[str]:
     return problems
 
 
-def build_cmd(runs: list[Path], proving: Path, init: Path, out: Path,
-              seed: int, *, split: str = "per-run") -> list[str]:
+def build_cmd(runs: list[Path], proving: Path | None, init: Path, out: Path,
+              seed: int, *, split: str = "per-run",
+              steps: int = 0) -> list[str]:
+    """构造训练命令。
+
+    ``proving=None`` 为**对照臂**（只用原池）；此时用 ``--total-steps``
+    对齐步数——原池只有 ~168 帧，40 epoch 只有 ~840 步，而处理臂每 epoch
+    就有 ~90 步（40 epoch 3520 步）。不锁步数就会把"训练更久"混进结论。
+    """
     py = str(ROOT / ".venv" / "Scripts" / "python.exe")
     cmd = [py, "scripts/m5_train_seg.py",
-           "--runs", *[str(p) for p in runs], str(proving),
-           "--init", str(init),
-           "--out", str(out),
-           "--epochs", str(RECIPE["epochs"]),
-           "--batch", str(RECIPE["batch"]),
-           "--lr", str(RECIPE["lr"]),
-           "--line-weight", str(RECIPE["line_weight"]),
-           "--run-weights", domain_weights(len(runs)),
-           "--split", split,
-           "--seed", str(seed),
-           "--run-id", out.name]
+           "--runs", *[str(p) for p in runs]]
+    if proving is not None:
+        cmd.append(str(proving))
+    cmd += ["--init", str(init),
+            "--out", str(out),
+            "--epochs", str(RECIPE["epochs"]),
+            "--batch", str(RECIPE["batch"]),
+            "--lr", str(RECIPE["lr"]),
+            "--line-weight", str(RECIPE["line_weight"])]
+    if proving is not None:
+        cmd += ["--run-weights", domain_weights(len(runs))]
+    else:
+        cmd += ["--total-steps", str(int(steps))]
+    cmd += ["--split", split, "--seed", str(seed), "--run-id", out.name]
     return cmd
 
 
@@ -154,7 +168,11 @@ def main() -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--fold", required=True, choices=sorted(FOLD_GROUPS))
     ap.add_argument("--seed", type=int, required=True)
-    ap.add_argument("--proving", required=True, help="转换后的 proving 训练集目录")
+    ap.add_argument("--proving", default=None,
+                    help="转换后的 proving 训练集目录；缺省=对照臂（只用原池）")
+    ap.add_argument("--steps", type=int, default=0,
+                    help="对照臂步数（--total-steps）；处理臂按 epochs 走")
+    ap.add_argument("--tag", default="", help="输出目录附加标签（对照臂用）")
     ap.add_argument("--init", default="logs/m5_seg/seg_model_v28_sslA/best.pt")
     ap.add_argument("--out", default=None)
     ap.add_argument("--registry", default=str(REGISTRY))
@@ -162,12 +180,16 @@ def main() -> int:
     args = ap.parse_args()
 
     runs = fold_runs(args.fold, parse_registry(Path(args.registry)))
-    proving = Path(args.proving)
-    if not proving.is_absolute():
-        proving = ROOT / proving
+    proving = None
+    if args.proving:
+        proving = Path(args.proving)
+        if not proving.is_absolute():
+            proving = ROOT / proving
+    elif args.steps <= 0:
+        raise SystemExit("对照臂（无 --proving）必须给 --steps 对齐步数")
     init = ROOT / args.init
     out = (ROOT / "logs" / "m5_seg" /
-           f"seg_model_t16v2_fold{args.fold}_s{args.seed}")
+           f"seg_model_t16v2_fold{args.fold}_s{args.seed}{args.tag}")
     if args.out:
         out = Path(args.out)
 
@@ -181,13 +203,15 @@ def main() -> int:
         print(f"[FAIL] 输出目录非空: {out}（换 --out 或清理后再跑）")
         return 1
 
-    cmd = build_cmd(runs, proving, init, out, args.seed)
+    cmd = build_cmd(runs, proving, init, out, args.seed, steps=args.steps)
     record = {
         "schema": "t16v2_run_v1",
+        "arm": "treatment" if proving is not None else "control",
         "fold": args.fold, "seed": int(args.seed),
         "orig_runs": [str(p.relative_to(ROOT)) for p in runs],
-        "proving": str(proving),
-        "proving_manifest_sha256": _sha256(proving / "manifest.json"),
+        "proving": str(proving) if proving else None,
+        "proving_manifest_sha256": (_sha256(proving / "manifest.json")
+                                    if proving else None),
         "init": str(init), "init_sha256": _sha256(init),
         "recipe": dict(RECIPE),
         "run_weights": domain_weights(len(runs)),
