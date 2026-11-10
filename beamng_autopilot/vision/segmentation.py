@@ -648,7 +648,8 @@ class Segmenter:
                  temporal_smooth: bool = False, line_road_keep_frac=None,
                  line_road_elongated_frac=None, line_road_ksize=None,
                  post_norm_width: int | None = None,
-                 line_gate_road: str = "stripped"):
+                 line_gate_road: str = "stripped",
+                 appearance_gate_rel: bool = False):
         path = Path(model_path) if model_path else default_model_path()
         if path is None:
             raise FileNotFoundError(
@@ -679,6 +680,11 @@ class Segmenter:
                 f"line_gate_road 只能是 'stripped' 或 'raw'，收到 "
                 f"{line_gate_road!r}")
         self.line_gate_road = line_gate_road
+        # 低光外观门（预注册 T16_APPEARANCE_GATE_LOWLIGHT_PREREG，默认
+        # False = 现行绝对判据）：绝对亮度下限 mx>=185 是白天标定的，
+        # 低光下真值漆线的通过率是 0.000，整条感知链在 dawn/dusk/night
+        # 输出 0 个标线像素。开启后额外接受"相对路面亮度够亮"的暖白像素。
+        self.appearance_gate_rel = bool(appearance_gate_rel)
         # Which checkpoint is loaded decides how every map behaves, so it
         # is kept on the instance: an unpinned run must be attributable
         # instead of silently using whatever happens to be deployed.
@@ -922,7 +928,7 @@ class Segmenter:
         gate_road = road if self.line_gate_road == "stripped" else road_raw
         line = constrain_line_to_road(line, gate_road, **_kw)
         line = filter_line_shape(line)
-        line = self._appearance_gate_line(line, frame_rgb)
+        line = self._appearance_gate_line(line, frame_rgb, road_raw)
         line = self._dilate_line(line)
         return road, line
 
@@ -949,7 +955,7 @@ class Segmenter:
         return cv2.dilate(m.astype(np.uint8),
                           np.ones((2 * k + 1, 2 * k + 1), np.uint8)).astype(bool)
 
-    def _appearance_gate_line(self, line, frame_rgb):
+    def _appearance_gate_line(self, line, frame_rgb, road=None):
         """掩码侧**外观门**（单因子开关，默认关）：标线像素必须像漆。
 
         为什么（2026-10-04 实测，R3-b + dev）：剩余未过的门是**像素精度**
@@ -964,6 +970,12 @@ class Segmenter:
         阈值只一份（`vision.paint_appearance`）。默认关：`BEAMNG_PROTOCOL=v8`
         才启用（掩码口径属冻结范围，改默认要走协议新版本）；单项 env
         `BEAMNG_LINE_APPEARANCE_GATE` 优先，供单因子测量。
+
+        ``appearance_gate_rel=True`` 时再 OR 一条**低光相对判据**（预注册
+        T16_APPEARANCE_GATE_LOWLIGHT_PREREG，默认 False）：绝对下限
+        mx>=185 是白天标定的，低光真值漆线 mx p50 只有 107–122，通过率
+        0.000（dawn/dusk/night 全灭）。参考亮度取 ``road`` 内的 mx 中位，
+        由调用方传入原始路面掩码。
         """
         from beamng_autopilot.vision import line_scope
         if not line_scope.appearance_gate_enabled():
@@ -972,7 +984,13 @@ class Segmenter:
         if not m.any():
             return m
         from beamng_autopilot.vision.paint_appearance import paint_like_mask
-        return m & paint_like_mask(frame_rgb)
+        ref = None
+        if getattr(self, "appearance_gate_rel", False) and road is not None:
+            road_b = np.asarray(road, dtype=bool)
+            if road_b.any():
+                mx = np.asarray(frame_rgb)[:, :, :3].max(axis=2)
+                ref = float(np.median(mx[road_b]))
+        return m & paint_like_mask(frame_rgb, reference_mx=ref)
 
     # ------------------------------------------------------------------
     # The post-processing STAGES as named functions (review handoff P0-3).
@@ -1276,14 +1294,16 @@ class EnsembleSegmenter:
                  segmenters: list | None = None, device=None,
                  use_half: bool = True, post_norm_width: int | None = None,
                  weights: list[float] | None = None,
-                 line_gate_road: str = "stripped"):
+                 line_gate_road: str = "stripped",
+                 appearance_gate_rel: bool = False):
         if segmenters is None:
             if not model_paths or len(model_paths) < 2:
                 raise ValueError("EnsembleSegmenter 需要至少两个模型")
             segmenters = [
                 Segmenter(model_path=p, device=device, use_half=use_half,
                           post_norm_width=post_norm_width,
-                          line_gate_road=line_gate_road)
+                          line_gate_road=line_gate_road,
+                          appearance_gate_rel=appearance_gate_rel)
                 for p in model_paths]
         self.segmenters = list(segmenters)
         if len(self.segmenters) < 2:
@@ -1310,6 +1330,8 @@ class EnsembleSegmenter:
             self.segmenters[0], "post_norm_width", None)
         self.line_gate_road = getattr(
             self.segmenters[0], "line_gate_road", "stripped")
+        self.appearance_gate_rel = bool(
+            getattr(self.segmenters[0], "appearance_gate_rel", False))
         self.last_timing_ms: dict = {}
         self.last_reset_errors: list[str] = []
         self.route_is_dirt = False
