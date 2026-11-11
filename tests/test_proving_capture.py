@@ -840,3 +840,17 @@ def test_capture_summary_records_split(tmp_path, monkeypatch):
     summary = json.loads((tmp_path / "cap" / "S1" / "noon_rain" / "capture.json")
                          .read_text(encoding="utf-8"))
     assert summary["split"] == "train"
+
+
+def test_plan_lists_exactly_the_run_all_matrix(capsys):
+    """``--plan`` must describe ``--run-all`` (S1/S2/S3 + P) and nothing else.
+
+    It used to loop all SITES x 12 cells, claiming 120 cells while the batch
+    entry captures 40; the v2 sites are on-demand via ``--run-site``.
+    """
+    m = _mod()
+    assert m.plan() == 0
+    out = capsys.readouterr().out
+    assert "40 cells" in out
+    assert "S4" not in out
+    assert "P     holdout  night_clear" in out

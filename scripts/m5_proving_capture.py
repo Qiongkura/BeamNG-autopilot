@@ -738,11 +738,18 @@ def run_all(*, reclaim: bool = False) -> int:
 
 def plan() -> int:
     print(f"{'site':5s} {'split':8s} {'cell':12s} frames_dir")
-    for name in SITES:
-        for cell in cells():
+    # Mirror ``run_all`` exactly: the v2 expansion sites (S4-S9) are captured
+    # on demand with ``--run-site`` (5 cells each), not by the batch entry.
+    # Keeping the old "all SITES x 12 cells" loop made --plan claim 120 cells
+    # while --run-all captures 40 (2026-11-07 review, TRANSITION §3.4/§6.6).
+    total = 0
+    for name in ("S1", "S2", "S3", "P"):
+        todo = P_CELLS if name == "P" else tuple(cells())
+        for cell in todo:
             print(f"{name:5s} {SITES[name]['split']:8s} {cell:12s} "
                   f"{CAP_DIR / name / cell}")
-    print(f"{len(SITES) * len(cells())} cells; env={PROVING_ENV}")
+            total += 1
+    print(f"{total} cells; env={PROVING_ENV}")
     return 0
 
 
@@ -756,7 +763,7 @@ def main() -> int:
     g.add_argument("--run-site", action="store_true",
                    help="顺序采一个站点全部条件格（P 站只采 4 个留出格）")
     g.add_argument("--run-all", action="store_true",
-                   help="S1/S2/S3 各 12 格 + P 4 格，共 36 格顺序采集")
+                   help="S1/S2/S3 各 12 格 + P 4 格，共 40 格顺序采集")
     ap.add_argument("--site", choices=tuple(SITES), default=None)
     ap.add_argument("--cell", default=None, help="例如 dawn_rain")
     ap.add_argument("--frames", type=int, default=60,
