@@ -686,6 +686,13 @@
    "prints": 0,
    "silent_except": 0
   },
+  "beamng_autopilot/planner/speed_limit.py": {
+   "except_exception": 0,
+   "lines": 210,
+   "max_func_lines": 179,
+   "prints": 0,
+   "silent_except": 0
+  },
   "beamng_autopilot/planning/__init__.py": {
    "except_exception": 0,
    "lines": 110,
