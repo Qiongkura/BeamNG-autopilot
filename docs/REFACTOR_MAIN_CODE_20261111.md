@@ -1,22 +1,25 @@
 # 主代码拆分轻量化记录（2026-11-11）
 
-> 目标：把两个最大的代码单元拆成可读、可测的方法，**不改行为**。
-> 全部改动都是"同一语句、同一顺序、同一判据"，只是换了所在函数；
-> 唯一的语义变换是 `sys.exc_info()` / `locals().get()` 两处作用域修正，
-> 已在提交说明里单独记录。
+> 目标：把最大的几个代码单元拆成可读、可测的方法，**不改行为**。
+> 原则：同一语句、同一顺序、同一判据，只是换了所在函数。
+> 唯一的语义变换是 `sys.exc_info()` / `locals()` 两处作用域修正，
+> 每处都在提交说明里单独记录。
 
 ## 1. 度量前后
 
 | 文件 | 指标 | 拆分前 | 拆分后 | 变化 |
 | --- | --- | --- | --- | --- |
-| `beamng_autopilot/planner/core.py` | `LocalPlanner.plan` | 646 行 | **225 行** | −421（−65%） |
-| | 该文件最长函数 | 646 行 | **237 行**（`_grid_path`，未改） | −409 |
-| `beamng_autopilot/fsd_drive.py` | `FSDriveSession.run` | 3433 行 | **2636 行** | −797（−23%） |
-| | 该文件最长函数 | 3433 行 | **2636 行** | −797 |
-| 全库 | 最长函数（债务棘轮分母） | 3433 行 | **2636 行** | −797（−23%） |
+| `planner/core.py` | `LocalPlanner.plan` | 646 行 | **225 行** | −421（−65%） |
+| | 该文件最长函数 | 646 行 | **225 行** | −421 |
+| `fsd_drive.py` | `FSDriveSession.run` | 3433 行 | **2497 行** | −936（−27%） |
+| | 该文件最长函数 | 3433 行 | **2497 行** | −936 |
+| `fsd_stack.py` | `FSDStack.tick` | 1378 行 | **798 行** | −580（−42%） |
+| | 该文件最长函数 | 1378 行 | **798 行** | −580 |
+| 全库 | 最长函数（债务棘轮分母） | 3433 行 | **2497 行** | −936（−27%） |
 | 全库 | `except_exception` / `silent_except` / `prints` | 331 / 58 / 169 | 331 / 58 / 169 | **不变** |
 
 债务棘轮：`m5_debt_meter.py --check` → `RESULT: OK - 没有新增债务`。
+全程没有新增文件，因此没有改动 `scripts/debt_baseline.json`。
 
 ## 2. `planner/core.py`：plan() 646 → 225
 
@@ -31,7 +34,11 @@
 在 `plan` 后续被重新赋值的局部变量；包装在调用时才读取，语义与闭包一致
 （提前捕获会读到旧值，是这次重构最容易犯的错误）。
 
-## 3. `fsd_drive.py`：run() 3433 → 2636
+`_grid_path` 另拆 237 → 40 行：`_GridFrame`（50 行）承载网格帧，
+`_grid_occupancy`（120 行）建占位/代价栅格，`_grid_astar`（79 行）跑 A*。
+三者都是纯算法，208 项离线断言直接覆盖。
+
+## 3. `fsd_drive.py`：run() 3433 → 2497
 
 | 新方法 | 行数 | 职责 | 风险类别 |
 | --- | --- | --- | --- |
@@ -39,6 +46,7 @@
 | `_apply_control_substeps` | 150 | tick 间控制子步 | 不规划、不见新证据，只用已缓存场景 |
 | `_emit_run_summary` | 90 | 行驶后计数打印 | 只读 `hist` |
 | `_finalize_session` | 102 | `finally` 收尾 | 每步独立 try/except 原样保留 |
+| `_end_zone_steer_path` | 163 | 终点区直线停靠参考 | 纯路径变换；13 入参、4 个既进又出 |
 
 ### 3.1 三处必须说明的语义变换
 
@@ -51,30 +59,66 @@
    105 个名字。缺名会在边界处立刻 `KeyError`，而不是像裸 `locals()` 那样
    静默写出缺键的遥测行。
 
-### 3.2 源码契约测试没有被改弱
+### 3.2 端点区：4 个名字既进又出
 
-`tests/test_auto_truth_export.py` 有两条用 `read_text()` 检查源码文本的
-测试（`_vis_index` 入口初始化、`close_started_game(_pids_before, ...`）。
-这次重构**保留原局部变量名**，因此两条测试原样通过——没有为了过测试去
-放宽断言。
+`steer_path` / `_end_replaced` / `_end_dir3` / `_end_dir_src` 在块前
+（3591-3600）已初始化，块内只在"进入终点区"分支里改写。四个都作为入参
+传入、作为返回值带回：分支没走时返回旧值，与原地执行完全一致。
 
-## 4. 验证
+## 4. `fsd_stack.py`：tick 1378 → 798
+
+| 新方法 | 行数 | 职责 | 边界 |
+| --- | --- | --- | --- |
+| `_perceive_heads` | 372 | 相机环 → HydraNet 各头 | 17 入参，全是原地修改的容器或只读标量；返回 `_tw` |
+| `_build_bev` | 243 | 占据栅格 + 距离/相机融合 | 9 入参；返回 range 样本 `rng` |
+
+`rng` 必须返回的原因：后续 tracker 阶段用 `locals().get("rng")` 动态读取
+（`fsd_stack.py:1685`），这是全函数唯一的 `locals()` 依赖，静态的
+"赋值后是否再读"看不到。方法内部保留同名字符串键，调用点
+`rng = self._build_bev(...)` 仍在 `if include_bev:` 内，`include_bev=False`
+时 `rng` 保持未绑定，与原语义一致。
+
+## 5. 参数/返回值怎么来的：三次假阳性后才用对分析
+
+从 300+ 行块里手工数参数不可靠，所以写了一个一次性分析器
+（`logs/_block_dataflow.py`，未入库）。它自身错了三次，每次都由测试抓出：
+
+1. **集合差**（`loads - stores`）：把 `except Exception as _exc` 和块内
+   `import` 绑定的名字当成自由变量。Python 里这两者不是 `ast.Name(Store)`。
+2. **源码顺序线性扫描**：把推导式目标当成读（元素表达式写在 `for` 之前，
+   但执行时目标先绑定），仍漏掉跨分支的读——`end_plc_cache` 在
+   `if` 分支赋值、在 `elif` 分支读取，线性扫描判成块内变量，抽出后
+   `UnboundLocalError`（32 项测试里恰好有一条端点对齐用例抓到）。
+3. **确定赋值分析**（最终版）：`if` 取两分支交集，循环与 `try` 体按
+   "可能没执行"处理，`except` 从 `try` 之前的状态起算，推导式先绑目标。
+   只有"首次读到时未确定赋值、且块前已有值"的名字才进参数表。
+
+同一个工具回头复核了已提交的 `_perceive_heads` / `_build_bev`：参数表与
+提交版本逐名一致（17 入参 + `_tw`；9 入参 + `locals()` 读的 `rng`），
+说明工具现在能复现当时的人工结论。
+
+## 6. 验证
 
 | 项 | 结果 |
 | --- | --- |
 | `tests/test_planner*.py` + `test_planning*.py` | 50 passed |
-| `tests/test_fsd_drive_pipeline.py` | 31 passed（假连接跑真实驾驶循环） |
-| `test_fsd_drive_helpers` / `test_fsd_wall_cap` / `test_shadow_state` / `test_drive_scene_type` / `test_auto_truth_export` / `test_benchmark_manifest` / `test_reference_stability` / `test_lane_geometry_check` | 全过 |
+| `tests/test_fsd_drive_pipeline.py` | 36 passed（假连接跑真实驾驶循环） |
+| fsd_stack 相关 15 个测试文件 | 314 passed |
+| `test_auto_truth_export` / `test_shadow_state` / `test_drive_scene_type` / `test_fsd_drive_helpers` / `test_fsd_wall_cap` 等 8 个文件 | 161 passed |
 | `scripts/m5_offline_validate.py` | 208 项 `ALL PASS` |
 | `scripts/check_t16_regression.py` | 7 组 `PASS` |
 | `scripts/m5_debt_meter.py --check` | `OK - 没有新增债务` |
-| `scripts/check_commit_scope.py` | 每个提交单模块 |
+| `scripts/check_commit_scope.py --last 1` | 每个提交单模块 |
 
-## 5. 未完成项（下一阶段）
+源码契约测试没有被改弱：`test_auto_truth_export.py` 两条 `read_text()`
+断言、`test_controlled_scenes.py` 两条 `fsd_stack.py` 文本断言都原样通过，
+没有为了过测试放宽任何一条。
 
-`run()` 的 2636 行里，**驾驶主循环主体**仍是单个 `while`，约 2400 行。
-它的 230 条顶层语句共享约 370 个每 tick 临时变量，继续按"参数进、返回值出"
-拆会退化成几十个参数的函数——那不是轻量化，是把复杂度换个地方。
+## 7. 未完成项（下一阶段）
+
+`run()` 仍有 2497 行，其中驾驶主循环主体约 2200 行。剩下的都是细粒度、
+共享约 370 个每 tick 临时变量的语句；继续按"参数进、返回值出"拆会退化成
+几十个参数的函数——那不是轻量化，是把复杂度换个地方。
 
 正确做法是一次**状态对象重构**：
 
@@ -83,11 +127,16 @@
 2. 每 tick 的临时量留在方法内，不进对象；
 3. 按阶段拆成 `_tick_perception` / `_tick_arbiter` / `_tick_lateral` /
    `_tick_longitudinal` / `_tick_telemetry`；
-4. 每一步都用 `test_fsd_drive_pipeline.py` 的 31 项 + T16 `drive` 组验收。
+4. 每一步都用 `test_fsd_drive_pipeline.py` 的 36 项 + T16 `drive` 组验收。
 
-这一步风险显著高于本次（要改约 2000 行的变量解析），必须有 live 复跑
-预算，不能只靠离线 fixture。**建议单独立项，不要和功能改动的批次混在一起。**
+这一步风险显著高于已完成的拆分（要改约 2000 行的变量解析），必须有 live
+复跑预算，不能只靠离线 fixture。**建议单独立项，不要和功能改动的批次混在一起。**
 
-同类的下一个目标：`fsd_stack.py::FSDStack.tick`（1378 行）、
-`autopilot.py::AutopilotSession._control_tick`（1192 行）、
-`planner/core.py::LocalPlanner._grid_path`（237 行，纯算法，风险最低）。
+其余候选（按风险从低到高）：
+
+| 函数 | 行数 | 备注 |
+| --- | --- | --- |
+| `lane/reference.py::select_lane_reference` | 374 | 纯函数，planner 50 项 + 208 项离线断言覆盖 |
+| `fsd_drive.py::_prewarm_and_place` | 324 | 启动阶段，pipeline 测试覆盖 |
+| `autopilot.py::_control_tick` | 1192 | 旧控制环；除 `test_head_trace` 外几乎无直接测试，**需要 live 预算** |
+| `vision/heads/semantic.py::run` | 350 | 纯视觉头，需确认语义输出契约测试 |
