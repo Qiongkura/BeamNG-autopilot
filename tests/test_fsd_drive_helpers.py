@@ -729,3 +729,60 @@ def test_scenario_setup_reports_failed_build(tmp_path):
     assert ok is False
     assert record["scenario"]["loaded"] is False
     assert record["scenario"]["error"]
+
+
+class _EnvConn:
+    """Minimal BeamNG connection for the TOD/weather readback record."""
+
+    class _Env:
+        def set_weather_preset(self, name):
+            self.weather = name
+
+        def set_tod(self, tod):
+            self.tod = tod
+
+        def get_tod(self):
+            return {"timeStr": "12:00:01"}
+
+    class _Control:
+        def __init__(self, weather):
+            self.weather = weather
+
+        def queue_lua_command(self, *a, **k):
+            if self.weather is None:
+                raise RuntimeError("weather state unavailable")
+            return self.weather
+
+    def __init__(self, weather="rainy"):
+        self.bng = SimpleNamespace(env=self._Env(),
+                                   control=self._Control(weather))
+
+
+def _env_args(wx="rainy"):
+    return SimpleNamespace(
+        scenario_json=None, map=None, tod="12:00", weather_preset=wx,
+        teleport=None, mat_white=None, mat_yellow=None, mat_pave=None,
+        mat_gravel=None)
+
+
+def test_environment_record_carries_weather_readback(monkeypatch):
+    """§6.4: 天气读回必须来自引擎侧状态，而不是请求回声。"""
+    monkeypatch.setattr(fsd_drive.time, "sleep", lambda _s: None)
+    args = _env_args()
+    record: dict = {}
+    fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
+        _EnvConn("rainy"), args, record)
+    env = record["environment"]
+    assert env["tod"] == "12:00" and env["tod_after"] == "12:00:01"
+    assert env["weather_preset"] == "rainy"
+    assert env["weather_after"] == "rainy"
+
+
+def test_environment_record_weather_readback_failure_is_none(monkeypatch):
+    """读回失败记 None（评分侧 fail-closed），不把请求回声伪装成读回。"""
+    monkeypatch.setattr(fsd_drive.time, "sleep", lambda _s: None)
+    args = _env_args()
+    record: dict = {}
+    fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
+        _EnvConn(None), args, record)
+    assert record["environment"]["weather_after"] is None
