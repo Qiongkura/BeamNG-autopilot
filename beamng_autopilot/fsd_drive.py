@@ -1575,6 +1575,295 @@ class FSDriveSession:
             stack.range_prov.arm_replay_capture(Path(args.out).parent / "range_replay")
         return rule_planner, stack, e2e_rt, bc_rt, dqn_rt
 
+    def _save_probe_tick(self, out, state, ticks, t0) -> None:
+        """Save one live frame for offline marking replay (read-only).
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。Only runs when the
+        caller already has a frame; failures are warned once and never stop
+        placement.
+        """
+        # 回放诊断（预注册 T16_MARKING_REPLAY）：保存 live 原始帧 + 位姿
+        # + 相机模型，供离线 detect_lines 回放。只读，不影响放置。
+        _pf_dir = getattr(getattr(self, "args", None),
+                          "pairing_probe_frames_dir", None)
+        if _pf_dir and out is not None and out.frame is not None:
+            try:
+                _fp = (Path(str(_pf_dir))
+                       / f"frame_{int(ticks):05d}.npz")
+                _fp.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    _fp,
+                    frame=np.asarray(out.frame, dtype=np.uint8),
+                    pos=np.asarray(state.pos, dtype=float),
+                    heading=float(state.heading),
+                    cam=np.array([out.cam], dtype=object),
+                    t=float(time.time() - t0))
+            except (OSError, ValueError, TypeError) as _pfe:
+                if not globals().get("_PAIR_FRAME_WARNED"):
+                    print(f"[fsd-drive] probe frames save failed: "
+                          f"{type(_pfe).__name__}: {_pfe}", flush=True)
+                    globals()["_PAIR_FRAME_WARNED"] = True
+
+    def _write_pairing_probe(self, out, state, ticks, t0) -> None:
+        """Append one pairing-probe record (research arm, default off).
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。Read-only: it records
+        the pairing decision and rejection counters, never feeds control.
+        """
+        # 配对探针（研究臂，2026-11-04 预注册 T16_LANE_PAIRING_
+        # ROBUSTNESS_PREREG）：逐 tick 只读记录配对决策与拒绝计数，
+        # 不参与控制。默认关闭；路径由 --pairing-probe-out 指定。
+        _pp_out = getattr(getattr(self, "args", None),
+                          "pairing_probe_out", None)
+        if _pp_out and out is not None:
+            try:
+                _ppdbg = out.meta.get("lane_pair_debug") or {}
+                _prec = {
+                    "t": round(time.time() - t0, 3),
+                    "pos": [round(float(x), 3) for x in state.pos],
+                    "heading": round(float(state.heading), 4),
+                    "src": out.meta.get("lane_src_sel"),
+                    "paired": bool(getattr(out, "lane_paired", False)),
+                    "lane_dev_m": out.meta.get("lane_dev_m"),
+                    "pair": _ppdbg,
+                }
+                with open(str(_pp_out), "a",
+                          encoding="utf-8") as _pf:
+                    _pf.write(json.dumps(_prec, ensure_ascii=False, default=str) + "\n")
+            except (OSError, ValueError, TypeError) as _ppe:
+                if not globals().get("_PAIR_PROBE_WARNED"):
+                    print(f"[fsd-drive] pairing probe write failed: "
+                          f"{type(_ppe).__name__}: {_ppe}", flush=True)
+                    globals()["_PAIR_PROBE_WARNED"] = True
+
+    def _print_placement_diag(self, out, state, ticks) -> None:
+        """Print the every-20-ticks placement diagnostic line.
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。A diagnostic failure
+        prints its own error and is otherwise ignored.
+        """
+        if ticks % 20 == 0:
+            try:
+                _sem_pw = out.head_outputs.get("semantic")
+                _lm_pw = ((getattr(_sem_pw, "masks", {}) or {})
+                          .get("line")) if _sem_pw is not None else None
+                _mk_pw = painted_line_markings(
+                    _sem_pw, out.cam, state.pos,
+                    float(state.heading),
+                    ground_z=(float(state.pos[2])
+                              - config.EGO_ORIGIN_GROUND_GAP_M),
+                    rgb=out.frame) if _sem_pw is not None\
+                    and out.cam is not None else []
+                _body_pw = body_pose_cross_depth_m(
+                    np.asarray(state.pos, dtype=float),
+                    float(state.heading),
+                    getattr(out, "lane_left", None),
+                    getattr(out, "lane_right", None))
+                _pdbg_pw = out.meta.get("lane_pair_debug") or {}
+                _fdbg_pw = out.meta.get("lane_fusion_debug") or {}
+                print("[fsd-drive] placement diag: "
+                      f"src={out.meta.get('lane_src_sel')} "
+                      f"paired={getattr(out, 'lane_paired', None)} "
+                      f"paired_meta={out.meta.get('lane_paired')} "
+                      f"line_px={int(np.count_nonzero(_lm_pw)) if _lm_pw is not None else 0} "
+                      f"marks={len(_mk_pw or [])} "
+                      f"body_cross={float(_body_pw):.2f} "
+                      f"centered={_sensor_lane_is_centered(out, state.pos, float(state.heading))} "
+                      f"lane_dev={out.meta.get('lane_dev_m')} "
+                      f"pair_mode={_pdbg_pw.get('mode')} "
+                      f"pair_rejects={_pdbg_pw.get('pair_rejects')} "
+                      f"fusion={_fdbg_pw.get('mode')}",
+                      flush=True)
+            except Exception as _pde:
+                print(f"[fsd-drive] placement diag failed: {_pde}",
+                      flush=True)
+
+    def _place_ego(self, conn, stack, out, state, ticks) -> bool:
+        """Try one perception-only ego placement; True = already centred.
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。Returns True only
+        when the pose already fits the observed lane (the caller then leaves
+        the warm-up loop); every other path either teleports, holds, or
+        records why it cannot, and returns False.
+        """
+        try:
+            if _sensor_lane_is_centered(
+                    out, state.pos, float(state.heading)):
+                print("[fsd-drive] perception lane placement "
+                      "already centered; no teleport needed")
+                return True
+            _plc_dbg: dict = {}
+            sp_tgt = painted_line_lane_center(
+                out.head_outputs.get("semantic"),
+                out.cam, state.pos,
+                float(state.heading),
+                ground_z=(float(state.pos[2])
+                          - config.EGO_ORIGIN_GROUND_GAP_M),
+                marks=((out.head_outputs.get("semantic")
+                        .meta.get("markings", []))
+                       if out.head_outputs.get("semantic")
+                       is not None else None),
+                rgb=out.frame, debug=_plc_dbg)
+            if ticks % 20 == 0:
+                print(f"[fsd-drive] plc target={sp_tgt} "
+                      f"dbg={_plc_dbg}", flush=True)
+            align_dbg: dict = {}
+            needs = _pose_needs_alignment(
+                out, state.pos,
+                float(state.heading), dbg=align_dbg)
+            nudge = (_alignment_nudge_m(
+                out, state.pos,
+                float(state.heading)) if needs else None)
+            self._apply_alignment(
+                conn, stack, out, state, ticks, sp_tgt, needs, nudge,
+                align_dbg)
+        except Exception as _spe:
+            print(f"[fsd-drive] placement attempt failed: "
+                  f"{_spe}")
+        return False
+
+    def _apply_alignment(self, conn, stack, out, state, ticks, sp_tgt,
+                         needs, nudge, align_dbg) -> None:
+        """Act on the pose-alignment decision: hold, teleport, or wait.
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。Never drives unplaced:
+        every branch either keeps the brake on or teleports onto the
+        boundary-anchored nudge and waits for the paired confirmation frame.
+        """
+        if sp_tgt is not None and not needs:
+            # The pose already fits the observed lane (the
+            # paint cluster reads "already on the perceived
+            # centre" and the geometry agrees): just wait
+            # for the paired confirmation frame.
+            if ticks % 20 == 0:
+                print("[fsd-drive] pose fits the lane "
+                      f"({align_dbg}); holding for the "
+                      "paired confirmation frame",
+                      flush=True)
+        elif needs and nudge is not None:
+            _nd = float(np.hypot(
+                nudge[0] - float(state.pos[0]),
+                nudge[1] - float(state.pos[1])))
+            if _nd < 0.35:
+                if ticks % 20 == 0:
+                    print(f"[fsd-drive] nudge reached "
+                          f"({_nd:.2f} m) geom="
+                          f"{align_dbg}; holding",
+                          flush=True)
+            else:
+                conn.safe_teleport(
+                    nudge[0], nudge[1],
+                    heading_deg=math.degrees(
+                        float(state.heading)))
+                try:
+                    stack.reset_temporal()
+                except Exception:
+                    pass
+                _pw_teleported = True
+                print(f"[fsd-drive] perception lane "
+                      f"alignment -> "
+                      f"({nudge[0]:.1f}, "
+                      f"{nudge[1]:.1f}) d={_nd:.2f} "
+                      f"geom={align_dbg}; "
+                      "awaiting paired-body confirmation",
+                      flush=True)
+        elif needs:
+            # No boundary-anchored nudge available (yaw /
+            # body failure, or both sides inside the band):
+            # hold and wait for a frame where the geometry
+            # and the placement target agree.  Never drive
+            # unplaced.
+            if ticks % 20 == 0:
+                print(f"[fsd-drive] alignment pending "
+                      f"geom={align_dbg}; holding",
+                      flush=True)
+            # Do not release the brake yet.  The next
+            # fresh tick must publish a paired sensor lane
+            # and prove the full body fits inside it.
+        elif ticks % 20 == 0:
+            _canon = ((out.head_outputs.get("semantic")
+                       .meta.get("markings", []))
+                      if out.head_outputs.get("semantic")
+                      is not None else [])
+            _canon_summ = []
+            try:
+                _lf2 = np.array([-math.sin(float(state.heading)),
+                                 math.cos(float(state.heading))])
+                for _m in _canon:
+                    _w2 = np.asarray(_m.world, dtype=float)
+                    if _w2.ndim != 2 or len(_w2) < 2:
+                        continue
+                    _lat2 = float(np.median(
+                        (_w2[:, :2]
+                         - np.asarray(state.pos[:2]))
+                        @ _lf2))
+                    _canon_summ.append(
+                        f"{_m.kind}/{getattr(_m, 'color', '?')}"
+                        f"/{_lat2:+.2f}/n{len(_w2)}")
+            except Exception:
+                pass
+            print("[fsd-drive] painted-line placement "
+                  "unavailable; "
+                  f"src={out.meta.get('lane_src_sel')} "
+                  f"lane_pts={0 if getattr(out, 'lane_ref', None) is None else len(out.lane_ref)} "
+                  f"canon={len(_canon)} "
+                  f"[{'; '.join(_canon_summ[:6])}]; "
+                  "holding brake", flush=True)
+
+    def _prewarm_outcome(self, conn, out, placed, fwd_gear, wall_hit,
+                         t0) -> tuple:
+        """Finish the warm-up: log, honour the deadline, release or abort.
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。A deadline always wins
+        over collection-mode ``allow_unplaced``; strict sensor mode never
+        returns ``placed=False`` with a success code.
+        """
+        print(f"[fsd-drive] pipeline warm: "
+              f"{time.time() - t0:.1f}s, "
+              f"object_head={bool(out is not None and out.meta.get('object_head'))}, "
+              f"placed={placed}")
+        # Deadline has priority over collection-mode allow_unplaced: a timed-out
+        # placement must never be reclassified as a successful unplaced run.
+        if wall_hit():
+            conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                         parkingbrake=1.0, gear=fwd_gear)
+            return out, False, 3
+        if not placed:
+            strict_sensor = bool(
+                getattr(self.args, "strict", False)
+                and str(getattr(self.args, "lane_mode", "")) == "sensor")
+            if getattr(self.args, "allow_unplaced", False):
+                # Explicit collection mode only: a dataset capture may
+                # start before the lane is visible, but it must never be
+                # mistaken for a valid strict driving run.
+                print("[fsd-drive] lane placement failed - continuing "
+                      "UNPLACED (--allow-unplaced collection mode)")
+                return out, False, 0
+            if strict_sensor:
+                print("[fsd-drive] ABORT: strict sensor lane placement "
+                      "failed - the car will NOT drive unplaced")
+                conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                             parkingbrake=1.0, gear=fwd_gear)
+                conn.step(3)
+                return out, False, 2
+            print("[fsd-drive] ABORT: lane placement failed after "
+                  f"{PLACEMENT_HOLD_S:.0f}s - the car will NOT drive "
+                  "unplaced from the road centre line")
+            conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                         parkingbrake=1.0, gear=fwd_gear)
+            conn.step(3)
+            return out, False, 2
+        if wall_hit():
+            return out, False, 3
+        conn.control(throttle=0.0, brake=0.0, steering=0.0,
+                     parkingbrake=0.0, gear=fwd_gear)
+        conn.step(3)
+        try:
+            wd_heartbeat(conn)
+        except Exception:
+            pass
+        return out, placed, 0
+
     def _prewarm_and_place(self, conn, stack, nav_route, fwd_gear,
                            *, wall_hit=None):
         """Warm sensors and place the ego using perception-only geometry.
@@ -1598,27 +1887,9 @@ class FSDriveSession:
             _pw_ticks = 0
             _pw_teleported = False
             while True:
-                # 回放诊断（预注册 T16_MARKING_REPLAY）：保存 live 原始帧 + 位姿
-                # + 相机模型，供离线 detect_lines 回放。只读，不影响放置。
-                _pf_dir = getattr(getattr(self, "args", None),
-                                  "pairing_probe_frames_dir", None)
-                if _pf_dir and _pw_out is not None and _pw_out.frame is not None:
-                    try:
-                        _fp = (Path(str(_pf_dir))
-                               / f"frame_{int(_pw_ticks):05d}.npz")
-                        _fp.parent.mkdir(parents=True, exist_ok=True)
-                        np.savez_compressed(
-                            _fp,
-                            frame=np.asarray(_pw_out.frame, dtype=np.uint8),
-                            pos=np.asarray(_pw_state.pos, dtype=float),
-                            heading=float(_pw_state.heading),
-                            cam=np.array([_pw_out.cam], dtype=object),
-                            t=float(time.time() - _pw_t0))
-                    except (OSError, ValueError, TypeError) as _pfe:
-                        if not globals().get("_PAIR_FRAME_WARNED"):
-                            print(f"[fsd-drive] probe frames save failed: "
-                                  f"{type(_pfe).__name__}: {_pfe}", flush=True)
-                            globals()["_PAIR_FRAME_WARNED"] = True
+                if _pw_out is not None:
+                    self._save_probe_tick(
+                        _pw_out, _pw_state, _pw_ticks, _pw_t0)
                 if _wall_hit():
                     print("[fsd-drive] 墙钟上限到达（放置阶段）：未获得放置",
                           flush=True)
@@ -1644,31 +1915,8 @@ class FSDriveSession:
                     # 推理失败，同时不让 AttributeError 之类变成整轮崩溃
                     # （2026-11-05 复核）。
                     _pw_out = None
-                # 配对探针（研究臂，2026-11-04 预注册 T16_LANE_PAIRING_
-                # ROBUSTNESS_PREREG）：逐 tick 只读记录配对决策与拒绝计数，
-                # 不参与控制。默认关闭；路径由 --pairing-probe-out 指定。
-                _pp_out = getattr(getattr(self, "args", None),
-                                  "pairing_probe_out", None)
-                if _pp_out and _pw_out is not None:
-                    try:
-                        _ppdbg = _pw_out.meta.get("lane_pair_debug") or {}
-                        _prec = {
-                            "t": round(time.time() - _pw_t0, 3),
-                            "pos": [round(float(x), 3) for x in _pw_state.pos],
-                            "heading": round(float(_pw_state.heading), 4),
-                            "src": _pw_out.meta.get("lane_src_sel"),
-                            "paired": bool(getattr(_pw_out, "lane_paired", False)),
-                            "lane_dev_m": _pw_out.meta.get("lane_dev_m"),
-                            "pair": _ppdbg,
-                        }
-                        with open(str(_pp_out), "a",
-                                  encoding="utf-8") as _pf:
-                            _pf.write(json.dumps(_prec, ensure_ascii=False, default=str) + "\n")
-                    except (OSError, ValueError, TypeError) as _ppe:
-                        if not globals().get("_PAIR_PROBE_WARNED"):
-                            print(f"[fsd-drive] pairing probe write failed: "
-                                  f"{type(_ppe).__name__}: {_ppe}", flush=True)
-                            globals()["_PAIR_PROBE_WARNED"] = True
+                self._write_pairing_probe(
+                    _pw_out, _pw_state, _pw_ticks, _pw_t0)
                 if _wall_hit():
                     print("[fsd-drive] 墙钟上限到达（放置阶段）：未获得放置",
                           flush=True)
@@ -1678,153 +1926,12 @@ class FSDriveSession:
                     and _pw_out.meta.get("object_head"))
                 if (_pw_out is not None and _pw_out.frame is not None
                         and _pw_ticks >= PLACEMENT_SKIP_TICKS):
-                    if _pw_ticks % 20 == 0:
-                        try:
-                            _sem_pw = _pw_out.head_outputs.get("semantic")
-                            _lm_pw = ((getattr(_sem_pw, "masks", {}) or {})
-                                      .get("line")) if _sem_pw is not None else None
-                            _mk_pw = painted_line_markings(
-                                _sem_pw, _pw_out.cam, _pw_state.pos,
-                                float(_pw_state.heading),
-                                ground_z=(float(_pw_state.pos[2])
-                                          - config.EGO_ORIGIN_GROUND_GAP_M),
-                                rgb=_pw_out.frame) if _sem_pw is not None\
-                                and _pw_out.cam is not None else []
-                            _body_pw = body_pose_cross_depth_m(
-                                np.asarray(_pw_state.pos, dtype=float),
-                                float(_pw_state.heading),
-                                getattr(_pw_out, "lane_left", None),
-                                getattr(_pw_out, "lane_right", None))
-                            _pdbg_pw = _pw_out.meta.get("lane_pair_debug") or {}
-                            _fdbg_pw = _pw_out.meta.get("lane_fusion_debug") or {}
-                            print("[fsd-drive] placement diag: "
-                                  f"src={_pw_out.meta.get('lane_src_sel')} "
-                                  f"paired={getattr(_pw_out, 'lane_paired', None)} "
-                                  f"paired_meta={_pw_out.meta.get('lane_paired')} "
-                                  f"line_px={int(np.count_nonzero(_lm_pw)) if _lm_pw is not None else 0} "
-                                  f"marks={len(_mk_pw or [])} "
-                                  f"body_cross={float(_body_pw):.2f} "
-                                  f"centered={_sensor_lane_is_centered(_pw_out, _pw_state.pos, float(_pw_state.heading))} "
-                                  f"lane_dev={_pw_out.meta.get('lane_dev_m')} "
-                                  f"pair_mode={_pdbg_pw.get('mode')} "
-                                  f"pair_rejects={_pdbg_pw.get('pair_rejects')} "
-                                  f"fusion={_fdbg_pw.get('mode')}",
-                                  flush=True)
-                        except Exception as _pde:
-                            print(f"[fsd-drive] placement diag failed: {_pde}",
-                                  flush=True)
-                    try:
-                        if _sensor_lane_is_centered(
-                                _pw_out, _pw_state.pos,
-                                float(_pw_state.heading)):
-                            _percep_ok = True
-                            print("[fsd-drive] perception lane placement "
-                                  "already centered; no teleport needed")
-                            break
-                        _plc_dbg: dict = {}
-                        _sp_tgt = painted_line_lane_center(
-                            _pw_out.head_outputs.get("semantic"),
-                            _pw_out.cam, _pw_state.pos,
-                            float(_pw_state.heading),
-                            ground_z=(float(_pw_state.pos[2])
-                                      - config.EGO_ORIGIN_GROUND_GAP_M),
-                            marks=((_pw_out.head_outputs.get("semantic")
-                                    .meta.get("markings", []))
-                                   if _pw_out.head_outputs.get("semantic")
-                                   is not None else None),
-                            rgb=_pw_out.frame, debug=_plc_dbg)
-                        if _pw_ticks % 20 == 0:
-                            print(f"[fsd-drive] plc target={_sp_tgt} "
-                                  f"dbg={_plc_dbg}", flush=True)
-                        _align_dbg: dict = {}
-                        _needs = _pose_needs_alignment(
-                            _pw_out, _pw_state.pos,
-                            float(_pw_state.heading), dbg=_align_dbg)
-                        _nudge = (_alignment_nudge_m(
-                            _pw_out, _pw_state.pos,
-                            float(_pw_state.heading)) if _needs else None)
-                        if _sp_tgt is not None and not _needs:
-                            # The pose already fits the observed lane (the
-                            # paint cluster reads "already on the perceived
-                            # centre" and the geometry agrees): just wait
-                            # for the paired confirmation frame.
-                            if _pw_ticks % 20 == 0:
-                                print("[fsd-drive] pose fits the lane "
-                                      f"({_align_dbg}); holding for the "
-                                      "paired confirmation frame",
-                                      flush=True)
-                        elif _needs and _nudge is not None:
-                            _nd = float(np.hypot(
-                                _nudge[0] - float(_pw_state.pos[0]),
-                                _nudge[1] - float(_pw_state.pos[1])))
-                            if _nd < 0.35:
-                                if _pw_ticks % 20 == 0:
-                                    print(f"[fsd-drive] nudge reached "
-                                          f"({_nd:.2f} m) geom="
-                                          f"{_align_dbg}; holding",
-                                          flush=True)
-                            else:
-                                conn.safe_teleport(
-                                    _nudge[0], _nudge[1],
-                                    heading_deg=math.degrees(
-                                        float(_pw_state.heading)))
-                                try:
-                                    stack.reset_temporal()
-                                except Exception:
-                                    pass
-                                _pw_teleported = True
-                                print(f"[fsd-drive] perception lane "
-                                      f"alignment -> "
-                                      f"({_nudge[0]:.1f}, "
-                                      f"{_nudge[1]:.1f}) d={_nd:.2f} "
-                                      f"geom={_align_dbg}; "
-                                      "awaiting paired-body confirmation",
-                                      flush=True)
-                        elif _needs:
-                            # No boundary-anchored nudge available (yaw /
-                            # body failure, or both sides inside the band):
-                            # hold and wait for a frame where the geometry
-                            # and the placement target agree.  Never drive
-                            # unplaced.
-                            if _pw_ticks % 20 == 0:
-                                print(f"[fsd-drive] alignment pending "
-                                      f"geom={_align_dbg}; holding",
-                                      flush=True)
-                            # Do not release the brake yet.  The next
-                            # fresh tick must publish a paired sensor lane
-                            # and prove the full body fits inside it.
-                        elif _pw_ticks % 20 == 0:
-                            _canon = ((_pw_out.head_outputs.get("semantic")
-                                       .meta.get("markings", []))
-                                      if _pw_out.head_outputs.get("semantic")
-                                      is not None else [])
-                            _canon_summ = []
-                            try:
-                                _lf2 = np.array([-math.sin(float(_pw_state.heading)),
-                                                 math.cos(float(_pw_state.heading))])
-                                for _m in _canon:
-                                    _w2 = np.asarray(_m.world, dtype=float)
-                                    if _w2.ndim != 2 or len(_w2) < 2:
-                                        continue
-                                    _lat2 = float(np.median(
-                                        (_w2[:, :2]
-                                         - np.asarray(_pw_state.pos[:2]))
-                                        @ _lf2))
-                                    _canon_summ.append(
-                                        f"{_m.kind}/{getattr(_m, 'color', '?')}"
-                                        f"/{_lat2:+.2f}/n{len(_w2)}")
-                            except Exception:
-                                pass
-                            print("[fsd-drive] painted-line placement "
-                                  "unavailable; "
-                                  f"src={_pw_out.meta.get('lane_src_sel')} "
-                                  f"lane_pts={0 if getattr(_pw_out, 'lane_ref', None) is None else len(_pw_out.lane_ref)} "
-                                  f"canon={len(_canon)} "
-                                  f"[{'; '.join(_canon_summ[:6])}]; "
-                                  "holding brake", flush=True)
-                    except Exception as _spe:
-                        print(f"[fsd-drive] placement attempt failed: "
-                              f"{_spe}")
+                    self._print_placement_diag(
+                        _pw_out, _pw_state, _pw_ticks)
+                    if self._place_ego(
+                            conn, stack, _pw_out, _pw_state, _pw_ticks):
+                        _percep_ok = True
+                        break
                 if _elapsed > PLACEMENT_HOLD_S and _head_live:
                     # Yellow/US paint can appear a few ticks after the
                     # object head is live.  In strict sensor mode a failed
@@ -1845,50 +1952,8 @@ class FSDriveSession:
                         break
                 conn.control(throttle=0.0, brake=1.0, steering=0.0,
                              parkingbrake=1.0, gear=fwd_gear)
-            print(f"[fsd-drive] pipeline warm: "
-                  f"{time.time() - _pw_t0:.1f}s, "
-                  f"object_head={bool(_pw_out is not None and _pw_out.meta.get('object_head'))}, "
-                  f"placed={_percep_ok}")
-            # Deadline has priority over collection-mode allow_unplaced: a timed-out
-            # placement must never be reclassified as a successful unplaced run.
-            if _wall_hit():
-                conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                             parkingbrake=1.0, gear=fwd_gear)
-                return _pw_out, False, 3
-            if not _percep_ok:
-                _strict_sensor = bool(
-                    getattr(self.args, "strict", False)
-                    and str(getattr(self.args, "lane_mode", "")) == "sensor")
-                if getattr(self.args, "allow_unplaced", False):
-                    # Explicit collection mode only: a dataset capture may
-                    # start before the lane is visible, but it must never be
-                    # mistaken for a valid strict driving run.
-                    print("[fsd-drive] lane placement failed - continuing "
-                          "UNPLACED (--allow-unplaced collection mode)")
-                    return _pw_out, False, 0
-                if _strict_sensor:
-                    print("[fsd-drive] ABORT: strict sensor lane placement "
-                          "failed - the car will NOT drive unplaced")
-                    conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                                 parkingbrake=1.0, gear=fwd_gear)
-                    conn.step(3)
-                    return _pw_out, False, 2
-                print("[fsd-drive] ABORT: lane placement failed after "
-                      f"{PLACEMENT_HOLD_S:.0f}s - the car will NOT drive "
-                      "unplaced from the road centre line")
-                conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                             parkingbrake=1.0, gear=fwd_gear)
-                conn.step(3)
-                return _pw_out, False, 2
-            if _wall_hit():
-                return _pw_out, False, 3
-            conn.control(throttle=0.0, brake=0.0, steering=0.0,
-                         parkingbrake=0.0, gear=fwd_gear)
-            conn.step(3)
-            try:
-                wd_heartbeat(conn)
-            except Exception:
-                pass
+            return self._prewarm_outcome(
+                conn, _pw_out, _percep_ok, fwd_gear, _wall_hit, _pw_t0)
         except Exception as _pw_e:
             print(f"[fsd-drive] ABORT: pre-warm/placement failed: {_pw_e}",
                   flush=True)
