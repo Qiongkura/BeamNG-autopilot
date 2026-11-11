@@ -5059,536 +5059,7 @@ class FSDriveSession:
                         _no_path_mech = "all_candidates_rejected"
                     else:
                         _no_path_mech = "no_candidates_or_unrecorded"
-                hist.append({
-                    "t": round(time.time() - t0, 3),
-                    "pos": [round(float(p), 3) for p in pos[:3]],
-                    "heading": round(float(heading), 4),
-                    "speed": round(float(v), 3),
-                    "signed": round(float(signed), 3),
-                    "level": str(verd.level),
-                    "reason": verd.reason or "-",
-                    "no_path_mechanism": _no_path_mech,
-                    "path_occ_frac": round(
-                        float(getattr(verd, "path_occupied_frac", 0.0)), 4),
-                    "corridor_open": bool(
-                        getattr(verd, "corridor_open", False)),
-                    "corridor_state": getattr(verd, "corridor_state", "unknown"),
-                    "corridor_reason": getattr(verd, "corridor_reason", ""),
-                    "corridor_evidence": getattr(verd, "corridor_evidence", {}),
-                    "effective_rule": getattr(verd, "effective_rule", None),
-                    "rules_evaluated": list(
-                        getattr(verd, "rules_evaluated", [])),
-                    "rules_unevaluated": list(
-                        getattr(verd, "rules_unevaluated", [])),
-                    "masked_hard_rules": list(
-                        getattr(verd, "masked_hard_rules", [])),
-                    # Perceived road SURFACE (2026-09-20): "on_road" /
-                    # "unknown" / "off_road" from the same 2-12 m drivable
-                    # band the lateral guard reads, plus how long it has
-                    # not read ON.  Published even when the fail-closed
-                    # response is switched off, so a run measures what the
-                    # gate WOULD have done - the off-road evidence this
-                    # replaces (``road_off``) read 0.0 m on the frames the
-                    # car was 6.96 m past the pavement edge.
-                    #
-                    # ``road_checked`` says whether the reader ran at all.
-                    # An early return ("no drivable path", "stale sensor",
-                    # "perception lane unavailable") publishes the two
-                    # defaults above, which are byte-identical to a
-                    # consulted-but-evidence-less read - three gate runs
-                    # logged four such frames and every one of them was a
-                    # pre-check return.  Never read ``road_lost_s``
-                    # without it.
-                    "road_surface": str(
-                        getattr(verd, "road_surface", "unknown")),
-                    "road_lost_s": round(
-                        float(getattr(verd, "road_lost_s", 0.0)), 3),
-                    "road_checked": int(
-                        bool(getattr(verd, "road_checked", False))),
-                    # Where the CAR BODY is, from the same grid (P1-3):
-                    # "on_road" / "off_road" / "unknown", the observed
-                    # fraction of the footprint, and how long OFF has been
-                    # confirmed.  The road_surface gate above reads a 2-12 m
-                    # band AHEAD of the car; this one reads the rectangle
-                    # the car occupies, so the two can disagree (body on
-                    # pavement while the next band is off it, and vice
-                    # versa).  ``body_off_pavement`` is the rule that stops
-                    # the car on this evidence; ``body_cov_checked`` says
-                    # whether the measurement ran at all.
-                    "body_cov_status": str(
-                        getattr(verd, "body_cov_status", "")),
-                    "body_cov_frac": getattr(verd, "body_cov_frac", None),
-                    "body_cov_observed": int(
-                        getattr(verd, "body_cov_observed", 0)),
-                    "body_cov_footprint": int(
-                        getattr(verd, "body_cov_footprint", 0)),
-                    "body_cov_observed_frac": getattr(
-                        verd, "body_cov_observed_frac", None),
-                    "body_cov_low_s": round(
-                        float(getattr(verd, "body_cov_low_s", 0.0)), 3),
-                    "body_cov_checked": int(
-                        bool(getattr(verd, "body_cov_checked", False))),
-                    "closest_obs_m": round(
-                        float(getattr(verd, "closest_obs_m", 999.0)), 3),
-                    "planner_kind": str(out.meta.get("planner", {})
-                                         .get("kind", "")),
-                    "source": str(chosen.source),
-                    "e2e": int(e2e_path is not None and len(e2e_path) >= 2),
-                    "e2e_safe": int(bool(e2e_safe)),
-                    "e2e_ms": (round(float(e2e_ms), 1)
-                               if e2e_ms is not None else None),
-                    "e2e_extent": (round(float(e2e_ext), 2)
-                                   if e2e_ext is not None else None),
-                    "e2e_reject": e2e_reject or None,
-                    "e2e_lat": (round(float(e2e_val.lateral_m), 2)
-                                if e2e_val is not None else None),
-                    "e2e_backstep": (round(float(e2e_val.backstep_m), 2)
-                                     if e2e_val is not None else None),
-                    "e2e_curv": (round(float(e2e_val.max_curvature), 4)
-                                 if e2e_val is not None else None),
-                    "bc": int(bc_path is not None and len(bc_path) >= 2),
-                    "bc_safe": int(bool(bc_safe)),
-                    "bc_steer": (round(float(bc_steer), 3)
-                                 if bc_steer is not None else None),
-                    "bc_ms": (round(float(bc_ms), 1)
-                              if bc_ms is not None else None),
-                    "bc_reject": bc_reject or None,
-                    "bc_lat": (round(float(bc_val.lateral_m), 2)
-                               if bc_val is not None else None),
-                    "bc_backstep": (round(float(bc_val.backstep_m), 2)
-                                    if bc_val is not None else None),
-                    "bc_curv": (round(float(bc_val.max_curvature), 4)
-                                if bc_val is not None else None),
-                    "dqn_act": dqn_action,
-                    "dqn_contract_ok": (
-                        int(bool(dqn_rt.contract.ok))
-                        if dqn_rt is not None
-                        and dqn_rt.contract is not None else None),
-                    "dqn_contract_reason": (
-                        dqn_rt.contract.reason or None
-                        if dqn_rt is not None
-                        and dqn_rt.contract is not None else None),
-                    "dqn_contract_warning": (
-                        dqn_rt.meta_warning or None
-                        if dqn_rt is not None else None),
-                    "dqn_contract_git": (
-                        dqn_rt.meta.get("git_commit")
-                        if dqn_rt is not None and dqn_rt.meta else None),
-                    "cls_tree": int(_cls.get("tree", 0)),
-                    "cls_guardrail": int(_cls.get("guardrail", 0)),
-                    "cls_wall": int(_cls.get("wall", 0)),
-                    "cls_tree_d": _cls_near.get("tree"),
-                    "body_lat_left": body_lat_left,
-                    "body_lat_right": body_lat_right,
-                    "body_cross_l": int(body_cross_l > 0),
-                    "body_cross_r": int(body_cross_r > 0),
-                    "painted_body_cross": int(painted_body_cross),
-                    "plc_rejected": int(plc_rejected),
-                    "end_rejected": int(end_rejected),
-                    "pl_mask": int(_pl_mask),
-                    "pl_marks": int(_pl_marks),
-                    "pl_near": int(_pl_near),
-                    "cls_guardrail_d": _cls_near.get("guardrail"),
-                    "cls_wall_d": _cls_near.get("wall"),
-                    "dqn_ms": (round(float(dqn_ms), 1)
-                               if dqn_ms is not None else None),
-                    "e2e_act": ([round(float(a), 3) for a in e2e_act]
-                                if e2e_act is not None else None),
-                    "plan_speed": round(float(plan_speed), 2),
-                    "plan_raw": round(float(plan_raw_speed), 2),
-                    "target_sm": round(float(target_sm), 2),
-                    "hard_cap": round(float(target), 3),
-                    "final_target_speed": round(float(target_sm), 3),
-                    "final_stop": bool(final_stop),
-                    "dqn_cap": (round(float(dqn_cap), 3)
-                                if math.isfinite(dqn_cap) else None),
-                    "plan_src": str(out.meta.get("plan_src", "?")),
-                    # Why the planner did (or did not) publish a path.  The
-                    # 2026-09-11 town run had 34 frames with a PAIRED
-                    # perception lane and no path at all, and the record
-                    # could not say whether the constraint layer declined
-                    # every candidate, the strict gate fired, or the fan was
-                    # empty - `n_eval = 0` in the planner meta is just its
-                    # default when no plan exists.  Publish the decision.
-                    "plan_blocked": str(out.meta.get("plan_blocked", "")),
-                    # Which constraint gate killed the candidates (P1-3):
-                    # reason -> count, {} when nothing was rejected.
-                    "plan_rejects": out.meta.get("plan_rejects"),
-                    "n_candidates": int(out.meta.get("total_candidates",
-                                                     out.n_candidates) or 0),
-                    "tick_ms": out.meta.get("tick_ms"),
-                    "perception_ms": out.meta.get("perception_ms"),
-                    "semantic_ms": out.meta.get("semantic_ms"),
-                    "segmentation_ms": out.meta.get("segmentation_ms"),
-                    "head_trace_clock": out.meta.get("head_trace_clock"),
-                    "head_source_clock_basis": out.meta.get(
-                        "head_source_clock_basis"),
-                    "tick_wall_ms": round((_tb - _f0) * 1000.0, 1),
-                    # cumulative control sub-commands (plan A2/A4); the
-                    # per-run control rate is reported in the summary
-                    "substeps": int(substeps),
-                    # Nominal 15 Hz is a request; this is what ran.
-                    "substeps_expected": _sub_digest["expected"],
-                    "substeps_shortfall": _sub_digest["shortfall"],
-                    "cmd_gap_s": _commands.gap_s,
-                    "cmd_send_ms": _commands.send_ms,
-                    "watchdog_gap_s": _wd["gap_s"],
-                    "watchdog": _wd["action"],
-                    "watchdog_braked": bool(_commands.braked),
-                    "budget_s": round(float(_budget), 3),
-                    "budget_skips": list(
-                        out.meta.get("tick_budget_skips") or []),
-                    'frame_ms': {
-                        'local': round((_ta - _f0) * 1000.0, 1),
-                        'tick': round((_tb - _ta) * 1000.0, 1),
-                        'grid_mon': round((_tc - _tb) * 1000.0, 1),
-                        'rest': round((time.time() - _tc) * 1000.0, 1),
-                    },
-                    "throttle": round(float(thr), 4),
-                    "brake": round(float(brk), 4),
-                    "steer": round(float(steer), 4),
-                    # D3 shaping evidence: the applied steering rate, its
-                    # rate of change (jerk) and the reversal guard counters
-                    "steer_rate": round(float(steer_shaper.rate), 4),
-                    "steer_jerk": round(float(
-                        (steer_shaper.rate - _sr_prev)
-                        / max(1e-3, float(dt))), 3),
-                    "steer_rev": int(steer_shaper.reversals),
-                    "steer_supp": int(steer_shaper.suppressed),
-                    # D2 evidence: the blend's terms and scheduled weights
-                    # (None while the blend is off, i.e. Pure Pursuit only)
-                    "steer_blend": steer_blend_digest,
-                    # D4 evidence: the composed longitudinal terms and the
-                    # shaped reference (None while the planner is off)
-                    "long_plan": long_digest,
-                    # D5 evidence: which situation the car believed it was in
-                    "drive_mode": (mode_policy.mode
-                                   if mode_policy is not None
-                                   else None),
-                    "mode_why": (mode_policy.reason
-                                 if mode_policy is not None
-                                 else None),
-                    "mode_switches": int(drive_modes.switches),
-                    "reversing": int(bool(reversing)),
-                    "rev_state": str(rman.state),
-                    "rev_active": int(bool(rm.active)),
-                    "rear_clear": (round(float(rear_clear_m), 2)
-                                   if rear_clear_m is not None else None),
-                    "fwd_clear": float(out.forward_clearance)
-                        if np.isfinite(out.forward_clearance) else None,
-                    # The value the safety layer actually acted on, plus
-                    # the guard's own record of what it did to get there.
-                    # ``fwd_clear`` above is the RAW heading-corridor
-                    # reading, which is not what brakes the car when a
-                    # planned path exists - without these two columns a
-                    # collision cannot be attributed to either source, and
-                    # a held/jumped reading is invisible (town run
-                    # 2026-09-20: raw read 1.20 m at 3.54 m/s with
-                    # ``emergency=0``, and the log could not say which
-                    # source the emergency layer had believed).
-                    "fwd_clear_guarded": (
-                        None if not np.isfinite(fwd_clear_guarded)
-                        else round(float(fwd_clear_guarded), 3)),
-                    "clear_src": str(clear_src),
-                    "clear_guard": clear_read.digest(),
-                    "emergency": int(bool(force_stop)),
-                    # collision evidence: None means the Damage
-                    # sensor was not attached this run
-                    "damage_total": (round(float(_damage_total), 4)
-                                     if _damage_total is not None
-                                     else None),
-                    "stuck": int(bool(stuck)),
-                    "lane_src": str(out.meta.get("lane_src", "?")),
-                    "lane_mode": str(args.lane_mode),
-                    "lane_reject": str(out.meta.get("lane_reject_reason", "")),
-                    "lane_sel": str(out.meta.get("lane_src_sel", "")),
-                    "lane_paired": int(out.meta.get("lane_paired", 0)),
-                    "lane_pair_debug": out.meta.get("lane_pair_debug"),
-                    "lane_fusion_debug": out.meta.get("lane_fusion_debug"),
-                    # Why the lane gate refused a sensor lane, with the
-                    # measured offset that caused it: without the number a
-                    # refusal cannot be told apart from a pairing error.
-                    "lane_side_off_m": out.meta.get("lane_side_off_m"),
-                    "lane_side_limit_m": out.meta.get("lane_side_limit_m"),
-                    "pair_width_m": out.meta.get("pair_width_m"),
-                    "pair_span_m": out.meta.get("pair_span_m"),
-                    "pair_conf": out.meta.get("pair_conf"),
-                    "pair_paired": out.meta.get("pair_paired"),
-                    "pair_sources": out.meta.get("pair_sources"),
-                    "lane_marks_n": out.meta.get("lane_marks_n"),
-                    "lane_from": out.meta.get("lane_from"),
-                    "lane_drivable": out.meta.get("lane_drivable"),
-                    # Learned lateral residual participation (M5-L): which
-                    # action the policy chose, and whether the monitor
-                    # accepted the shift it proposed.
-                    "lat_rl_act": _lat_rl_act,
-                    "lat_rl_ok": int(bool(_lat_rl_ok)),
-                    "lat_rl_offset": (round(float(_lat_rl.applied), 3)
-                                      if _lat_rl is not None else None),
-                    "steer_away_clamped": int(bool(_steer_away_clamped)),
-                    # Cross-tick reference stability (P1-2): which authority
-                    # the accepted reference earned, the side/centre it was
-                    # judged on, and whether the authority clamp bit.
-                    # T05 geometry baseline: which ground model and which
-                    # attitude model produced this tick's numbers.
-                    "ground_model": out.meta.get("ground_model"),
-                    "ground_z": out.meta.get("ground_z"),
-                    "ego_ground_gap_m": out.meta.get("ego_ground_gap_m"),
-                    "pose_label": out.meta.get("pose_label"),
-                    "ref_authority": out.meta.get("ref_authority"),
-                    # T02 provenance: whether the accepted reference rests on
-                    # a real two-sided measurement OF THIS TICK, and the
-                    # geometry version the planner/controller consumed.  The
-                    # ids must match between the two keys on every frame.
-                    # T06 shadow lateral state posterior (read-only):
-                    # (e, e_dot, theta, theta_dot) + covariance.  Recorded
-                    # so it can be compared against the current behaviour;
-                    # never consumed by control.
-                    "lane_shadow": out.meta.get("lane_shadow"),
-                    # T09 bounded risk output (read-only): signed gaps,
-                    # first crossing, stopping margin, evidence freshness.
-                    "lateral_risk": out.meta.get("lateral_risk"),
-                    "hold_audit": out.meta.get("hold_audit"),
-                    "lane_ref_two_sided": out.meta.get("lane_ref_two_sided"),
-                    "lane_ref_fresh_obs": out.meta.get("lane_ref_fresh_obs"),
-                    "lane_ref_inferred": out.meta.get("lane_ref_inferred"),
-                    "lane_ref_geom_id": out.meta.get("lane_ref_geom_id"),
-                    "scene_ref_geom_id": out.meta.get("scene_ref_geom_id"),
-                    "scene_ref_geom_mismatch": out.meta.get(
-                        "scene_ref_geom_mismatch"),
-                    "ref_stability_reason": out.meta.get("ref_stability_reason"),
-                    "ref_side": out.meta.get("ref_side"),
-                    "ref_lat_m": out.meta.get("ref_lat_m"),
-                    "ref_stable_ticks": out.meta.get("ref_stable_ticks"),
-                    "ref_side_flips": out.meta.get("ref_side_flips"),
-                    "ref_flip": out.meta.get("ref_flip"),
-                    "steer_authority_clamped": int(
-                        bool(_steer_authority_clamped)),
-                    # T04 terminal contract: the magnitude bound in force for
-                    # this tick's commands, what set it, and how many steps
-                    # the shaper had to clip to obey it.  A reviewer checks
-                    # these against the sent command instead of trusting the
-                    # pre-shaper clamp.
-                    "steer_authority_cap": round(float(_authority_cap), 3),
-                    "steer_authority_src": _authority_src,
-                    "steer_final_clamped": int(bool(_steer_final_clamped)),
-                    "steer_shaper": steer_shaper.digest(),
-                    # Near-field drivable evidence (P1-1): which input mode
-                    # ran, what it cost, and the 0-4 m coverage the planner
-                    # actually saw (None = nothing observed = UNKNOWN).
-                    "nearfield_mode": out.meta.get("nearfield_mode"),
-                    "nearfield_ms": out.meta.get("nearfield_ms"),
-                    "nearfield_road_px": out.meta.get("nearfield_road_px"),
-                    "nearfield_skipped": out.meta.get("nearfield_skipped"),
-                    "nearfield_error": out.meta.get("nearfield_error"),
-                    "nearfield_injected_band_m": out.meta.get(
-                        "nearfield_injected_band_m"),
-                    "nearfield_cov": out.meta.get("nearfield_cov"),
-                    # Freshness ages.  The safety monitor's "stale sensor"
-                    # verdict is `max(all head ages, range, bev, lane) >
-                    # STALE_SNAPSHOT_S`, and without these in the log a
-                    # stale run cannot be attributed at all: on 2026-09-11
-                    # 33% of town frames went stale (0% on 2026-09-07) and
-                    # the telemetry gave no way to see WHICH modality aged.
-                    "freshness": (out.meta.get("snapshot") or {}).get(
-                        "freshness"),
-                    "head_age_s": (out.meta.get("snapshot") or {}).get(
-                        "head_age_s"),
-                    # WHICH modality threw this tick.  The ages above say a
-                    # modality went stale; without the error strings the log
-                    # cannot say WHY (2026-09-20 town: range_age p50 62 s and
-                    # the YOLO head age climbing to 113 s, with `out.errors`
-                    # never published).  ``head_errors`` carries the last
-                    # exception per head (async AND sync paths), and the two
-                    # worker digests separate a CRASHED job (errors > 0) from
-                    # a WEDGED one (busy=1, in_flight_s growing, submitted
-                    # stuck) - different causes, different fixes, and the age
-                    # alone cannot tell them apart.
-                    "errors": (dict((out.meta.get("snapshot") or {})
-                                    .get("errors") or {}) or None),
-                    "head_errors": out.meta.get("head_errors"),
-                    "head_worker": out.meta.get("head_worker"),
-                    "range_worker": out.meta.get("range_worker"),
-                    # Scheduler record: WHY each head did or did not run
-                    # this tick - cadence, budget deferral, keep-alive
-                    # forced refresh, async in flight / failed - with the
-                    # compute time it actually spent.  The ages say a
-                    # modality went stale and the errors say it did not
-                    # throw; this is the third answer, and the one that
-                    # separates "not scheduled" from "worker never
-                    # finished" from "finished but not published".
-                    "head_sched": out.meta.get("head_sched"),
-                    "range_sched": out.meta.get("range_sched"),
-                    "range_timing": out.meta.get("range_timing"),
-                    "range_age_basis": out.meta.get("range_age_basis"),
-                    # Line-evidence provenance (plan phase E3): the fused
-                    # line mask keeps historical support, and these say
-                    # how much of it is fresh observation vs. held
-                    # history, how long ago the line was last seen, and
-                    # whether continuous loss has expired it.
-                    "line_conf_current": out.meta.get("line_conf_current"),
-                    "line_conf_history": out.meta.get("line_conf_history"),
-                    # T03 provenance: added pixels split by origin, the
-                    # source-event counters (refresh request vs. real new
-                    # source evidence), the accepted reference's own
-                    # current-vs-history support, and the per-band ages.
-                    "line_added_current_px": out.meta.get(
-                        "line_added_current_px"),
-                    "line_added_history_px": out.meta.get(
-                        "line_added_history_px"),
-                    "line_added_yellow_px": out.meta.get(
-                        "line_added_yellow_px"),
-                    "line_evidence_events": out.meta.get(
-                        "line_evidence_events"),
-                    "lane_ref_support": out.meta.get("lane_ref_support"),
-                    "lane_left_support": out.meta.get("lane_left_support"),
-                    "lane_right_support": out.meta.get("lane_right_support"),
-                    "line_evidence_bands": out.meta.get(
-                        "line_evidence_bands"),
-                    "line_ev_age_s": out.meta.get("line_evidence_age_s"),
-                    "line_ev_expired": out.meta.get("line_evidence_expired"),
-                    "n_object_obstacles": int(
-                        out.meta.get("n_object_obstacles", 0)),
-                    "object_head": int(out.meta.get("object_head", 0)),
-                    "signal_state": str(out.meta.get("signal_state", "")),
-                    "signal_conf": (round(float(out.meta["signal_conf"]), 3)
-                                    if out.meta.get("signal_conf") else None),
-                    "intent": str(out.meta.get("intent", "")),
-                    "intent_turn_deg": out.meta.get("intent_turn_deg"),
-                    "change_left": int(out.meta.get("change_left", 0)),
-                    "change_right": int(out.meta.get("change_right", 0)),
-                    "n_tracks": int(out.meta.get("n_tracks", 0)),
-                    "fmap": int(out.feature_map is not None),
-                    # None = unmeasurable (no reference / no path), which is
-                    # NOT the same as 0.0 = aligned.
-                    "lane_dev_m": (None if getattr(verd, "lane_dev_m", None) is None
-                                   else round(float(verd.lane_dev_m), 3)),
-                    # F-C 步骤 0 诊断（只读）：规划器路径 vs 规划器参考，
-                    # 以及规划器参考 vs 监控器参考（0.77 m 偏差归因用）。
-                    "plan_dev_m": out.meta.get("plan_dev_m"),
-                    "ref_gap_m": out.meta.get("ref_gap_m"),
-                    "lat_left": lat_left,
-                    "lat_right": lat_right,
-                    "kind": str(out.meta.get("planner", {}).get("kind", "?")),
-                    "cost": round(float(out.meta.get("planner", {}).get("cost", 0.0)), 3),
-                    "n_eval": int(out.meta.get("planner", {}).get("n_eval", 0)),
-                    # Candidate hysteresis (plan phase D1): whether this
-                    # tick switched trajectory, why, and how long the
-                    # current candidate has been held - the evidence the
-                    # plan asks for (candidate_switch_count / reason /
-                    # current_candidate_age).
-                    "cand_switch": int(
-                        (out.meta.get("hysteresis") or {}).get("switch", 0)),
-                    "cand_reason": str(
-                        (out.meta.get("hysteresis") or {}).get("reason", "")),
-                    "cand_age_s": (out.meta.get("hysteresis") or {}).get(
-                        "age_s"),
-                    "cand_n_switch": int(
-                        (out.meta.get("hysteresis") or {}).get("n_switch", 0)),
-                    "pp_alpha": pp_alpha,
-                    "yaw_rate": round(float(yaw_rate), 3),
-                    "ff_steer": round(float(ff_steer), 3),
-                    "climb": int(bool(climb)),
-                    "road_off": round(float(road_off), 3),
-                    # Honest off-road metric: distance from the nav-route
-                    # (road centreline) polyline.  The perception-based
-                    # road_off is blind in strict mode (no boundaries ->
-                    # 0.0 even off the pavement); the route is the map's
-                    # road geometry used as a METRIC only, never as a
-                    # lateral reference.
-                    "route_dist": _route_dist,
-                    "edge_over": _edge_over,
-                    "off_recover": int(off_recover),
-                    "rem_end": (round(float(rem_end), 2)
-                                if rem_end is not None else None),
-                    "mon_target": round(float(verd.target_speed), 2),
-                    # --- consumption side of the traceability contract
-                    # (plan P1) ---
-                    # cmd_seq / cmd_t say WHICH command left and WHEN.  This
-                    # is a receipt for the SEND only: the game may not have
-                    # applied it by the next tick, and "sent" must never be
-                    # read as "executed".
-                    "cmd_seq": int(_cmd_seq),
-                    "cmd_t": _cmd_t,
-                    "cmd_clock": "wall_time",
-                    "cmd_monotonic_t": _cmd_monotonic_t,
-                    "protective_commands": _protective_receipts,
-                    # consumed: per head, which result_seq this tick acted
-                    # on, from which source frame, and how old it was at
-                    # command time.  A published result that never appears
-                    # here was published but not consumed.
-                    "consumed": _consumed,
-                    # Bounded PATH_HOLD + boundary-cross diagnostics (plan
-                    # phases B/C1): WHERE a hold served a verified path
-                    # instead of a single-frame stop, and whether a
-                    # boundary violation was the CURRENT body or a PLANNED
-                    # sweep pose (with its distance/segment/side).
-                    "path_hold_active": int(bool(
-                        getattr(verd, "path_hold_active", False))),
-                    "path_hold_phase": str(
-                        getattr(verd, "path_hold_phase", "") or ""),
-                    "path_hold_age_s": (
-                        round(float(verd.path_hold_age_s), 2)
-                        if getattr(verd, "path_hold_age_s", None) is not None
-                        else None),
-                    # 无路径 tick 上"为什么没复用有界 hold"（诊断）：
-                    # 2026-10-06 验收轮 24 次 offer 只复用 2 次，遥测里
-                    # 没有任何字段能说明其余被哪一条有界复检挡住。
-                    "hold_refuse_reason": str(
-                        getattr(verd, "hold_refuse_reason", "") or ""),
-                    "body_cross_current": int(bool(
-                        getattr(verd, "body_cross_current", False))),
-                    "body_cross_planned": int(bool(
-                        getattr(verd, "body_cross_planned", False))),
-                    "first_cross_m": (
-                        round(float(verd.first_crossing_distance_m), 2)
-                        if getattr(verd, "first_crossing_distance_m", None)
-                        else None),
-                    "cross_idx": (
-                        int(verd.crossing_path_index)
-                        if getattr(verd, "crossing_path_index", None)
-                        is not None else None),
-                    "cross_side": (str(verd.crossing_boundary_side)
-                                   if getattr(verd, "crossing_boundary_side",
-                                              "") else None),
-                    # Obstacle risk grading (plan phase C3): the worst
-                    # class among the tracked obstacles, the closest
-                    # time-to-collision and the nearest graded distance.
-                    "risk_kind": str(getattr(verd, "risk_kind", "") or ""),
-                    "risk_stop": int(bool(getattr(verd, "risk_stop", False))),
-                    "risk_n_braking": int(getattr(verd, "risk_n_braking", 0)),
-                    "risk_n_roadside": int(getattr(verd, "risk_n_roadside", 0)),
-                    "risk_n_unknown": int(getattr(verd, "risk_n_unknown", 0)),
-                    "min_ttc": (round(float(verd.min_ttc_s), 2)
-                                if getattr(verd, "min_ttc_s", None)
-                                is not None else None),
-                    "risk_closest_m": (
-                        round(float(verd.risk_closest_m), 2)
-                        if getattr(verd, "risk_closest_m", None) is not None
-                        else None),
-                    "closest_obs": (round(float(verd.closest_obs_m), 2)
-                                    if verd.closest_obs_m < 900.0 else None),
-                    "pp_tgt": ([round(float(v), 2) for v in pp_tgt[:2]]
-                               if pp_tgt is not None else None),
-                    "line_lat": line_lat,
-                    "plc_active": int(_plc_active),
-                    "plc_shift": round(float(_plc_shift), 3),
-                    "plc_pre_shift_m": out.meta.get("plc_pre_shift_m"),
-                    "plc_pre_error": out.meta.get("plc_pre_error"),
-                    # 最终发送时效门：发送边界的必需模态年龄下界（发布年龄 +
-                    # 感知返回后的单调时长），以及过期时按既有硬停收尾的原因。
-                    "stale_at_send_s": out.meta.get("stale_at_send_s"),
-                    "send_stale_stop_reason": out.meta.get("send_stale_stop_reason"),
-                    # 感知返回→发送完成的后链时长（tick_wall_ms 不覆盖的一段）
-                    "send_chain_ms": out.meta.get("send_chain_ms"),
-                    "plc_desired": (round(float(_plc_desired), 3)
-                                    if _plc_desired is not None else None),
-                    "end_ref": _end_ref,
-                    "end_dir_src": _dir_src,
-                    "lane_bear": _ref_bearing(out.lane_ref, pos),
-                    "route_bear": _ref_bearing(route_local, pos),
-                    "best_bear": _ref_bearing(out.best_path, pos),
-                })
+                hist.append(self._build_telemetry_row(locals()))
                 if getattr(args, "probe_geometry", False):
                     _geometry_t0 = time.monotonic()
                     try:
@@ -5957,6 +5428,656 @@ class FSDriveSession:
                           flush=True)
         return int(_run_record["exit_code"])
 
+
+
+    def _build_telemetry_row(self, ns: dict) -> dict:
+        """Assemble one telemetry history row.
+
+        Extracted verbatim from ``run``'s inline ``hist.append({...})``
+        (2026-11-11 refactor): all 266 keys and every value expression are
+        unchanged.  The row forms no decision - it only serialises what the
+        tick already computed, so moving it cannot change the actuator
+        sequence.
+
+        ``ns`` is the caller's ``locals()``.  The frame names the row reads
+        are bound explicitly below so a missing one fails at this boundary
+        instead of silently producing a short row.
+        """
+        _authority_cap = ns["_authority_cap"]
+        _authority_src = ns["_authority_src"]
+        _budget = ns["_budget"]
+        _cls = ns["_cls"]
+        _cls_near = ns["_cls_near"]
+        _cmd_monotonic_t = ns["_cmd_monotonic_t"]
+        _cmd_seq = ns["_cmd_seq"]
+        _cmd_t = ns["_cmd_t"]
+        _commands = ns["_commands"]
+        _consumed = ns["_consumed"]
+        _damage_total = ns["_damage_total"]
+        _dir_src = ns["_dir_src"]
+        _edge_over = ns["_edge_over"]
+        _end_ref = ns["_end_ref"]
+        _f0 = ns["_f0"]
+        _lat_rl = ns["_lat_rl"]
+        _lat_rl_act = ns["_lat_rl_act"]
+        _lat_rl_ok = ns["_lat_rl_ok"]
+        _no_path_mech = ns["_no_path_mech"]
+        _pl_marks = ns["_pl_marks"]
+        _pl_mask = ns["_pl_mask"]
+        _pl_near = ns["_pl_near"]
+        _plc_active = ns["_plc_active"]
+        _plc_desired = ns["_plc_desired"]
+        _plc_shift = ns["_plc_shift"]
+        _protective_receipts = ns["_protective_receipts"]
+        _route_dist = ns["_route_dist"]
+        _sr_prev = ns["_sr_prev"]
+        _steer_authority_clamped = ns["_steer_authority_clamped"]
+        _steer_away_clamped = ns["_steer_away_clamped"]
+        _steer_final_clamped = ns["_steer_final_clamped"]
+        _sub_digest = ns["_sub_digest"]
+        _ta = ns["_ta"]
+        _tb = ns["_tb"]
+        _tc = ns["_tc"]
+        _wd = ns["_wd"]
+        args = ns["args"]
+        bc_ms = ns["bc_ms"]
+        bc_path = ns["bc_path"]
+        bc_reject = ns["bc_reject"]
+        bc_safe = ns["bc_safe"]
+        bc_steer = ns["bc_steer"]
+        bc_val = ns["bc_val"]
+        body_cross_l = ns["body_cross_l"]
+        body_cross_r = ns["body_cross_r"]
+        body_lat_left = ns["body_lat_left"]
+        body_lat_right = ns["body_lat_right"]
+        brk = ns["brk"]
+        chosen = ns["chosen"]
+        clear_read = ns["clear_read"]
+        clear_src = ns["clear_src"]
+        climb = ns["climb"]
+        dqn_action = ns["dqn_action"]
+        dqn_cap = ns["dqn_cap"]
+        dqn_ms = ns["dqn_ms"]
+        dqn_rt = ns["dqn_rt"]
+        drive_modes = ns["drive_modes"]
+        dt = ns["dt"]
+        e2e_act = ns["e2e_act"]
+        e2e_ext = ns["e2e_ext"]
+        e2e_ms = ns["e2e_ms"]
+        e2e_path = ns["e2e_path"]
+        e2e_reject = ns["e2e_reject"]
+        e2e_safe = ns["e2e_safe"]
+        e2e_val = ns["e2e_val"]
+        end_rejected = ns["end_rejected"]
+        ff_steer = ns["ff_steer"]
+        final_stop = ns["final_stop"]
+        force_stop = ns["force_stop"]
+        fwd_clear_guarded = ns["fwd_clear_guarded"]
+        heading = ns["heading"]
+        lat_left = ns["lat_left"]
+        lat_right = ns["lat_right"]
+        line_lat = ns["line_lat"]
+        long_digest = ns["long_digest"]
+        mode_policy = ns["mode_policy"]
+        off_recover = ns["off_recover"]
+        out = ns["out"]
+        painted_body_cross = ns["painted_body_cross"]
+        plan_raw_speed = ns["plan_raw_speed"]
+        plan_speed = ns["plan_speed"]
+        plc_rejected = ns["plc_rejected"]
+        pos = ns["pos"]
+        pp_alpha = ns["pp_alpha"]
+        pp_tgt = ns["pp_tgt"]
+        rear_clear_m = ns["rear_clear_m"]
+        rem_end = ns["rem_end"]
+        reversing = ns["reversing"]
+        rm = ns["rm"]
+        rman = ns["rman"]
+        road_off = ns["road_off"]
+        route_local = ns["route_local"]
+        signed = ns["signed"]
+        steer = ns["steer"]
+        steer_blend_digest = ns["steer_blend_digest"]
+        steer_shaper = ns["steer_shaper"]
+        stuck = ns["stuck"]
+        substeps = ns["substeps"]
+        t0 = ns["t0"]
+        target = ns["target"]
+        target_sm = ns["target_sm"]
+        thr = ns["thr"]
+        v = ns["v"]
+        verd = ns["verd"]
+        yaw_rate = ns["yaw_rate"]
+        return {
+            "t": round(time.time() - t0, 3),
+            "pos": [round(float(p), 3) for p in pos[:3]],
+            "heading": round(float(heading), 4),
+            "speed": round(float(v), 3),
+            "signed": round(float(signed), 3),
+            "level": str(verd.level),
+            "reason": verd.reason or "-",
+            "no_path_mechanism": _no_path_mech,
+            "path_occ_frac": round(
+                float(getattr(verd, "path_occupied_frac", 0.0)), 4),
+            "corridor_open": bool(
+                getattr(verd, "corridor_open", False)),
+            "corridor_state": getattr(verd, "corridor_state", "unknown"),
+            "corridor_reason": getattr(verd, "corridor_reason", ""),
+            "corridor_evidence": getattr(verd, "corridor_evidence", {}),
+            "effective_rule": getattr(verd, "effective_rule", None),
+            "rules_evaluated": list(
+                getattr(verd, "rules_evaluated", [])),
+            "rules_unevaluated": list(
+                getattr(verd, "rules_unevaluated", [])),
+            "masked_hard_rules": list(
+                getattr(verd, "masked_hard_rules", [])),
+            # Perceived road SURFACE (2026-09-20): "on_road" /
+            # "unknown" / "off_road" from the same 2-12 m drivable
+            # band the lateral guard reads, plus how long it has
+            # not read ON.  Published even when the fail-closed
+            # response is switched off, so a run measures what the
+            # gate WOULD have done - the off-road evidence this
+            # replaces (``road_off``) read 0.0 m on the frames the
+            # car was 6.96 m past the pavement edge.
+            #
+            # ``road_checked`` says whether the reader ran at all.
+            # An early return ("no drivable path", "stale sensor",
+            # "perception lane unavailable") publishes the two
+            # defaults above, which are byte-identical to a
+            # consulted-but-evidence-less read - three gate runs
+            # logged four such frames and every one of them was a
+            # pre-check return.  Never read ``road_lost_s``
+            # without it.
+            "road_surface": str(
+                getattr(verd, "road_surface", "unknown")),
+            "road_lost_s": round(
+                float(getattr(verd, "road_lost_s", 0.0)), 3),
+            "road_checked": int(
+                bool(getattr(verd, "road_checked", False))),
+            # Where the CAR BODY is, from the same grid (P1-3):
+            # "on_road" / "off_road" / "unknown", the observed
+            # fraction of the footprint, and how long OFF has been
+            # confirmed.  The road_surface gate above reads a 2-12 m
+            # band AHEAD of the car; this one reads the rectangle
+            # the car occupies, so the two can disagree (body on
+            # pavement while the next band is off it, and vice
+            # versa).  ``body_off_pavement`` is the rule that stops
+            # the car on this evidence; ``body_cov_checked`` says
+            # whether the measurement ran at all.
+            "body_cov_status": str(
+                getattr(verd, "body_cov_status", "")),
+            "body_cov_frac": getattr(verd, "body_cov_frac", None),
+            "body_cov_observed": int(
+                getattr(verd, "body_cov_observed", 0)),
+            "body_cov_footprint": int(
+                getattr(verd, "body_cov_footprint", 0)),
+            "body_cov_observed_frac": getattr(
+                verd, "body_cov_observed_frac", None),
+            "body_cov_low_s": round(
+                float(getattr(verd, "body_cov_low_s", 0.0)), 3),
+            "body_cov_checked": int(
+                bool(getattr(verd, "body_cov_checked", False))),
+            "closest_obs_m": round(
+                float(getattr(verd, "closest_obs_m", 999.0)), 3),
+            "planner_kind": str(out.meta.get("planner", {})
+                                 .get("kind", "")),
+            "source": str(chosen.source),
+            "e2e": int(e2e_path is not None and len(e2e_path) >= 2),
+            "e2e_safe": int(bool(e2e_safe)),
+            "e2e_ms": (round(float(e2e_ms), 1)
+                       if e2e_ms is not None else None),
+            "e2e_extent": (round(float(e2e_ext), 2)
+                           if e2e_ext is not None else None),
+            "e2e_reject": e2e_reject or None,
+            "e2e_lat": (round(float(e2e_val.lateral_m), 2)
+                        if e2e_val is not None else None),
+            "e2e_backstep": (round(float(e2e_val.backstep_m), 2)
+                             if e2e_val is not None else None),
+            "e2e_curv": (round(float(e2e_val.max_curvature), 4)
+                         if e2e_val is not None else None),
+            "bc": int(bc_path is not None and len(bc_path) >= 2),
+            "bc_safe": int(bool(bc_safe)),
+            "bc_steer": (round(float(bc_steer), 3)
+                         if bc_steer is not None else None),
+            "bc_ms": (round(float(bc_ms), 1)
+                      if bc_ms is not None else None),
+            "bc_reject": bc_reject or None,
+            "bc_lat": (round(float(bc_val.lateral_m), 2)
+                       if bc_val is not None else None),
+            "bc_backstep": (round(float(bc_val.backstep_m), 2)
+                            if bc_val is not None else None),
+            "bc_curv": (round(float(bc_val.max_curvature), 4)
+                        if bc_val is not None else None),
+            "dqn_act": dqn_action,
+            "dqn_contract_ok": (
+                int(bool(dqn_rt.contract.ok))
+                if dqn_rt is not None
+                and dqn_rt.contract is not None else None),
+            "dqn_contract_reason": (
+                dqn_rt.contract.reason or None
+                if dqn_rt is not None
+                and dqn_rt.contract is not None else None),
+            "dqn_contract_warning": (
+                dqn_rt.meta_warning or None
+                if dqn_rt is not None else None),
+            "dqn_contract_git": (
+                dqn_rt.meta.get("git_commit")
+                if dqn_rt is not None and dqn_rt.meta else None),
+            "cls_tree": int(_cls.get("tree", 0)),
+            "cls_guardrail": int(_cls.get("guardrail", 0)),
+            "cls_wall": int(_cls.get("wall", 0)),
+            "cls_tree_d": _cls_near.get("tree"),
+            "body_lat_left": body_lat_left,
+            "body_lat_right": body_lat_right,
+            "body_cross_l": int(body_cross_l > 0),
+            "body_cross_r": int(body_cross_r > 0),
+            "painted_body_cross": int(painted_body_cross),
+            "plc_rejected": int(plc_rejected),
+            "end_rejected": int(end_rejected),
+            "pl_mask": int(_pl_mask),
+            "pl_marks": int(_pl_marks),
+            "pl_near": int(_pl_near),
+            "cls_guardrail_d": _cls_near.get("guardrail"),
+            "cls_wall_d": _cls_near.get("wall"),
+            "dqn_ms": (round(float(dqn_ms), 1)
+                       if dqn_ms is not None else None),
+            "e2e_act": ([round(float(a), 3) for a in e2e_act]
+                        if e2e_act is not None else None),
+            "plan_speed": round(float(plan_speed), 2),
+            "plan_raw": round(float(plan_raw_speed), 2),
+            "target_sm": round(float(target_sm), 2),
+            "hard_cap": round(float(target), 3),
+            "final_target_speed": round(float(target_sm), 3),
+            "final_stop": bool(final_stop),
+            "dqn_cap": (round(float(dqn_cap), 3)
+                        if math.isfinite(dqn_cap) else None),
+            "plan_src": str(out.meta.get("plan_src", "?")),
+            # Why the planner did (or did not) publish a path.  The
+            # 2026-09-11 town run had 34 frames with a PAIRED
+            # perception lane and no path at all, and the record
+            # could not say whether the constraint layer declined
+            # every candidate, the strict gate fired, or the fan was
+            # empty - `n_eval = 0` in the planner meta is just its
+            # default when no plan exists.  Publish the decision.
+            "plan_blocked": str(out.meta.get("plan_blocked", "")),
+            # Which constraint gate killed the candidates (P1-3):
+            # reason -> count, {} when nothing was rejected.
+            "plan_rejects": out.meta.get("plan_rejects"),
+            "n_candidates": int(out.meta.get("total_candidates",
+                                             out.n_candidates) or 0),
+            "tick_ms": out.meta.get("tick_ms"),
+            "perception_ms": out.meta.get("perception_ms"),
+            "semantic_ms": out.meta.get("semantic_ms"),
+            "segmentation_ms": out.meta.get("segmentation_ms"),
+            "head_trace_clock": out.meta.get("head_trace_clock"),
+            "head_source_clock_basis": out.meta.get(
+                "head_source_clock_basis"),
+            "tick_wall_ms": round((_tb - _f0) * 1000.0, 1),
+            # cumulative control sub-commands (plan A2/A4); the
+            # per-run control rate is reported in the summary
+            "substeps": int(substeps),
+            # Nominal 15 Hz is a request; this is what ran.
+            "substeps_expected": _sub_digest["expected"],
+            "substeps_shortfall": _sub_digest["shortfall"],
+            "cmd_gap_s": _commands.gap_s,
+            "cmd_send_ms": _commands.send_ms,
+            "watchdog_gap_s": _wd["gap_s"],
+            "watchdog": _wd["action"],
+            "watchdog_braked": bool(_commands.braked),
+            "budget_s": round(float(_budget), 3),
+            "budget_skips": list(
+                out.meta.get("tick_budget_skips") or []),
+            'frame_ms': {
+                'local': round((_ta - _f0) * 1000.0, 1),
+                'tick': round((_tb - _ta) * 1000.0, 1),
+                'grid_mon': round((_tc - _tb) * 1000.0, 1),
+                'rest': round((time.time() - _tc) * 1000.0, 1),
+            },
+            "throttle": round(float(thr), 4),
+            "brake": round(float(brk), 4),
+            "steer": round(float(steer), 4),
+            # D3 shaping evidence: the applied steering rate, its
+            # rate of change (jerk) and the reversal guard counters
+            "steer_rate": round(float(steer_shaper.rate), 4),
+            "steer_jerk": round(float(
+                (steer_shaper.rate - _sr_prev)
+                / max(1e-3, float(dt))), 3),
+            "steer_rev": int(steer_shaper.reversals),
+            "steer_supp": int(steer_shaper.suppressed),
+            # D2 evidence: the blend's terms and scheduled weights
+            # (None while the blend is off, i.e. Pure Pursuit only)
+            "steer_blend": steer_blend_digest,
+            # D4 evidence: the composed longitudinal terms and the
+            # shaped reference (None while the planner is off)
+            "long_plan": long_digest,
+            # D5 evidence: which situation the car believed it was in
+            "drive_mode": (mode_policy.mode
+                           if mode_policy is not None
+                           else None),
+            "mode_why": (mode_policy.reason
+                         if mode_policy is not None
+                         else None),
+            "mode_switches": int(drive_modes.switches),
+            "reversing": int(bool(reversing)),
+            "rev_state": str(rman.state),
+            "rev_active": int(bool(rm.active)),
+            "rear_clear": (round(float(rear_clear_m), 2)
+                           if rear_clear_m is not None else None),
+            "fwd_clear": float(out.forward_clearance)
+                if np.isfinite(out.forward_clearance) else None,
+            # The value the safety layer actually acted on, plus
+            # the guard's own record of what it did to get there.
+            # ``fwd_clear`` above is the RAW heading-corridor
+            # reading, which is not what brakes the car when a
+            # planned path exists - without these two columns a
+            # collision cannot be attributed to either source, and
+            # a held/jumped reading is invisible (town run
+            # 2026-09-20: raw read 1.20 m at 3.54 m/s with
+            # ``emergency=0``, and the log could not say which
+            # source the emergency layer had believed).
+            "fwd_clear_guarded": (
+                None if not np.isfinite(fwd_clear_guarded)
+                else round(float(fwd_clear_guarded), 3)),
+            "clear_src": str(clear_src),
+            "clear_guard": clear_read.digest(),
+            "emergency": int(bool(force_stop)),
+            # collision evidence: None means the Damage
+            # sensor was not attached this run
+            "damage_total": (round(float(_damage_total), 4)
+                             if _damage_total is not None
+                             else None),
+            "stuck": int(bool(stuck)),
+            "lane_src": str(out.meta.get("lane_src", "?")),
+            "lane_mode": str(args.lane_mode),
+            "lane_reject": str(out.meta.get("lane_reject_reason", "")),
+            "lane_sel": str(out.meta.get("lane_src_sel", "")),
+            "lane_paired": int(out.meta.get("lane_paired", 0)),
+            "lane_pair_debug": out.meta.get("lane_pair_debug"),
+            "lane_fusion_debug": out.meta.get("lane_fusion_debug"),
+            # Why the lane gate refused a sensor lane, with the
+            # measured offset that caused it: without the number a
+            # refusal cannot be told apart from a pairing error.
+            "lane_side_off_m": out.meta.get("lane_side_off_m"),
+            "lane_side_limit_m": out.meta.get("lane_side_limit_m"),
+            "pair_width_m": out.meta.get("pair_width_m"),
+            "pair_span_m": out.meta.get("pair_span_m"),
+            "pair_conf": out.meta.get("pair_conf"),
+            "pair_paired": out.meta.get("pair_paired"),
+            "pair_sources": out.meta.get("pair_sources"),
+            "lane_marks_n": out.meta.get("lane_marks_n"),
+            "lane_from": out.meta.get("lane_from"),
+            "lane_drivable": out.meta.get("lane_drivable"),
+            # Learned lateral residual participation (M5-L): which
+            # action the policy chose, and whether the monitor
+            # accepted the shift it proposed.
+            "lat_rl_act": _lat_rl_act,
+            "lat_rl_ok": int(bool(_lat_rl_ok)),
+            "lat_rl_offset": (round(float(_lat_rl.applied), 3)
+                              if _lat_rl is not None else None),
+            "steer_away_clamped": int(bool(_steer_away_clamped)),
+            # Cross-tick reference stability (P1-2): which authority
+            # the accepted reference earned, the side/centre it was
+            # judged on, and whether the authority clamp bit.
+            # T05 geometry baseline: which ground model and which
+            # attitude model produced this tick's numbers.
+            "ground_model": out.meta.get("ground_model"),
+            "ground_z": out.meta.get("ground_z"),
+            "ego_ground_gap_m": out.meta.get("ego_ground_gap_m"),
+            "pose_label": out.meta.get("pose_label"),
+            "ref_authority": out.meta.get("ref_authority"),
+            # T02 provenance: whether the accepted reference rests on
+            # a real two-sided measurement OF THIS TICK, and the
+            # geometry version the planner/controller consumed.  The
+            # ids must match between the two keys on every frame.
+            # T06 shadow lateral state posterior (read-only):
+            # (e, e_dot, theta, theta_dot) + covariance.  Recorded
+            # so it can be compared against the current behaviour;
+            # never consumed by control.
+            "lane_shadow": out.meta.get("lane_shadow"),
+            # T09 bounded risk output (read-only): signed gaps,
+            # first crossing, stopping margin, evidence freshness.
+            "lateral_risk": out.meta.get("lateral_risk"),
+            "hold_audit": out.meta.get("hold_audit"),
+            "lane_ref_two_sided": out.meta.get("lane_ref_two_sided"),
+            "lane_ref_fresh_obs": out.meta.get("lane_ref_fresh_obs"),
+            "lane_ref_inferred": out.meta.get("lane_ref_inferred"),
+            "lane_ref_geom_id": out.meta.get("lane_ref_geom_id"),
+            "scene_ref_geom_id": out.meta.get("scene_ref_geom_id"),
+            "scene_ref_geom_mismatch": out.meta.get(
+                "scene_ref_geom_mismatch"),
+            "ref_stability_reason": out.meta.get("ref_stability_reason"),
+            "ref_side": out.meta.get("ref_side"),
+            "ref_lat_m": out.meta.get("ref_lat_m"),
+            "ref_stable_ticks": out.meta.get("ref_stable_ticks"),
+            "ref_side_flips": out.meta.get("ref_side_flips"),
+            "ref_flip": out.meta.get("ref_flip"),
+            "steer_authority_clamped": int(
+                bool(_steer_authority_clamped)),
+            # T04 terminal contract: the magnitude bound in force for
+            # this tick's commands, what set it, and how many steps
+            # the shaper had to clip to obey it.  A reviewer checks
+            # these against the sent command instead of trusting the
+            # pre-shaper clamp.
+            "steer_authority_cap": round(float(_authority_cap), 3),
+            "steer_authority_src": _authority_src,
+            "steer_final_clamped": int(bool(_steer_final_clamped)),
+            "steer_shaper": steer_shaper.digest(),
+            # Near-field drivable evidence (P1-1): which input mode
+            # ran, what it cost, and the 0-4 m coverage the planner
+            # actually saw (None = nothing observed = UNKNOWN).
+            "nearfield_mode": out.meta.get("nearfield_mode"),
+            "nearfield_ms": out.meta.get("nearfield_ms"),
+            "nearfield_road_px": out.meta.get("nearfield_road_px"),
+            "nearfield_skipped": out.meta.get("nearfield_skipped"),
+            "nearfield_error": out.meta.get("nearfield_error"),
+            "nearfield_injected_band_m": out.meta.get(
+                "nearfield_injected_band_m"),
+            "nearfield_cov": out.meta.get("nearfield_cov"),
+            # Freshness ages.  The safety monitor's "stale sensor"
+            # verdict is `max(all head ages, range, bev, lane) >
+            # STALE_SNAPSHOT_S`, and without these in the log a
+            # stale run cannot be attributed at all: on 2026-09-11
+            # 33% of town frames went stale (0% on 2026-09-07) and
+            # the telemetry gave no way to see WHICH modality aged.
+            "freshness": (out.meta.get("snapshot") or {}).get(
+                "freshness"),
+            "head_age_s": (out.meta.get("snapshot") or {}).get(
+                "head_age_s"),
+            # WHICH modality threw this tick.  The ages above say a
+            # modality went stale; without the error strings the log
+            # cannot say WHY (2026-09-20 town: range_age p50 62 s and
+            # the YOLO head age climbing to 113 s, with `out.errors`
+            # never published).  ``head_errors`` carries the last
+            # exception per head (async AND sync paths), and the two
+            # worker digests separate a CRASHED job (errors > 0) from
+            # a WEDGED one (busy=1, in_flight_s growing, submitted
+            # stuck) - different causes, different fixes, and the age
+            # alone cannot tell them apart.
+            "errors": (dict((out.meta.get("snapshot") or {})
+                            .get("errors") or {}) or None),
+            "head_errors": out.meta.get("head_errors"),
+            "head_worker": out.meta.get("head_worker"),
+            "range_worker": out.meta.get("range_worker"),
+            # Scheduler record: WHY each head did or did not run
+            # this tick - cadence, budget deferral, keep-alive
+            # forced refresh, async in flight / failed - with the
+            # compute time it actually spent.  The ages say a
+            # modality went stale and the errors say it did not
+            # throw; this is the third answer, and the one that
+            # separates "not scheduled" from "worker never
+            # finished" from "finished but not published".
+            "head_sched": out.meta.get("head_sched"),
+            "range_sched": out.meta.get("range_sched"),
+            "range_timing": out.meta.get("range_timing"),
+            "range_age_basis": out.meta.get("range_age_basis"),
+            # Line-evidence provenance (plan phase E3): the fused
+            # line mask keeps historical support, and these say
+            # how much of it is fresh observation vs. held
+            # history, how long ago the line was last seen, and
+            # whether continuous loss has expired it.
+            "line_conf_current": out.meta.get("line_conf_current"),
+            "line_conf_history": out.meta.get("line_conf_history"),
+            # T03 provenance: added pixels split by origin, the
+            # source-event counters (refresh request vs. real new
+            # source evidence), the accepted reference's own
+            # current-vs-history support, and the per-band ages.
+            "line_added_current_px": out.meta.get(
+                "line_added_current_px"),
+            "line_added_history_px": out.meta.get(
+                "line_added_history_px"),
+            "line_added_yellow_px": out.meta.get(
+                "line_added_yellow_px"),
+            "line_evidence_events": out.meta.get(
+                "line_evidence_events"),
+            "lane_ref_support": out.meta.get("lane_ref_support"),
+            "lane_left_support": out.meta.get("lane_left_support"),
+            "lane_right_support": out.meta.get("lane_right_support"),
+            "line_evidence_bands": out.meta.get(
+                "line_evidence_bands"),
+            "line_ev_age_s": out.meta.get("line_evidence_age_s"),
+            "line_ev_expired": out.meta.get("line_evidence_expired"),
+            "n_object_obstacles": int(
+                out.meta.get("n_object_obstacles", 0)),
+            "object_head": int(out.meta.get("object_head", 0)),
+            "signal_state": str(out.meta.get("signal_state", "")),
+            "signal_conf": (round(float(out.meta["signal_conf"]), 3)
+                            if out.meta.get("signal_conf") else None),
+            "intent": str(out.meta.get("intent", "")),
+            "intent_turn_deg": out.meta.get("intent_turn_deg"),
+            "change_left": int(out.meta.get("change_left", 0)),
+            "change_right": int(out.meta.get("change_right", 0)),
+            "n_tracks": int(out.meta.get("n_tracks", 0)),
+            "fmap": int(out.feature_map is not None),
+            # None = unmeasurable (no reference / no path), which is
+            # NOT the same as 0.0 = aligned.
+            "lane_dev_m": (None if getattr(verd, "lane_dev_m", None) is None
+                           else round(float(verd.lane_dev_m), 3)),
+            # F-C 步骤 0 诊断（只读）：规划器路径 vs 规划器参考，
+            # 以及规划器参考 vs 监控器参考（0.77 m 偏差归因用）。
+            "plan_dev_m": out.meta.get("plan_dev_m"),
+            "ref_gap_m": out.meta.get("ref_gap_m"),
+            "lat_left": lat_left,
+            "lat_right": lat_right,
+            "kind": str(out.meta.get("planner", {}).get("kind", "?")),
+            "cost": round(float(out.meta.get("planner", {}).get("cost", 0.0)), 3),
+            "n_eval": int(out.meta.get("planner", {}).get("n_eval", 0)),
+            # Candidate hysteresis (plan phase D1): whether this
+            # tick switched trajectory, why, and how long the
+            # current candidate has been held - the evidence the
+            # plan asks for (candidate_switch_count / reason /
+            # current_candidate_age).
+            "cand_switch": int(
+                (out.meta.get("hysteresis") or {}).get("switch", 0)),
+            "cand_reason": str(
+                (out.meta.get("hysteresis") or {}).get("reason", "")),
+            "cand_age_s": (out.meta.get("hysteresis") or {}).get(
+                "age_s"),
+            "cand_n_switch": int(
+                (out.meta.get("hysteresis") or {}).get("n_switch", 0)),
+            "pp_alpha": pp_alpha,
+            "yaw_rate": round(float(yaw_rate), 3),
+            "ff_steer": round(float(ff_steer), 3),
+            "climb": int(bool(climb)),
+            "road_off": round(float(road_off), 3),
+            # Honest off-road metric: distance from the nav-route
+            # (road centreline) polyline.  The perception-based
+            # road_off is blind in strict mode (no boundaries ->
+            # 0.0 even off the pavement); the route is the map's
+            # road geometry used as a METRIC only, never as a
+            # lateral reference.
+            "route_dist": _route_dist,
+            "edge_over": _edge_over,
+            "off_recover": int(off_recover),
+            "rem_end": (round(float(rem_end), 2)
+                        if rem_end is not None else None),
+            "mon_target": round(float(verd.target_speed), 2),
+            # --- consumption side of the traceability contract
+            # (plan P1) ---
+            # cmd_seq / cmd_t say WHICH command left and WHEN.  This
+            # is a receipt for the SEND only: the game may not have
+            # applied it by the next tick, and "sent" must never be
+            # read as "executed".
+            "cmd_seq": int(_cmd_seq),
+            "cmd_t": _cmd_t,
+            "cmd_clock": "wall_time",
+            "cmd_monotonic_t": _cmd_monotonic_t,
+            "protective_commands": _protective_receipts,
+            # consumed: per head, which result_seq this tick acted
+            # on, from which source frame, and how old it was at
+            # command time.  A published result that never appears
+            # here was published but not consumed.
+            "consumed": _consumed,
+            # Bounded PATH_HOLD + boundary-cross diagnostics (plan
+            # phases B/C1): WHERE a hold served a verified path
+            # instead of a single-frame stop, and whether a
+            # boundary violation was the CURRENT body or a PLANNED
+            # sweep pose (with its distance/segment/side).
+            "path_hold_active": int(bool(
+                getattr(verd, "path_hold_active", False))),
+            "path_hold_phase": str(
+                getattr(verd, "path_hold_phase", "") or ""),
+            "path_hold_age_s": (
+                round(float(verd.path_hold_age_s), 2)
+                if getattr(verd, "path_hold_age_s", None) is not None
+                else None),
+            # 无路径 tick 上"为什么没复用有界 hold"（诊断）：
+            # 2026-10-06 验收轮 24 次 offer 只复用 2 次，遥测里
+            # 没有任何字段能说明其余被哪一条有界复检挡住。
+            "hold_refuse_reason": str(
+                getattr(verd, "hold_refuse_reason", "") or ""),
+            "body_cross_current": int(bool(
+                getattr(verd, "body_cross_current", False))),
+            "body_cross_planned": int(bool(
+                getattr(verd, "body_cross_planned", False))),
+            "first_cross_m": (
+                round(float(verd.first_crossing_distance_m), 2)
+                if getattr(verd, "first_crossing_distance_m", None)
+                else None),
+            "cross_idx": (
+                int(verd.crossing_path_index)
+                if getattr(verd, "crossing_path_index", None)
+                is not None else None),
+            "cross_side": (str(verd.crossing_boundary_side)
+                           if getattr(verd, "crossing_boundary_side",
+                                      "") else None),
+            # Obstacle risk grading (plan phase C3): the worst
+            # class among the tracked obstacles, the closest
+            # time-to-collision and the nearest graded distance.
+            "risk_kind": str(getattr(verd, "risk_kind", "") or ""),
+            "risk_stop": int(bool(getattr(verd, "risk_stop", False))),
+            "risk_n_braking": int(getattr(verd, "risk_n_braking", 0)),
+            "risk_n_roadside": int(getattr(verd, "risk_n_roadside", 0)),
+            "risk_n_unknown": int(getattr(verd, "risk_n_unknown", 0)),
+            "min_ttc": (round(float(verd.min_ttc_s), 2)
+                        if getattr(verd, "min_ttc_s", None)
+                        is not None else None),
+            "risk_closest_m": (
+                round(float(verd.risk_closest_m), 2)
+                if getattr(verd, "risk_closest_m", None) is not None
+                else None),
+            "closest_obs": (round(float(verd.closest_obs_m), 2)
+                            if verd.closest_obs_m < 900.0 else None),
+            "pp_tgt": ([round(float(v), 2) for v in pp_tgt[:2]]
+                       if pp_tgt is not None else None),
+            "line_lat": line_lat,
+            "plc_active": int(_plc_active),
+            "plc_shift": round(float(_plc_shift), 3),
+            "plc_pre_shift_m": out.meta.get("plc_pre_shift_m"),
+            "plc_pre_error": out.meta.get("plc_pre_error"),
+            # 最终发送时效门：发送边界的必需模态年龄下界（发布年龄 +
+            # 感知返回后的单调时长），以及过期时按既有硬停收尾的原因。
+            "stale_at_send_s": out.meta.get("stale_at_send_s"),
+            "send_stale_stop_reason": out.meta.get("send_stale_stop_reason"),
+            # 感知返回→发送完成的后链时长（tick_wall_ms 不覆盖的一段）
+            "send_chain_ms": out.meta.get("send_chain_ms"),
+            "plc_desired": (round(float(_plc_desired), 3)
+                            if _plc_desired is not None else None),
+            "end_ref": _end_ref,
+            "end_dir_src": _dir_src,
+            "lane_bear": _ref_bearing(out.lane_ref, pos),
+            "route_bear": _ref_bearing(route_local, pos),
+            "best_bear": _ref_bearing(out.best_path, pos),
+        }
 
 def run(args) -> int:
     """Compatibility wrapper used by the thin script and benchmark."""
