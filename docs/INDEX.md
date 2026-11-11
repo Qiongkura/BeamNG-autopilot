@@ -3,7 +3,7 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **323** 篇：交接 5 / 其它 87 / 协议 3 / 定因 7 / 审计 3 / 报告 13 / 状态 6 / 索引 1 / 结果 96 / 计划 12 / 设计 2 / 证据 2 / 评审 8 / 预注册 78；预注册↔结果已配对 **126** 篇；**38** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **323** 篇：交接 5 / 其它 87 / 协议 3 / 定因 7 / 审计 3 / 报告 13 / 状态 6 / 索引 1 / 结果 96 / 计划 12 / 设计 2 / 证据 2 / 评审 8 / 预注册 78；预注册↔结果已配对 **126** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
@@ -527,7 +527,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-11-07 | 其它 | [TRANSITION_20261107.md](TRANSITION_20261107.md) | AI 转接文档（2026-11-07） |  | 0 |
+| 2026-11-07 | 其它 | [TRANSITION_20261107.md](TRANSITION_20261107.md) | AI 转接文档（2026-11-07） |  | 1 |
 
 ## tech（1）
 
@@ -535,7 +535,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 1 |
 
-## 无正文入口（38）
+## 无正文入口（37）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -568,7 +568,6 @@
 | 2026-09-27 | 其它 | [T16_ORDER3_SCALE_20260927.md](T16_ORDER3_SCALE_20260927.md) | T16 §4.4 扩量：多路段受控场景批次与逐站点资格（2026-09-27） |
 | 2026-09-27 | 其它 | [T16_ORDER4_DATA_INCREMENT_20260927.md](T16_ORDER4_DATA_INCREMENT_20260927.md) | T16 Order 4（2）：固定 init 下的数据增量实验（2026-09-27） |
 | 2026-10-11 | 状态 | [T18_STATUS_20261011.md](T18_STATUS_20261011.md) | T18 状态（2026-10-11） |
-| 2026-11-07 | 其它 | [TRANSITION_20261107.md](TRANSITION_20261107.md) | AI 转接文档（2026-11-07） |
 | — | 其它 | [compose/spec/east-robust-pack.md](compose/spec/east-robust-pack.md) | East Coast Robustness Pack |
 | — | 其它 | [compose/spec/pair-hold-centre.md](compose/spec/pair-hold-centre.md) | Hold Centre-Paint Lanes Across Detection Gaps |
 | — | 其它 | [compose/spec/plc-low-speed.md](compose/spec/plc-low-speed.md) | PLC Low-Speed Engagement |

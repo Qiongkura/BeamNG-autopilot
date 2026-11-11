@@ -58,8 +58,8 @@
 
 ### 3.3 条件矩阵（12 格，TOD×天气）
 
-- 结果 **PASS 2（noon_clear、noon_fog）/ FAIL 10**（`logs/m5_seg/proving_conditions/conditions_table.json`）。
-- **⚠ 结论降级**：评分器只查 `tod_after` 非空，**没比较请求时刻与读回**；天气无独立读回。所以"环境全部有效/失败均为真实感知失败"是过强表述。低照度 9 格 `no_markings` 12/12 与 noon_rain `none` 大概率真实，但需按 §6.4 重核。
+- 旧结果 **PASS 2（noon_clear、noon_fog）/ FAIL 10**（`logs/m5_seg/proving_conditions/conditions_table.json`）。
+- **⚠ 结论降级（2026-11-11 已落成判据）**：旧评分只查 `tod_after` 非空，**没比较请求时刻与读回**；天气无独立读回。新评分器按 §6.4 重算现有 12 格产物，结果 **12/12 UNKNOWN（`weather_readback_missing`）**；旧 PASS/FAIL 不得再当作环境有效证据。低照度 `no_markings` 与 noon_rain `none` 的感知判断大概率仍成立，但要等 live 重跑后才能重新判 PASS/FAIL。
 - `cert_line_recall` 的真实含义：**候选横向位置落在 GT ±0.6m 内的 tick 比例**，不是逐像素认证。
 
 ### 3.4 采集扩池（方向 2，当前主战场）
@@ -186,11 +186,17 @@ git push origin HEAD
   **未做实车复跑**（本次无 live 预算）；离线只证明判据与分支，真实制动距离仍需 live 验证。
 
 ### 6.4 [P1][需 live 预算] 条件矩阵可信度重核
-- 评分加"请求时刻 vs 读回（容差 ~1min）"比较；不一致 → UNKNOWN；
-- 天气加独立读回证据（引擎侧 weather 状态），没有就 UNKNOWN；
-- 重算 12 格并更新 `conditions_table.json` 与结果文档；已有 dawn/dusk/night 的 `no_markings` 大概率维持，但要重算而不是沿用。
-- **阻塞（未执行）**：必须用 BeamNG Tech 重跑 12 格并逐格留环境读回证据；离线 fixture
-  不能替代真实 TOD/天气状态。本次无 live 预算，故只登记不执行。
+- [已完成 2026-11-11，离线] 评分加"请求时刻 vs 读回（容差 60s）"比较；
+  不一致 → UNKNOWN（`c3ae332`，`scripts/m5_proving_conditions.py`）。
+- [已完成 2026-11-11，离线] 天气加独立读回：`fsd_drive` 环境块在设置后读
+  `core_weather.getCurrentWeatherPreset()`，缺失记 None（`410b0e5`）；
+  评分侧缺读回 → UNKNOWN。
+- [已重算] 用新评分器对**现有 12 格旧产物**重算：**12/12 UNKNOWN
+  （`weather_readback_missing`）**，旧表 PASS 2 / FAIL 10 作废为历史结果；
+  结果文档已加更正块（`T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md`）。
+- **仍阻塞（未执行）**：必须用 BeamNG Tech 重跑 12 格，逐格保留请求/读回
+  TOD 与天气读回，再更新 `conditions_table.json`；离线 fixture 不能替代
+  真实 TOD/天气状态。本次无 live 预算，故只登记不执行。
 
 ### 6.5 [已修 2026-11-06，b268382] 测试隔离
 - 全量 pytest 偶发失败：`test_acquire_port_rotates_around_a_busy_port`（端口）、`test_seg_resume::test_resume_equals_uninterrupted_on_the_deterministic_path`（状态残留）；单独跑都过。
