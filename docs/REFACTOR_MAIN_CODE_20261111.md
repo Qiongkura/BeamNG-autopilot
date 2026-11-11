@@ -1,9 +1,9 @@
 # 主代码拆分轻量化记录（2026-11-11）
 
 > 目标：把最大的几个代码单元拆成可读、可测的方法，**不改行为**。
-> 原则：同一语句、同一顺序、同一判据，只是换了所在函数。
-> 唯一的语义变换是 `sys.exc_info()` / `locals()` 两处作用域修正，
-> 每处都在提交说明里单独记录。
+> 原则：同一语句、同一顺序、同一判据，只是换了所在函数或模块。
+> 少数必要的语义变换（`sys.exc_info()` 快照、`locals()` 显式参数、
+> 诊断量改为返回值、策略以 callable 注入）都在提交说明里逐条记录。
 
 ## 1. 度量前后
 
@@ -15,11 +15,15 @@
 | | 该文件最长函数 | 3433 行 | **2497 行** | −936 |
 | `fsd_stack.py` | `FSDStack.tick` | 1378 行 | **798 行** | −580（−42%） |
 | | 该文件最长函数 | 1378 行 | **798 行** | −580 |
+| `planner/core.py` | 文件行数 | 2155 行 | **1535 行** | −620 |
+| `planner/` | 新模块 `grid_search.py` / `speed_limit.py` / `edge_correction.py` | — | 275 / 210 / 266 行 | 纯几何与搜索，不依赖 LocalPlanner |
 | 全库 | 最长函数（债务棘轮分母） | 3433 行 | **2497 行** | −936（−27%） |
 | 全库 | `except_exception` / `silent_except` / `prints` | 331 / 58 / 169 | 331 / 58 / 169 | **不变** |
 
 债务棘轮：`m5_debt_meter.py --check` → `RESULT: OK - 没有新增债务`。
-全程没有新增文件，因此没有改动 `scripts/debt_baseline.json`。
+模块级拆分新增了 3 个文件，按"新文件从 0 起算"的规则，每个模块都先用
+一个独立的 `scripts/debt_baseline.json` 提交登记精确计量，再做搬迁提交
+（见 §7）。
 
 ## 2. `planner/core.py`：plan() 646 → 225
 
@@ -102,6 +106,7 @@
 | 项 | 结果 |
 | --- | --- |
 | `tests/test_planner*.py` + `test_planning*.py` | 50 passed |
+| 模块级拆分后（grid_search / speed_limit / edge_correction） | 每次搬迁提交都复跑 50 项 planner + 208 项离线 + T16 |
 | `tests/test_fsd_drive_pipeline.py` | 36 passed（假连接跑真实驾驶循环） |
 | fsd_stack 相关 15 个测试文件 | 314 passed |
 | `test_auto_truth_export` / `test_shadow_state` / `test_drive_scene_type` / `test_fsd_drive_helpers` / `test_fsd_wall_cap` 等 8 个文件 | 161 passed |
@@ -114,7 +119,31 @@
 断言、`test_controlled_scenes.py` 两条 `fsd_stack.py` 文本断言都原样通过，
 没有为了过测试放宽任何一条。
 
-## 7. 未完成项（下一阶段）
+## 7. 模块级拆分（第 3 阶段）
+
+`planner/core.py` 从 2155 行降到 1535 行，拆出三个模块，都是"函数原样搬走、
+依赖改成显式入参"：
+
+| 新模块 | 行数 | 内容 | 依赖注入方式 |
+| --- | --- | --- | --- |
+| `grid_search.py` | 275 | `_GridFrame`、`grid_occupancy`、`grid_astar` | 路侧墙策略以 callable 注入，右偏代价传 `right_bias` |
+| `speed_limit.py` | 210 | `plan_speed`（原 `LocalPlanner.speed` 的 179 行判定） | 曲率/障碍判定全用入参；3 个诊断量随结果返回 |
+| `edge_correction.py` | 266 | `map_legal_lane`、`boundary_path_offset`、`right_offset_path`、`edge_clear`、`single_edge_route_dev`、`sensor_nav_deviation` | 六个纯几何；`right_offset_path` 收 `right_offset` / `right_ramp_m` |
+
+三个模块都不 import `LocalPlanner`，因此没有循环依赖。策略仍留在
+`core.py`：`_side_has_roadside_wall`、`_safe_right_offset`、
+`_safe_lateral_offset`、`_apply_*`、`deform`。
+
+`_right_offset_path` 在 `core.py` 保留了一个 8 行兼容方法：208 项离线断言
+（`m5_offline_validate.py:1378`）和 `m5_route_scan_probe.py` 直接调用它。
+没有为了过重构去改验证脚本——门保持原样。
+
+**基线节奏**：债务棘轮的逐文件规则让新文件从 0 起算，所以每个模块都是
+两个提交——先 `scripts/debt_baseline.json` 登记拆分后的精确计量，再搬迁。
+三步的基线提交分别是 `290b015`、`be503cf`、`9924bea`，搬迁提交是
+`ccb76d4`、`b288c4b`、`228c21e`。
+
+## 8. 未完成项（下一阶段）
 
 `run()` 仍有 2497 行，其中驾驶主循环主体约 2200 行。剩下的都是细粒度、
 共享约 370 个每 tick 临时变量的语句；继续按"参数进、返回值出"拆会退化成
