@@ -55,9 +55,33 @@ def _seg(**kw) -> Segmenter:
     return seg
 
 
-def test_default_is_off():
+def test_default_is_on():
+    """部署决策 T16_LIGHT_BANDING_DEPLOY_DECISION：默认开启。
+
+    依据：现行链在 dawn/dusk/night 输出 0 条标线，而模型 raw argmax 在
+    真低光已有 0.60–0.72 IoU。开启后真低光四格 0 → 0.3863/0.5953/
+    0.7444/0.5365；代价是 W 折低光档精度 −6.60/−6.78pp（已记录）。
+    """
     sig = inspect.signature(Segmenter.__init__)
-    assert sig.parameters["post_light_banding"].default is False
+    assert sig.parameters["post_light_banding"].default is True
+
+
+def test_explicit_off_reproduces_legacy_behaviour():
+    """显式关闭必须逐位回到旧行为——这是回滚路径（部署决策 §7）。"""
+    seg = _seg(post_light_banding=False)
+    calls = []
+
+    def spy(road_raw, frame_rgb):
+        calls.append(1)
+        return "low"
+
+    seg._light_band = spy
+    seg._appearance_gate_line = lambda ln, fr, rd=None, rel=None: ln
+    line = np.zeros(SHAPE, bool)
+    line[10:30, 10:14] = True
+    seg._postprocess_core(np.full(SHAPE + (3,), 60, np.uint8),
+                          np.ones(SHAPE, bool), line)
+    assert not calls, "关闭时不得调用 _light_band"
 
 
 def test_band_constants_match_the_identity():
