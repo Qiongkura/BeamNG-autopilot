@@ -13,6 +13,8 @@
 | | 该文件最长函数 | 646 行 | **225 行** | −421 |
 | `fsd_drive.py` | `FSDriveSession.run` | 3433 行 | **2497 行** | −936（−27%） |
 | | 该文件最长函数 | 3433 行 | **2497 行** | −936 |
+| | 文件行数 | 6191 行 | **5658 行** | −533（−8.6%） |
+| `drive/` | 新包（`geometry` / `scene` / `telemetry` / `control`） | — | 242 / 53 / 246 / 57 行 | 18 个纯函数，共 512 行 |
 | `fsd_stack.py` | `FSDStack.tick` | 1378 行 | **798 行** | −580（−42%） |
 | | 该文件最长函数 | 1378 行 | **798 行** | −580 |
 | `planner/core.py` | 文件行数 | 2155 行 | **1535 行** | −620 |
@@ -21,9 +23,9 @@
 | 全库 | `except_exception` / `silent_except` / `prints` | 331 / 58 / 169 | 331 / 58 / 169 | **不变** |
 
 债务棘轮：`m5_debt_meter.py --check` → `RESULT: OK - 没有新增债务`。
-模块级拆分新增了 3 个文件，按"新文件从 0 起算"的规则，每个模块都先用
+模块级拆分新增了 3 个 planner 文件和 5 个 drive 文件，按"新文件从 0 起算"的规则，每个模块都先用
 一个独立的 `scripts/debt_baseline.json` 提交登记精确计量，再做搬迁提交
-（见 §7）。
+（见 §7、§8）。
 
 ## 2. `planner/core.py`：plan() 646 → 225
 
@@ -143,7 +145,63 @@
 三步的基线提交分别是 `290b015`、`be503cf`、`9924bea`，搬迁提交是
 `ccb76d4`、`b288c4b`、`228c21e`。
 
-## 8. 未完成项（下一阶段）
+## 8. `drive/` 包：18 个纯函数迁出 `fsd_drive.py`（第 1 阶段收尾）
+
+`fsd_drive.py` 6191 → 5658 行，顶层 18 个不依赖会话状态的纯函数搬进新包：
+
+| 模块 | 行数 | 函数 |
+| --- | --- | --- |
+| `drive/geometry.py` | 242 | `_trim_backtrack`、`_path_errors_steer_frame`、`_ref_bearing`、`_path_radius_m`、`_path_curvature_ff`、`_snap_heading`、`_climb_clearance_ok` |
+| `drive/scene.py` | 53 | `_save_probe_frame`、`_scenario_road_reference` |
+| `drive/telemetry.py` | 246 | `_perception_age_s`、`_sensor_snapshot_age`、`consumed_from_head_sched`、`vis_should_write`、`substep_digest`、`watchdog_verdict`、`build_fsd_shadow_provenance` |
+| `drive/control.py` | 57 | `final_target_speed`、`_final_stop_controls` |
+
+函数体逐字未改（与搬迁前 AST 逐函数比对，`args` 与 `body` 一致）。搬走的
+函数之间没有互相调用，也没有调用留在原处的函数，因此不存在"包内调用绕过
+`fd.*` 补丁"的路径。
+
+### 8.1 三个函数故意留下
+
+| 函数 | 计量 | 留下的原因 |
+| --- | --- | --- |
+| `_unit_dir2` | 1 个 `except Exception` | 债务棘轮比较**全库总量** |
+| `resolve_provenance_env` | 1 个 `except Exception` | 同上 |
+| `_spawn_traffic` | 2 个 `except Exception`、1 个静默异常、3 个 `print` | 同上 |
+
+"新包先落地、源定义后删除"的两步走法，在中间那个提交上会让这些计量同时
+存在于两个文件里，总量上升 → `--check` 失败。把基线总量改大等于放水，
+所以这三处留在原地，等它们自身的异常/打印清理后再搬。
+
+### 8.2 三个提交而不是两个
+
+目的地 `beamng_autopilot/drive` 和源文件 `beamng_autopilot/fsd_drive.py`
+在提交纪律里是两个模块，不能把"新增包 + 删源定义"放进同一个提交：
+
+| 提交 | 模块 | 内容 |
+| --- | --- | --- |
+| `6dda034` | `scripts` | 基线登记 5 个新文件（文件尚不存在，预登记，总量不变） |
+| `047dff0` | `beamng_autopilot/drive` | 新包落地；全库没有任何地方 import 它，行为不变 |
+| `5aced6f` | `beamng_autopilot/fsd_drive.py` | 顶部 import 四个模块，删除 18 个定义（−548 / +15 行） |
+
+`_final_stop_controls` 被 `tests/test_fsd_drive_pipeline.py:354` 用
+`monkeypatch.setattr(fd, ...)` 替换。它现在是 `fsd_drive` 的模块级导入名，
+`fd.<name>` 仍是同一个对象，调用点也仍在 `fsd_drive` 内查全局名，补丁照常
+生效（36 项 pipeline 测试通过）。
+
+### 8.3 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 18 个函数与搬迁前 AST 一致 | 全部一致 |
+| `tests/test_fsd_drive_pipeline.py` | 36 passed |
+| 依赖 `fsd_stack` 的 16 个测试文件 | 376 passed |
+| 控制/终点/入口等 11 个测试文件 | 336 passed |
+| `scripts/m5_offline_validate.py` | 208 项 `ALL PASS` |
+| `scripts/check_t16_regression.py` | 7 组 `PASS` |
+| `scripts/m5_debt_meter.py --check` | `OK - 没有新增债务`（331 / 58 / 169 不变） |
+| `scripts/check_commit_scope.py --last 3` | 3 个提交各自单模块 |
+
+## 9. 未完成项（下一阶段）
 
 `run()` 仍有 2497 行，其中驾驶主循环主体约 2200 行。剩下的都是细粒度、
 共享约 370 个每 tick 临时变量的语句；继续按"参数进、返回值出"拆会退化成
@@ -160,6 +218,9 @@
 
 这一步风险显著高于已完成的拆分（要改约 2000 行的变量解析），必须有 live
 复跑预算，不能只靠离线 fixture。**建议单独立项，不要和功能改动的批次混在一起。**
+
+`drive/` 里留下的 `_unit_dir2` / `resolve_provenance_env` / `_spawn_traffic`
+是等债务清理后再搬的小件，不在下表。
 
 其余候选（按风险从低到高）：
 
