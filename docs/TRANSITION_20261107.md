@@ -185,10 +185,12 @@ git push origin HEAD
   fsd_drive 相关 115 项、离线 `ALL PASS`、T16 7 组 `PASS`、债务棘轮 `OK`。
   **未做实车复跑**（本次无 live 预算）；离线只证明判据与分支，真实制动距离仍需 live 验证。
 
-### 6.4 [P1] 条件矩阵可信度重核
+### 6.4 [P1][需 live 预算] 条件矩阵可信度重核
 - 评分加"请求时刻 vs 读回（容差 ~1min）"比较；不一致 → UNKNOWN；
 - 天气加独立读回证据（引擎侧 weather 状态），没有就 UNKNOWN；
 - 重算 12 格并更新 `conditions_table.json` 与结果文档；已有 dawn/dusk/night 的 `no_markings` 大概率维持，但要重算而不是沿用。
+- **阻塞（未执行）**：必须用 BeamNG Tech 重跑 12 格并逐格留环境读回证据；离线 fixture
+  不能替代真实 TOD/天气状态。本次无 live 预算，故只登记不执行。
 
 ### 6.5 [已修 2026-11-06，b268382] 测试隔离
 - 全量 pytest 偶发失败：`test_acquire_port_rotates_around_a_busy_port`（端口）、`test_seg_resume::test_resume_equals_uninterrupted_on_the_deterministic_path`（状态残留）；单独跑都过。
@@ -239,13 +241,20 @@ git push origin HEAD
 
 ## 10. 下一步（建议执行顺序，全部来自已预注册/已审查的结论）
 
+**需 live 预算的阻塞项（离线不可替代，本次未执行）**
+
+- 第 4 步：剩余 36 格采集 + 导出——需要 BeamNG Tech，每格独占引擎实例并留环境读回。
+- 第 6 步：2 seed 混练 + 12 格重跑 + 4 折/P 折——需要训练算力与 live 驾驶。
+- 离线门禁（pytest / T16 / m5_offline_validate）只证明代码不回归，**不能**替代上述
+  两步的结论；未跑之前对应能力一律记为 UNKNOWN。
+
 1. ~~**A1 对照采集** → 定右线偏移根因~~（✅ 2026-11-07）。
 2. ~~按 A1 结论修 `m5_proving_export.py`~~（✅ beb1419，pilot 1/51 入池）。
 3. ~~修采集状态门（§6.2 的 1/2/4）~~（✅ 3591c22/ca7fd92；深夜补修退出/管道挂死）。
-4. **重跑已完成的 4 格（旧门产物）+ 跑完剩余 36 格**（`m5_proving_capture.py --run-all --reclaim`；每格先查引擎集合为空）→ 导出。
+4. **[需 live] 重跑已完成的 4 格（旧门产物）+ 跑完剩余 36 格**（`m5_proving_capture.py --run-all --reclaim`；每格先查引擎集合为空）→ 导出。
    - 2026-11-07 23:07 首跑：clear 格 5/5 全过（27 帧/格），fog/rain 格 9/9 因 **TOD 被天气动画回写**（读回 14:2x–14:5x）判 INCOMPLETE。续跑前先修 `_apply_environment` 的等待/轮询（见 blocker 文档"批次首跑观察"）。
 5. ~~strict 场景参考 fail-closed（§6.3）+ 负例测试~~（✅ 2026-11-11，离线门禁全过；未 live 复跑）。
-6. **2 seed 混练**（v28_sslA 起步，原池:新池=1:1）→ 重跑 12 格 + 原 4 折 + P 折（晋级门见预注册 §5：12 格 ≥8 PASS、低照度 ≥5、宏平均 ≥0.534246、P 折 +0.05）。
+6. **[需 live] 2 seed 混练**（v28_sslA 起步，原池:新池=1:1）→ 重跑 12 格 + 原 4 折 + P 折（晋级门见预注册 §5：12 格 ≥8 PASS、低照度 ≥5、宏平均 ≥0.534246、P 折 +0.05）。
 7. 全绿后才谈：集成默认化（需用户确认）、默认模型归位、`BEAMNG_PAIR_WIDTH_NEAR` 工程化。
 
 ## 11. 与用户的协作约定
