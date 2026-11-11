@@ -48,6 +48,58 @@ from beamng_autopilot.traffic import (
     road_width_m,
 )
 
+class _GridFrame:
+    """Car-local occupancy grid frame (x = heading, y = left).
+
+    Pure geometry for :meth:`LocalPlanner._grid_path`: frame transforms,
+    grid extent, and cell/world conversions.  Keeping it out of the
+    planner lets the planning methods carry only planning logic.
+    """
+
+    __slots__ = ("hx", "hy", "lx", "ly", "ox", "oy", "res", "rows", "cols",
+                 "x0", "y0")
+
+    def __init__(self, pos, heading: float) -> None:
+        self.hx = math.cos(heading)
+        self.hy = math.sin(heading)
+        self.lx = -self.hy
+        self.ly = self.hx
+        self.ox, self.oy = float(pos[0]), float(pos[1])
+        self.res = GRID_RES
+        self.rows = int(math.ceil((GRID_AHEAD + GRID_BEHIND) / self.res))
+        self.cols = int(math.ceil(2.0 * GRID_HALF_W / self.res))
+        self.x0 = -GRID_BEHIND
+        self.y0 = -GRID_HALF_W
+
+    def to_local(self, wx: float, wy: float) -> tuple[float, float]:
+        dx, dy = wx - self.ox, wy - self.oy
+        return dx * self.hx + dy * self.hy, dx * self.lx + dy * self.ly
+
+    def cell_index(self, wx: float, wy: float) -> tuple[int, int]:
+        f, s = self.to_local(wx, wy)
+        return (int(round((f - self.x0) / self.res)),
+                int(round((s - self.y0) / self.res)))
+
+    def start_cell(self) -> tuple[int, int]:
+        r, c = self.cell_index(self.ox, self.oy)
+        return (int(np.clip(r, 0, self.rows - 1)),
+                int(np.clip(c, 0, self.cols - 1)))
+
+    def goal_cell(self, point) -> tuple[int, int]:
+        f, s = self.to_local(float(point[0]), float(point[1]))
+        return (int(np.clip(round((f - self.x0) / self.res), 0, self.rows - 1)),
+                int(np.clip(round((s - self.y0) / self.res), 0, self.cols - 1)))
+
+    def cells_to_world(self, cells) -> np.ndarray:
+        world = []
+        for r, c in cells:
+            f = self.x0 + (r + 0.5) * self.res
+            s = self.y0 + (c + 0.5) * self.res
+            world.append((self.ox + f * self.hx + s * self.lx,
+                          self.oy + f * self.hy + s * self.ly))
+        return np.asarray(world, dtype=float)
+
+
 class LocalPlanner:
     """Plans a locally drivable path around obstacles and a safe speed."""
 
@@ -1477,45 +1529,57 @@ class LocalPlanner:
         global route horizon that hugs the route when possible.  Returns
         a smoothed world-frame polyline (or None when no detour exists) and
         a bool telling whether the path reaches the route horizon.
+
+        Split into ``_grid_occupancy`` + ``_grid_astar`` on 2026-11-11
+        (237 -> ~60 lines); this method only sequences them.
         """
-        import heapq
+        frame = _GridFrame(pos, heading)
+        prepared = self._grid_occupancy(
+            frame, pts, obstacles, i0, i1, margin)
+        if prepared is None:
+            return None, False
+        occ, cost, start = prepared
+        # Goal: the route horizon point (i1) projected into the grid.  When
+        # that cell is occupied or out of bounds the corridor is effectively
+        # blocked: A* will not reach it and the best-reachable-cell fallback
+        # below stops the car in front of the obstacle.
+        goal = frame.goal_cell(pts[i1])
+        if goal == start:
+            return None, False
+        path_cells, reached_goal = self._grid_astar(
+            frame, occ, cost, start, goal)
+        if path_cells is None:
+            return None, False
+        out = frame.cells_to_world(path_cells)
+        if len(out) < 3:
+            return out, reached_goal
+        # Smooth the A* zig-zag while keeping both endpoints fixed.
+        for _ in range(2):
+            nxt = out.copy()
+            for i in range(1, len(out) - 1):
+                nxt[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1]
+            out = nxt
+        return out, reached_goal
 
-        hx = math.cos(heading)
-        hy = math.sin(heading)
-        lx = -hy
-        ly = hx
-        ox, oy = float(pos[0]), float(pos[1])
-        res = GRID_RES
-        rows = int(math.ceil((GRID_AHEAD + GRID_BEHIND) / res))
-        cols = int(math.ceil(2.0 * GRID_HALF_W / res))
-        x0 = -GRID_BEHIND
-        y0 = -GRID_HALF_W
+    def _grid_occupancy(self, frame, pts, obstacles, i0: int, i1: int,
+                        margin: float):
+        """Mark inflated obstacles and build the A* cost grid.
 
-        def to_local(wx: float, wy: float):
-            dx = wx - ox
-            dy = wy - oy
-            return dx * hx + dy * hy, dx * lx + dy * ly
-
-        # Car position in grid coordinates (needed to extend obstacles only
-        # when they sit clearly ahead of the car).
-        def cell_index(wx: float, wy: float):
-            f, s = to_local(wx, wy)
-            return (int(round((f - x0) / res)), int(round((s - y0) / res)))
-
-        r_start, c_start = cell_index(ox, oy)
-        r_start = int(np.clip(r_start, 0, rows - 1))
-        c_start = int(np.clip(c_start, 0, cols - 1))
+        Extracted verbatim from ``_grid_path`` (2026-11-11 refactor).
+        Returns ``(occ, cost, start)``, or ``None`` when the car's own cell
+        is buried and no nearby free cell exists.
+        """
+        r_start, c_start = frame.start_cell()
         start = (r_start, c_start)
-
         # Mark inflated obstacle boxes as occupied (with a 1-cell pad).
         # Each blocking box is extended toward the car by GRID_ANTICIPATE so
         # the detour starts steering well before the obstacle instead of
         # swerving at the last moment.  Only boxes clearly ahead get the
         # extension (a box beside/behind the car must not reach in front of
         # it).
-        occ = np.zeros((rows, cols), dtype=bool)
-        pad = int(math.ceil(CAR_HALF_WIDTH / res)) + 1
-        anticipate_cells = int(math.ceil(GRID_ANTICIPATE / res))
+        occ = np.zeros((frame.rows, frame.cols), dtype=bool)
+        pad = int(math.ceil(CAR_HALF_WIDTH / frame.res)) + 1
+        anticipate_cells = int(math.ceil(GRID_ANTICIPATE / frame.res))
         for ob in obstacles:
             # Obstacle inflation = car half width (the pad below) plus a
             # net clearance gap.  LIDAR_PATH_CLEAR_M already includes the
@@ -1543,46 +1607,52 @@ class LocalPlanner:
                 hu = ob.half_len + m
                 hv = max(0.0, ob.half_thick) + m
                 corners = [
-                    to_local(ob.x + ux * hu + vx * hv,
-                             ob.y + uy * hu + vy * hv),
-                    to_local(ob.x + ux * hu - vx * hv,
-                             ob.y + uy * hu - vy * hv),
-                    to_local(ob.x - ux * hu + vx * hv,
-                             ob.y - uy * hu + vy * hv),
-                    to_local(ob.x - ux * hu - vx * hv,
-                             ob.y - uy * hu - vy * hv),
+                    frame.to_local(ob.x + ux * hu + vx * hv,
+                                   ob.y + uy * hu + vy * hv),
+                    frame.to_local(ob.x + ux * hu - vx * hv,
+                                   ob.y + uy * hu - vy * hv),
+                    frame.to_local(ob.x - ux * hu + vx * hv,
+                                   ob.y - uy * hu + vy * hv),
+                    frame.to_local(ob.x - ux * hu - vx * hv,
+                                   ob.y - uy * hu - vy * hv),
                 ]
             else:
                 hw = ob.half_w + m
                 hh = ob.half_h + m
                 corners = [
-                    to_local(ob.x - hw, ob.y - hh),
-                    to_local(ob.x + hw, ob.y - hh),
-                    to_local(ob.x + hw, ob.y + hh),
-                    to_local(ob.x - hw, ob.y + hh),
+                    frame.to_local(ob.x - hw, ob.y - hh),
+                    frame.to_local(ob.x + hw, ob.y - hh),
+                    frame.to_local(ob.x + hw, ob.y + hh),
+                    frame.to_local(ob.x - hw, ob.y + hh),
                 ]
             rxs = [c[0] for c in corners]
             rys = [c[1] for c in corners]
-            near_r = int(math.floor((min(rxs) - x0) / res)) - pad
+            near_r = int(math.floor(
+                (min(rxs) - frame.x0) / frame.res)) - pad
             if near_r > r_start + 12:
                 # Obstacle is well ahead: pull its near edge toward the car.
                 near_r -= anticipate_cells
             r0 = max(0, near_r)
-            r1 = min(rows - 1, int(math.floor((max(rxs) - x0) / res)) + pad)
-            c0 = max(0, int(math.floor((min(rys) - y0) / res)) - pad)
-            c1 = min(cols - 1, int(math.floor((max(rys) - y0) / res)) + pad)
+            r1 = min(frame.rows - 1, int(math.floor(
+                (max(rxs) - frame.x0) / frame.res)) + pad)
+            c0 = max(0, int(math.floor(
+                (min(rys) - frame.y0) / frame.res)) - pad)
+            c1 = min(frame.cols - 1, int(math.floor(
+                (max(rys) - frame.y0) / frame.res)) + pad)
             if r1 >= r0 and c1 >= c0:
                 occ[r0:r1 + 1, c0:c1 + 1] = True
 
         # Lateral-deviation cost per cell: prefer hugging the global route,
         # but allow real detours when the corridor is blocked.
-        dev = np.zeros((rows, cols), dtype=float)
+        dev = np.zeros((frame.rows, frame.cols), dtype=float)
         path_p = pts[max(0, i0 - 5): i1 + 1]
         if len(path_p):
-            f_vals = x0 + (np.arange(rows) + 0.5) * res
-            s_vals = y0 + (np.arange(cols) + 0.5) * res
-            wx = ox + f_vals[:, None] * hx + s_vals[None, :] * lx
-            wy = oy + f_vals[:, None] * hy + s_vals[None, :] * ly
+            f_vals = frame.x0 + (np.arange(frame.rows) + 0.5) * frame.res
+            s_vals = frame.y0 + (np.arange(frame.cols) + 0.5) * frame.res
+            wx = (frame.ox + f_vals[:, None] * frame.hx
+                  + s_vals[None, :] * frame.lx)
+            wy = (frame.oy + f_vals[:, None] * frame.hy
+                  + s_vals[None, :] * frame.ly)
             cell_xy = np.stack([wx, wy], axis=-1)
             d2 = ((cell_xy[:, :, None, :]
                    - path_p[None, None, :, :]) ** 2).sum(-1)
@@ -1590,37 +1660,38 @@ class LocalPlanner:
         # Small keep-right preference in the A* cost (local y is left of
         # the car): when both sides of a blocker are reachable the planner
         # chooses the right-hand side instead of cutting left.
-        s_vals = y0 + (np.arange(cols) + 0.5) * res
+        s_vals = frame.y0 + (np.arange(frame.cols) + 0.5) * frame.res
         left_cost = np.maximum(0.0, s_vals[None, :])
-        cost = (np.ones((rows, cols), dtype=float)
+        cost = (np.ones((frame.rows, frame.cols), dtype=float)
                 + dev * DEV_PENALTY
                 + self.grid_right_bias * left_cost)
         cost[occ] = np.inf
 
         if occ[start]:
             nudge = None
-            for rr in range(max(0, r_start - 5), min(rows, r_start + 6)):
-                for cc in range(max(0, c_start - 5), min(cols, c_start + 6)):
+            for rr in range(max(0, r_start - 5), min(frame.rows, r_start + 6)):
+                for cc in range(max(0, c_start - 5),
+                                min(frame.cols, c_start + 6)):
                     if not occ[rr, cc]:
                         nudge = (rr, cc)
                         break
                 if nudge:
                     break
             if nudge is None:
-                return None, False
+                return None
             start = nudge
+        return occ, cost, start
 
-        # Goal: the route horizon point (i1) projected into the grid.  When
-        # that cell is occupied or out of bounds the corridor is effectively
-        # blocked: A* will not reach it and the best-reachable-cell fallback
-        # below stops the car in front of the obstacle.
-        f_h, s_h = to_local(float(pts[i1, 0]), float(pts[i1, 1]))
-        r_goal = int(np.clip(round((f_h - x0) / res), 0, rows - 1))
-        c_goal = int(np.clip(round((s_h - y0) / res), 0, cols - 1))
-        goal = (r_goal, c_goal)
-        if goal == start:
-            return None, False
+    def _grid_astar(self, frame, occ, cost, start, goal):
+        """8-connected A* over the occupancy grid.
 
+        Extracted verbatim from ``_grid_path`` (2026-11-11 refactor).
+        Returns ``(path_cells, reached_goal)``; ``path_cells`` is ``None``
+        when neither the horizon nor any best-reachable cell was found.
+        """
+        import heapq
+
+        r_goal, c_goal = goal
         open_heap: list[tuple[float, tuple[int, int]]] = [(0.0, start)]
         g_cost = {start: 0.0}
         came: dict[tuple[int, int], tuple[int, int]] = {}
@@ -1640,7 +1711,7 @@ class LocalPlanner:
                     if dr == 0 and dc == 0:
                         continue
                     nr, nc = r + dr, c + dc
-                    if not (0 <= nr < rows and 0 <= nc < cols):
+                    if not (0 <= nr < frame.rows and 0 <= nc < frame.cols):
                         continue
                     if occ[nr, nc]:
                         continue
@@ -1653,8 +1724,8 @@ class LocalPlanner:
                     if ncost < g_cost.get((nr, nc), float("inf")):
                         g_cost[(nr, nc)] = ncost
                         came[(nr, nc)] = cur
-                        h = math.hypot((nr - r_goal) * res,
-                                       (nc - c_goal) * res)
+                        h = math.hypot((nr - r_goal) * frame.res,
+                                       (nc - c_goal) * frame.res)
                         heapq.heappush(open_heap, (ncost + h, (nr, nc)))
 
         if not found:
@@ -1665,8 +1736,8 @@ class LocalPlanner:
             for cell, gc in g_cost.items():
                 if occ[cell]:
                     continue
-                h = math.hypot((cell[0] - r_goal) * res,
-                               (cell[1] - c_goal) * res)
+                h = math.hypot((cell[0] - r_goal) * frame.res,
+                               (cell[1] - c_goal) * frame.res)
                 score = gc + h
                 if score < best_score:
                     best_score = score
@@ -1689,22 +1760,7 @@ class LocalPlanner:
                 return None, False
             cur = nxt
         path_cells.reverse()
-
-        world = []
-        for r, c in path_cells:
-            f = x0 + (r + 0.5) * res
-            s = y0 + (c + 0.5) * res
-            world.append((ox + f * hx + s * lx, oy + f * hy + s * ly))
-        out = np.asarray(world, dtype=float)
-        if len(out) < 3:
-            return out, reached_goal
-        # Smooth the A* zig-zag while keeping both endpoints fixed.
-        for _ in range(2):
-            nxt = out.copy()
-            for i in range(1, len(out) - 1):
-                nxt[i] = 0.25 * out[i - 1] + 0.5 * out[i] + 0.25 * out[i + 1]
-            out = nxt
-        return out, reached_goal
+        return path_cells, reached_goal
 
     def _window(self, route: np.ndarray, nearest: int):
         """Local planning window: (pts, i_start, i_end)."""
