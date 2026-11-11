@@ -3,20 +3,33 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **307** 篇：交接 5 / 其它 80 / 协议 3 / 定因 7 / 审计 3 / 报告 13 / 状态 5 / 索引 1 / 结果 94 / 计划 12 / 设计 2 / 证据 2 / 评审 8 / 预注册 72；预注册↔结果已配对 **126** 篇；**38** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **323** 篇：交接 5 / 其它 87 / 协议 3 / 定因 7 / 审计 3 / 报告 13 / 状态 6 / 索引 1 / 结果 96 / 计划 12 / 设计 2 / 证据 2 / 评审 8 / 预注册 78；预注册↔结果已配对 **126** 篇；**38** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（207）
+## T16（220）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
+| 2026-11-11 | 其它 | [T16_APPEARANCE_GATE_CRITERION3_REVISION_20261111.md](T16_APPEARANCE_GATE_CRITERION3_REVISION_20261111.md) | 低光外观门：判据 3 修订预注册（2026-11-11） |  | 1 |
+| 2026-11-11 | 其它 | [T16_COMPONENT_JUDGE_ROUTE_CLOSED_20261111.md](T16_COMPONENT_JUDGE_ROUTE_CLOSED_20261111.md) | 逐组件判据路线关闭：六次尝试全部不可迁移（2026-11-11） |  | 3 |
+| 2026-11-11 | 其它 | [T16_GROWTH_DIRECTION_NEGATIVE_20261111.md](T16_GROWTH_DIRECTION_NEGATIVE_20261111.md) | 4.3「限制增长方向」的可迁移性检验：负结果（2026-11-11） |  | 3 |
+| 2026-11-11 | 其它 | [T16_INVARIANT_FEATURE_TRANSFER_NEGATIVE_20261111.md](T16_INVARIANT_FEATURE_TRANSFER_NEGATIVE_20261111.md) | 光照无关特征的可迁移性检验：负结果（2026-11-11） |  | 2 |
+| 2026-11-11 | 其它 | [T16_LIGHT_BANDING_DEPLOY_DECISION_20261111.md](T16_LIGHT_BANDING_DEPLOY_DECISION_20261111.md) | 部署决策：`post_light_banding` 默认开启（2026-11-11） |  | 1 |
+| 2026-11-11 | 预注册 | [T16_LIGHT_BANDING_POSTPROC_PREREG_20261111.md](T16_LIGHT_BANDING_POSTPROC_PREREG_20261111.md) | 亮度分段后处理：预注册（2026-11-11） |  | 3 |
+| 2026-11-11 | 预注册 | [T16_LOWLIGHT_NEWCOMP_REL_PREREG_20261111.md](T16_LOWLIGHT_NEWCOMP_REL_PREREG_20261111.md) | 低光新增假线的亮度对比判据：预注册（2026-11-11） |  | 2 |
+| 2026-11-11 | 结果 | [T16_TRAINING_SIDE_AUG_RESULT_20261111.md](T16_TRAINING_SIDE_AUG_RESULT_20261111.md) | 训练侧候选 A（真低光增强）验收：判负（2026-11-11） |  | 1 |
+| 2026-11-11 | 结果 | [T16_TRAINING_SIDE_BOUNDARY_RESULT_20261111.md](T16_TRAINING_SIDE_BOUNDARY_RESULT_20261111.md) | 训练侧候选 B（boundary loss）验收：判负（2026-11-11） |  | 2 |
+| 2026-11-11 | 预注册 | [T16_TRAINING_SIDE_LOWLIGHT_PREREG_20261111.md](T16_TRAINING_SIDE_LOWLIGHT_PREREG_20261111.md) | T16 低光训练侧改进预注册（2026-11-11） |  | 2 |
+| 2026-11-10 | 预注册 | [T16_APPEARANCE_GATE_LOWLIGHT_PREREG_20261110.md](T16_APPEARANCE_GATE_LOWLIGHT_PREREG_20261110.md) | 低光外观门失效：光照无关判据的预注册（2026-11-10） |  | 3 |
+| 2026-11-10 | 预注册 | [T16_NIGHT_SOIL_STRIP_PREREG_20261110.md](T16_NIGHT_SOIL_STRIP_PREREG_20261110.md) | 夜间标线被"去土"后处理整段删除：预注册修复与验收（2026-11-10） |  | 1 |
+| 2026-11-08 | 预注册 | [T16_PROVING_CAPTURE_PREREG_V2_20261108.md](T16_PROVING_CAPTURE_PREREG_V2_20261108.md) | 试车场采集扩量预注册修订 v2（2026-11-08） |  | 1 |
 | 2026-11-06 | 其它 | [T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md](T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md) | 试车场位姿去重候选协议（提案，未冻结） |  | 0 |
 | 2026-11-06 | 定因 | [T16_PROVING_RIGHTLINE_ATTRIB_20261106.md](T16_PROVING_RIGHTLINE_ATTRIB_20261106.md) | 试车场右线投影残差诊断（2026-11-06，原归因已撤回） |  | 1 |
-| 2026-11-05 | 预注册 | [T16_PROVING_CAPTURE_PREREG_20261105.md](T16_PROVING_CAPTURE_PREREG_20261105.md) | 试车场低照度/雨天采集扩池实验（预注册，2026-11-05） |  | 1 |
-| 2026-11-05 | 其它 | [T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md](T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md) | 试车场采集/导出 pilot：右线渲染偏移阻塞几何标签（2026-11-06 收尾） |  | 0 |
+| 2026-11-05 | 预注册 | [T16_PROVING_CAPTURE_PREREG_20261105.md](T16_PROVING_CAPTURE_PREREG_20261105.md) | 试车场低照度/雨天采集扩池实验（预注册，2026-11-05） |  | 4 |
+| 2026-11-05 | 其它 | [T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md](T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md) | 试车场采集/导出 pilot：右线渲染偏移阻塞几何标签（2026-11-06 收尾） |  | 2 |
 | 2026-11-05 | 预注册 | [T16_PROVING_GROUND_CONDITIONS_PREREG_20261105.md](T16_PROVING_GROUND_CONDITIONS_PREREG_20261105.md) | T16 试车场静止条件实验（预注册，2026-11-05） | ↔ T16_PROVING_GROUND_CONDITIONS_RESULT_20261105 | 2 |
-| 2026-11-05 | 结果 | [T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md](T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md) | T16 试车场静止条件实验：完整 12 格结果（2026-11-05） | ↔ T16_PROVING_GROUND_CONDITIONS_PREREG_20261105 | 3 |
+| 2026-11-05 | 结果 | [T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md](T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md) | T16 试车场静止条件实验：完整 12 格结果（2026-11-05） | ↔ T16_PROVING_GROUND_CONDITIONS_PREREG_20261105 | 4 |
 | 2026-11-05 | 其它 | [T16_PROVING_GROUND_DRIVE_FIX_20261105.md](T16_PROVING_GROUND_DRIVE_FIX_20261105.md) | T16 试车场驾驶打通：三处根因修复后行驶 29.4m（2026-11-05） |  | 2 |
 | 2026-11-05 | 结果 | [T16_PROVING_GROUND_NEAR_WIDTH_RESULT_20261105.md](T16_PROVING_GROUND_NEAR_WIDTH_RESULT_20261105.md) | T16 试车场宽度修复：近场口径让 12/12 真值达标，放置与车道中心稳定（2026-11-05） |  | 2 |
 | 2026-11-04 | 预注册 | [T16_ENSEMBLE3_PREREG_20261104.md](T16_ENSEMBLE3_PREREG_20261104.md) | T16 三模型集成（SSL42 + SSL43 + 基线43）· 预注册（2026-11-04） | ↔ T16_ENSEMBLE3_RESULT_20261104 | 1 |
@@ -30,7 +43,7 @@
 | 2026-11-04 | 定因 | [T16_FOLDA_ERROR_ATTRIB_20261104.md](T16_FOLDA_ERROR_ATTRIB_20261104.md) | T16 折 A（早期 utah）错误归因：IoU 与线像素密度强相关（2026-11-04） |  | 1 |
 | 2026-11-04 | 其它 | [T16_FSD_CONDITIONS_BLOCKED_20261104.md](T16_FSD_CONDITIONS_BLOCKED_20261104.md) | T16 条件矩阵结果：执行被放置阶段阻断（12/12 UNKNOWN，2026-11-04） |  | 3 |
 | 2026-11-04 | 其它 | [T16_FSD_CONDITIONS_CLOSED_20261104.md](T16_FSD_CONDITIONS_CLOSED_20261104.md) | T16 条件矩阵收口：三场景均无法产出驾驶格（2026-11-04） |  | 2 |
-| 2026-11-04 | 交接 | [T16_HANDOFF_20261104.md](T16_HANDOFF_20261104.md) | T16 阶段交接（2026-11-04）：资产、结论、阻塞与解阻条件 |  | 1 |
+| 2026-11-04 | 交接 | [T16_HANDOFF_20261104.md](T16_HANDOFF_20261104.md) | T16 阶段交接（2026-11-04）：资产、结论、阻塞与解阻条件 |  | 2 |
 | 2026-11-04 | 预注册 | [T16_INPUT_DOMAIN_PREREG_20261104.md](T16_INPUT_DOMAIN_PREREG_20261104.md) | T16 输入域匹配臂 · 预注册（2026-11-04） | ↔ T16_INPUT_DOMAIN_RESULT_20261104 | 1 |
 | 2026-11-04 | 结果 | [T16_INPUT_DOMAIN_RESULT_20261104.md](T16_INPUT_DOMAIN_RESULT_20261104.md) | T16 输入域匹配臂结果：P-In1/P-In2 失败；并发现 live 右贴花未被渲染（2026-11-04） | ↔ T16_INPUT_DOMAIN_PREREG_20261104 | 2 |
 | 2026-11-04 | 其它 | [T16_LANE_PAIRING_ROBUSTNESS_BASELINE_20261104.md](T16_LANE_PAIRING_ROBUSTNESS_BASELINE_20261104.md) | T16 配对鲁棒性基线：认证线候选召回为 0，S1 不可评估（2026-11-04） |  | 2 |
@@ -43,7 +56,7 @@
 | 2026-11-04 | 结果 | [T16_MARKING_REPLAY_RESULT_20261104.md](T16_MARKING_REPLAY_RESULT_20261104.md) | T16 live 帧回放结果：east=掩码缺失（H-M0），west=mask→marking（H-M1）（2026-11-04） | ↔ T16_MARKING_REPLAY_PREREG_20261104 | 2 |
 | 2026-11-04 | 预注册 | [T16_MASK_SIDE_DIAG_PREREG_20261104.md](T16_MASK_SIDE_DIAG_PREREG_20261104.md) | T16 语义掩码侧右线诊断 · 预注册（2026-11-04） | ↔ T16_MASK_SIDE_DIAG_RESULT_20261104 | 1 |
 | 2026-11-04 | 结果 | [T16_MASK_SIDE_DIAG_RESULT_20261104.md](T16_MASK_SIDE_DIAG_RESULT_20261104.md) | T16 掩码侧右线诊断结果：模型能检出黄线，损失在掩码之后（2026-11-04） | ↔ T16_MASK_SIDE_DIAG_PREREG_20261104 | 2 |
-| 2026-11-04 | 其它 | [T16_METHODOLOGY_20261104.md](T16_METHODOLOGY_20261104.md) | T16 标线识别与整车主线方法学（2026-11-04，Phase 0 固化） |  | 0 |
+| 2026-11-04 | 其它 | [T16_METHODOLOGY_20261104.md](T16_METHODOLOGY_20261104.md) | T16 标线识别与整车主线方法学（2026-11-04，Phase 0 固化） |  | 1 |
 | 2026-11-04 | 其它 | [T16_PAIRING_SCENE_BASELINE_20261104.md](T16_PAIRING_SCENE_BASELINE_20261104.md) | T16 配对专用场景基线（right_lane）：场景验收 A2 未过，三臂按预注册延后（2026-11-04） |  | 2 |
 | 2026-11-04 | 预注册 | [T16_PAIRING_SCENE_PREREG_20261104.md](T16_PAIRING_SCENE_PREREG_20261104.md) | T16 配对专用场景预注册（2026-11-04） |  | 1 |
 | 2026-11-04 | 结果 | [T16_POST_NORM_LIVE_RESULT_20261104.md](T16_POST_NORM_LIVE_RESULT_20261104.md) | T16 post-norm live 复测：L1/L2 失败，L3/L4 通过（2026-11-04） |  | 1 |
@@ -259,7 +272,7 @@
 | — | 其它 | [compose/spec/yellow-semantic-head.md](compose/spec/yellow-semantic-head.md) | Yellow Paint in Semantic Head LINE Channel |  | 0 |
 | — | 其它 | [fsd_realism.md](fsd_realism.md) | FSD 底层拟真要求(FSD Realism Invariants) |  | 3 |
 | — | 其它 | [paper/README.md](paper/README.md) | T16 论文（英文版 + 中文版 + 补充材料 + 投稿源包） |  | 30 |
-| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 20 |
+| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 21 |
 | — | 其它 | [paper/paper_zh.md](paper/paper_zh.md) | 摘要 |  | 5 |
 | — | 其它 | [paper/submission/README.md](paper/submission/README.md) | 投稿源包（T16） |  | 31 |
 | — | 其它 | [paper/supplement.md](paper/supplement.md) | Abstract |  | 4 |
@@ -342,7 +355,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-11-04 | 其它 | [ROADMAP_20261104.md](ROADMAP_20261104.md) | 项目长远开发计划（2026-11-04） |  | 0 |
+| 2026-11-04 | 其它 | [ROADMAP_20261104.md](ROADMAP_20261104.md) | 项目长远开发计划（2026-11-04） |  | 1 |
 | 2026-09-12 | 其它 | [ROADMAP_20260912.md](ROADMAP_20260912.md) | 分阶段目标（2026-09-12） |  | 1 |
 
 ## ROUND（2）
@@ -444,6 +457,12 @@
 | --- | --- | --- | --- | --- | ---: |
 | — | 其它 | [LATERAL_FIELD_CONTRACT.md](LATERAL_FIELD_CONTRACT.md) | 横向字段契约（P0-2） |  | 4 |
 
+## LOWLIGHT（1）
+
+| 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
+| --- | --- | --- | --- | --- | ---: |
+| 2026-11-11 | 状态 | [LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md](LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md) | 低光标线能力现状与部署缺口（2026-11-11） |  | 0 |
+
 ## MAP（1）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
@@ -455,6 +474,12 @@
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-26 | 其它 | [NEGATIVE_SCENE_EVAL_DEVELOPMENT_20260926.md](NEGATIVE_SCENE_EVAL_DEVELOPMENT_20260926.md) | 无标线场景评价开发记录（2026-09-26） |  | 3 |
+
+## REFACTOR（1）
+
+| 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
+| --- | --- | --- | --- | --- | ---: |
+| 2026-11-11 | 其它 | [REFACTOR_MAIN_CODE_20261111.md](REFACTOR_MAIN_CODE_20261111.md) | 主代码拆分轻量化记录（2026-11-11） |  | 0 |
 
 ## REFS（1）
 
@@ -498,6 +523,12 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-24 | 其它 | [TRAINING_MONITOR_20260924.md](TRAINING_MONITOR_20260924.md) | 训练过程可视化（T14 阶段 C 可视化交付，2026-09-24） |  | 6 |
 
+## TRANSITION（1）
+
+| 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
+| --- | --- | --- | --- | --- | ---: |
+| 2026-11-07 | 其它 | [TRANSITION_20261107.md](TRANSITION_20261107.md) | AI 转接文档（2026-11-07） |  | 0 |
+
 ## tech（1）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
@@ -514,17 +545,16 @@
 | — | 索引 | [COMMITS_INDEX_2026_10_11.md](COMMITS_INDEX_2026_10_11.md) | 提交索引（2026-10-18 ～ 2026-11-02） |
 | 2026-09-20 | 交接 | [HANDOFF_20260920.md](HANDOFF_20260920.md) | 交接：Tech 实车基线与剩余工作（2026-09-20） |
 | 2026-09-06 | 交接 | [HANDOFF_20260906.md](HANDOFF_20260906.md) | 交接文档（2026-09-06，标线识别与居中控制攻坚轮） |
+| 2026-11-11 | 状态 | [LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md](LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md) | 低光标线能力现状与部署缺口（2026-11-11） |
 | 2026-10-10 | 状态 | [PROJECT_STATUS_RECHECK_20261010.md](PROJECT_STATUS_RECHECK_20261010.md) | 当前项目状态复查（2026-10-10，E5 新资格入口之后） |
-| 2026-11-04 | 其它 | [ROADMAP_20261104.md](ROADMAP_20261104.md) | 项目长远开发计划（2026-11-04） |
+| 2026-11-11 | 其它 | [REFACTOR_MAIN_CODE_20261111.md](REFACTOR_MAIN_CODE_20261111.md) | 主代码拆分轻量化记录（2026-11-11） |
 | 2026-09-26 | 报告 | [T14_S4_S5_ROUND_REPORT_20260926.md](T14_S4_S5_ROUND_REPORT_20260926.md) | 本轮报告（S4 看板 / S5 有效因子 / T10 / T15 / 审计后重测） |
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
 | 2026-11-06 | 其它 | [T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md](T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md) | 试车场位姿去重候选协议（提案，未冻结） |
-| 2026-11-05 | 其它 | [T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md](T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md) | 试车场采集/导出 pilot：右线渲染偏移阻塞几何标签（2026-11-06 收尾） |
 | 2026-11-04 | 预注册 | [T16_ENSEMBLE_DRIVE_PREREG_20261104.md](T16_ENSEMBLE_DRIVE_PREREG_20261104.md) | T16 集成接 drive 部署接线 · 预注册（2026-11-04） |
 | 2026-11-04 | 预注册 | [T16_MARKING_REPLAY_PREREG_20261104.md](T16_MARKING_REPLAY_PREREG_20261104.md) | T16 live 帧回放 + mask→marking 诊断 · 预注册（2026-11-04） |
-| 2026-11-04 | 其它 | [T16_METHODOLOGY_20261104.md](T16_METHODOLOGY_20261104.md) | T16 标线识别与整车主线方法学（2026-11-04，Phase 0 固化） |
 | 2026-11-02 | 预注册 | [T16_FSD_CONDITIONS_MATRIX_PREREG_20261102.md](T16_FSD_CONDITIONS_MATRIX_PREREG_20261102.md) | T16 FSD 条件矩阵预注册（2026-11-02，③ 整车主线第一役） |
 | 2026-11-02 | 预注册 | [T16_LINE_FAMILY_EXPAND_PREREG_20261102.md](T16_LINE_FAMILY_EXPAND_PREREG_20261102.md) | T16 数据族扩量预注册：utah 新锚点 + east（2026-11-02） |
 | 2026-11-02 | 结果 | [T16_LINE_SEG_ABLATION_RESULT_20261102.md](T16_LINE_SEG_ABLATION_RESULT_20261102.md) | T16 线分割训练侧消融结果：lw4 折 A 增益不迁移（2026-11-02） |
@@ -538,6 +568,7 @@
 | 2026-09-27 | 其它 | [T16_ORDER3_SCALE_20260927.md](T16_ORDER3_SCALE_20260927.md) | T16 §4.4 扩量：多路段受控场景批次与逐站点资格（2026-09-27） |
 | 2026-09-27 | 其它 | [T16_ORDER4_DATA_INCREMENT_20260927.md](T16_ORDER4_DATA_INCREMENT_20260927.md) | T16 Order 4（2）：固定 init 下的数据增量实验（2026-09-27） |
 | 2026-10-11 | 状态 | [T18_STATUS_20261011.md](T18_STATUS_20261011.md) | T18 状态（2026-10-11） |
+| 2026-11-07 | 其它 | [TRANSITION_20261107.md](TRANSITION_20261107.md) | AI 转接文档（2026-11-07） |
 | — | 其它 | [compose/spec/east-robust-pack.md](compose/spec/east-robust-pack.md) | East Coast Robustness Pack |
 | — | 其它 | [compose/spec/pair-hold-centre.md](compose/spec/pair-hold-centre.md) | Hold Centre-Paint Lanes Across Detection Gaps |
 | — | 其它 | [compose/spec/plc-low-speed.md](compose/spec/plc-low-speed.md) | PLC Low-Speed Engagement |

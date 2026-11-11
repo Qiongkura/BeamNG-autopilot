@@ -166,25 +166,45 @@ git push origin HEAD
    （输出落 `probe.log` + 超时 `taskkill /T /F` 整树）。S1/dusk_clear
    实跑 EVIDENCE_READY（27/27 帧、无超时、引擎干净）。
 
-### 6.3 [P1] strict 场景参考线安全边界
-- 场景**构建/加载失败**后代码继续运行，但 route_ref 仍可能从 JSON 生成并参与 strict 侧向门（`fsd_drive.py` `_setup_scenario_and_env` 的 except 后继续 + `_scenario_road_reference`）。
-- 参考线只在初始化生成一次（后10m/前80m），**行驶超出窗口后回退成过自车直线**（`local_route` fallback）→ 可能再次 reject=side。
-- 修法：参考线绑定"场景加载成功"标志；窗口按场景长度裁剪；失败/耗尽时 fail-closed。加负例测试。
+### 6.3 [已修 2026-11-11] strict 场景参考线安全边界
+- 场景**构建/加载失败**后代码继续运行，且 `_build_route` 仍会从 JSON 生成参考线参与
+  strict 侧向门 → 对一条从未加载的路放行（fail-open）。
+- 参考线只在初始化生成一次（后10m/前80m），**行驶超出窗口后回退成过自车直线**
+  （`local_route` fallback）→ 可能再次 reject=side。
+- 修法（本次）：
+  1. `_setup_scenario_and_env` 返回场景是否可用，并写入 `_run_record["scenario"]`；
+  2. strict + `--scenario-json` 下，场景构建失败或参考线不可用直接抛
+     `ScenarioReferenceError`，起步前退出（exit 5，`termination=scenario_reference_unavailable`）；
+  3. 参考线前端按 `scene.lines[].nodes` 的实际生成长度裁剪；
+  4. 每 tick 检查剩余前向弧长，驶出场景末端即刹停
+     （`termination=scenario_reference_exhausted`），不再让 `local_route` 合成直线。
+- 已知边界：没有 `scene.lines[].nodes` 的手写最小 JSON（如 `gridmap_scene.json`）
+  无法从文件推断生成长度，仍沿用原 80m 窗口；这类场景要 fail-closed 需在 JSON 里补
+  节点或长度字段。
+- 验证：`tests/test_fsd_drive_helpers.py` 新增 6 项（裁剪/耗尽/strict 拒绝/失败记录）；
+  fsd_drive 相关 115 项、离线 `ALL PASS`、T16 7 组 `PASS`、债务棘轮 `OK`。
+  **未做实车复跑**（本次无 live 预算）；离线只证明判据与分支，真实制动距离仍需 live 验证。
 
 ### 6.4 [P1] 条件矩阵可信度重核
 - 评分加"请求时刻 vs 读回（容差 ~1min）"比较；不一致 → UNKNOWN；
 - 天气加独立读回证据（引擎侧 weather 状态），没有就 UNKNOWN；
 - 重算 12 格并更新 `conditions_table.json` 与结果文档；已有 dawn/dusk/night 的 `no_markings` 大概率维持，但要重算而不是沿用。
 
-### 6.5 [P2] 测试隔离
+### 6.5 [已修 2026-11-06，b268382] 测试隔离
 - 全量 pytest 偶发失败：`test_acquire_port_rotates_around_a_busy_port`（端口）、`test_seg_resume::test_resume_equals_uninterrupted_on_the_deterministic_path`（状态残留）；单独跑都过。
-- 修法：端口用随机/释放等待，tmp 目录隔离；目标=连续 3 次全量全绿。
+- 已修：端口占用改为 `SO_EXCLUSIVEADDRUSE`/关闭 `SO_REUSEADDR` + `listen`；训练子进程
+  复制源码树到 tmp（`_isolated_source`），与仓库写入隔离。b268382 连续 3 次全量
+  `3595 passed / 0 failed`。
 
 ### 6.6 [P2] 其他
-- `git commit-graph` 警告未修；`logs_paper_archive.tar.gz` 未跟踪未审计；
+- ~~`git commit-graph` 警告未修~~ → 2026-11-11 重建 `.git/objects/info/commit-graphs`
+  （旧 chain 指向不存在的 graph），警告消失；
+- `logs_paper_archive.tar.gz` 未跟踪未审计（运行时归档，未动）；
 - `EnsembleSegmenter.last_reset_errors` 无消费方（诊断需主动读）；
-- `fsd_drive.py` 5700 行巨石待拆（PlacementManager/纵向状态机/安全仲裁）；
-- 采集格数 40 vs 36 文档错误（§3.4）。
+- `fsd_drive.py` 巨石：本次已拆 `drive/` 包 + `_prewarm_and_place`；`run()` 仍需
+  `TickState` 状态对象重构，需 live 预算；
+- ~~采集格数 40 vs 36 文档错误~~ → `--run-all` 帮助与 `--plan` 均改为 40
+  （`--plan` 只列 S1/S2/S3+P，v2 站走 `--run-site`）。
 
 ## 7. 环境与代码的坑（踩过一次就别再踩）
 
@@ -211,9 +231,11 @@ git push origin HEAD
 
 ## 9. 测试现状
 
-- 全量：~2100+ 用例，10-15 分钟。三次全量 = 两种单测偶发失败（§6.5），第三次全绿。
+- 全量：~2100+ 用例，10-15 分钟。两处隔离修复（b268382，§6.5）后连续 3 次全绿（3595 passed）。
 - 定向快速：`tests/test_proving_capture.py`、`tests/test_proving_conditions.py`、`tests/test_proving_export.py`、`tests/test_lane_fill_gate.py`、`tests/test_pair_width_near.py`、`tests/test_fsd_drive_helpers.py`。
 - T16 回归 7 组是**发布门**；全量 pytest 是背景健康检查。
+- 2026-11-11 修回一条被 ccea73f 打红的接线测试：`test_seg_collect_unattended`
+  的 happy path 显式 pin 清理门（清理语义仍由 `test_experiments_collection.py` 覆盖）。
 
 ## 10. 下一步（建议执行顺序，全部来自已预注册/已审查的结论）
 
@@ -222,7 +244,7 @@ git push origin HEAD
 3. ~~修采集状态门（§6.2 的 1/2/4）~~（✅ 3591c22/ca7fd92；深夜补修退出/管道挂死）。
 4. **重跑已完成的 4 格（旧门产物）+ 跑完剩余 36 格**（`m5_proving_capture.py --run-all --reclaim`；每格先查引擎集合为空）→ 导出。
    - 2026-11-07 23:07 首跑：clear 格 5/5 全过（27 帧/格），fog/rain 格 9/9 因 **TOD 被天气动画回写**（读回 14:2x–14:5x）判 INCOMPLETE。续跑前先修 `_apply_environment` 的等待/轮询（见 blocker 文档"批次首跑观察"）。
-5. strict 场景参考 fail-closed（§6.3）+ 负例测试。
+5. ~~strict 场景参考 fail-closed（§6.3）+ 负例测试~~（✅ 2026-11-11，离线门禁全过；未 live 复跑）。
 6. **2 seed 混练**（v28_sslA 起步，原池:新池=1:1）→ 重跑 12 格 + 原 4 折 + P 折（晋级门见预注册 §5：12 格 ≥8 PASS、低照度 ≥5、宏平均 ≥0.534246、P 折 +0.05）。
 7. 全绿后才谈：集成默认化（需用户确认）、默认模型归位、`BEAMNG_PAIR_WIDTH_NEAR` 工程化。
 
