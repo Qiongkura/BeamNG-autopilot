@@ -182,6 +182,10 @@ class LocalPlanner:
         lane_center_hint = False
         lane_center = None
         lane_primary = False
+        # ``src`` used to be bound only inside the lane-frame branch below.
+        # ``_select_initial_path`` receives it as an argument, so it needs a
+        # value even when there is no sensor lane at all ("" = no source).
+        src = ""
         if lane_frame_usable(sensor_lane):
             lane_center = np.asarray(sensor_lane.center, dtype=float)
             if (lane_center.ndim == 2 and lane_center.shape[1] >= 2
@@ -243,13 +247,131 @@ class LocalPlanner:
         self.last_lane_mode = (lane_mode
                                or ("nav" if route is not None else "sensor"))
         self.last_lane_offset = 0.0
+        _map = self._resolve_map_and_lane_trust(
+            road_rule=road_rule, route=route, nearest=nearest, pos=pos,
+            lane_primary=lane_primary, lane_center=lane_center,
+            sensor_lane=sensor_lane, lane_mode=lane_mode, lane_edge=lane_edge,
+            lane_center_hint=lane_center_hint)
+        if _map is None:
+            return np.empty((0, 2), dtype=float), True
+        (map_lane, map_boundaries, map_target, lane_primary, lane_mode,
+         lane_edge, lane_center_hint) = _map
+        _sel = self._select_initial_path(
+            lane_primary=lane_primary, lane_center=lane_center, route=route,
+            nearest=nearest, pos=pos, lane_mode=lane_mode, src=src,
+            lane_edge=lane_edge, lane_edge_side=lane_edge_side,
+            map_target=map_target, sensor_lane=sensor_lane, heading=heading,
+            lane_center_hint=lane_center_hint)
+        if _sel is None:
+            self.last_mode = "no-lane"
+            return np.empty((0, 2), dtype=float), False
+        (pts, raw_path, i0, i1, lane_primary, lane_mode, lane_edge,
+         lane_edge_side, lane_center_hint) = _sel
+        if len(pts) < 2:
+            self.last_mode = "follow"
+            return pts, False
+        raw_pts = pts.copy()
+        obstacles, pts = self._prepare_path_corridor(
+            obstacles, raw_pts=raw_pts, raw_path=raw_path, pts=pts,
+            heading=heading, i0=i0, i1=i1, road_rule=road_rule,
+            lane_mode=lane_mode, lane_primary=lane_primary,
+            sensor_lane=sensor_lane, lane_edge=lane_edge,
+            lane_edge_side=lane_edge_side, route=route,
+            map_target=map_target, stage=_stage)
+
+        hit = -1
+
+        def finish(out, mode: str):
+            """Apply the solid-line boundary rule and record the mode.
+
+            Late-binding wrapper: ``pts`` and ``hit`` are reassigned later in
+            ``plan``, so they are read at call time rather than captured.
+            """
+            return self._finish_plan(
+                out, mode, points=pts, hit=hit, raw_pts=raw_pts, pos=pos,
+                map_boundaries=map_boundaries, solid_lines=solid_lines,
+                sensor_lane=sensor_lane, route=route, nearest=nearest,
+                all_obstacles=all_obstacles, lane_mode=lane_mode,
+                road_rule=road_rule)
+
+        # Obstacles' own footprints (no safety inflation): only a footprint
+        # that really intrudes into the lane matters.  Roadside poles/curbs
+        # 2.5-3 m off the route must NOT make the car swerve or brake.
+        if not obstacles:
+            return finish(pts, "follow")
+        hit = _path_hit_index(pts, i0, i1, obstacles,
+                              CAR_HALF_WIDTH + 0.8)
+        _stage("hit")
+        if hit < 0:
+            # No obstacle footprint touches the corridor: the path is
+            # already clear, so do NOT run the elastic-band deform.  In
+            # dense town streets the building fronts sit 1-3 m off the
+            # route; deform's push radius (half_w + car + clearance
+            # ~3-4 m) reaches them anyway, so it nudged the path away
+            # from the left wall one frame and the right wall the next
+            # - the steering weave / lane crossing the user saw.  The
+            # keep-right offset above already keeps the path off a
+            # roadside wall; deform is only for obstacles that truly
+            # intrude into the corridor.
+            return finish(pts, "follow")
+        blocker = _find_blocker(pts, i0, i1, obstacles,
+                                CAR_HALF_WIDTH + 0.8)
+        _stage("blocker")
+        if blocker is not None:
+            bd = math.hypot(blocker.x - float(pos[0]),
+                            blocker.y - float(pos[1]))
+            self.last_blocker = (blocker.label or blocker.category, bd)
+        # A long wall that only lines the road side is a boundary, not a
+        # detour target.  If the lane itself is too narrow for the car and
+        # the wall, stop in front of it instead of steering toward/through
+        # it.
+        if blocker is not None and self._is_roadside_wall(
+                blocker, self._obstacle_route_profile(
+                    blocker, pts, i0, i1), pts=pts):
+            stop = pts[: hit + 1] if hit >= 1 else pts[:1]
+            return finish(stop, "blocked")
+        detour, reached = self._grid_path(
+            pts, all_obstacles, pos, heading, i0, i1, margin=self.margin)
+        _stage("grid")
+        if detour is not None and len(detour) >= 2 and reached:
+            # A detour that actually reaches the route horizon is drivable.
+            return finish(detour, "detour")
+        # A* could not reach the horizon (wide inflation, a wall of boxes):
+        # try a smooth lateral bypass around the first compact blocker
+        # before declaring the corridor blocked, so a parked car in the
+        # lane becomes a lane change instead of an emergency stop.
+        bypass = self._lateral_bypass(pts, all_obstacles, i0, i1)
+        _stage("bypass")
+        if bypass is not None and len(bypass) >= 2:
+            return finish(bypass, "detour")
+        if detour is not None and len(detour) >= 2:
+            # Truncated "best reachable cell" path: drive up to the
+            # obstacle, then stop in front of it instead of creeping on.
+            return finish(detour, "blocked")
+        # No drivable way at all: stop in front of the first blocker.
+        stop = pts[: hit + 1] if hit >= 1 else pts[:1]
+        return finish(stop, "blocked")
+
+
+
+    def _resolve_map_and_lane_trust(self, *, road_rule, route, nearest: int,
+                                    pos, lane_primary: bool, lane_center,
+                                    sensor_lane, lane_mode, lane_edge,
+                                    lane_center_hint: bool):
+        """Apply map legality and the sensor-lane trust guards.
+
+        Extracted verbatim from ``plan`` (2026-11-11 refactor).  Returns
+        ``(map_lane, map_boundaries, map_target, lane_primary, lane_mode,
+        lane_edge, lane_center_hint)``; ``None`` means the map link has no
+        forward lane in the ego direction (wrong-way road -> blocked).
+        """
         map_lane, map_boundaries = self._map_legal_lane(road_rule)
         if map_lane is not None and not map_lane.legal:
             # The map link has no forward lane in the ego's direction:
             # proceeding would drive the wrong way on a one-way road.
             self.last_mode = "blocked"
             self.last_blocker = ("wrong-way road", 0.0)
-            return np.empty((0, 2), dtype=float), True
+            return None
         # Map legal-lane data is a no-cross / wrong-way safety layer, not a
         # lateral driving target.  The nav route is route-level direction;
         # the position inside the lane comes from the sensor lane.  Keeping
@@ -380,6 +502,23 @@ class LocalPlanner:
                 lane_edge = None
                 lane_center_hint = False
                 self.last_lane_override = ("nav", round(dev, 2))
+
+        return (map_lane, map_boundaries, map_target, lane_primary,
+                lane_mode, lane_edge, lane_center_hint)
+
+    def _select_initial_path(self, *, lane_primary: bool, lane_center,
+                             route, nearest: int, pos, lane_mode, src,
+                             lane_edge, lane_edge_side: float, map_target,
+                             sensor_lane, heading: float,
+                             lane_center_hint: bool):
+        """Pick the first drive path: sensor lane, nav route or none.
+
+        Extracted verbatim from ``plan`` (2026-11-11 refactor).  Returns
+        ``(pts, raw_path, i0, i1, lane_primary, lane_mode, lane_edge,
+        lane_edge_side, lane_center_hint)`` or ``None`` when neither a
+        sensor lane nor a nav route exists.
+        """
+        raw_path = None
         if lane_primary:
             # The frame centre is the midpoint of the detected markings
             # (or of a marking plus its mirrored/opposite-side boundary),
@@ -479,13 +618,140 @@ class LocalPlanner:
             pts = nav_pts[nav_i0:nav_i1 + 1].copy()
             raw_path = pts.copy()
             i0, i1 = 0, len(pts) - 1
-        else:
-            self.last_mode = "no-lane"
-            return np.empty((0, 2), dtype=float), False
-        if len(pts) < 2:
-            self.last_mode = "follow"
-            return pts, False
-        raw_pts = pts.copy()
+
+        return (pts, raw_path, i0, i1, lane_primary, lane_mode,
+                lane_edge, lane_edge_side, lane_center_hint)
+
+    def _finish_plan(self, out, mode: str, *, points, hit: int, raw_pts, pos,
+                     map_boundaries, solid_lines, sensor_lane, route,
+                     nearest: int, all_obstacles, lane_mode,
+                     road_rule: RoadRuleView | None):
+        """Apply the solid-line boundary rule and record the mode.
+
+        Extracted verbatim from ``plan``'s ``finish`` closure (2026-11-11
+        refactor).  Statement order, guards and comments are unchanged;
+        ``points`` is the local ``pts`` the closure used to capture.
+        """
+        pts = points
+        """Apply the solid-line boundary rule and record the mode."""
+        boundaries = list(solid_lines or [])
+        # Map lane boundaries are the AUTHORITATIVE no-cross /
+        # wrong-way safety layer derived from the road graph.  They
+        # ALWAYS apply: a paired two-sided lane proves where the
+        # car's lane is, but a wrong pairing on the oncoming side of
+        # the centre line must never be followed (one second of
+        # wrong-way driving is not allowed), and a SINGLE sensor edge
+        # (lidar|left/right, vision_left/right) knows only one side:
+        # without the map boundary the path rides the nav route (the
+        # road/link centre) and presses the centre line the whole
+        # run.  The map centre line therefore always applies, including
+        # when a paired lane drives the centre.
+        map_only: list = []
+        if map_boundaries:
+            map_only = list(map_boundaries)
+            boundaries.extend(map_boundaries)
+        if self._cross_solid and mode == "detour":
+            # Overtaking with no oncoming traffic may cross a
+            # VISUAL / explicitly supplied centre line, but never
+            # the authoritative map boundary (road graph): one
+            # second of wrong-way driving is not allowed.  Staying
+            # on the road surface is enforced by the road-width
+            # clamp below.
+            boundaries = [
+                b for b in boundaries if b in map_only]
+        if boundaries:
+            _t1 = time.perf_counter()
+            # A detour deliberately leaves the current lane: if it
+            # crosses a detected solid line, reject the lane change and
+            # stop in front of the obstacle instead.  For ordinary
+            # follow/deform paths a solid-line stop still needs a real
+            # two-sided lane read; a single-edge mirror/fallback knows
+            # one boundary, not the lane geometry, so it may nudge away
+            # from the paint but must not turn a CV line into a full
+            # stop.
+            allow_block = (mode == "detour"
+                           or sensor_lane is None
+                           or (sensor_lane.paired
+                               and sensor_lane.confidence
+                               >= SOLID_BLOCK_LANE_CONF))
+            # Map boundaries are authoritative: they may always
+            # block (stop in front of the centre line) even in
+            # single-edge mode.
+            allow_block = allow_block or bool(map_boundaries)
+            # The map boundary is checked against the NAV route (the
+            # road reference), not against the sensor path being
+            # tested: a wrong sensor pairing on the oncoming side is a
+            # violation even while the road itself stays legal, and a
+            # turn / intersection where the nav route itself leaves
+            # the link's straight centre line is a genuine road
+            # geometry change, not a wrong-way attempt.
+            map_cor = raw_pts
+            if route is not None and len(route) >= 2:
+                map_cor = self._window(route, nearest)[0]
+            out, crossed, cross_dist = _clamp_to_solid_lines(
+                out, boundaries, pos, SOLID_LINE_MARGIN,
+                corridor=raw_pts, allow_block=allow_block,
+                block_near_cross=(mode == "detour"),
+                map_nudge=True, map_corridor=map_cor)
+            self.last_plan_stages["solid"] = (
+                time.perf_counter() - _t1) * 1000.0
+            if crossed:
+                self.last_blocker = ("solid line",
+                                     round(cross_dist, 1))
+                self.last_mode = "blocked"
+                if mode == "detour" and hit >= 0:
+                    # Refuse the lane change: stop on the original
+                    # lane path in front of the obstacle instead of
+                    # following a path that crosses the boundary.
+                    stop = pts[: hit + 1] if hit >= 1 else pts[:1]
+                    return stop, True
+                return out, True
+        # Stay on the road surface: detour/deform paths can drift onto
+        # the shoulder in dense obstacle scenes.  When the map knows
+        # the link width, pull every path point back inside the road
+        # (the corridor may still cross the centre line to overtake,
+        # it just never leaves the asphalt).
+        if lane_mode is None and road_rule is not None:
+            w = road_width_m(road_rule)
+            if w is not None and w > 2.0 * (CAR_HALF_WIDTH + 0.5):
+                out = _clamp_path_lateral(
+                    out, raw_pts, w / 2.0 - CAR_HALF_WIDTH - 0.3)
+        # Final clearance guarantee ("never drive through a wall").
+        # The A* grid / lateral-bypass path is verified against the
+        # occupancy grid, not the true oriented footprints, so a
+        # detour's return leg can still graze a tilted blocker.  Any
+        # drive path that would touch an obstacle's real footprint
+        # (inflated by the car half width + a small margin) is never
+        # handed to the controller: fall back to stopping on the route
+        # in front of the first blocker instead.
+        if all_obstacles:
+            safe_h = CAR_HALF_WIDTH
+            hit_out = _path_hit_index(
+                out, 0, len(out) - 1, all_obstacles, safe_h)
+            if hit_out >= 0:
+                mode = "blocked"
+                # Stop at the first blocked segment's vertex: keep the
+                # clear prefix before it.  When the very first segment
+                # is blocked (``hit_out == 0``) the car is already at
+                # the wall, so return only the single start point and
+                # let the controller hold the car stopped.
+                out = out[: hit_out + 1] if hit_out >= 1 else out[:1]
+        self.last_mode = mode
+        return out, mode == "blocked"
+
+
+    def _prepare_path_corridor(self, obstacles, *, raw_pts, raw_path, pts,
+                               heading: float, i0: int, i1: int, road_rule,
+                               lane_mode, lane_primary, sensor_lane,
+                               lane_edge, lane_edge_side, route, map_target,
+                               stage):
+        """Filter corridor obstacles and apply the keep-right offset.
+
+        Extracted verbatim from ``plan`` (2026-11-11 refactor).  Returns the
+        filtered obstacle list and the possibly right-shifted path; the
+        statement order feeding ``_grid_path``/``_lateral_bypass`` is
+        unchanged.
+        """
         # Sparse raycast artefacts are kept for the speed planner (they
         # still ease off the throttle) but are not allowed to close the
         # whole corridor: a 0.9 m single-hit box or an unlabelled fused
@@ -570,10 +836,10 @@ class LocalPlanner:
                     safe_off *= 1.0 - (bend_ang - 12.0) / 13.0
             self.last_lane_offset = float(safe_off) if abs(safe_off) > 1e-9 \
                 else 0.0
-            _stage("safe_offset")
+            stage("safe_offset")
             pts = self._right_offset_path(raw_pts, i0, heading,
                                           offset=safe_off)
-            _stage("offset")
+            stage("offset")
 
         # Roadside walls are road boundaries, not blockers.  In dense town
         # scenes the raycast fan and LiDAR see the building fronts 1-3 m
@@ -606,173 +872,7 @@ class LocalPlanner:
                         >= CAR_HALF_WIDTH + 2.0
                         and _obstacle_footprint_area(ob) <= 8.0)]
 
-        hit = -1
-
-        def finish(out, mode: str):
-            """Apply the solid-line boundary rule and record the mode."""
-            boundaries = list(solid_lines or [])
-            # Map lane boundaries are the AUTHORITATIVE no-cross /
-            # wrong-way safety layer derived from the road graph.  They
-            # ALWAYS apply: a paired two-sided lane proves where the
-            # car's lane is, but a wrong pairing on the oncoming side of
-            # the centre line must never be followed (one second of
-            # wrong-way driving is not allowed), and a SINGLE sensor edge
-            # (lidar|left/right, vision_left/right) knows only one side:
-            # without the map boundary the path rides the nav route (the
-            # road/link centre) and presses the centre line the whole
-            # run.  The map centre line therefore always applies, including
-            # when a paired lane drives the centre.
-            map_only: list = []
-            if map_boundaries:
-                map_only = list(map_boundaries)
-                boundaries.extend(map_boundaries)
-            if self._cross_solid and mode == "detour":
-                # Overtaking with no oncoming traffic may cross a
-                # VISUAL / explicitly supplied centre line, but never
-                # the authoritative map boundary (road graph): one
-                # second of wrong-way driving is not allowed.  Staying
-                # on the road surface is enforced by the road-width
-                # clamp below.
-                boundaries = [
-                    b for b in boundaries if b in map_only]
-            if boundaries:
-                _t1 = time.perf_counter()
-                # A detour deliberately leaves the current lane: if it
-                # crosses a detected solid line, reject the lane change and
-                # stop in front of the obstacle instead.  For ordinary
-                # follow/deform paths a solid-line stop still needs a real
-                # two-sided lane read; a single-edge mirror/fallback knows
-                # one boundary, not the lane geometry, so it may nudge away
-                # from the paint but must not turn a CV line into a full
-                # stop.
-                allow_block = (mode == "detour"
-                               or sensor_lane is None
-                               or (sensor_lane.paired
-                                   and sensor_lane.confidence
-                                   >= SOLID_BLOCK_LANE_CONF))
-                # Map boundaries are authoritative: they may always
-                # block (stop in front of the centre line) even in
-                # single-edge mode.
-                allow_block = allow_block or bool(map_boundaries)
-                # The map boundary is checked against the NAV route (the
-                # road reference), not against the sensor path being
-                # tested: a wrong sensor pairing on the oncoming side is a
-                # violation even while the road itself stays legal, and a
-                # turn / intersection where the nav route itself leaves
-                # the link's straight centre line is a genuine road
-                # geometry change, not a wrong-way attempt.
-                map_cor = raw_pts
-                if route is not None and len(route) >= 2:
-                    map_cor = self._window(route, nearest)[0]
-                out, crossed, cross_dist = _clamp_to_solid_lines(
-                    out, boundaries, pos, SOLID_LINE_MARGIN,
-                    corridor=raw_pts, allow_block=allow_block,
-                    block_near_cross=(mode == "detour"),
-                    map_nudge=True, map_corridor=map_cor)
-                self.last_plan_stages["solid"] = (
-                    time.perf_counter() - _t1) * 1000.0
-                if crossed:
-                    self.last_blocker = ("solid line",
-                                         round(cross_dist, 1))
-                    self.last_mode = "blocked"
-                    if mode == "detour" and hit >= 0:
-                        # Refuse the lane change: stop on the original
-                        # lane path in front of the obstacle instead of
-                        # following a path that crosses the boundary.
-                        stop = pts[: hit + 1] if hit >= 1 else pts[:1]
-                        return stop, True
-                    return out, True
-            # Stay on the road surface: detour/deform paths can drift onto
-            # the shoulder in dense obstacle scenes.  When the map knows
-            # the link width, pull every path point back inside the road
-            # (the corridor may still cross the centre line to overtake,
-            # it just never leaves the asphalt).
-            if lane_mode is None and road_rule is not None:
-                w = road_width_m(road_rule)
-                if w is not None and w > 2.0 * (CAR_HALF_WIDTH + 0.5):
-                    out = _clamp_path_lateral(
-                        out, raw_pts, w / 2.0 - CAR_HALF_WIDTH - 0.3)
-            # Final clearance guarantee ("never drive through a wall").
-            # The A* grid / lateral-bypass path is verified against the
-            # occupancy grid, not the true oriented footprints, so a
-            # detour's return leg can still graze a tilted blocker.  Any
-            # drive path that would touch an obstacle's real footprint
-            # (inflated by the car half width + a small margin) is never
-            # handed to the controller: fall back to stopping on the route
-            # in front of the first blocker instead.
-            if all_obstacles:
-                safe_h = CAR_HALF_WIDTH
-                hit_out = _path_hit_index(
-                    out, 0, len(out) - 1, all_obstacles, safe_h)
-                if hit_out >= 0:
-                    mode = "blocked"
-                    # Stop at the first blocked segment's vertex: keep the
-                    # clear prefix before it.  When the very first segment
-                    # is blocked (``hit_out == 0``) the car is already at
-                    # the wall, so return only the single start point and
-                    # let the controller hold the car stopped.
-                    out = out[: hit_out + 1] if hit_out >= 1 else out[:1]
-            self.last_mode = mode
-            return out, mode == "blocked"
-
-        # Obstacles' own footprints (no safety inflation): only a footprint
-        # that really intrudes into the lane matters.  Roadside poles/curbs
-        # 2.5-3 m off the route must NOT make the car swerve or brake.
-        if not obstacles:
-            return finish(pts, "follow")
-        hit = _path_hit_index(pts, i0, i1, obstacles,
-                              CAR_HALF_WIDTH + 0.8)
-        _stage("hit")
-        if hit < 0:
-            # No obstacle footprint touches the corridor: the path is
-            # already clear, so do NOT run the elastic-band deform.  In
-            # dense town streets the building fronts sit 1-3 m off the
-            # route; deform's push radius (half_w + car + clearance
-            # ~3-4 m) reaches them anyway, so it nudged the path away
-            # from the left wall one frame and the right wall the next
-            # - the steering weave / lane crossing the user saw.  The
-            # keep-right offset above already keeps the path off a
-            # roadside wall; deform is only for obstacles that truly
-            # intrude into the corridor.
-            return finish(pts, "follow")
-        blocker = _find_blocker(pts, i0, i1, obstacles,
-                                CAR_HALF_WIDTH + 0.8)
-        _stage("blocker")
-        if blocker is not None:
-            bd = math.hypot(blocker.x - float(pos[0]),
-                            blocker.y - float(pos[1]))
-            self.last_blocker = (blocker.label or blocker.category, bd)
-        # A long wall that only lines the road side is a boundary, not a
-        # detour target.  If the lane itself is too narrow for the car and
-        # the wall, stop in front of it instead of steering toward/through
-        # it.
-        if blocker is not None and self._is_roadside_wall(
-                blocker, self._obstacle_route_profile(
-                    blocker, pts, i0, i1), pts=pts):
-            stop = pts[: hit + 1] if hit >= 1 else pts[:1]
-            return finish(stop, "blocked")
-        detour, reached = self._grid_path(
-            pts, all_obstacles, pos, heading, i0, i1, margin=self.margin)
-        _stage("grid")
-        if detour is not None and len(detour) >= 2 and reached:
-            # A detour that actually reaches the route horizon is drivable.
-            return finish(detour, "detour")
-        # A* could not reach the horizon (wide inflation, a wall of boxes):
-        # try a smooth lateral bypass around the first compact blocker
-        # before declaring the corridor blocked, so a parked car in the
-        # lane becomes a lane change instead of an emergency stop.
-        bypass = self._lateral_bypass(pts, all_obstacles, i0, i1)
-        _stage("bypass")
-        if bypass is not None and len(bypass) >= 2:
-            return finish(bypass, "detour")
-        if detour is not None and len(detour) >= 2:
-            # Truncated "best reachable cell" path: drive up to the
-            # obstacle, then stop in front of it instead of creeping on.
-            return finish(detour, "blocked")
-        # No drivable way at all: stop in front of the first blocker.
-        stop = pts[: hit + 1] if hit >= 1 else pts[:1]
-        return finish(stop, "blocked")
-
+        return obstacles, pts
     def _map_legal_lane(self, road_rule: RoadRuleView | None):
         """Return (LegalLaneView|None, map no-cross boundary list)."""
         view = legal_lane_view(road_rule)
