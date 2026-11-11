@@ -5089,137 +5089,23 @@ class FSDriveSession:
                 # sensor evidence (ControlSubstep owns those rules); it
                 # brakes only for a stale plan or a contact-risk stop, and
                 # hands a body crossing back to the tick.
-                _sub_driving = (
-                    chosen.path is not None and len(chosen.path) >= 2
-                    and not final_stop and not stuck and not climb
-                    and not rm.active and not reversing and not off_recover
-                    and not (rem_end is not None and rem_end < END_STOP_M)
-                    and _sig_final != "red")
-                # Cache the plan this sub-step run may drive: the tick
-                # timestamp (age zero) and the tracked obstacles the risk
-                # re-check uses.  Sub-steps never update either.
-                _plan_t = time.time()
-                _sub_tracks = list(getattr(out, "tracks", None) or [])
-                _sub_receipts = []
-                _sub_skip = ("disabled" if SUBSTEP_HZ <= 0.0
-                             else "control_not_eligible" if not _sub_driving
-                             else "no_control_slack")
-                if _sub_driving and SUBSTEP_HZ > 0.0:
-                    _sub_until = min(_f0 + 1.0 / REALTIME_CTRL_HZ, t_end)
-                    _sub_last = time.time()
-                    while time.time() < _sub_until:
-                        if _wall_hit():
-                            _run_record.update(exit_code=4,
-                                               termination="drive_wall_timeout")
-                            _commands.send(throttle=0.0, brake=1.0, steering=0.0,
-                                           gear=fwd_gear, parkingbrake=1.0)
-                            break
-                        _sub_t0 = time.time()
-                        try:
-                            _ss = conn.get_state()
-                        except Exception:
-                            _sub_skip = "state_unavailable"
-                            break
-                        _sp = np.asarray(_ss.pos, dtype=float)
-                        _sh = float(_ss.heading)
-                        _sv = float(_ss.speed)
-                        _sdt = min(0.5, max(0.02, _sub_t0 - _sub_last))
-                        _sub_last = _sub_t0
-                        _now = time.time()
-                        _age = _now - _plan_t
-                        _cross_now = False
-                        if scene is not None:
-                            try:
-                                _cross_now = body_pose_crosses_lane(
-                                    scene, _sp, _sh,
-                                    half_len=HALF_LENGTH_M + 0.25,
-                                    half_width=HALF_WIDTH_M + 0.25)
-                            except Exception:
-                                _cross_now = True   # unknown -> hand back
-                        _risk = None
-                        try:
-                            _risk = assess_obstacles(
-                                _sub_tracks, _sp, _sh, _sv,
-                                path=np.asarray(steer_path, dtype=float)
-                                if steer_path is not None
-                                and len(steer_path) >= 2 else None)
-                        except Exception:
-                            _risk = None
-                        _dec = _substep.decide(
-                            plan_age_s=_age, target_speed=target_sm,
-                            pose_crosses=bool(_cross_now),
-                            risk_stop=bool(_risk is not None and _risk.stop),
-                            risk_cap=(float(_risk.target_speed_cap)
-                                      if _risk is not None else None))
-                        if not _dec.ok:
-                            _sub_skip = _dec.reason
-                            break
-                        if _dec.stop:
-                            _commands.send(throttle=0.0, brake=1.0,
-                                           steering=prev_steer, gear=gear_use,
-                                           parkingbrake=1.0)
-                            prev_thr, prev_brk = 0.0, 1.0
-                            substeps += 1
-                            _sub_receipts.append(_commands.receipt(
-                                out.meta.get("head_sched"), 0.0))
-                            _sub_skip = _dec.reason
-                            break
-                        _s_steer = steer
-                        if steer_path is not None and len(steer_path) >= 2:
-                            pp.lookahead = float(np.clip(
-                                5.0 + 0.55 * max(0.0, _sv), 4.0, 16.0))
-                            _sr, _stgt, _ = pp.steering(
-                                _sp, _sh, np.asarray(steer_path))
-                            _ff = _path_curvature_ff(steer_path, _sp, _sh)
-                            _new = float(np.clip(-float(_sr) / 0.6 + _ff,
-                                                 -1.0, 1.0))
-                            _vsq = max(_sv * _sv, 2.0)
-                            _cap = min(0.55, max(0.10, min(
-                                1.0, 5.0 * 2.9 / _vsq / 0.6)))
-                            # T04: the sub-step is a command send like any
-                            # other, so the tick's authority applies to it
-                            # as well.  Before this, a limiter that had
-                            # withdrawn authority in the main loop was
-                            # simply absent from the sub-steps (plan §2.3).
-                            _cap = min(_cap, float(_authority_cap))
-                            _new = float(np.clip(_new, -_cap, _cap))
-                            steer_shaper.value = float(prev_steer)
-                            _s_steer = steer_shaper.update(_new, _sdt,
-                                                           cap=_cap)
-                            _s_post_away = clamp_steer_away_from_road(
-                                _s_steer, _sh, _ref_bearing(route_local, _sp))
-                            if abs(_s_post_away - _s_steer) > 1e-9:
-                                _s_steer = _s_post_away
-                                steer_shaper.force_state(_s_steer)
-                                _steer_final_clamped = True
-                            if abs(steer_shaper.value) > _cap + 1e-9:
-                                # backstop: never let a sub-step command
-                                # leave the authority
-                                _s_steer = float(np.clip(steer_shaper.value,
-                                                         -_cap, _cap))
-                                steer_shaper.force_state(_s_steer)
-                                _steer_final_clamped = True
-                            prev_steer = _s_steer
-                        _sthr, _sbrk = speed_ctrl.update(
-                            _dec.target_speed, _sv,
-                            dt=min(0.25, max(0.01, _sdt)))
-                        _sthr, _sbrk = rate_limit_pedal(
-                            _sthr, _sbrk, prev_thr, prev_brk, _sdt)
-                        _sub_sent = _commands.send(
-                            throttle=_sthr, brake=_sbrk,
-                            steering=_s_steer, gear=gear_use, parkingbrake=pb)
-                        prev_thr, prev_brk = (_sub_sent["throttle"],
-                                             _sub_sent["brake"])
-                        substeps += 1
-                        _sub_receipts.append(_commands.receipt(
-                            out.meta.get("head_sched"), _dec.target_speed))
-                        _sub_skip = ""
-                        if _commands.braked:
-                            _sub_skip = "command_deadline"
-                            break
-                        _sl = (1.0 / SUBSTEP_HZ) - (time.time() - _sub_t0)
-                        if _sl > 0.0:
-                            time.sleep(_sl)
+                (prev_thr, prev_brk, substeps, prev_steer,
+                 _steer_final_clamped, _sub_receipts,
+                 _sub_skip) = self._apply_control_substeps(
+                    _authority_cap=_authority_cap, _commands=_commands,
+                    _f0=_f0, _run_record=_run_record, _sig_final=_sig_final,
+                    _substep=_substep, _wall_hit=_wall_hit, chosen=chosen,
+                    climb=climb, conn=conn, final_stop=final_stop,
+                    fwd_gear=fwd_gear, gear_use=gear_use,
+                    off_recover=off_recover, out=out, pb=pb, pp=pp,
+                    rem_end=rem_end, reversing=reversing, rm=rm,
+                    route_local=route_local, scene=scene,
+                    speed_ctrl=speed_ctrl, steer=steer,
+                    steer_path=steer_path, steer_shaper=steer_shaper,
+                    stuck=stuck, t_end=t_end, target_sm=target_sm,
+                    prev_thr=prev_thr, prev_brk=prev_brk,
+                    substeps=substeps, prev_steer=prev_steer,
+                    _steer_final_clamped=_steer_final_clamped)
                 # Real-time cadence: the sim keeps running; the heavy tick
                 # is paced to REALTIME_CTRL_HZ - the sub-steps above already
                 # consumed the interval when they ran.
@@ -5925,6 +5811,159 @@ class FSDriveSession:
             "best_bear": _ref_bearing(out.best_path, pos),
         }
 
+
+
+    def _apply_control_substeps(self, *,_authority_cap, _commands, _f0, _run_record, _sig_final, _substep,
+                             _wall_hit, chosen, climb, conn, final_stop, fwd_gear,
+                             gear_use, off_recover, out, pb, pp, rem_end,
+                             reversing, rm, route_local, scene, speed_ctrl,
+                             steer, steer_path, steer_shaper, stuck, t_end,
+                             target_sm, prev_thr, prev_brk, substeps,
+                             prev_steer, _steer_final_clamped):
+        """Send the between-tick control sub-steps for this tick.
+
+        Extracted verbatim from ``run``'s drive loop (2026-11-11 refactor).
+        The sub-step re-reads the pose, re-checks the hard gates against the
+        SAME cached scene/plan and re-runs the pure steering + longitudinal
+        controllers; it never plans and never sees new sensor evidence.
+
+        Returns ``(prev_thr, prev_brk, substeps, prev_steer,
+        _steer_final_clamped, _sub_receipts, _sub_skip)`` - the mutable
+        control state the next tick (and the telemetry row) consumes.
+        """
+        _sub_driving = (
+            chosen.path is not None and len(chosen.path) >= 2
+            and not final_stop and not stuck and not climb
+            and not rm.active and not reversing and not off_recover
+            and not (rem_end is not None and rem_end < END_STOP_M)
+            and _sig_final != "red")
+        # Cache the plan this sub-step run may drive: the tick
+        # timestamp (age zero) and the tracked obstacles the risk
+        # re-check uses.  Sub-steps never update either.
+        _plan_t = time.time()
+        _sub_tracks = list(getattr(out, "tracks", None) or [])
+        _sub_receipts = []
+        _sub_skip = ("disabled" if SUBSTEP_HZ <= 0.0
+                     else "control_not_eligible" if not _sub_driving
+                     else "no_control_slack")
+        if _sub_driving and SUBSTEP_HZ > 0.0:
+            _sub_until = min(_f0 + 1.0 / REALTIME_CTRL_HZ, t_end)
+            _sub_last = time.time()
+            while time.time() < _sub_until:
+                if _wall_hit():
+                    _run_record.update(exit_code=4,
+                                       termination="drive_wall_timeout")
+                    _commands.send(throttle=0.0, brake=1.0, steering=0.0,
+                                   gear=fwd_gear, parkingbrake=1.0)
+                    break
+                _sub_t0 = time.time()
+                try:
+                    _ss = conn.get_state()
+                except Exception:
+                    _sub_skip = "state_unavailable"
+                    break
+                _sp = np.asarray(_ss.pos, dtype=float)
+                _sh = float(_ss.heading)
+                _sv = float(_ss.speed)
+                _sdt = min(0.5, max(0.02, _sub_t0 - _sub_last))
+                _sub_last = _sub_t0
+                _now = time.time()
+                _age = _now - _plan_t
+                _cross_now = False
+                if scene is not None:
+                    try:
+                        _cross_now = body_pose_crosses_lane(
+                            scene, _sp, _sh,
+                            half_len=HALF_LENGTH_M + 0.25,
+                            half_width=HALF_WIDTH_M + 0.25)
+                    except Exception:
+                        _cross_now = True   # unknown -> hand back
+                _risk = None
+                try:
+                    _risk = assess_obstacles(
+                        _sub_tracks, _sp, _sh, _sv,
+                        path=np.asarray(steer_path, dtype=float)
+                        if steer_path is not None
+                        and len(steer_path) >= 2 else None)
+                except Exception:
+                    _risk = None
+                _dec = _substep.decide(
+                    plan_age_s=_age, target_speed=target_sm,
+                    pose_crosses=bool(_cross_now),
+                    risk_stop=bool(_risk is not None and _risk.stop),
+                    risk_cap=(float(_risk.target_speed_cap)
+                              if _risk is not None else None))
+                if not _dec.ok:
+                    _sub_skip = _dec.reason
+                    break
+                if _dec.stop:
+                    _commands.send(throttle=0.0, brake=1.0,
+                                   steering=prev_steer, gear=gear_use,
+                                   parkingbrake=1.0)
+                    prev_thr, prev_brk = 0.0, 1.0
+                    substeps += 1
+                    _sub_receipts.append(_commands.receipt(
+                        out.meta.get("head_sched"), 0.0))
+                    _sub_skip = _dec.reason
+                    break
+                _s_steer = steer
+                if steer_path is not None and len(steer_path) >= 2:
+                    pp.lookahead = float(np.clip(
+                        5.0 + 0.55 * max(0.0, _sv), 4.0, 16.0))
+                    _sr, _stgt, _ = pp.steering(
+                        _sp, _sh, np.asarray(steer_path))
+                    _ff = _path_curvature_ff(steer_path, _sp, _sh)
+                    _new = float(np.clip(-float(_sr) / 0.6 + _ff,
+                                         -1.0, 1.0))
+                    _vsq = max(_sv * _sv, 2.0)
+                    _cap = min(0.55, max(0.10, min(
+                        1.0, 5.0 * 2.9 / _vsq / 0.6)))
+                    # T04: the sub-step is a command send like any
+                    # other, so the tick's authority applies to it
+                    # as well.  Before this, a limiter that had
+                    # withdrawn authority in the main loop was
+                    # simply absent from the sub-steps (plan §2.3).
+                    _cap = min(_cap, float(_authority_cap))
+                    _new = float(np.clip(_new, -_cap, _cap))
+                    steer_shaper.value = float(prev_steer)
+                    _s_steer = steer_shaper.update(_new, _sdt,
+                                                   cap=_cap)
+                    _s_post_away = clamp_steer_away_from_road(
+                        _s_steer, _sh, _ref_bearing(route_local, _sp))
+                    if abs(_s_post_away - _s_steer) > 1e-9:
+                        _s_steer = _s_post_away
+                        steer_shaper.force_state(_s_steer)
+                        _steer_final_clamped = True
+                    if abs(steer_shaper.value) > _cap + 1e-9:
+                        # backstop: never let a sub-step command
+                        # leave the authority
+                        _s_steer = float(np.clip(steer_shaper.value,
+                                                 -_cap, _cap))
+                        steer_shaper.force_state(_s_steer)
+                        _steer_final_clamped = True
+                    prev_steer = _s_steer
+                _sthr, _sbrk = speed_ctrl.update(
+                    _dec.target_speed, _sv,
+                    dt=min(0.25, max(0.01, _sdt)))
+                _sthr, _sbrk = rate_limit_pedal(
+                    _sthr, _sbrk, prev_thr, prev_brk, _sdt)
+                _sub_sent = _commands.send(
+                    throttle=_sthr, brake=_sbrk,
+                    steering=_s_steer, gear=gear_use, parkingbrake=pb)
+                prev_thr, prev_brk = (_sub_sent["throttle"],
+                                     _sub_sent["brake"])
+                substeps += 1
+                _sub_receipts.append(_commands.receipt(
+                    out.meta.get("head_sched"), _dec.target_speed))
+                _sub_skip = ""
+                if _commands.braked:
+                    _sub_skip = "command_deadline"
+                    break
+                _sl = (1.0 / SUBSTEP_HZ) - (time.time() - _sub_t0)
+                if _sl > 0.0:
+                    time.sleep(_sl)
+        return (prev_thr, prev_brk, substeps, prev_steer,
+                _steer_final_clamped, _sub_receipts, _sub_skip)
 
     def _emit_run_summary(self, *, hist, frames: int, stopps: int,
                            substeps: int, steer_shaper, hold_frames: int,
