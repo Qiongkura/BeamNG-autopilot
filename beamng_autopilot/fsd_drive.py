@@ -46,6 +46,7 @@ from beamng_autopilot.drive.geometry import (
 )
 from beamng_autopilot.drive.scene import (
     _save_probe_frame, _scenario_road_reference,
+    scenario_reference_exhausted,
 )
 from beamng_autopilot.drive.telemetry import (
     _perception_age_s, _sensor_snapshot_age,
@@ -1119,6 +1120,22 @@ def _ramped_target_speed(previous: float, target: float,
     return final_target_speed(reference, plan_speed, target)
 
 
+class ScenarioReferenceError(RuntimeError):
+    """Strict scenario drive cannot start without a scene-derived reference.
+
+    A ``--scenario-json`` build/load failure used to be printed and ignored;
+    the route builder then still synthesised a reference from the JSON and
+    the strict lateral gate trusted a road that was never loaded
+    (TRANSITION_20261107 §6.3).  Raising here makes the caller abort instead.
+    """
+
+
+def _strict_sensor_mode(args) -> bool:
+    """The strict gate only applies in sensor lane mode (same rule as run)."""
+    return bool(getattr(args, "strict", False)
+                and str(getattr(args, "lane_mode", "map")) == "sensor")
+
+
 class _CommandStream:
     """One receipt stream for tick, substep and protective control sends."""
 
@@ -1188,13 +1205,19 @@ class FSDriveSession:
     def __init__(self, args) -> None:
         self.args = args
 
-    def _build_route(self, conn):
+    def _build_route(self, conn, *, scenario_ready: bool = True):
         """Build and ground-snap the navigation route for this session.
 
         This method is an extraction only: it preserves the original
         road-graph/in-game-route fallback and snap order.  It returns the
         navigation centreline plus optional physical edge polylines; the
         caller still owns perception placement and all actuator timing.
+
+        ``scenario_ready`` is the scene build/load verdict from
+        ``_setup_scenario_and_env``.  A strict scenario run refuses to use a
+        reference derived from a scene that never loaded (and refuses to run
+        without any scene reference at all): raising keeps the caller from
+        driving on a reference the strict lateral gate would otherwise trust.
         """
         args = self.args
         # Navigation route: a real stack plans ALONG the destination
@@ -1352,21 +1375,31 @@ class FSDriveSession:
             # strict 的 -0.2m 门必然拒绝——这是原地/起步后 reject=side 的
             # 根因（2026-11-05 逐帧遥测）。
             _ref_msg = None
+            _ref_error = None
             if getattr(args, "scenario_json", None):
-                _ref = _scenario_road_reference(
-                    args.scenario_json, conn.get_state().pos)
-                if _ref is not None and len(_ref) >= 4:
-                    nav_route_ref = _ref
-                    _ref_msg = ("[fsd-drive] scenario road-centre reference: "
-                                f"{len(nav_route_ref)} pts "
-                                "(lane keeps its own centre)")
+                if not scenario_ready:
+                    _ref_msg = ("[fsd-drive] scenario build failed; no road "
+                                "reference (strict: fail-closed)")
+                    _ref_error = "scenario_build_failed"
                 else:
-                    _ref_msg = "[fsd-drive] scenario road reference failed"
+                    _ref = _scenario_road_reference(
+                        args.scenario_json, conn.get_state().pos)
+                    if _ref is not None and len(_ref) >= 4:
+                        nav_route_ref = _ref
+                        _ref_msg = ("[fsd-drive] scenario road-centre "
+                                    f"reference: {len(nav_route_ref)} pts "
+                                    "(lane keeps its own centre)")
+                    else:
+                        _ref_msg = ("[fsd-drive] scenario road reference "
+                                    "failed (strict: fail-closed)")
+                        _ref_error = "scenario_reference_unavailable"
             if nav_route_ref is None and _ref_msg is None:
                 _ref_msg = ("[fsd-drive] no nav route set; falling back to "
                             "straight-ahead reference")
             if _ref_msg:
                 print(_ref_msg)
+            if _ref_error and _strict_sensor_mode(args):
+                raise ScenarioReferenceError(_ref_error)
 
         return nav_route, nav_route_ref, road_left, road_right
 
@@ -1965,9 +1998,18 @@ class FSDriveSession:
             return _pw_out, False, 2
         return _pw_out, _percep_ok, 0
 
-    def _setup_scenario_and_env(self, conn, args, _run_record: dict) -> None:
-        """Apply optional --scenario-json decal scene and TOD/weather preset."""
-        if getattr(args, "scenario_json", None):
+    def _setup_scenario_and_env(self, conn, args, _run_record: dict) -> bool:
+        """Apply optional --scenario-json decal scene and TOD/weather preset.
+
+        Returns whether the requested scenario is usable: ``True`` when no
+        scene was requested or the scene built/loaded, ``False`` when a
+        requested scene failed.  The caller must not let a strict run build
+        its route reference from the JSON in the failed case (§6.3).
+        """
+        _scenario_json = getattr(args, "scenario_json", None)
+        _scenario_loaded = True
+        _scenario_error = None
+        if _scenario_json:
             try:
                 import importlib.util as _ilu
                 _sp = _ilu.spec_from_file_location(
@@ -2014,8 +2056,14 @@ class FSDriveSession:
                       f"{_prof.get('yellow')}", flush=True)
             except (OSError, RuntimeError, ValueError, TypeError,
                     KeyError, ImportError, AttributeError) as _sc_e:
+                _scenario_loaded = False
+                _scenario_error = f"{type(_sc_e).__name__}: {_sc_e}"
                 print(f"[fsd-drive] scenario-json build failed: "
-                           f"{type(_sc_e).__name__}: {_sc_e}", flush=True)
+                           f"{_scenario_error}", flush=True)
+        if _scenario_json:
+            _run_record["scenario"] = {
+                "json": str(_scenario_json), "loaded": _scenario_loaded,
+                "error": _scenario_error}
         if getattr(args, "tod", None) or getattr(args, "weather_preset", None):
             _tod_s = str(getattr(args, "tod", "") or "")
             _wx = str(getattr(args, "weather_preset", "") or "")
@@ -2054,6 +2102,7 @@ class FSDriveSession:
             print(f"[fsd-drive] teleport -> "
                   f"({float(st1.pos[0]):.1f}, {float(st1.pos[1]):.1f}, "
                   f"{float(st1.pos[2]):.1f})")
+        return _scenario_loaded
 
     def run(self) -> int:
         args = self.args
@@ -2128,10 +2177,30 @@ class FSDriveSession:
                         conn.load_scenario()
                 except Exception:
                     conn.load_scenario()
-            self._setup_scenario_and_env(conn, args, _run_record)
-
-            nav_route, nav_route_ref, road_left, road_right =\
-                self._build_route(conn)
+            _scenario_ready = self._setup_scenario_and_env(
+                conn, args, _run_record)
+            try:
+                nav_route, nav_route_ref, road_left, road_right =\
+                    self._build_route(conn, scenario_ready=_scenario_ready)
+            except ScenarioReferenceError as _ref_exc:
+                _run_record.update(
+                    exit_code=5,
+                    termination="scenario_reference_unavailable",
+                    scenario_reference_error=str(_ref_exc))
+                try:
+                    conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                                 parkingbrake=1.0)
+                    conn.step(5)
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+                return 5
+            # A scenario-derived reference is the ONLY route input in a
+            # strict proving run; once the ego passes the scene's last
+            # generated metre it must stop instead of letting local_route
+            # synthesise a straight line through the car (§6.3).
+            _scenario_ref_required = bool(
+                getattr(args, "scenario_json", None)
+                and nav_route is None and _strict_sensor_mode(args))
             (rule_planner, stack, e2e_rt, bc_rt,
              dqn_rt) = self._setup_runtime(conn, args)
             # Realistic gearbox locked into a forward gear (D).  A real stack
@@ -2482,6 +2551,22 @@ class FSDriveSession:
                 st = conn.get_state()
                 pos = np.asarray(st.pos, dtype=float)
                 heading = float(st.heading)
+                if _scenario_ref_required and scenario_reference_exhausted(
+                        nav_route_ref, pos):
+                    # No new log line: the termination reason goes into the
+                    # session audit and the summary's "done" line (see
+                    # _emit_run_summary), keeping stdout sites unchanged.
+                    _run_record.update(
+                        exit_code=5,
+                        termination="scenario_reference_exhausted")
+                    try:
+                        _commands.send(throttle=0.0, brake=1.0,
+                                       steering=0.0, gear=fwd_gear,
+                                       parkingbrake=1.0)
+                        conn.step(5)
+                    except (OSError, RuntimeError, ValueError, TypeError):
+                        pass
+                    break
                 v = float(st.speed)
                 signed = 0.0
                 if st.vel is not None and st.dir is not None:
@@ -4541,7 +4626,8 @@ class FSDriveSession:
             self._emit_run_summary(
                 hist=hist, frames=frames, stopps=stopps, substeps=substeps,
                 steer_shaper=steer_shaper, hold_frames=hold_frames,
-                hold_offers=hold_offers, rec=rec, t0=t0)
+                hold_offers=hold_offers, rec=rec, t0=t0,
+                run_record=_run_record)
         finally:
             self._finalize_session(
                 conn=conn, stack=locals().get("stack"), hist=hist,
@@ -5525,7 +5611,8 @@ class FSDriveSession:
 
     def _emit_run_summary(self, *, hist, frames: int, stopps: int,
                            substeps: int, steer_shaper, hold_frames: int,
-                           hold_offers: int, rec, t0: float) -> None:
+                           hold_offers: int, rec, t0: float,
+                           run_record: dict | None = None) -> None:
         """Print the end-of-run counters.
 
         Extracted verbatim from ``run``'s post-loop block (2026-11-11
@@ -5557,7 +5644,9 @@ class FSDriveSession:
             _n_flat = sum(1 for _r, _ in _er if _r == 0)
             print(f"[fsd-drive] end-zone ref: live-perception={_n_live} "
                   f"last-good-hold={_n_hold} straight-hold={_n_flat}")
-        print(f"[fsd-drive] done: {frames} frames, {stopps} stops")
+        _term = (run_record or {}).get("termination")
+        print(f"[fsd-drive] done: {frames} frames, {stopps} stops"
+              + (f" ({_term})" if _term else ""))
         if SUBSTEP_HZ > 0.0 and substeps:
             _run_s = max(1e-3, time.time() - t0)
             print(f"[fsd-drive] control decoupling: {substeps} sub-steps "

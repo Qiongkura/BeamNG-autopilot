@@ -688,3 +688,44 @@ def test_scenario_road_reference_degenerate_and_missing(tmp_path):
         str(bad), np.array([0.0, 0.0])) is None
     assert fsd_drive._scenario_road_reference(
         str(tmp_path / "missing.json"), np.array([0.0, 0.0])) is None
+
+
+# --- strict scenario-reference wiring (TRANSITION 2026-11-07 §6.3) ------
+class _RouteConn:
+    class _State:
+        pos = np.array([0.0, 0.0, 0.0])
+
+    def get_state(self):
+        return self._State()
+
+    def read_navigation_route(self):
+        return None
+
+
+def test_strict_scenario_build_failure_aborts_route_build():
+    args = SimpleNamespace(goal=None, traffic=0, scenario_json="s.json",
+                           strict=True, lane_mode="sensor")
+    session = fsd_drive.FSDriveSession(args)
+    with pytest.raises(fsd_drive.ScenarioReferenceError):
+        session._build_route(_RouteConn(), scenario_ready=False)
+
+
+def test_non_strict_scenario_build_failure_keeps_old_fallback():
+    args = SimpleNamespace(goal=None, traffic=0, scenario_json="s.json",
+                           strict=False, lane_mode="map")
+    session = fsd_drive.FSDriveSession(args)
+    assert session._build_route(
+        _RouteConn(), scenario_ready=False) == (None, None, None, None)
+
+
+def test_scenario_setup_reports_failed_build(tmp_path):
+    args = SimpleNamespace(
+        scenario_json=str(tmp_path / "missing.json"), map=None,
+        tod=None, weather_preset=None, teleport=None,
+        mat_white=None, mat_yellow=None, mat_pave=None, mat_gravel=None)
+    record: dict = {}
+    ok = fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
+        None, args, record)
+    assert ok is False
+    assert record["scenario"]["loaded"] is False
+    assert record["scenario"]["error"]
