@@ -57,6 +57,11 @@ _SOIL_VAL_MIN = 60
 # measured paved frame (0.752, a 14k px shoulder patch) strippable - a 0.80
 # floor silently kept exactly the frames this exists for.
 _SOIL_STRIP_MIN_PAVED_FRAC = 0.70
+#: 亮度分段后处理的两条边界（预注册 T16_LIGHT_BANDING_POSTPROC_PREREG）。
+#: ``_LIGHT_BAND_HIGH`` 是恒等式：1.20 * 212.5 = 255，相对外观判据在 8 位
+#: 图像上不可能触发。``_LIGHT_BAND_LOW`` 来自预注册 1 判据 1/2 的实测区间。
+_LIGHT_BAND_LOW = 170.0
+_LIGHT_BAND_HIGH = 212.5
 
 
 def snow_or_soil_mask(frame_rgb: np.ndarray) -> np.ndarray:
@@ -649,7 +654,8 @@ class Segmenter:
                  line_road_elongated_frac=None, line_road_ksize=None,
                  post_norm_width: int | None = None,
                  line_gate_road: str = "stripped",
-                 appearance_gate_rel: bool = False):
+                 appearance_gate_rel: bool = False,
+                 post_light_banding: bool = False):
         path = Path(model_path) if model_path else default_model_path()
         if path is None:
             raise FileNotFoundError(
@@ -685,6 +691,11 @@ class Segmenter:
         # 低光下真值漆线的通过率是 0.000，整条感知链在 dawn/dusk/night
         # 输出 0 个标线像素。开启后额外接受"相对路面亮度够亮"的暖白像素。
         self.appearance_gate_rel = bool(appearance_gate_rel)
+        # 亮度分段后处理（预注册 T16_LIGHT_BANDING_POSTPROC_PREREG，默认
+        # False = 现行行为）：按本帧路面亮度选择两个实验开关的组合。
+        # 四臂分解实测：100–154.2 档假线增量全来自外观门、154.2–212.5 档
+        # 全来自路面约束，所以两者应在不同亮度区间生效。
+        self.post_light_banding = bool(post_light_banding)
         # Which checkpoint is loaded decides how every map behaves, so it
         # is kept on the instance: an unpinned run must be attributable
         # instead of silently using whatever happens to be deployed.
@@ -925,12 +936,47 @@ class Segmenter:
         # 约束输入的选择见 ``line_gate_road``（默认用剥土后的路面）。
         # 夜间路面 HSV 落在土色窗口内，剥土会删掉 95%+ 的路面，再用它
         # 约束就把标线整段删光（P/night 实测 line IoU 0.0000 → 0.3175）。
-        gate_road = road if self.line_gate_road == "stripped" else road_raw
+        #
+        # ``post_light_banding`` 开启时按路面亮度分段选臂（预注册
+        # T16_LIGHT_BANDING_POSTPROC_PREREG）：低光两个开关都开、过渡档
+        # 只开外观门、高亮档保持现行。分段只改**本帧**的局部取值，不动
+        # 实例属性（避免跨帧状态泄漏）。
+        gate_mode = self.line_gate_road
+        gate_rel = getattr(self, "appearance_gate_rel", False)
+        if getattr(self, "post_light_banding", False):
+            band = self._light_band(road_raw, frame_rgb)
+            if band == "low":
+                gate_mode, gate_rel = "raw", True
+            elif band == "mid":
+                gate_mode, gate_rel = "stripped", True
+            else:
+                gate_mode, gate_rel = "stripped", False
+        gate_road = road if gate_mode == "stripped" else road_raw
         line = constrain_line_to_road(line, gate_road, **_kw)
         line = filter_line_shape(line)
-        line = self._appearance_gate_line(line, frame_rgb, road_raw)
+        line = self._appearance_gate_line(line, frame_rgb, road_raw,
+                                          rel=gate_rel)
         line = self._dilate_line(line)
         return road, line
+
+    def _light_band(self, road_raw, frame_rgb) -> str:
+        """本帧路面亮度分档：``low``(<170) / ``mid``(<212.5) / ``high``。
+
+        阈值来源（预注册 §1）：212.5 是恒等式边界
+        （``1.20 * 212.5 = 255``，相对判据在 8 位图像上不可能触发）；
+        170 来自预注册 1 判据 1/2 已实测的区间。无路面证据时返回
+        ``high``（= 现行行为，不启用任何实验开关）。
+        """
+        road_b = np.asarray(road_raw, dtype=bool)
+        if not road_b.any():
+            return "high"
+        mx = np.asarray(frame_rgb)[:, :, :3].max(axis=2)
+        med = float(np.median(mx[road_b]))
+        if med < _LIGHT_BAND_LOW:
+            return "low"
+        if med < _LIGHT_BAND_HIGH:
+            return "mid"
+        return "high"
 
     def _dilate_line(self, line):
         """掩码膨胀（单因子开关，默认 0 = 关）。
@@ -955,7 +1001,8 @@ class Segmenter:
         return cv2.dilate(m.astype(np.uint8),
                           np.ones((2 * k + 1, 2 * k + 1), np.uint8)).astype(bool)
 
-    def _appearance_gate_line(self, line, frame_rgb, road=None):
+    def _appearance_gate_line(self, line, frame_rgb, road=None, *,
+                              rel=None):
         """掩码侧**外观门**（单因子开关，默认关）：标线像素必须像漆。
 
         为什么（2026-10-04 实测，R3-b + dev）：剩余未过的门是**像素精度**
@@ -985,7 +1032,9 @@ class Segmenter:
             return m
         from beamng_autopilot.vision.paint_appearance import paint_like_mask
         ref = None
-        if getattr(self, "appearance_gate_rel", False) and road is not None:
+        want_rel = (getattr(self, "appearance_gate_rel", False)
+                    if rel is None else bool(rel))
+        if want_rel and road is not None:
             road_b = np.asarray(road, dtype=bool)
             if road_b.any():
                 mx = np.asarray(frame_rgb)[:, :, :3].max(axis=2)
@@ -1295,7 +1344,8 @@ class EnsembleSegmenter:
                  use_half: bool = True, post_norm_width: int | None = None,
                  weights: list[float] | None = None,
                  line_gate_road: str = "stripped",
-                 appearance_gate_rel: bool = False):
+                 appearance_gate_rel: bool = False,
+                 post_light_banding: bool = False):
         if segmenters is None:
             if not model_paths or len(model_paths) < 2:
                 raise ValueError("EnsembleSegmenter 需要至少两个模型")
@@ -1303,7 +1353,8 @@ class EnsembleSegmenter:
                 Segmenter(model_path=p, device=device, use_half=use_half,
                           post_norm_width=post_norm_width,
                           line_gate_road=line_gate_road,
-                          appearance_gate_rel=appearance_gate_rel)
+                          appearance_gate_rel=appearance_gate_rel,
+                          post_light_banding=post_light_banding)
                 for p in model_paths]
         self.segmenters = list(segmenters)
         if len(self.segmenters) < 2:
@@ -1332,6 +1383,8 @@ class EnsembleSegmenter:
             self.segmenters[0], "line_gate_road", "stripped")
         self.appearance_gate_rel = bool(
             getattr(self.segmenters[0], "appearance_gate_rel", False))
+        self.post_light_banding = bool(
+            getattr(self.segmenters[0], "post_light_banding", False))
         self.last_timing_ms: dict = {}
         self.last_reset_errors: list[str] = []
         self.route_is_dirt = False

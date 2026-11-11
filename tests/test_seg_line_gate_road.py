@@ -68,7 +68,7 @@ def _bare_seg(mode: str) -> Segmenter:
     seg._prev_line = None
     seg.line_gate_road = mode
     # 两个单因子开关与本题无关，固定成恒等，避免受运行环境影响
-    seg._appearance_gate_line = lambda line, frame, road=None: line
+    seg._appearance_gate_line = lambda line, frame, road=None, **kw: line
     seg._dilate_line = lambda line: line
     return seg
 
