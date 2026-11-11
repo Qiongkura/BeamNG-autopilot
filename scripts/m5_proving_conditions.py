@@ -48,6 +48,8 @@ PASS_TRUE_RATE = 0.80       # 双侧配对真值率
 PASS_CERT_BOTH = 0.80       # GT 左右线都命中
 MIN_TICKS = 8               # 少于此 tick 数判 UNKNOWN
 DEFAULT_CELL_TIMEOUT_S = 480.0  # 单格硬超时（防止引擎退出后探针挂死阻塞整批）
+TOD_TOLERANCE_S = 60.0      # §6.4：请求时刻 vs 引擎读回容差
+CLEAR_EXCLUDE_PRESETS = ("rainy", "foggy_morning")
 
 
 def _cells():
@@ -196,22 +198,92 @@ def run(preset_filter: str | None = None, *,
     return 0
 
 
+def _tod_seconds(value):
+    """'HH:MM[:SS]' -> 秒；非法/缺失 -> None（不猜）。"""
+    parts = value.strip().split(":") if isinstance(value, str) else []
+    if len(parts) not in (2, 3) or any(not p.isdigit() for p in parts):
+        return None
+    h, m = int(parts[0]), int(parts[1])
+    s = int(parts[2]) if len(parts) == 3 else 0
+    if not (0 <= h < 24 and 0 <= m < 60 and 0 <= s < 60):
+        return None
+    return h * 3600 + m * 60 + s
+
+
+def _tod_matches(requested, observed) -> bool | None:
+    """请求时刻 vs 读回（容差 TOD_TOLERANCE_S）；缺任一侧 -> None。"""
+    a, b = _tod_seconds(requested), _tod_seconds(observed)
+    if a is None or b is None:
+        return None
+    diff = abs(a - b)
+    return min(diff, 86400 - diff) <= TOD_TOLERANCE_S
+
+
+def _weather_matches(requested, observed) -> bool | None:
+    """天气读回：rain/fog 必须等于请求；clear 必须不是矩阵里的雨/雾。"""
+    if observed is None:
+        return None
+    if requested is None:
+        return observed not in CLEAR_EXCLUDE_PRESETS
+    return observed == requested
+
+
 def _env_applied(log_path: Path) -> dict:
-    """从 run.log 读环境应用读回（fail-closed 依据）。"""
-    info = {"tod_after": None, "weather": None, "applied_line": None}
+    """从 run.log 读请求与引擎读回（§6.4 fail-closed 依据）。"""
+    info = {"tod_requested": None, "tod_after": None,
+            "weather_requested": None, "weather_after": None,
+            "tod_matches": None, "weather_matches": None,
+            "applied_line": None}
     if not log_path.exists():
         return info
     for line in log_path.read_text(encoding="utf-8",
                                    errors="replace").splitlines():
-        if "environment ->" in line:
-            info["applied_line"] = line.strip()
-            for part in line.split():
-                if part.startswith("applied_tod="):
-                    val = part.split("=", 1)[1]
-                    info["tod_after"] = None if val in ("", "?") else val
-                if part.startswith("weather="):
-                    info["weather"] = part.split("=", 1)[1] or None
+        if "environment ->" not in line:
+            continue
+        info["applied_line"] = line.strip()
+        for part in line.split():
+            key, _, val = part.partition("=")
+            if key == "tod" and val not in ("", "-"):
+                info["tod_requested"] = val
+            elif key == "applied_tod" and val not in ("", "?", "-"):
+                info["tod_after"] = val
+            elif key == "weather" and val not in ("", "-"):
+                info["weather_requested"] = val
+            elif key == "weather_after" and val not in (
+                    "", "?", "-", "nil"):
+                info["weather_after"] = val
+    info["tod_matches"] = _tod_matches(info["tod_requested"],
+                                       info["tod_after"])
+    info["weather_matches"] = _weather_matches(info["weather_requested"],
+                                               info["weather_after"])
     return info
+
+
+def _env_reasons(env: dict) -> list[str]:
+    """环境证据不成立的原因；空列表 = 请求与读回都对上。"""
+    reasons = []
+    if env["tod_requested"] is None:
+        reasons.append("tod_request_missing")
+    elif not env["tod_after"]:
+        reasons.append("environment_readback_missing")
+    elif env["tod_matches"] is not True:
+        reasons.append("tod_readback_mismatch")
+    if env["weather_after"] is None:
+        reasons.append("weather_readback_missing")
+    elif env["weather_matches"] is not True:
+        reasons.append("weather_readback_mismatch")
+    return reasons
+
+
+def _metric_status(ticks: int, true_rate: float,
+                   cert_both: float) -> tuple[str, list[str]]:
+    if ticks < MIN_TICKS:
+        return "UNKNOWN", [f"ticks={ticks}<{MIN_TICKS}"]
+    if true_rate < PASS_TRUE_RATE:
+        return "FAIL", [f"true_rate={true_rate:.3f}<{PASS_TRUE_RATE}"]
+    if cert_both < PASS_CERT_BOTH:
+        return "FAIL", [f"cert_both={cert_both:.3f}<{PASS_CERT_BOTH}"]
+    return "PASS", []
 
 
 def _score_cell(report: dict, log_path: Path) -> dict:
@@ -224,27 +296,21 @@ def _score_cell(report: dict, log_path: Path) -> dict:
     cert_both = float(cert.get("both_hit_rate") or 0.0)
     true_rate = (true_n / ticks) if ticks else 0.0
     env = _env_applied(log_path)
-    reasons = []
-    if ticks < MIN_TICKS:
-        status = "UNKNOWN"
-        reasons.append(f"ticks={ticks}<{MIN_TICKS}")
-    elif not env["tod_after"]:
-        status = "UNKNOWN"
-        reasons.append("environment_readback_missing")
-    elif true_rate < PASS_TRUE_RATE:
-        status = "FAIL"
-        reasons.append(f"true_rate={true_rate:.3f}<{PASS_TRUE_RATE}")
-    elif cert_both < PASS_CERT_BOTH:
-        status = "FAIL"
-        reasons.append(f"cert_both={cert_both:.3f}<{PASS_CERT_BOTH}")
+    env_reasons = _env_reasons(env)
+    if env_reasons:
+        status, reasons = "UNKNOWN", env_reasons
     else:
-        status = "PASS"
+        status, reasons = _metric_status(ticks, true_rate, cert_both)
     return {
         "ticks": ticks, "true_pairs": true_n, "phantom_pairs": phantom,
         "ambiguous_pairs": amb, "true_rate": round(true_rate, 4),
         "cert_both": round(cert_both, 4),
         "modes": s.get("modes"), "cert": cert,
-        "tod_after": env["tod_after"], "weather_applied": env["weather"],
+        "tod_requested": env["tod_requested"], "tod_after": env["tod_after"],
+        "tod_matches": env["tod_matches"],
+        "weather_requested": env["weather_requested"],
+        "weather_after": env["weather_after"],
+        "weather_matches": env["weather_matches"],
         "status": status, "reasons": reasons,
     }
 

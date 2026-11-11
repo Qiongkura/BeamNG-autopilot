@@ -28,21 +28,27 @@ def test_cell_names_and_grid_size():
     assert m._cell_name("night", "rain") == "gridmap_night_rain"
 
 
+def _log(tmp_path, tod="12:00", tod_after="12:00:00", weather="-",
+         weather_after="clear"):
+    log = tmp_path / "x.run.log"
+    log.write_text(f"[fsd-drive] environment -> tod={tod} weather={weather} "
+                   f"applied_tod={tod_after} weather_after={weather_after}\n",
+                   encoding="utf-8")
+    return log
+
+
 def test_score_pass(tmp_path):
     m = _mod()
-    log = tmp_path / "x.run.log"
-    log.write_text("[fsd-drive] environment -> tod=12:00 weather=- "
-                   "applied_tod=12:00:00\n", encoding="utf-8")
-    row = m._score_cell(_report(), log)
+    row = m._score_cell(_report(), _log(tmp_path))
     assert row["status"] == "PASS", row
     assert row["tod_after"] == "12:00:00"
+    assert row["tod_matches"] is True
+    assert row["weather_matches"] is True
 
 
 def test_score_fail_on_true_rate(tmp_path):
     m = _mod()
-    log = tmp_path / "x.run.log"
-    log.write_text("environment -> tod=12:00 weather=rainy applied_tod=12:00:00\n",
-                   encoding="utf-8")
+    log = _log(tmp_path, weather="rainy", weather_after="rainy")
     row = m._score_cell(_report(ticks=12, true_n=5, cert=1.0), log)
     assert row["status"] == "FAIL", row
 
@@ -53,15 +59,52 @@ def test_score_unknown_without_readback(tmp_path):
     log.write_text("[fsd-drive] no environment line\n", encoding="utf-8")
     row = m._score_cell(_report(), log)
     assert row["status"] == "UNKNOWN", row
-    assert "environment_readback_missing" in row["reasons"]
+    assert "tod_request_missing" in row["reasons"]
+    assert "weather_readback_missing" in row["reasons"]
+
+
+def test_score_unknown_without_weather_readback(tmp_path):
+    """旧日志只有天气请求回声——不能当独立读回，必须 UNKNOWN（§6.4）。"""
+    m = _mod()
+    log = tmp_path / "x.run.log"
+    log.write_text("[fsd-drive] environment -> tod=12:00 weather=rainy "
+                   "applied_tod=12:00:00\n", encoding="utf-8")
+    row = m._score_cell(_report(), log)
+    assert row["status"] == "UNKNOWN", row
+    assert "weather_readback_missing" in row["reasons"]
+
+
+def test_score_unknown_on_tod_readback_mismatch(tmp_path):
+    m = _mod()
+    row = m._score_cell(_report(), _log(tmp_path, tod_after="12:01:30"))
+    assert row["status"] == "UNKNOWN", row
+    assert "tod_readback_mismatch" in row["reasons"]
+
+
+def test_score_accepts_tod_within_one_minute(tmp_path):
+    m = _mod()
+    row = m._score_cell(_report(), _log(tmp_path, tod_after="12:00:59"))
+    assert row["status"] == "PASS", row
+
+
+def test_score_unknown_on_weather_mismatch(tmp_path):
+    m = _mod()
+    log = _log(tmp_path, weather="rainy", weather_after="foggy_morning")
+    row = m._score_cell(_report(), log)
+    assert row["status"] == "UNKNOWN", row
+    assert "weather_readback_mismatch" in row["reasons"]
+
+
+def test_score_clear_cell_rejects_rain_readback(tmp_path):
+    m = _mod()
+    row = m._score_cell(_report(), _log(tmp_path, weather_after="rainy"))
+    assert row["status"] == "UNKNOWN", row
+    assert "weather_readback_mismatch" in row["reasons"]
 
 
 def test_score_unknown_on_too_few_ticks(tmp_path):
     m = _mod()
-    log = tmp_path / "x.run.log"
-    log.write_text("environment -> tod=12:00 applied_tod=12:00:00\n",
-                   encoding="utf-8")
-    row = m._score_cell(_report(ticks=3, true_n=3), log)
+    row = m._score_cell(_report(ticks=3, true_n=3), _log(tmp_path))
     assert row["status"] == "UNKNOWN", row
 
 
