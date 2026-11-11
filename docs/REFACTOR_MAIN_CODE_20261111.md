@@ -12,8 +12,9 @@
 | `planner/core.py` | `LocalPlanner.plan` | 646 行 | **225 行** | −421（−65%） |
 | | 该文件最长函数 | 646 行 | **225 行** | −421 |
 | `fsd_drive.py` | `FSDriveSession.run` | 3433 行 | **2497 行** | −936（−27%） |
+| | `_prewarm_and_place` | 324 行 | **100 行** | −224（−69%） |
 | | 该文件最长函数 | 3433 行 | **2497 行** | −936 |
-| | 文件行数 | 6191 行 | **5658 行** | −533（−8.6%） |
+| | 文件行数 | 6191 行 | **5723 行** | −468（−7.6%；先迁出 `drive/` 包，再拆放置方法） |
 | `drive/` | 新包（`geometry` / `scene` / `telemetry` / `control`） | — | 242 / 53 / 246 / 57 行 | 18 个纯函数，共 512 行 |
 | `fsd_stack.py` | `FSDStack.tick` | 1378 行 | **798 行** | −580（−42%） |
 | | 该文件最长函数 | 1378 行 | **798 行** | −580 |
@@ -252,7 +253,50 @@
 | `scripts/m5_debt_meter.py --check` | `OK`（`reference.py` 最长函数 374 → 177） |
 | `scripts/check_commit_scope.py --last 1` | 单模块 |
 
-## 10. 未完成项（下一阶段）
+## 10. `fsd_drive.py`：_prewarm_and_place 324 → 100
+
+| 新方法 | 行数 | 职责 |
+| --- | --- | --- |
+| `_save_probe_tick` | 28 | 按 `--pairing-probe-frames-dir` 保存 live 帧（只读） |
+| `_write_pairing_probe` | 31 | 追加配对探针记录（研究臂，默认关） |
+| `_print_placement_diag` | 41 | 每 20 tick 的放置诊断行 |
+| `_place_ego` | 43 | 居中检查 + 漆线目标/对齐需求；`True` = 已居中 |
+| `_apply_alignment` | 87 | 保持 / 传送 / 等待四种处置 |
+| `_prewarm_outcome` | 53 | 日志、墙钟优先、释放刹车或中止 |
+
+主循环保留状态机本身：两次墙钟检查、单帧 tick 失败容错、放置超时与
+strict 模式"停车继续刷新感知"的契约。
+
+### 10.1 为什么新加了 5 个测试
+
+原以为 pipeline 测试覆盖这个方法，实际 `tests/test_fsd_drive_pipeline.py:215`
+把 `_prewarm_and_place` 整体 `monkeypatch` 掉了——它测的是调用方，不是方法体。
+所以新增 `tests/test_fsd_prewarm_place.py`（5 项，假连接 + 假 stack）：居中
+放行、未放置中止、`--allow-unplaced`、墙钟码 3、两个探针输出落盘。
+
+### 10.2 边界
+
+- 探针保存调用点仍是 `if _pw_out is not None:`：第一轮循环 `_pw_state` 尚未
+  绑定，原代码靠 `_pw_out is None` 跳过；抽成方法后参数在调用点求值，必须
+  保留这个守卫。
+- `_prewarm_outcome` 里的 `strict_sensor` 是**重新计算**的（原代码 1859-1861
+  也有一次重复计算），没有把外层 `_strict_sensor` 传进去，避免改变 strict
+  判据的读取时机。
+- 传送分支里的 `_pw_teleported = True` 是原本就没有读者的死赋值，原样保留。
+
+### 10.3 验证
+
+| 项 | 结果 |
+| --- | --- |
+| 新增 `tests/test_fsd_prewarm_place.py` | 5 passed |
+| drive / pipeline / 契约 9 个文件 | 324 passed |
+| 依赖 `fsd_stack` 的 13 个文件 | 296 passed |
+| `scripts/m5_offline_validate.py` | `ALL PASS` |
+| `scripts/check_t16_regression.py` | 7 组 `PASS` |
+| `scripts/m5_debt_meter.py --check` | `OK` |
+| `scripts/check_commit_scope.py --last 1` | 单模块（tests 随模块走） |
+
+## 11. 未完成项（下一阶段）
 
 `run()` 仍有 2497 行，其中驾驶主循环主体约 2200 行。剩下的都是细粒度、
 共享约 370 个每 tick 临时变量的语句；继续按"参数进、返回值出"拆会退化成
@@ -277,6 +321,5 @@
 
 | 函数 | 行数 | 备注 |
 | --- | --- | --- |
-| `fsd_drive.py::_prewarm_and_place` | 324 | 启动阶段，pipeline 测试覆盖 |
 | `autopilot.py::_control_tick` | 1192 | 旧控制环；除 `test_head_trace` 外几乎无直接测试，**需要 live 预算** |
 | `vision/heads/semantic.py::run` | 350 | 纯视觉头，需确认语义输出契约测试 |
