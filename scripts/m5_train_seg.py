@@ -858,8 +858,74 @@ def _write_train_hist(out_dir, hist: dict) -> None:
         json.dumps(hist, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def _lowlight_remap(colour: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """把整帧归一到真低光的天空亮度区间（预注册 §1.1 第 1 条）。
+
+    真低光与"白天压暗"的区别在**天空也暗**：S8 实测真夜间天空 p90=86，
+    而原池白天暗路面天空 p90=203-214。单纯乘系数会同时压暗天空和路面，
+    但保留了两者的比值；这里按天空锚点做仿射映射，让天空落到目标区间，
+    路面随之落到真低光的相对位置。
+    """
+    h = colour.shape[0]
+    top = colour[:max(h // 4, 1)].max(axis=2).astype(np.float32)
+    sky = float(np.percentile(top, 90))
+    if sky < 1.0:
+        return colour
+    target = float(rng.uniform(80.0, 120.0))
+    gain = target / sky
+    return np.clip(colour.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+
+
+def _headlight_cone(colour: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """叠加前照灯径向增益（预注册 §1.1 第 2 条）。
+
+    源点在画面底部中心，近场增益高、远场趋零——这是车灯在路面上的
+    真实分布。只在低光帧上有意义（白天开灯不影响成像），所以由调用方
+    决定是否调用。
+    """
+    h, w = colour.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cy, cx = float(h) * 0.98, float(w) * 0.5
+    r = np.sqrt(((yy - cy) / max(h, 1)) ** 2 + ((xx - cx) / max(w, 1)) ** 2)
+    r = r / max(float(r.max()), 1e-6)
+    near = float(rng.uniform(0.30, 0.60))
+    gain = 1.0 + near * np.clip(1.0 - r * 2.2, 0.0, 1.0) ** 1.5
+    out = colour.astype(np.float32) * gain[..., None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _lowlight_noise(colour: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """低光噪声：暗区噪声更大（预注册 §1.1 第 3 条）。
+
+    高 ISO 下噪声方差与信号成反比（暗区增益更高）。用与亮度成反比的
+    σ 生成高斯噪声，比均匀噪声更接近真实传感器行为。
+    """
+    f = colour.astype(np.float32)
+    lum = f.max(axis=2, keepdims=True) / 255.0
+    sigma = float(rng.uniform(2.0, 6.0)) * (1.0 - lum) + 0.5
+    noise = rng.normal(0.0, 1.0, f.shape).astype(np.float32) * sigma
+    return np.clip(f + noise, 0, 255).astype(np.uint8)
+
+
+def _augment_lowlight(colour: np.ndarray,
+                      rng: np.random.Generator) -> np.ndarray:
+    """真低光增强三项串联（预注册 §1.1）。
+
+    只在 ``--aug-lowlight`` 打开时由 ``_augment`` 调用。三项各自独立
+    掷骰，允许部分组合（例如只有噪声、没有光锥）。
+    """
+    if rng.random() < 0.85:
+        colour = _lowlight_remap(colour, rng)
+    if rng.random() < 0.70:
+        colour = _headlight_cone(colour, rng)
+    if rng.random() < 0.80:
+        colour = _lowlight_noise(colour, rng)
+    return colour
+
+
 def _augment(frame, rng: np.random.Generator,
-            line_morph: bool = False, scale_jitter: float = 0.0):
+            line_morph: bool = False, scale_jitter: float = 0.0,
+            lowlight: bool = False):
     """在线数据增强（colour/label 同步变换），提升路段泛化。
 
     关键：色相/饱和度扰动 + 模糊，逼模型学"标线结构"而不是记住
@@ -933,6 +999,10 @@ def _augment(frame, rng: np.random.Generator,
                             interpolation=cv2.INTER_AREA)
         label = cv2.resize(label[y0:y0 + ch, x0:x0 + cw], (w, h),
                            interpolation=cv2.INTER_NEAREST)
+    if lowlight:
+        # 放在几何增强之后：几何变换不改变亮度统计，先做完再按天空锚点
+        # 重映射，避免裁剪改变天空区域导致增益算错。
+        colour = _augment_lowlight(colour, rng)
     if line_morph and rng.random() < 0.45 and (label == 2).any():
         # 标线形态扰动：模拟远距离细线/断线/磨损，逼模型学标线结构
         # 而不是记住粗线。粗线->弥合（dilate），细线->收缩（erode），
@@ -1056,6 +1126,9 @@ def main() -> None:
                     help="line-channel Tversky term weight (FN>FP, thin-line "
                          "recall); 0 disables and falls back to pure "
                          "weighted CE")
+    ap.add_argument("--line-boundary-weight", type=float, default=0.0,
+                    help="边界带 Dice 权重（预注册 T16_TRAINING_SIDE_LOWLIGHT，"
+                         "固定 0.5，不扫参）。默认 0 = 关闭，逐位保持既有行为")
     ap.add_argument("--line-cldice-weight", type=float, default=1.0,
                     help="line-channel soft-clDice term weight (keeps the "
                          "predicted line connected); 0 disables")
@@ -1085,6 +1158,10 @@ def main() -> None:
     ap.add_argument("--line-morph", action="store_true",
                     help="enable line morphology augmentation (default "
                          "off: v7 ablation showed it hurts line IoU)")
+    ap.add_argument("--aug-lowlight", action="store_true",
+                    help="真低光增强（预注册 T16_TRAINING_SIDE_LOWLIGHT）："
+                         "天空锚点光照再映射 + 前照灯光锥 + 低光噪声。"
+                         "默认关闭，逐位保持既有行为")
     ap.add_argument("--no-amp", action="store_true",
                     help="disable mixed-precision (AMP) training")
     ap.add_argument("--out", default=str(config.LOGS_DIR / "m5_seg" / "seg_model"))
@@ -1477,10 +1554,13 @@ def main() -> None:
                        w_tversky=args.line_tversky_weight,
                        w_cldice=args.line_cldice_weight,
                        tversky_alpha=args.line_tversky_alpha,
-                       tversky_beta=args.line_tversky_beta)
-    if args.line_tversky_weight > 0 or args.line_cldice_weight > 0:
+                       tversky_beta=args.line_tversky_beta,
+                       w_boundary=args.line_boundary_weight)
+    if (args.line_tversky_weight > 0 or args.line_cldice_weight > 0
+            or args.line_boundary_weight > 0):
         print(f"[train] line region loss: tversky={args.line_tversky_weight} "
-              f"cldice={args.line_cldice_weight}", flush=True)
+              f"cldice={args.line_cldice_weight} "
+              f"boundary={args.line_boundary_weight}", flush=True)
     if args.ignore_line_class:
         print(f"[train] --ignore-line-class：paint_source={args.paint_source}；"
               f"审计判为不可信的帧其 line 类被整通道屏蔽（整批屏蔽时区域项"
@@ -1615,7 +1695,8 @@ def main() -> None:
                 else:
                     _arng = rng
                 batch = [_augment(f, _arng, line_morph=args.line_morph,
-                                    scale_jitter=float(args.aug_scale))
+                                    scale_jitter=float(args.aug_scale),
+                                    lowlight=bool(args.aug_lowlight))
                          for f in batch]
             xs = torch.stack([to_tensor(f, device)[0] for f in batch])
             ys = torch.stack([to_tensor(f, device)[1] for f in batch])
@@ -2026,6 +2107,7 @@ def main() -> None:
                 "line_weight": args.line_weight,
                 "line_tversky_weight": args.line_tversky_weight,
                 "line_cldice_weight": args.line_cldice_weight,
+                "line_boundary_weight": args.line_boundary_weight,
                 "line_tversky_alpha": args.line_tversky_alpha,
                 "line_tversky_beta": args.line_tversky_beta,
                 "line_morph": args.line_morph,
@@ -2209,6 +2291,7 @@ def main() -> None:
             "train_args": {"line_weight": args.line_weight,
                            "line_tversky_weight": args.line_tversky_weight,
                            "line_cldice_weight": args.line_cldice_weight,
+                "line_boundary_weight": args.line_boundary_weight,
                            "line_tversky_alpha": args.line_tversky_alpha,
                            "line_tversky_beta": args.line_tversky_beta,
                            "line_morph": args.line_morph,
