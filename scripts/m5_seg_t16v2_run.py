@@ -137,12 +137,15 @@ def preflight(runs: list[Path], proving: Path | None, init: Path) -> list[str]:
 
 def build_cmd(runs: list[Path], proving: Path | None, init: Path, out: Path,
               seed: int, *, split: str = "per-run",
-              steps: int = 0) -> list[str]:
+              steps: int = 0, extra: list[str] | None = None) -> list[str]:
     """构造训练命令。
 
     ``proving=None`` 为**对照臂**（只用原池）；此时用 ``--total-steps``
     对齐步数——原池只有 ~168 帧，40 epoch 只有 ~840 步，而处理臂每 epoch
     就有 ~90 步（40 epoch 3520 步）。不锁步数就会把"训练更久"混进结论。
+
+    ``extra`` 是实验臂开关的透传（如 ``--aug-lowlight``）。RECIPE 本身
+    不通过它暴露——超参仍冻结，只有预注册声明的实验开关走这条路。
     """
     py = str(ROOT / ".venv" / "Scripts" / "python.exe")
     cmd = [py, "scripts/m5_train_seg.py",
@@ -155,6 +158,8 @@ def build_cmd(runs: list[Path], proving: Path | None, init: Path, out: Path,
             "--batch", str(RECIPE["batch"]),
             "--lr", str(RECIPE["lr"]),
             "--line-weight", str(RECIPE["line_weight"])]
+    if extra:
+        cmd += list(extra)
     if proving is not None:
         cmd += ["--run-weights", domain_weights(len(runs))]
     else:
@@ -176,6 +181,9 @@ def main() -> int:
     ap.add_argument("--init", default="logs/m5_seg/seg_model_v28_sslA/best.pt")
     ap.add_argument("--out", default=None)
     ap.add_argument("--registry", default=str(REGISTRY))
+    ap.add_argument("--extra", default="",
+                    help="实验臂开关透传（空格分隔），如 '--aug-lowlight'。"
+                         "超参不通过它暴露——只有预注册声明的开关走这条路")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -203,7 +211,9 @@ def main() -> int:
         print(f"[FAIL] 输出目录非空: {out}（换 --out 或清理后再跑）")
         return 1
 
-    cmd = build_cmd(runs, proving, init, out, args.seed, steps=args.steps)
+    extra = args.extra.split() if args.extra.strip() else []
+    cmd = build_cmd(runs, proving, init, out, args.seed, steps=args.steps,
+                    extra=extra)
     record = {
         "schema": "t16v2_run_v1",
         "arm": "treatment" if proving is not None else "control",
@@ -214,6 +224,7 @@ def main() -> int:
                                     if proving else None),
         "init": str(init), "init_sha256": _sha256(init),
         "recipe": dict(RECIPE),
+        "extra_args": extra,
         "run_weights": domain_weights(len(runs)),
         "split": "per-run",
         "command": cmd,
