@@ -147,6 +147,41 @@
    "prints": 0,
    "silent_except": 0
   },
+  "beamng_autopilot/drive/__init__.py": {
+   "except_exception": 0,
+   "lines": 6,
+   "max_func_lines": 0,
+   "prints": 0,
+   "silent_except": 0
+  },
+  "beamng_autopilot/drive/control.py": {
+   "except_exception": 0,
+   "lines": 57,
+   "max_func_lines": 36,
+   "prints": 0,
+   "silent_except": 0
+  },
+  "beamng_autopilot/drive/geometry.py": {
+   "except_exception": 0,
+   "lines": 242,
+   "max_func_lines": 55,
+   "prints": 0,
+   "silent_except": 0
+  },
+  "beamng_autopilot/drive/scene.py": {
+   "except_exception": 0,
+   "lines": 53,
+   "max_func_lines": 24,
+   "prints": 0,
+   "silent_except": 0
+  },
+  "beamng_autopilot/drive/telemetry.py": {
+   "except_exception": 0,
+   "lines": 246,
+   "max_func_lines": 56,
+   "prints": 0,
+   "silent_except": 0
+  },
   "beamng_autopilot/eval.py": {
    "except_exception": 1,
    "lines": 878,
