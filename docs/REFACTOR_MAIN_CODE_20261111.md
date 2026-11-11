@@ -23,6 +23,9 @@
 | | 该文件最长函数 | 374 行 | **177 行** | −197 |
 | | 文件行数 | 1330 行 | **1425 行** | +95（5 个 helper 的签名与 docstring） |
 | `planner/` | 新模块 `grid_search.py` / `speed_limit.py` / `edge_correction.py` | — | 275 / 210 / 266 行 | 纯几何与搜索，不依赖 LocalPlanner |
+| `vision/heads/semantic.py` | `SemanticHead.run` | 350 行 | **28 行** | −322（−92%） |
+| | 该文件最长函数 | 350 行 | **91 行** | −259 |
+| | 文件行数 | 443 行 | **484 行** | +41（7 个 helper 的签名与 docstring） |
 | 全库 | 最长函数（债务棘轮分母） | 3433 行 | **2497 行** | −936（−27%） |
 | 全库 | `except_exception` / `silent_except` / `prints` | 331 / 58 / 169 | 331 / 58 / 169 | **不变** |
 
@@ -296,7 +299,47 @@ strict 模式"停车继续刷新感知"的契约。
 | `scripts/m5_debt_meter.py --check` | `OK` |
 | `scripts/check_commit_scope.py --last 1` | 单模块（tests 随模块走） |
 
-## 11. 未完成项（下一阶段）
+## 11. `vision/heads/semantic.py`：SemanticHead.run 350 → 28
+
+| 新方法 | 行数 | 职责 |
+| --- | --- | --- |
+| `_predict_masks` | 55 | 分割模型推理 + 像素级后处理，返回 `(road, line, probs, ok, model)` |
+| `_fuse_yellow` | 24 | HSV 黄色先验并入学习掩码，返回 `(line, raw_line, prior)` |
+| `_gate_probabilities` | 44 | 平铺 / 分区概率门控 |
+| `_fuse_evidence` | 45 | 时序证据融合（仅前主相机） |
+| `_detect_markings` | 91 | 世界坐标标线提取（学习掩码 + 经典 CV） |
+| `_classify_markings` | 69 | 标线类别判定与路侧伪影剔除 |
+| `_finalize_markings` | 29 | 可选最终合并与横向范围裁剪 |
+
+`run` 只剩阶段编排、`out.masks` 落盘与 `semantic_ms["total"]` 收尾。阶段计时
+`stage_ms` 仍是同一个 dict 实例，逐层传下去原地写，读端（`out.meta`）看到的
+仍是那一份。
+
+### 11.1 边界
+
+- `run` 里原本在分割推理前初始化的 `markings = []` 移到了 `_detect_markings`
+  开头；它在原代码中第一次被读取也只在标线段，语义不变。
+- `seg` / `prob_maps` 的 `None` 初始化顺序调换了一位（两者都在使用前赋值），
+  不影响判据。
+- `line_pixels_added`、三个 `out.masks` 赋值留在 `run`，因为它们依赖
+  `raw_line` 与最终 `line` 两个阶段的产物，放进任何一个 helper 都会把
+  "中间量"变成新的返回值。
+- 语句级比对：把 7 个 helper 的 body 顺序拼接后与 HEAD 的 `run` 做归一化
+  （`_prob_maps`→`prob_maps`、`_yellow_prior`→`yellow_prior`）AST 语句 diff，
+  差异只有 docstring、新增 `return`、上述两处搬移和 `run` 的调用序列。
+
+### 11.2 验证
+
+| 项 | 结果 |
+| --- | --- |
+| semantic 契约测试（`test_semantic_line_pipeline` + `test_yellow_semantic_head`） | 44 passed |
+| vision / marking / lane / prewarm 相关 12 个文件 | 240 passed |
+| `scripts/m5_offline_validate.py` | `ALL PASS` |
+| `scripts/check_t16_regression.py` | 7 组 `PASS` |
+| `scripts/m5_debt_meter.py --check` | `OK`（本文件最长 91 行） |
+| `scripts/check_commit_scope.py --last 1` | 单模块 |
+
+## 12. 未完成项（下一阶段）
 
 `run()` 仍有 2497 行，其中驾驶主循环主体约 2200 行。剩下的都是细粒度、
 共享约 370 个每 tick 临时变量的语句；继续按"参数进、返回值出"拆会退化成
@@ -317,9 +360,13 @@ strict 模式"停车继续刷新感知"的契约。
 `drive/` 里留下的 `_unit_dir2` / `resolve_provenance_env` / `_spawn_traffic`
 是等债务清理后再搬的小件，不在下表。
 
-其余候选（按风险从低到高）：
+其余候选：
 
 | 函数 | 行数 | 备注 |
 | --- | --- | --- |
 | `autopilot.py::_control_tick` | 1192 | 旧控制环；除 `test_head_trace` 外几乎无直接测试，**需要 live 预算** |
-| `vision/heads/semantic.py::run` | 350 | 纯视觉头，需确认语义输出契约测试 |
+
+到此为止，**不依赖 live 预算的大函数已经拆完**：`planner.plan`、`fsd_stack.tick`、
+`lane.reference.select_lane_reference`、`SemanticHead.run` 都是纯离线可验收的
+单元；剩下的两个（`run()` 主循环、`_control_tick`）要么需要状态对象重构，
+要么只有 live 场景才能覆盖真实分支。
