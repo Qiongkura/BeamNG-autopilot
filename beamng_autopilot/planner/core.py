@@ -8,33 +8,33 @@ import time
 import numpy as np
 
 from .constants import (
-    CAR_HALF_WIDTH, CORRIDOR_HALF_W, DECEL_MPS2, GRID_RIGHT_BIAS,
+    CAR_HALF_WIDTH, CORRIDOR_HALF_W, GRID_RIGHT_BIAS,
     LANE_BOUNDARY_CLEAR_M, LANE_BOUNDARY_CORRECTION_MAX_M, LANE_BOUNDARY_MAX_M,
     LANE_EDGE_NAV_MAX_DEV_M, LANE_EDGE_NAV_MIN_SIGN_M,
     LANE_EDGE_PULL_MAX_M, LANE_EDGE_RIGHT_MAX_DEV_M,
     LANE_EDGE_RIGHT_VISION_MAX_DEV_M, LANE_FULL_CONF,
     LANE_LIDAR_CORRECTION_MAX_M, LANE_LIDAR_EDGE_CORRECTION_MAX_M,
     LANE_NAV_MAX_DEV_M, LANE_WIDTH_DEFAULT_M,
-    MAX_LATERAL_DEV, PASS_BY_MIN_MPS, PLAN_HORIZON_M, RIGHT_OFFSET_M,
+    MAX_LATERAL_DEV, PLAN_HORIZON_M, RIGHT_OFFSET_M,
     RIGHT_RAMP_M, ROADSIDE_WALL_MIN_EDGE_M, ROADSIDE_WALL_MIN_LEN_M,
     ROADSIDE_WALL_MAX_THICK_M, SAFETY_MARGIN, SHARP_ANGLE_DEG,
     SHARP_CORNER_KPH, SOLID_BLOCK_LANE_CONF, SOLID_LINE_MARGIN,
-    SPECK_PASS_BY_MIN_MPS, STOP_MARGIN_M, _MapLaneBoundary,
+    _MapLaneBoundary,
 )
 from .geometry import (
     _clamp_path_lateral, _lane_correction_gain, _point_lat_offset,
     _point_route_pos_np, _points_to_polyline_lat, _pts_to_segments,
-    _route_spacing_m_impl, _smoothstep, corner_angle_deg,
-    corner_angle_max_deg, corner_speed,
+    _route_spacing_m_impl, _smoothstep, corner_angle_max_deg,
 )
 from .grid_search import _GridFrame, grid_astar, grid_occupancy
 from .obstacles import (
-    _find_blocker, _obstacle_aabb, _obstacle_corners, _obstacle_footprint_area,
-    _obstacle_half_extents, _obstacle_oriented, _obstacle_seg_dist,
+    _find_blocker, _obstacle_corners, _obstacle_footprint_area,
+    _obstacle_half_extents, _obstacle_oriented,
     _path_clear_m, _path_hit_index, _seg_hits_obstacle,
-    _vehicle_speed_along, is_small_lidar_clutter, is_sparse_raycast_speck,
+    is_small_lidar_clutter, is_sparse_raycast_speck,
 )
 from .solid import _clamp_to_solid_lines, is_lane_edge_wall
+from .speed_limit import plan_speed
 
 from beamng_autopilot.lane import (
     LANE_MIN_CONF,
@@ -1715,176 +1715,20 @@ class LocalPlanner:
     ) -> tuple[float, float]:
         """Return (target_speed, nearest_obstacle_distance).
 
-        The speed is the cruise speed limited by path curvature and by
-        obstacles ahead.  Two distinct cases slow the car:
-
-        * a real blocker - an obstacle whose centre sits inside the car's
-          own track on the drive path (a parked car in the lane, a wall) -
-          is approached with a kinematic braking curve, so the car eases
-          off smoothly instead of charging at it and stops in front of it;
-        * a tight pass-by - the (already deformed) path runs within
-          ``corridor_half_w`` of the obstacle's own footprint (not inflated
-          by the car width) - limits the speed so the car does not zip past
-          something nearly scraping its mirrors.  A pass-by never pins the
-          speed below ``PASS_BY_MIN_MPS`` (sparse raycast specks use the
-          higher ``SPECK_PASS_BY_MIN_MPS``): the box is beside the path,
-          not blocking it, so stopping every frame (stop-creep twitch) is
-          wrong even when the box projects onto the route start.
-
-        Roadside furniture 3 m or more off the route triggers neither, which
-        keeps open roads fast.
+        The limit itself lives in
+        :func:`beamng_autopilot.planner.speed_limit.plan_speed`; this method
+        only supplies the planner's config and publishes the diagnostics on
+        ``self``.
         """
-        self.last_corner = float(max(cruise, 0.0))
-        self.last_obs_lim = None
-        self.last_sharp = False
-        pts = np.asarray(route[:, :2], dtype=float)
-        n = len(pts)
-        if n < 2:
-            return max(cruise, 0.0), 999.0
-        if ahead_idx is not None:
-            self.last_sharp = corner_angle_deg(
-                pts, nearest, ahead_idx=ahead_idx) \
-                >= self.sharp_angle_deg
-        else:
-            self.last_sharp = corner_angle_deg(
-                pts, nearest) >= self.sharp_angle_deg
-        v = corner_speed(
-            pts, nearest, cruise,
-            ahead_idx=(ahead_idx if ahead_idx is not None else 24),
+        (target, nearest_obs, self.last_corner, self.last_obs_lim,
+         self.last_sharp) = plan_speed(
+            route, obstacles, nearest, cruise, ahead_idx,
+            corridor_half_w=self.corridor_half_w,
             sharp_angle_deg=self.sharp_angle_deg,
-            sharp_speed_mps=self.sharp_corner_kph / 3.6)
-        self.last_corner = float(v)
-        nearest_obs = 999.0
-
-        # Only inspect obstacles up to ~40 m along the path.
-        d = np.linalg.norm(np.diff(pts, axis=0), axis=1)
-        cum = np.concatenate([[0.0], np.cumsum(d)])
-        i_end = n - 1
-        base = cum[min(nearest, n - 1)]
-        for i in range(nearest + 1, len(cum)):
-            if cum[i] - base > 40.0:
-                i_end = i
-                break
-        window = slice(min(nearest, n - 1), i_end + 1)
-        seg_pts = pts[window]
-        if len(seg_pts) < 2:
-            return max(v, 0.0), nearest_obs
-        win_x0 = float(seg_pts[:, 0].min()) - self.corridor_half_w
-        win_x1 = float(seg_pts[:, 0].max()) + self.corridor_half_w
-        win_y0 = float(seg_pts[:, 1].min()) - self.corridor_half_w
-        win_y1 = float(seg_pts[:, 1].max()) + self.corridor_half_w
-
-        for ob in obstacles:
-            # Roadside walls are boundaries, not speed obstacles: a wall
-            # lining the road 1-2 m off the route would otherwise pin the
-            # speed to a crawl on every frame in town streets (the pass-by
-            # corridor test), which is the "random braking" symptom.  A
-            # wall that genuinely spans the corridor fails the one-side
-            # test and keeps limiting the speed.  All obstacle geometry is
-            # judged on the ~40 m window (seg_pts): projecting onto the
-            # full nav route (950+ pts) for every obstacle took 400+ ms
-            # per frame on long routes (run 49/50 plan=422ms).
-            if self._is_roadside_wall(
-                    ob, self._obstacle_route_profile(
-                        ob, seg_pts, 0, len(seg_pts) - 1), pts=seg_pts):
-                continue
-            bx0, by0, bx1, by1 = _obstacle_aabb(
-                ob, self.corridor_half_w)
-            if (bx1 < win_x0 or bx0 > win_x1
-                    or by1 < win_y0 or by0 > win_y1):
-                continue            # Signed along-route position of the box centre relative to
-            # the car.  The polyline projection clamps to the route start
-            # (arc_c can never go negative), so also measure along the
-            # first segment direction: an obstacle whose centre sits
-            # clearly behind the car (roadside furniture we have already
-            # passed) must not drag the speed to zero.
-            arc_c, lat_c = _point_route_pos_np(ob.x, ob.y, seg_pts)
-            u0x = seg_pts[1, 0] - seg_pts[0, 0]
-            u0y = seg_pts[1, 1] - seg_pts[0, 1]
-            n0 = math.hypot(u0x, u0y)
-            rel0 = 0.0 if n0 < 1e-9 else (
-                (ob.x - seg_pts[0, 0]) * u0x + (ob.y - seg_pts[0, 1]) * u0y) / n0
-            if rel0 < -2.0 and arc_c <= 0.0:
-                continue
-            if arc_c >= 40.0:
-                continue
-            # A small roadside object whose centre sits clearly outside the
-            # car's track cannot block the lane, no matter how its inflated
-            # AABB pokes into the corridor window.  A pole / fence post
-            # 3-5 m off the route would otherwise pin the speed to a crawl
-            # on every frame (the pass-by corridor test uses the inflated
-            # AABB), which is the "random braking on an empty road"
-            # symptom.  Large obstacles still get the full treatment below.
-            # Objects 2 m off the path still count as a tight pass-by and
-            # keep the crawl limit; only clear roadside furniture (>= 3 m)
-            # is ignored.
-            if (abs(lat_c) >= CAR_HALF_WIDTH + 2.0
-                    and _obstacle_footprint_area(ob) <= 8.0):
-                continue
-            closest = 999.0
-            lon = 0.0
-            seg_k = 0
-            for k in range(len(seg_pts) - 1):
-                dd = _obstacle_seg_dist(
-                    ob, seg_pts[k, 0], seg_pts[k, 1],
-                    seg_pts[k + 1, 0], seg_pts[k + 1, 1])
-                if dd < closest:
-                    closest = dd
-                    lon = cum[min(nearest, n - 1) + k] - base
-                    seg_k = k
-                if dd < 1e-6:
-                    break
-            if closest >= 999.0:
-                continue
-            nearest_obs = min(nearest_obs, closest)
-            # The closest point can sit exactly on the window start (the
-            # car) even when the box is really a few metres ahead (its
-            # footprint reaches back to the car) or off to the side; a
-            # bare "0 m" would slam the speed to zero for a box that is
-            # still metres away.  Fall back to the box-centre projection
-            # in that case.
-            if lon <= 0.0:
-                lon = max(0.0, arc_c - base)
-            if lon >= 40.0:
-                continue
-            # A box whose centre sits inside the car's own track on the
-            # drive path is a real lane blocker: it cannot be driven past,
-            # so the kinematic braking curve (possibly down to a stop)
-            # applies.  Anything further off the path is a pass-by: only
-            # the tight-corridor limit applies and it never pins the speed
-            # below a crawl - the car is beside (or will pass beside) the
-            # box, so a zero-speed demand every frame is what caused the
-            # stop/creep twitch when a roadside grove projected onto the
-            # trimmed route start (lon = 0) while the detour ran around it.
-            in_lane = abs(lat_c) < CAR_HALF_WIDTH + 0.3
-            # A sparse raycast cluster's half-extents are a noise floor
-            # (single/few hit points become a fixed 0.9 m box), not a real
-            # footprint.  When its centre sits beyond the car half-width
-            # (the detour has already routed around it), treating it as an
-            # in-lane blocker pins the speed to zero on every frame, which
-            # is the twitch/park regression on a roadside grove.  Only a
-            # sparse cluster whose centre is truly inside the car's track
-            # stays an in-lane blocker, so the car never charges a real
-            # obstacle.
-            if (in_lane and is_sparse_raycast_speck(ob)
-                    and abs(lat_c) >= CAR_HALF_WIDTH):
-                in_lane = False
-            if in_lane or closest < self.corridor_half_w:
-                v_max = math.sqrt(
-                    _vehicle_speed_along(ob, seg_pts, seg_k) ** 2
-                    + 2.0 * DECEL_MPS2 * max(0.0, lon - STOP_MARGIN_M))
-                if not in_lane:
-                    floor = (SPECK_PASS_BY_MIN_MPS
-                             if is_sparse_raycast_speck(ob)
-                             else PASS_BY_MIN_MPS)
-                    v_max = max(v_max, floor)
-                # Only the obstacle that actually pins the speed may set
-                # last_obs_lim; a far-away, higher limit must not mask the
-                # creep trigger after a close obstacle already stopped us.
-                if v_max < v:
-                    v = v_max
-                    self.last_obs_lim = float(v_max)
-        return max(v, 0.0), nearest_obs
+            sharp_corner_kph=self.sharp_corner_kph,
+            is_roadside_wall=self._is_roadside_wall,
+            obstacle_route_profile=self._obstacle_route_profile)
+        return target, nearest_obs
 
 
 def creep_speed(blocked: bool, obs_lim, desired_speed: float,
