@@ -37,6 +37,21 @@ from beamng_autopilot.control.drive_mode import (
 )
 from beamng_autopilot.control.steering import SteeringShaper
 from beamng_autopilot.control.substep import ControlSubstep
+from beamng_autopilot.drive.control import (
+    _final_stop_controls, final_target_speed,
+)
+from beamng_autopilot.drive.geometry import (
+    _climb_clearance_ok, _path_curvature_ff, _path_errors_steer_frame,
+    _path_radius_m, _ref_bearing, _snap_heading, _trim_backtrack,
+)
+from beamng_autopilot.drive.scene import (
+    _save_probe_frame, _scenario_road_reference,
+)
+from beamng_autopilot.drive.telemetry import (
+    _perception_age_s, _sensor_snapshot_age,
+    build_fsd_shadow_provenance, consumed_from_head_sched,
+    substep_digest, vis_should_write, watchdog_verdict,
+)
 from beamng_autopilot.obstacle_risk import assess_obstacles
 from beamng_autopilot import fsd_stack as fsd_stack_mod
 from beamng_autopilot.fsd_stack import (
@@ -389,73 +404,6 @@ PLAN_UP_RATE_MPS2 = 1.0
 
 
 
-def _trim_backtrack(route):
-    """Drop a terminal backtracking tail from a road-graph route.
-
-    When the goal is NOT on the road network, ``route_with_edges`` appends
-    a straight segment from the last road node to the off-road goal - the
-    route doubles back against the road direction and the final ~2 m of
-    centreline / edge data point the wrong way (the end-zone reference
-    then aimed left and the car parked 1.4-1.7 m off the lane centre,
-    opt35-38).  The end-zone reference must only use the real road part,
-    so cut the route at the first terminal direction reversal.
-    """
-    r = np.asarray(route[:, :2], dtype=float)
-    n = len(r)
-    if n < 6:
-        return r
-    seg = np.diff(r, axis=0)
-    ang = np.arctan2(seg[:, 1], seg[:, 0])
-    for k in range(n - 3, 2, -1):
-        a = ang[max(0, k - 4):k]
-        b = ang[k:k + 2]
-        if len(a) and len(b):
-            da = np.arctan2(np.sin(a - b[0]), np.cos(a - b[0]))
-            if float(np.median(np.abs(da))) > 2.0:
-                return r[:k]
-    return r
-
-
-def _save_probe_frame(out, pos, heading, path, t) -> None:
-    """按探针 npz 格式保存一帧 live 画面（采集/诊断；失败不阻断驾驶）。"""
-    if out is None or getattr(out, "frame", None) is None:
-        return
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            path, frame=np.asarray(out.frame, dtype=np.uint8),
-            pos=np.asarray(pos, dtype=float), heading=float(heading),
-            cam=np.array([out.cam], dtype=object), t=float(t))
-    except (OSError, ValueError, TypeError):
-        return
-
-
-def _scenario_road_reference(scenario_json, pos, *, back_m: float = 10.0,
-                             ahead_m: float = 80.0):
-    """试车场参考线：场景 JSON 声明的道路中线（局部窗口）。
-
-    只作 ``route_ref``，不设 ``nav_route``：snap 会把自车从车道中心拉回
-    道路中心。没有它时 stack 用"过自车的直线"当路线，strict 侧向门要求
-    本车道中心在参考线右侧 ≥0.2m，必然拒绝（2026-11-05 试车场 reject=side
-    根因）。返回 None 表示场景文件不可用/方向退化。
-    """
-    try:
-        doc = json.loads(Path(scenario_json).read_text(encoding="utf-8"))
-        sc = doc["scene"]
-        mid = np.asarray(sc["mid"][:2], dtype=float)
-        d = np.asarray(sc["dir"][:2], dtype=float)
-        n = float(np.linalg.norm(d))
-        if n <= 1e-9:
-            return None
-        d = d / n
-        p0 = np.asarray(pos[:2], dtype=float)
-        s0 = float((p0 - mid) @ d)
-        ss = np.arange(s0 - float(back_m), s0 + float(ahead_m), 1.0)
-        return mid[None, :] + ss[:, None] * d[None, :]
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
-
-
 
 def _painted_line_lat(out, pos, heading, marks=None):
     """Painted centre-line lateral relative to the ego (left = +).
@@ -492,61 +440,6 @@ def _painted_line_lat(out, pos, heading, marks=None):
         return round(float(np.mean(lats)), 3) if lats else None
     except Exception:
         return None
-
-
-def _path_errors_steer_frame(path, pos, heading: float):
-    """(lateral_error_m, heading_error_rad) in the STEER-feedback frame.
-
-    Both are expressed as what the wheel should do: positive = steer
-    right.  Lateral is positive when the ego sits left of the path;
-    heading is positive when the nose must turn right (BeamNG heading
-    decreases when steering right, so ``heading - path_dir`` already has
-    that sign).  Measured against the trajectory the planner published -
-    never a map line or an offset constant.
-    """
-    if path is None:
-        return 0.0, 0.0
-    pth = np.asarray(path, dtype=float)[:, :2]
-    if len(pth) < 2:
-        return 0.0, 0.0
-    p = np.asarray(pos, dtype=float)[:2]
-    a, b = pth[:-1], pth[1:]
-    ab = b - a
-    l2 = np.maximum((ab * ab).sum(axis=1), 1e-12)
-    t = np.clip(((p[None, :] - a) * ab).sum(axis=1) / l2, 0.0, 1.0)
-    proj = a + t[:, None] * ab
-    d = np.linalg.norm(proj - p[None, :], axis=1)
-    j = int(np.argmin(d))
-    seg = ab[j]
-    length = float(np.linalg.norm(seg))
-    if length < 1e-9:
-        return 0.0, 0.0
-    u = seg / length
-    off = p - proj[j]
-    # cross(u, off) > 0  <=>  the ego is LEFT of the path direction
-    lat = float(u[0] * off[1] - u[1] * off[0])
-    head = (float(heading) - float(math.atan2(u[1], u[0])) + math.pi)         % (2.0 * math.pi) - math.pi
-    return lat, head
-
-
-def _ref_bearing(ref, pos, min_m: float = 1.5, max_m: float = 20.0):
-    """Bearing (deg) of the near-ahead part of a reference polyline."""
-    if ref is None or len(ref) < 2:
-        return None
-    r = np.asarray(ref[:, :2], dtype=float)
-    p = np.asarray(pos[:2], dtype=float)
-    d = np.linalg.norm(r - p, axis=1)
-    sel = np.flatnonzero((d >= min_m) & (d <= max_m))
-    if len(sel) < 2:
-        sel = np.flatnonzero(d >= min_m)
-    if len(sel) < 2:
-        return None
-    i, j = int(sel[0]), int(sel[-1])
-    v = r[j] - r[i]
-    L = float(np.linalg.norm(v))
-    if L < 1e-9:
-        return None
-    return round(float(math.degrees(math.atan2(v[1], v[0]))), 1)
 
 
 def _perception_off_road_m(out, pos, heading) -> float:
@@ -599,27 +492,6 @@ def _perception_off_road_m(out, pos, heading) -> float:
     return float(worst)
 
 
-def _perception_age_s(out, keys) -> float | None:
-    """Oldest age (s) among the named freshness keys, or None if unknown.
-
-    The forward-clearance layer is derived from FUSED perception, so its
-    reading is only as fresh as the oldest modality that feeds it: a grid
-    path clearance built from a 60 s old LiDAR sweep is not fresh
-    clearance just because the BEV was rebuilt this tick.  ``None`` means
-    the age is unknown - the clearance guard treats that as "no usable
-    evidence", never as fresh.
-    """
-    fresh = (getattr(out, "meta", None) or {}).get("snapshot") or {}
-    fresh = fresh.get("freshness") or {}
-    ages = []
-    for k in keys:
-        v = fresh.get(k)
-        if v is None:
-            return None
-        ages.append(float(v))
-    return max(ages) if ages else None
-
-
 # Travel-direction sources that count as PERCEPTION in the end zone
 # ("painted" = semantic line direction, "sensor_lane" = paired LiDAR /
 # camera lane centreline).  "route" is only ever a plain orientation
@@ -663,13 +535,6 @@ def _needs_hard_pedal(*, has_path: bool, force_stop: bool, stuck: bool,
     return bool(force_stop or stuck or climb or reverse_active or reversing
                 or (rem_end is not None and rem_end < END_STOP_M)
                 or not has_path)
-
-
-def _climb_clearance_ok(fwd_clear_guarded: float,
-                        min_clear_m: float = 3.0) -> bool:
-    """True when guarded forward clearance exceeds min_clear_m (including +inf)."""
-    c = float(fwd_clear_guarded)
-    return not math.isnan(c) and c > float(min_clear_m)
 
 
 def _counts_as_stuck(*, has_path: bool, force_stop: bool, v: float,
@@ -786,142 +651,6 @@ def _endzone_travel_direction(heading, painted=None, sensor=None,
     return hf, "none"
 
 
-def _path_radius_m(path, pos, heading, near_m: float = 1.5,
-                   horizon_m: float = 20.0):
-    """Smallest curve radius on the near-ahead path, or None.
-
-    Same near-ahead window the curvature feed-forward uses; the radius
-    comes from the standard three-point curvature
-    ``2*|cross| / (n1*n2*(n1+n2))`` between consecutive path segments,
-    which is independent of the sampling step.  ``None`` means "no
-    measurable bend", which the longitudinal planner reads as "no
-    curvature cap" - absent evidence must not invent a penalty.
-    """
-    if path is None:
-        return None
-    p = np.asarray(path, dtype=float)[:, :2]
-    if len(p) < 3:
-        return None
-    pos2 = np.asarray(pos, dtype=float)[:2]
-    d = np.linalg.norm(p - pos2, axis=1)
-    i0 = int(np.argmin(d))
-    fwd = np.array([math.cos(float(heading)), math.sin(float(heading))])
-    arc = np.concatenate(
-        [[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
-    base = float(arc[i0])
-    sel = [j for j in range(i0, len(p) - 1)
-           if float(arc[j]) - base <= horizon_m
-           and float((p[j] - pos2) @ fwd) >= near_m]
-    if len(sel) < 3:
-        return None
-    seg = np.diff(p[sel[0]:sel[-1] + 1], axis=0)
-    n1 = np.linalg.norm(seg, axis=1)
-    n2 = n1[1:]
-    cross = np.abs(seg[:-1, 0] * seg[1:, 1] - seg[:-1, 1] * seg[1:, 0])
-    curv = 2.0 * cross / np.maximum(n1[:-1] * n2 * (n1[:-1] + n2), 1e-9)
-    curv = curv[curv > 1e-6]
-    if len(curv) == 0:
-        return None
-    return float(1.0 / float(np.max(curv)))
-
-
-def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
-                       horizon_m: float = 8.0, wheelbase: float = 2.9,
-                       ratio: float = 0.6, max_ff: float = 0.40) -> float:
-    """Feed-forward steering from the chosen path's near-ahead curvature.
-
-    The ~1.4 s control loop only reacts to the PurePursuit target at the
-    lookahead point, so at 2 m/s the car has already passed the entry of
-    a hairpin before the pursuit asks for the turn (fix37-41 runs: the
-    first -110 -> -24 deg bend was missed every time and the car ran
-    straight past the apex).  A feed-forward term from the path curvature
-    2-10 m ahead starts the turn as soon as the path bends.
-
-    Returns a NORMALIZED steering input (negative = left), scaled by how
-    aligned the ego heading is with the path so a sideways rejoin is not
-    fought.  ``ratio`` is the rad-per-normalized-input steering ratio used
-    by the pursuit conversion below.
-    """
-    if path is None or len(path) < 4:
-        return 0.0
-    p = np.asarray(path[:, :2], dtype=float)
-    pos2 = np.asarray(pos[:2], dtype=float)
-    n = len(p)
-    d = np.linalg.norm(p - pos2, axis=1)
-    i0 = int(np.argmin(d))
-    arc = np.concatenate(
-        [[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
-    base = float(arc[i0])
-    idxs = [i0]
-    for tgt in (near_m, near_m + horizon_m):
-        j = i0
-        while j < n - 1 and float(arc[j]) - base < tgt:
-            j += 1
-        idxs.append(j)
-    i1, i2 = idxs[1], idxs[2]
-    if i2 - i1 < 2:
-        return 0.0
-
-    def _tangent(i: int) -> np.ndarray:
-        a = max(0, i - 1)
-        b = min(n - 1, i + 1)
-        v = p[b] - p[a]
-        L = float(np.linalg.norm(v))
-        return (v / L) if L > 1e-9 else np.array([1.0, 0.0])
-
-    t1 = _tangent(i1)
-    t2 = _tangent(i2)
-    th1 = math.atan2(float(t1[1]), float(t1[0]))
-    th2 = math.atan2(float(t2[1]), float(t2[0]))
-    dth = (th2 - th1 + math.pi) % (2.0 * math.pi) - math.pi
-    ds = max(1e-3, float(arc[i2] - arc[i1]))
-    kappa = dth / ds
-    align = float(np.clip(
-        math.cos(th1 - float(heading)), 0.0, 1.0))
-    ff = -kappa * wheelbase / ratio   # left curve (kappa>0) -> negative input
-    return float(np.clip(ff * (0.3 + 0.7 * align), -max_ff, max_ff))
-
-
-
-def _snap_heading(nav_route, rx: float, ry: float, h_seg: float,
-                  max_diff_deg: float = 45.0,
-                  reference_heading: float | None = None,
-                  reference_max_yaw_deg: float = 60.0) -> float:
-    """Heading the spawn snap should face the car along.
-
-    ``h_seg`` is the bearing of the route's FIRST interpolated segment
-    (nearest vertex -> next vertex).  On a road-graph A* route that first
-    segment can be a graph diagonal - the chain zigzags between nodes
-    before settling onto the road - while the road itself runs a very
-    different way.  The snap therefore faces the car along the route's
-    near-ahead bearing (1.5-20 m window, which averages out the start
-    zigzag) whenever the two disagree by more than ``max_diff_deg``.
-
-    ``reference_heading`` is the current road-aligned heading.  When BOTH
-    the route's first segment and its near-ahead bearing disagree with
-    that road heading, the route is a backwards/U-turn route from this
-    start (2026-09-18: goal (56,869) made the car spawn at 172 deg on a
-    road whose local tangent was -108 deg; it immediately entered the
-    obstacle/guardrail area).  In that case keep the road heading instead
-    of turning the car across the lane.  The caller may then fail closed
-    or choose a forward goal; it must never drive across the road just to
-    satisfy a destination route.
-    """
-    b = polyline_bearing(np.asarray(nav_route, dtype=float)[:, :2],
-                         np.array([rx, ry], dtype=float))
-    if b is None:
-        return (float(reference_heading) if reference_heading is not None
-                else h_seg)
-    if (reference_heading is not None
-            and abs(bearing_diff_deg(b, reference_heading))
-            > float(reference_max_yaw_deg)
-            and abs(bearing_diff_deg(h_seg, reference_heading))
-            > float(reference_max_yaw_deg)):
-        return float(reference_heading)
-    if abs(bearing_diff_deg(b, h_seg)) > max_diff_deg:
-        return b
-    return h_seg
-
 
 def _spawn_traffic(conn, nav_route, n: int,
                    models=("pessima", "etk800", "pickuptd"),
@@ -993,64 +722,6 @@ def _spawn_traffic(conn, nav_route, n: int,
     except Exception as exc:
         print(f"[fsd-drive] traffic spawn failed: {exc}")
     return placed
-
-
-def _sensor_snapshot_age(out) -> float:
-    """Max age of road-driving modalities used by one FSD tick.
-
-    The canonical snapshot also reports throttled optional heads (object /
-    traffic / topology) and reusable range age.  Those remain visible in
-    snapshot freshness telemetry, but they must not park a fresh semantic
-    lane/BEV stack; range has its own reuse horizon in SafetyMonitor.
-    """
-    if out is None:
-        return float("inf")
-    snapshot = getattr(out, "snapshot", None)
-    if snapshot is not None:
-        # The canonical perception snapshot is the freshness contract.
-        # Legacy tick fields remain only for stubs that predate it.
-        if not bool(getattr(snapshot, "valid", False)):
-            return float("inf")
-        ages: list[float] = []
-        heads = getattr(snapshot, "head_age_s", {}) or {}
-        if heads:
-            semantic_age = heads.get("semantic")
-            if semantic_age is None:
-                return float("inf")
-            ages.append(float(semantic_age))
-        if getattr(snapshot, "bev_age_s", None) is not None:
-            ages.append(float(snapshot.bev_age_s))
-        envelope = getattr(snapshot, "lane_envelope", None)
-        if envelope is not None:
-            lane_age = getattr(envelope, "age_s", None)
-            if lane_age is None:
-                return float("inf")
-            ages.append(float(lane_age))
-        if not ages:
-            return 0.0
-        age = max(ages)
-        return age if math.isfinite(age) else float("inf")
-    meta = getattr(out, "meta", {}) or {}
-    raw_heads = meta.get("head_age_s", {}) or {}
-    ages: list[float] = []
-    if raw_heads:
-        semantic_age = raw_heads.get("semantic")
-        if semantic_age is None:
-            return float("inf")
-        ages.append(float(semantic_age))
-    if meta.get("bev_age_s") is not None:
-        ages.append(float(meta["bev_age_s"]))
-    envelope = getattr(out, "lane_envelope", None)
-    if envelope is not None:
-        lane_age = getattr(envelope, "age_s", None)
-        if lane_age is None:
-            return float("inf")
-        ages.append(float(lane_age))
-    # A tick with no frame and no head outputs has no fresh camera evidence.
-    if getattr(out, "frame", None) is None\
-            and not getattr(out, "head_outputs", None):
-        return float("inf")
-    return max([0.0] + ages)
 
 
 def _snapshot_age_at_send(out, recv_mono: float | None) -> float:
@@ -1363,47 +1034,6 @@ def resolve_provenance_env(conn, args) -> tuple[str, str]:
     return map_name, vehicle
 
 
-def consumed_from_head_sched(head_sched, cmd_t):
-    """Per head: which result this command acted on (plan P1, consumer side).
-
-    ``head_sched`` is what fsd_stack published this tick; ``cmd_t`` is when
-    the command left.  The age recorded is the age AT COMMAND TIME - the one
-    that actually mattered - not the age at publish time.
-
-    This is what makes the two failure shapes visible instead of identical:
-
-    * a head that published but never appears here -> published, not consumed;
-    * a head whose ``result_seq`` here trails the published one -> the tick
-      acted on an older version.
-
-    Source age includes inference and publication latency.  Publication age
-    is a separate measurement; neither is known without a published result.
-    """
-    def _age(start):
-        try:
-            elapsed = float(cmd_t) - float(start)
-        except (TypeError, ValueError):
-            return None
-        return (round(elapsed, 3)
-                if math.isfinite(elapsed) and elapsed >= 0.0 else None)
-
-    out_: dict[str, dict] = {}
-    for name, rec in (head_sched or {}).items():
-        if not isinstance(rec, dict):
-            continue
-        published = (rec.get("result_seq") is not None
-                     and rec.get("publish_t") is not None)
-        publish_age = _age(rec.get("publish_t")) if published else None
-        out_[name] = {
-            "result_seq": rec.get("result_seq"),
-            "source_seq": rec.get("source_seq"),
-            "age_s": (_age(rec.get("source_t"))
-                      if publish_age is not None else None),
-            "publish_age_s": publish_age,
-        }
-    return out_
-
-
 # Control watchdog (plan P3).  Default OFF: braking on a missed command
 # is a behaviour change.  The threshold sits well above the measured
 # worst-case command gap (0.801 s at p-max on town_1789890111) so it only
@@ -1444,44 +1074,6 @@ def shift_path_right(path, pos, heading: float, shift_m: float,
     out[:, 0] += right[0] * float(shift_m) * w
     out[:, 1] += right[1] * float(shift_m) * w
     return out
-
-
-def final_target_speed(reference: float, plan_speed: float,
-                       hard_cap: float, *, force_stop: bool = False
-                       ) -> float:
-    """The last word of the speed chain: never above the hard cap.
-
-    Plan P2.3.  ``hard_cap`` is the value the safety monitor and the
-    emergency branches already agreed on (``target`` in the drive loop,
-    which is ``min(verd.target_speed, plan_speed, args.speed)`` and then
-    lowered further).  Everything downstream of it - the longitudinal
-    planner, the ramp, the corner governor - shapes how the car GETS to a
-    speed.  None of them may choose a higher one.
-
-    The long-planner branch used to clamp only against ``plan_speed``, so
-    a comfort-shaped reference above a monitor-imposed cap was published
-    as the target.  That is the "hard constraint raised by a later
-    branch" shape: the monitor said 3.3 m/s and the shaper was free to
-    answer 6.0 because the plan allowed it.
-
-    ``force_stop`` bypasses shaping entirely, as the loop already does.
-    """
-    if force_stop:
-        return 0.0
-    try:
-        hi = float(hard_cap)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(hi):
-        return 0.0
-    for value in (reference, plan_speed):
-        try:
-            candidate = float(value)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(candidate):
-            hi = min(hi, candidate)
-    return hi
 
 
 def clamp_steer_away_from_road(steer: float, heading: float,
@@ -1525,98 +1117,6 @@ def _ramped_target_speed(previous: float, target: float,
     reference = float(previous) + float(np.clip(
         float(target) - float(previous), -step, step))
     return final_target_speed(reference, plan_speed, target)
-
-
-def _final_stop_controls(throttle: float, brake: float, steering: float,
-                         parkingbrake: float, *, stop: bool, speed: float
-                         ) -> tuple[float, float, float, float]:
-    """Reassert hard stops after recovery overrides and pedal shaping."""
-    if stop:
-        return 0.0, 1.0, 0.0, (1.0 if speed < 0.6 else parkingbrake)
-    return throttle, brake, steering, parkingbrake
-
-
-def vis_should_write(*, on_flag: bool, every: int, control_every: int,
-                      frame: int, flagged: bool) -> str | None:
-    """Which overlay frame (if any) this tick should render.
-
-    ``"flag"`` for a tick that claims a crossing / off-pavement,
-    ``"ctrl"`` for a control sample of unflagged ticks (so false negatives
-    are checkable), ``"tick"`` for the fixed cadence, ``None`` for nothing.
-    Extracted from the drive loop because the naming and the cadence rules
-    are exactly what a truth-audit depends on - and they were wrong once:
-    a filename index is not a telemetry row index.
-    """
-    if on_flag:
-        if flagged:
-            return "flag"
-        if control_every > 0 and (frame % control_every) == 0:
-            return "ctrl"
-        return None
-    if every > 0 and (frame % every) == 0:
-        return "tick"
-    return None
-
-
-def substep_digest(requested_hz: float, interval_s, executed: int,
-                   skip_reason: str = "") -> dict:
-    """Nominal sub-step rate versus what actually ran (plan P3).
-
-    ``FSD_CONTROL_SUBSTEP_HZ`` is a REQUEST, not an achievement.  The
-    profile measures the achieved control interval at 0.666 s (1.5 Hz)
-    against a nominal 15 Hz, so the two have to be reported separately or
-    the log claims a control rate that never happened.
-    """
-    try:
-        hz, interval = float(requested_hz), float(interval_s)
-        if not (math.isfinite(hz) and hz >= 0.0
-                and math.isfinite(interval) and interval >= 0.0):
-            raise ValueError("invalid control interval")
-        expected = int(round(hz * interval))
-    except (TypeError, ValueError, OverflowError):
-        return {"expected": None, "executed": int(executed),
-                "shortfall": None, "skip_reason": skip_reason or None,
-                "note": "interval not measured"}
-    done = int(executed)
-    return {"expected": expected, "executed": done,
-            "shortfall": max(0, expected - done),
-            "skip_reason": skip_reason or None}
-
-
-def watchdog_verdict(now_t, last_cmd_t, max_gap_s: float) -> dict:
-    """Has too long passed since the last command actually went out?
-
-    The caller uses a monotonic clock and checks before EVERY send.  This
-    detects a missed deadline when Python resumes; the game-side watchdog
-    remains responsible for braking while Python is blocked.
-
-    It returns a verdict, it does not brake: the caller owns the actuator.
-    ``last_cmd_t`` None means nothing has been sent yet, not "on time".
-    """
-    try:
-        gap = None if (now_t is None or last_cmd_t is None) else (
-            float(now_t) - float(last_cmd_t))
-    except (TypeError, ValueError):
-        return {"action": "unknown", "gap_s": None, "due": False,
-                "reason": "unreadable timestamps"}
-    if gap is None:
-        return {"action": "unknown", "gap_s": None, "due": False,
-                "reason": "no command sent yet"}
-    if gap < 0.0:
-        return {"action": "unknown", "gap_s": gap, "due": False,
-                "reason": "time went backwards"}
-    try:
-        bound = float(max_gap_s)
-    except (TypeError, ValueError):
-        bound = float("nan")
-    if not math.isfinite(gap) or not math.isfinite(bound) or bound <= 0.0:
-        return {"action": "unknown", "gap_s": None, "due": False,
-                "reason": "invalid clock or deadline"}
-    due = gap > bound
-    return {"action": "brake" if due else "ok", "gap_s": round(gap, 3),
-            "due": due,
-            "reason": (f"no command for {gap:.3f}s > {bound:.3f}s"
-                       if due else "")}
 
 
 class _CommandStream:
@@ -1675,39 +1175,6 @@ class _CommandStream:
             "consumed": consumed_from_head_sched(head_sched, self.sent_t),
             **self.controls,
         }
-
-
-def build_fsd_shadow_provenance(
-    *,
-    runtime: str,
-    map_name: str | None,
-    vehicle: str | None,
-    speed_arg: float,
-    strict: bool,
-    e2e_weights: str | None = None,
-    bc_weights: str | None = None,
-    dqn_weights: str | None = None,
-    dqn_contract: str = "disabled",
-    dqn_contract_warning: str | None = None,
-) -> dict:
-    """Episode provenance for ShadowRecorder.
-
-    Map/vehicle must come from the live connector — never hardcode italy
-    (multi-map experiments mislabeled every east_coast episode).
-    """
-    return {
-        "source": "fsd_drive",
-        "runtime": str(runtime),
-        "map": str(map_name or "unknown"),
-        "vehicle": str(vehicle or "unknown"),
-        "speed_arg": float(speed_arg),
-        "strict": bool(strict),
-        "e2e_weights": e2e_weights,
-        "bc_weights": bc_weights,
-        "dqn_weights": dqn_weights,
-        "dqn_contract": dqn_contract,
-        "dqn_contract_warning": dqn_contract_warning,
-    }
 
 
 class FSDriveSession:
