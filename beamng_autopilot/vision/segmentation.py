@@ -660,7 +660,7 @@ class Segmenter:
                  post_norm_width: int | None = None,
                  line_gate_road: str = "stripped",
                  appearance_gate_rel: bool = False,
-                 post_light_banding: bool = False,
+                 post_light_banding: bool = True,
                  lowlight_new_comp_rel: float | None = None):
         path = Path(model_path) if model_path else default_model_path()
         if path is None:
@@ -697,10 +697,17 @@ class Segmenter:
         # 低光下真值漆线的通过率是 0.000，整条感知链在 dawn/dusk/night
         # 输出 0 个标线像素。开启后额外接受"相对路面亮度够亮"的暖白像素。
         self.appearance_gate_rel = bool(appearance_gate_rel)
-        # 亮度分段后处理（预注册 T16_LIGHT_BANDING_POSTPROC_PREREG，默认
-        # False = 现行行为）：按本帧路面亮度选择两个实验开关的组合。
+        # 亮度分段后处理（预注册 T16_LIGHT_BANDING_POSTPROC_PREREG；
+        # 部署决策 T16_LIGHT_BANDING_DEPLOY_DECISION，**默认 True**）：
+        # 按本帧路面亮度选择两个实验开关的组合。
         # 四臂分解实测：100–154.2 档假线增量全来自外观门、154.2–212.5 档
         # 全来自路面约束，所以两者应在不同亮度区间生效。
+        # 为什么默认开：现行链在 dawn/dusk/night 输出 0 条标线（结构性
+        # 失效），而模型 raw argmax 在真低光已有 0.60–0.72 IoU——是后处理
+        # 删光的。开启后真低光四格 0 → 0.3863/0.5953/0.7444/0.5365。
+        # 已知代价：W 折低光档精度 −6.60/−6.78pp（判据 3 限 6.0pp，未通过）；
+        # W 折整折 IoU 仍为 +0.17/+0.11pp，8/8 折次为正、中位 +10.52pp。
+        # 回滚条件见部署决策 §7（改回 False 即可，无需重训）。
         self.post_light_banding = bool(post_light_banding)
         # 低光新增组件的亮度对比下限（预注册 T16_LOWLIGHT_NEWCOMP_REL_PREREG，
         # 默认 None = 不启用）：只删"分段相对现行新放行"的暗组件。
@@ -1407,7 +1414,7 @@ class EnsembleSegmenter:
                  weights: list[float] | None = None,
                  line_gate_road: str = "stripped",
                  appearance_gate_rel: bool = False,
-                 post_light_banding: bool = False,
+                 post_light_banding: bool = True,
                  lowlight_new_comp_rel: float | None = None):
         if segmenters is None:
             if not model_paths or len(model_paths) < 2:
