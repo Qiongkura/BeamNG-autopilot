@@ -658,6 +658,13 @@
    "prints": 0,
    "silent_except": 0
   },
+  "beamng_autopilot/planner/edge_correction.py": {
+   "except_exception": 0,
+   "lines": 267,
+   "max_func_lines": 86,
+   "prints": 0,
+   "silent_except": 0
+  },
   "beamng_autopilot/planner/grid_search.py": {
    "except_exception": 0,
    "lines": 275,
