@@ -3598,153 +3598,14 @@ class FSDriveSession:
                 # (stays None / "none" while the zone is off).
                 _end_dir3 = None
                 _end_dir_src = "none"
-                if rem_end is not None and rem_end < END_PULL_START_M:
-                    _bear = None
-                    _anchor = np.asarray(pos[:2], dtype=float)
-                    # Perception-only end-zone lateral reference (FSD
-                    # realism rule 2026-09-03: lateral placement from a
-                    # nav route + offset is BANNED - a real self-driving
-                    # stack puts the car where the SENSORS say its lane
-                    # is).  When the semantic head sees the painted line,
-                    # aim the straight stop reference at the perceived
-                    # own-lane centre (line right side + lane half width,
-                    # the same perception helper as the start placement),
-                    # so the final stop converges into the lane instead of
-                    # riding the route centreline.  If the line is
-                    # invisible (faded / degenerate road end) the car keeps
-                    # converging to the LAST perceived own-lane centre for
-                    # a short window, and only falls back to holding the
-                    # current heading straight when that expires - still no
-                    # map lateral pull anywhere in the chain.
-                    _plc = None
-                    try:
-                        _sem = (out.head_outputs.get("semantic")
-                                if out is not None
-                                and getattr(out, "head_outputs", None)
-                                else None)
-                        if _sem is not None and out.cam is not None:
-                            # Own-lane centre = line right side + measured
-                            # lane half width.  The half width comes from the
-                            # PAIRED sensor lane when it is live (perception),
-                            # else the same 1.5 m default as start placement -
-                            # never a map-centre offset constant.
-                            _lh = 1.5
-                            try:
-                                if out is not None:
-                                    _lw = float(getattr(out, "lane_width",
-                                                        0.0) or 0.0)
-                                    _sel = str(out.meta.get("lane_src_sel", ""))
-                                    if _lw >= 2.4 and _sel == "sensor":
-                                        _lh = float(np.clip(_lw / 2.0,
-                                                            1.2, 2.6))
-                            except Exception:
-                                _lh = 1.5
-                            _plc = painted_line_lane_center(
-                                _sem, out.cam, pos, float(heading),
-                                ground_z=(float(pos[2])
-                                          - config.EGO_ORIGIN_GROUND_GAP_M
-                                          if len(pos) > 2 else None),
-                                lane_half_m=_lh, marks=_plmarks)
-                    except Exception:
-                        _plc = None
-                    # Travel orientation for the stop ray - PERCEPTION FIRST,
-                    # never a lateral offset.  1) the painted line's own
-                    # direction (the sensors' answer to "which way is my
-                    # lane"); 2) the paired sensor lane centreline's local
-                    # heading; 3) in the legacy non-strict mode only, the
-                    # nav route tangent as a plain orientation fallback;
-                    # 4) hold the current heading.  Strict FSD never even
-                    # reads the route here - the route tail folds onto the
-                    # centreline at road ends, which is exactly why the nose
-                    # used to park angled (docs/fsd_realism.md §1/§4).
-                    _painted_dir = None
-                    _sensor_dir = None
-                    if out is not None:
-                        try:
-                            if _sem is not None and out.cam is not None:
-                                _pd = painted_line_direction(
-                                    _sem, out.cam, pos, float(heading),
-                                    ground_z=(float(pos[2])
-                                              - config.EGO_ORIGIN_GROUND_GAP_M
-                                              if len(pos) > 2 else None))
-                                if _pd is not None:
-                                    _painted_dir = np.asarray(_pd[:2],
-                                                              dtype=float)
-                            if _painted_dir is None and\
-                                    str(out.meta.get("lane_src_sel", ""))\
-                                    == "sensor":
-                                # Sensor lane centreline local heading; sanity-
-                                # gate it to the travel direction so a stray
-                                # geometry read cannot aim the stop sideways.
-                                _dl = polyline_dir_at(out.lane_ref, _anchor)
-                                _hf = np.array([math.cos(float(heading)),
-                                                math.sin(float(heading))])
-                                if _dl is not None and\
-                                        float(_dl @ _hf) >= 0.5:
-                                    _sensor_dir = _dl
-                        except Exception:
-                            _painted_dir = None
-                            _sensor_dir = None
-                    _route_tan = None
-                    if not _strict_lane:
-                        _nav_ref = nav_route_ref\
-                            if nav_route_ref is not None else nav_route
-                        if _nav_ref is not None and len(_nav_ref) >= 4:
-                            _r3 = np.asarray(_nav_ref[:, :2], dtype=float)
-                            _d3 = np.linalg.norm(
-                                _r3 - _anchor[None, :], axis=1)
-                            _i3 = int(np.argmin(_d3))
-                            _i3a = max(0, _i3 - 2)
-                            _i3b = min(len(_r3) - 1, _i3 + 2)
-                            _tv3 = _r3[_i3b] - _r3[_i3a]
-                            _L3 = float(np.linalg.norm(_tv3))
-                            if _L3 > 1e-9:
-                                _route_tan = _tv3 / _L3
-                    _dir3, _dir_src = _endzone_travel_direction(
-                        float(heading), painted=_painted_dir,
-                        sensor=_sensor_dir, route_tangent=_route_tan,
-                        strict=_strict_lane)
-                    # Publish the resolved direction (and whether it came
-                    # from perception) for the alignment creep below.
-                    _end_dir3 = _dir3
-                    _end_dir_src = _dir_src
-                    _ref_xy = None
-                    if _plc is not None:
-                        _ref_xy = np.asarray(_plc, dtype=float)[:2]
-                        end_plc_cache = (_ref_xy, time.time())
-                        _end_ref = 2
-                    elif end_plc_cache is not None:
-                        # Line dropout: reuse the last perceived own-lane
-                        # centre while it is still fresh AND the car is
-                        # still near the same lane line (pedal to the
-                        # cached straight reference, projected ahead of the
-                        # ego), so the stop keeps converging instead of
-                        # freezing at the entry offset.
-                        _cxy, _t_seen = end_plc_cache
-                        _age = time.time() - float(_t_seen)
-                        _s_proj = float((_anchor - _cxy) @ _dir3)
-                        _perp = float((_anchor - _cxy)
-                                      @ np.array([-_dir3[1], _dir3[0]]))
-                        if _age <= END_PLC_HOLD_S\
-                                and _s_proj >= -1.0\
-                                and _s_proj <= END_PLC_MAX_FWD_M\
-                                and abs(_perp) <= END_PLC_MAX_LAT_M:
-                            _ref_xy = _cxy
-                            _end_ref = 1
-                    if _ref_xy is not None:
-                        _tgt3 = _ref_xy + _dir3 * 5.0
-                        _v3 = _tgt3 - _anchor
-                        if float(np.linalg.norm(_v3)) > 1e-6:
-                            _bear = float(math.atan2(_v3[1], _v3[0]))
-                    if _bear is None:
-                        # No live line, no fresh last-good anchor: hold the
-                        # current heading straight instead of following the
-                        # degenerate tail or any map prior.
-                        _bear = float(heading)
-                    _f3 = np.array([math.cos(_bear), math.sin(_bear)])
-                    steer_path = _anchor + _f3 * np.arange(
-                        0.0, 8.0, 0.8)[:, None]
-                    _end_replaced = True
+                (steer_path, _end_replaced, _end_dir3,
+                 _end_dir_src) = self._end_zone_steer_path(
+                    rem_end=rem_end, pos=pos, heading=heading, out=out,
+                    nav_route=nav_route, nav_route_ref=nav_route_ref,
+                    _plmarks=_plmarks, _strict_lane=_strict_lane,
+                    steer_path=steer_path, _end_replaced=_end_replaced,
+                    _end_dir3=_end_dir3, _end_dir_src=_end_dir_src,
+                    end_plc_cache=end_plc_cache)
                 # End-zone post-processing is a steering-path transform too:
                 # the straight stop reference REPLACED the planner's path, so
                 # the verdict made on ``chosen.path`` no longer covers what is
@@ -5159,6 +5020,171 @@ class FSDriveSession:
                 watchdog_lost=locals().get("watchdog_lost", False),
                 exc=sys.exc_info(), source_snapshot=source_snapshot)
         return int(_run_record["exit_code"])
+    # ------------------------------------------------------------------
+    def _end_zone_steer_path(self, *, rem_end, pos, heading, out,
+                             nav_route, nav_route_ref, _plmarks,
+                             _strict_lane, steer_path, _end_replaced,
+                             _end_dir3, _end_dir_src, end_plc_cache):
+        """Rewrite the steering path inside the final stop zone.
+
+        Inside ``END_PULL_START_M`` the raw route tail sits on the road
+        centreline (the road ends and its edges swap), so the stop
+        reference is a straight ray whose lateral anchor comes from the
+        perceived painted line - never from the nav route plus an offset.
+        With no visible line the current heading is held.
+
+        Returns the path and the travel-direction record; the incoming
+        values pass through unchanged while the zone is off.
+        """
+        if rem_end is not None and rem_end < END_PULL_START_M:
+            _bear = None
+            _anchor = np.asarray(pos[:2], dtype=float)
+            # Perception-only end-zone lateral reference (FSD
+            # realism rule 2026-09-03: lateral placement from a
+            # nav route + offset is BANNED - a real self-driving
+            # stack puts the car where the SENSORS say its lane
+            # is).  When the semantic head sees the painted line,
+            # aim the straight stop reference at the perceived
+            # own-lane centre (line right side + lane half width,
+            # the same perception helper as the start placement),
+            # so the final stop converges into the lane instead of
+            # riding the route centreline.  If the line is
+            # invisible (faded / degenerate road end) the car keeps
+            # converging to the LAST perceived own-lane centre for
+            # a short window, and only falls back to holding the
+            # current heading straight when that expires - still no
+            # map lateral pull anywhere in the chain.
+            _plc = None
+            try:
+                _sem = (out.head_outputs.get("semantic")
+                        if out is not None
+                        and getattr(out, "head_outputs", None)
+                        else None)
+                if _sem is not None and out.cam is not None:
+                    # Own-lane centre = line right side + measured
+                    # lane half width.  The half width comes from the
+                    # PAIRED sensor lane when it is live (perception),
+                    # else the same 1.5 m default as start placement -
+                    # never a map-centre offset constant.
+                    _lh = 1.5
+                    try:
+                        if out is not None:
+                            _lw = float(getattr(out, "lane_width",
+                                                0.0) or 0.0)
+                            _sel = str(out.meta.get("lane_src_sel", ""))
+                            if _lw >= 2.4 and _sel == "sensor":
+                                _lh = float(np.clip(_lw / 2.0,
+                                                    1.2, 2.6))
+                    except Exception:
+                        _lh = 1.5
+                    _plc = painted_line_lane_center(
+                        _sem, out.cam, pos, float(heading),
+                        ground_z=(float(pos[2])
+                                  - config.EGO_ORIGIN_GROUND_GAP_M
+                                  if len(pos) > 2 else None),
+                        lane_half_m=_lh, marks=_plmarks)
+            except Exception:
+                _plc = None
+            # Travel orientation for the stop ray - PERCEPTION FIRST,
+            # never a lateral offset.  1) the painted line's own
+            # direction (the sensors' answer to "which way is my
+            # lane"); 2) the paired sensor lane centreline's local
+            # heading; 3) in the legacy non-strict mode only, the
+            # nav route tangent as a plain orientation fallback;
+            # 4) hold the current heading.  Strict FSD never even
+            # reads the route here - the route tail folds onto the
+            # centreline at road ends, which is exactly why the nose
+            # used to park angled (docs/fsd_realism.md §1/§4).
+            _painted_dir = None
+            _sensor_dir = None
+            if out is not None:
+                try:
+                    if _sem is not None and out.cam is not None:
+                        _pd = painted_line_direction(
+                            _sem, out.cam, pos, float(heading),
+                            ground_z=(float(pos[2])
+                                      - config.EGO_ORIGIN_GROUND_GAP_M
+                                      if len(pos) > 2 else None))
+                        if _pd is not None:
+                            _painted_dir = np.asarray(_pd[:2],
+                                                      dtype=float)
+                    if _painted_dir is None and\
+                            str(out.meta.get("lane_src_sel", ""))\
+                            == "sensor":
+                        # Sensor lane centreline local heading; sanity-
+                        # gate it to the travel direction so a stray
+                        # geometry read cannot aim the stop sideways.
+                        _dl = polyline_dir_at(out.lane_ref, _anchor)
+                        _hf = np.array([math.cos(float(heading)),
+                                        math.sin(float(heading))])
+                        if _dl is not None and\
+                                float(_dl @ _hf) >= 0.5:
+                            _sensor_dir = _dl
+                except Exception:
+                    _painted_dir = None
+                    _sensor_dir = None
+            _route_tan = None
+            if not _strict_lane:
+                _nav_ref = nav_route_ref\
+                    if nav_route_ref is not None else nav_route
+                if _nav_ref is not None and len(_nav_ref) >= 4:
+                    _r3 = np.asarray(_nav_ref[:, :2], dtype=float)
+                    _d3 = np.linalg.norm(
+                        _r3 - _anchor[None, :], axis=1)
+                    _i3 = int(np.argmin(_d3))
+                    _i3a = max(0, _i3 - 2)
+                    _i3b = min(len(_r3) - 1, _i3 + 2)
+                    _tv3 = _r3[_i3b] - _r3[_i3a]
+                    _L3 = float(np.linalg.norm(_tv3))
+                    if _L3 > 1e-9:
+                        _route_tan = _tv3 / _L3
+            _dir3, _dir_src = _endzone_travel_direction(
+                float(heading), painted=_painted_dir,
+                sensor=_sensor_dir, route_tangent=_route_tan,
+                strict=_strict_lane)
+            # Publish the resolved direction (and whether it came
+            # from perception) for the alignment creep below.
+            _end_dir3 = _dir3
+            _end_dir_src = _dir_src
+            _ref_xy = None
+            if _plc is not None:
+                _ref_xy = np.asarray(_plc, dtype=float)[:2]
+                end_plc_cache = (_ref_xy, time.time())
+                _end_ref = 2
+            elif end_plc_cache is not None:
+                # Line dropout: reuse the last perceived own-lane
+                # centre while it is still fresh AND the car is
+                # still near the same lane line (pedal to the
+                # cached straight reference, projected ahead of the
+                # ego), so the stop keeps converging instead of
+                # freezing at the entry offset.
+                _cxy, _t_seen = end_plc_cache
+                _age = time.time() - float(_t_seen)
+                _s_proj = float((_anchor - _cxy) @ _dir3)
+                _perp = float((_anchor - _cxy)
+                              @ np.array([-_dir3[1], _dir3[0]]))
+                if _age <= END_PLC_HOLD_S\
+                        and _s_proj >= -1.0\
+                        and _s_proj <= END_PLC_MAX_FWD_M\
+                        and abs(_perp) <= END_PLC_MAX_LAT_M:
+                    _ref_xy = _cxy
+                    _end_ref = 1
+            if _ref_xy is not None:
+                _tgt3 = _ref_xy + _dir3 * 5.0
+                _v3 = _tgt3 - _anchor
+                if float(np.linalg.norm(_v3)) > 1e-6:
+                    _bear = float(math.atan2(_v3[1], _v3[0]))
+            if _bear is None:
+                # No live line, no fresh last-good anchor: hold the
+                # current heading straight instead of following the
+                # degenerate tail or any map prior.
+                _bear = float(heading)
+            _f3 = np.array([math.cos(_bear), math.sin(_bear)])
+            steer_path = _anchor + _f3 * np.arange(
+                0.0, 8.0, 0.8)[:, None]
+            _end_replaced = True
+        return steer_path, _end_replaced, _end_dir3, _end_dir_src
+
 
 
 
