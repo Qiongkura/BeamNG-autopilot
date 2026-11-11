@@ -76,8 +76,8 @@ from beamng_autopilot.planning.longitudinal import (
 from beamng_autopilot.planning.local_route import (
     map_lane_edges, _project_arc, _route_turn_deg,
 )
-from beamng_autopilot.planning.speed_profile import \
-    MIN_SPEED as _PROF_MIN_SPEED, \
+from beamng_autopilot.planning.speed_profile import\
+    MIN_SPEED as _PROF_MIN_SPEED,\
     speed_profile_for_path as _spf_raw
 from beamng_autopilot.recording import (
     FMAP_CHANNELS,
@@ -1047,7 +1047,7 @@ def _sensor_snapshot_age(out) -> float:
             return float("inf")
         ages.append(float(lane_age))
     # A tick with no frame and no head outputs has no fresh camera evidence.
-    if getattr(out, "frame", None) is None \
+    if getattr(out, "frame", None) is None\
             and not getattr(out, "head_outputs", None):
         return float("inf")
     return max([0.0] + ages)
@@ -1094,7 +1094,7 @@ def _pose_geometry_ok(out, pos, heading: float, pts: np.ndarray,
             if _e is None:
                 continue
             _ea = np.asarray(_e, dtype=float)
-            if _ea.ndim == 2 and _ea.shape[1] >= 2 and len(_ea) >= 3 \
+            if _ea.ndim == 2 and _ea.shape[1] >= 2 and len(_ea) >= 3\
                     and np.isfinite(_ea[:, :2]).all():
                 dir_pts = _ea[:, :2]
                 break
@@ -1107,7 +1107,7 @@ def _pose_geometry_ok(out, pos, heading: float, pts: np.ndarray,
             if _e is None:
                 continue
             _ea = np.asarray(_e, dtype=float)
-            if _ea.ndim == 2 and _ea.shape[1] >= 2 and len(_ea) >= 3 \
+            if _ea.ndim == 2 and _ea.shape[1] >= 2 and len(_ea) >= 3\
                     and np.isfinite(_ea[:, :2]).all():
                 _dir_edge = _ea[:, :2]
                 break
@@ -1259,7 +1259,7 @@ def _pose_needs_alignment(out, pos, heading: float,
     pts = pts[:, :2]
     if not np.isfinite(pts).all():
         return False
-    if getattr(out, "lane_left", None) is None \
+    if getattr(out, "lane_left", None) is None\
             and getattr(out, "lane_right", None) is None:
         return False              # no geometry to judge the pose with
     return not _pose_geometry_ok(out, pos, heading, pts, src, dbg=dbg)
@@ -2221,7 +2221,7 @@ class FSDriveSession:
                                 float(_pw_state.heading),
                                 ground_z=(float(_pw_state.pos[2])
                                           - config.EGO_ORIGIN_GROUND_GAP_M),
-                                rgb=_pw_out.frame) if _sem_pw is not None \
+                                rgb=_pw_out.frame) if _sem_pw is not None\
                                 and _pw_out.cam is not None else []
                             _body_pw = body_pose_cross_depth_m(
                                 np.asarray(_pw_state.pos, dtype=float),
@@ -2549,7 +2549,7 @@ class FSDriveSession:
         # BNGDisconnectedError at connect -> UnboundLocalError in finally
         # masked the real error)
         hist: list[dict] = []
-        # `_vis_index` 只在"开启可视化"的分支里赋值，但收尾路径**无条件**引用它：
+        # `vis_index` 只在"开启可视化"的分支里赋值，但收尾路径**无条件**引用它：
         # 非 --vis 的运行一旦走到收尾就 UnboundLocalError（2026-10-05 实测：山道
         # 场景 ABORT 之后就是这个 traceback）——① 盖掉真正的失败原因；
         # ② 收尾中断、游戏进程不被关闭（本机因此积过 9 个 BeamNG 实例，把采集
@@ -2598,7 +2598,7 @@ class FSDriveSession:
                     conn.load_scenario()
             self._setup_scenario_and_env(conn, args, _run_record)
 
-            nav_route, nav_route_ref, road_left, road_right = \
+            nav_route, nav_route_ref, road_left, road_right =\
                 self._build_route(conn)
             (rule_planner, stack, e2e_rt, bc_rt,
              dqn_rt) = self._setup_runtime(conn, args)
@@ -3003,7 +3003,7 @@ class FSDriveSession:
                     getattr(args, "strict", False)
                     and str(getattr(args, "lane_mode", "map")) == "sensor")
                 map_lane = None
-                if not _strict_lane and road_left is not None \
+                if not _strict_lane and road_left is not None\
                         and road_right is not None:
                     try:
                         map_lane = map_lane_edges(
@@ -3012,7 +3012,7 @@ class FSDriveSession:
                         map_lane = None
                 if map_lane is not None:
                     _mc = np.asarray(map_lane[0], dtype=float)[:, :2]
-                    if map_mc_smooth is not None and len(_mc) >= 3 \
+                    if map_mc_smooth is not None and len(_mc) >= 3\
                             and len(map_mc_smooth) >= 3:
                         try:
                             _a_new = np.concatenate([[0.0], np.cumsum(
@@ -3242,15 +3242,15 @@ class FSDriveSession:
                                   and len(out.lane_ref) >= 4
                                   else (None if _strict_perc
                                         else route_local))
-                    if out.bev is not None and \
+                    if out.bev is not None and\
                             out.bev.shape == grid.occupancy.shape:
                         grid.occupancy[:] = np.asarray(out.bev, dtype=np.float32)
                         grid.obstacle[:] = (np.asarray(out.bev) >= 0.6
                                             ).astype(np.uint8)
-                        if out.drivable is not None and \
+                        if out.drivable is not None and\
                                 out.drivable.shape == grid.drivable.shape:
                             grid.drivable[:] = np.asarray(out.drivable)
-                        if out.observed is not None and \
+                        if out.observed is not None and\
                                 out.observed.shape == grid.drivable.shape:
                             grid.observed[:] = np.asarray(out.observed)
                         scene = Scene(pos=pos, heading=heading, grid=grid,
@@ -3315,7 +3315,7 @@ class FSDriveSession:
                 # verified trajectory when a later tick loses the path.
                 # Rule/map fallbacks and stale-sensor ticks are never
                 # offered: the hold replays perception evidence only.
-                if best is not None and len(best) >= 2 and verd.drivable \
+                if best is not None and len(best) >= 2 and verd.drivable\
                         and not verd.stale_sensor and not verd.stale_planner:
                     if monitor.offer_verified_path(
                             best, heading, verd.target_speed,
@@ -3496,7 +3496,7 @@ class FSDriveSession:
                 # minimal-risk stop stayed latched and braked the fallback
                 # to a standstill every frame (run_fix6: src=rule with
                 # brk=1.0 and v=0 for 60 s after a transient no-path frame).
-                if chosen.path is not None and len(chosen.path) >= 2 and \
+                if chosen.path is not None and len(chosen.path) >= 2 and\
                         (best is None or len(best) < 2 or not verd.safe):
                     try:
                         if chosen.source == "e2e" and _ve is not None:
@@ -3569,8 +3569,8 @@ class FSDriveSession:
                 # single-frame full stop.  The hold expires into a
                 # controlled stop; only a fresh verified path restarts.
                 if chosen.path is None and getattr(verd, "path_hold_active",
-                                                   False) \
-                        and bool(getattr(verd, "drivable", False)) \
+                                                   False)\
+                        and bool(getattr(verd, "drivable", False))\
                         and getattr(verd, "held_path", None) is not None:
                     chosen = ArbiterOutcome(
                         np.asarray(verd.held_path, dtype=float)[:, :2],
@@ -3670,8 +3670,8 @@ class FSDriveSession:
                                 if _pd is not None:
                                     _painted_dir = np.asarray(_pd[:2],
                                                               dtype=float)
-                            if _painted_dir is None and \
-                                    str(out.meta.get("lane_src_sel", "")) \
+                            if _painted_dir is None and\
+                                    str(out.meta.get("lane_src_sel", ""))\
                                     == "sensor":
                                 # Sensor lane centreline local heading; sanity-
                                 # gate it to the travel direction so a stray
@@ -3679,7 +3679,7 @@ class FSDriveSession:
                                 _dl = polyline_dir_at(out.lane_ref, _anchor)
                                 _hf = np.array([math.cos(float(heading)),
                                                 math.sin(float(heading))])
-                                if _dl is not None and \
+                                if _dl is not None and\
                                         float(_dl @ _hf) >= 0.5:
                                     _sensor_dir = _dl
                         except Exception:
@@ -3687,7 +3687,7 @@ class FSDriveSession:
                             _sensor_dir = None
                     _route_tan = None
                     if not _strict_lane:
-                        _nav_ref = nav_route_ref \
+                        _nav_ref = nav_route_ref\
                             if nav_route_ref is not None else nav_route
                         if _nav_ref is not None and len(_nav_ref) >= 4:
                             _r3 = np.asarray(_nav_ref[:, :2], dtype=float)
@@ -3725,9 +3725,9 @@ class FSDriveSession:
                         _s_proj = float((_anchor - _cxy) @ _dir3)
                         _perp = float((_anchor - _cxy)
                                       @ np.array([-_dir3[1], _dir3[0]]))
-                        if _age <= END_PLC_HOLD_S \
-                                and _s_proj >= -1.0 \
-                                and _s_proj <= END_PLC_MAX_FWD_M \
+                        if _age <= END_PLC_HOLD_S\
+                                and _s_proj >= -1.0\
+                                and _s_proj <= END_PLC_MAX_FWD_M\
                                 and abs(_perp) <= END_PLC_MAX_LAT_M:
                             _ref_xy = _cxy
                             _end_ref = 1
@@ -3812,7 +3812,7 @@ class FSDriveSession:
                         _plc_shift = float(self._plc_pre_shift)
                     else:
                         _plc_shift = plc_corr.update(_plc_desired, dt, v)
-                    if steer_path is not None \
+                    if steer_path is not None\
                             and abs(_plc_shift) >= PLC_MIN_ENGAGE_M:
                         _steer_pre_plc = steer_path
                         steer_path = plc_corr.apply(
@@ -3883,7 +3883,7 @@ class FSDriveSession:
                         # the RIGHT of the nominal reference by ``offset``
                         # (env: lat settles at -applied, lat is left-positive),
                         # so the path shifts right by the same amount.
-                        if steer_path is not None and len(steer_path) >= 2 \
+                        if steer_path is not None and len(steer_path) >= 2\
                                 and abs(_offset) >= PLC_MIN_ENGAGE_M:
                             _steer_pre_rl = steer_path
                             steer_path = shift_path_right(
@@ -4101,7 +4101,7 @@ class FSDriveSession:
                 # back).  The raw road-graph polyline keeps the 90-degree
                 # kink - its look-ahead profile caps the entry speed at
                 # ~1.7 m/s, which is the speed the bend can actually take.
-                if route_round is not None and route_arc is not None \
+                if route_round is not None and route_arc is not None\
                         and route_rad is not None:
                     _rfull = route_round
                     _ga = route_arc
@@ -4173,7 +4173,7 @@ class FSDriveSession:
                             # through a widening junction (fsd opt23 t=36-45,
                             # lat_right 1.5->4.2).  A true hairpin turns
                             # 60-180 deg over the same window.
-                            if _route_turn_deg(route_round, _lo, _hi) >= \
+                            if _route_turn_deg(route_round, _lo, _hi) >=\
                                     BEND_GOV_MIN_TURN_DEG:
                                 # Floor the implied radius: the 0.8 m resample
                                 # can measure a hairpin fillet edge as R~0.8 m
@@ -4210,7 +4210,7 @@ class FSDriveSession:
                 # exceed the *planned* speed along the chosen trajectory - the
                 # FSD longitudinal plan (bend deceleration, obstacle brake
                 # band) must govern the actual pedals.
-                plan_speed = out.best_speed if out.best_speed > 0.0 \
+                plan_speed = out.best_speed if out.best_speed > 0.0\
                     else float(args.speed)
                 if _strict_no_lane and not verd.path_hold_active:
                     # No current perception lane means NO MOTION in strict
@@ -4574,7 +4574,7 @@ class FSDriveSession:
                         if not rman.enabled:
                             stuck_t = 0.0
                             stuck = False
-                if (chosen.path is None or force_stop or stuck) \
+                if (chosen.path is None or force_stop or stuck)\
                         and not climb and not off_recover:
                     thr, brk = 0.0, 1.0
                     steer = 0.0
@@ -4593,7 +4593,7 @@ class FSDriveSession:
                 # clearance data -> stay stopped).
                 has_forward_path = (chosen.path is not None
                                     and len(chosen.path) >= 2
-                                    and not force_stop and not stuck) or climb \
+                                    and not force_stop and not stuck) or climb\
                     or off_recover
                 # Arrived at the destination: once inside the stop zone and
                 # nearly stopped, treat the forward path as present so the
@@ -4850,7 +4850,7 @@ class FSDriveSession:
                     try:
                         _sem_r = out.head_outputs.get("semantic")
                         _label = None
-                        if _sem_r is not None and out.frame is not None \
+                        if _sem_r is not None and out.frame is not None\
                                 and "road" in getattr(_sem_r, "masks", {}):
                             _label = np.zeros(out.frame.shape[:2], dtype=np.uint8)
                             _label[_sem_r.masks["road"]] = 1
@@ -5259,173 +5259,19 @@ class FSDriveSession:
                           f"lane={out.meta.get('lane_src', '?')}/"
                           f"{'P' if out.meta.get('lane_paired') else '1'} "
                           f"dev={('--' if getattr(verd, 'lane_dev_m', None) is None else format(verd.lane_dev_m, '.2f'))}")
-            _ll = [f["line_lat"] for f in hist if f.get("line_lat") is not None]
-            if _ll:
-                _arr = np.asarray(_ll, dtype=float)
-                print(f"[fsd-drive] painted line lateral (left=+): "
-                      f"mean={_arr.mean():+.2f}m p50="
-                      f"{np.percentile(_arr, 50):+.2f}m "
-                      f"min={_arr.min():+.2f} max={_arr.max():+.2f} "
-                      f"({int((_arr < -0.5).sum())} frames car left of line)")
-            _ps = [float(f.get("plc_shift", 0.0)) for f in hist]
-            _nplc = sum(1 for f in hist
-                        if abs(f.get("plc_shift", 0.0)) > PLC_MIN_ENGAGE_M)
-            if _nplc:
-                print(f"[fsd-drive] painted-line steady corrector: "
-                      f"active {_nplc}/{len(hist)} frames, "
-                      f"mean|shift|={np.mean(np.abs(_ps)):.2f}m")
-            _er = [(f.get("end_ref", 0), f.get("rem_end")) for f in hist
-                   if f.get("rem_end") is not None
-                   and f["rem_end"] < END_PULL_START_M]
-            if _er:
-                _n_live = sum(1 for _r, _ in _er if _r == 2)
-                _n_hold = sum(1 for _r, _ in _er if _r == 1)
-                _n_flat = sum(1 for _r, _ in _er if _r == 0)
-                print(f"[fsd-drive] end-zone ref: live-perception={_n_live} "
-                      f"last-good-hold={_n_hold} straight-hold={_n_flat}")
-            print(f"[fsd-drive] done: {frames} frames, {stopps} stops")
-            if SUBSTEP_HZ > 0.0 and substeps:
-                _run_s = max(1e-3, time.time() - t0)
-                print(f"[fsd-drive] control decoupling: {substeps} sub-steps "
-                      f"between {frames} ticks -> "
-                      f"{(frames + substeps) / _run_s:.1f} control "
-                      f"commands/s (target {SUBSTEP_HZ:.0f} Hz)")
-            if hist:
-                _n_cand_sw = sum(1 for f in hist if f.get("cand_switch"))
-                _n_cand_hold = sum(1 for f in hist
-                                   if f.get("cand_reason") in ("min_dwell",
-                                                               "cost_margin"))
-                if _n_cand_sw or _n_cand_hold:
-                    print(f"[fsd-drive] candidate hysteresis: "
-                          f"{_n_cand_sw} switch frames, "
-                          f"{_n_cand_hold} held frames "
-                          f"(total switches {hist[-1].get('cand_n_switch')})")
-            if steer_shaper.suppressed:
-                print(f"[fsd-drive] steering shaper: "
-                      f"{steer_shaper.suppressed} trim-wiggle reversals "
-                      f"suppressed (rate limit {FSD_STEER_RATE_PER_S}/s)")
-            if hold_frames or hold_offers:
-                # safe_stop_count and path_hold_count stay SEPARATE (plan
-                # phase B acceptance): a held tick is a degraded reuse of
-                # a verified path, not a stop.
-                print(f"[fsd-drive] path hold: {hold_frames}/{frames} "
-                      f"frames reused a bounded verified path "
-                      f"({hold_offers} verified offers) vs {stopps} "
-                      f"safe-stop frames")
-            _n_skip_fr = sum(1 for f in hist if f.get("budget_skips"))
-            if _n_skip_fr:
-                _n_skip_hd = sum(len(f.get("budget_skips") or [])
-                                 for f in hist)
-                _max_budget = max(float(f.get("budget_s") or 0.0)
-                                  for f in hist)
-                print(f"[fsd-drive] tick budget: {_n_skip_fr} frames "
-                      f"deferred {_n_skip_hd} heavy head(s) "
-                      f"(budget capped at {_max_budget:.2f}s)")
-            # Which scheduler policy this run actually used.  An A/B arm
-            # is only auditable if the log says which side of the switch
-            # it was on: the per-frame range_sched state shows it too, but
-            # only once the floor actually fires.
-            _ka = (f"ON (range {RANGE_KEEPALIVE_S:.1f}s, "
-                   f"object {OBJECT_KEEPALIVE_S:.1f}s)"
-                   if SCHED_KEEPALIVE_ENABLED
-                   else "OFF (BEAMNG_SCHED_KEEPALIVE=1 enables it)")
-            print(f"[fsd-drive] scheduler keep-alive: {_ka}")
-            if rec is not None:
-                try:
-                    _rec_out = rec.save()
-                    if _rec_out:
-                        print(f"[fsd-drive] shadow episode saved -> {_rec_out}")
-                    else:
-                        print("[fsd-drive] nothing recorded")
-                except Exception as _rec_e:
-                    print(f"[fsd-drive] shadow episode save failed: {_rec_e}")
+            self._emit_run_summary(
+                hist=hist, frames=frames, stopps=stopps, substeps=substeps,
+                steer_shaper=steer_shaper, hold_frames=hold_frames,
+                hold_offers=hold_offers, rec=rec, t0=t0)
         finally:
-            if sys.exc_info()[0] is not None:
-                _run_record.update(exit_code=2, termination="exception",
-                                   error=str(sys.exc_info()[1]))
-            elif locals().get("watchdog_lost", False):
-                _run_record.update(exit_code=2, termination="watchdog_lost")
-            if _drive_monotonic_t is not None:
-                _run_record["drive_elapsed_s"] = max(
-                    0.0, time.monotonic() - _drive_monotonic_t)
-            _run_record["wall_elapsed_s"] = max(0.0, time.monotonic() - _wall_t0)
-            _run_record["telemetry_frames"] = len(hist)
-            # input watchdog must always be lifted, even on a crash, so a
-            # later attach is not blocked by a stale Lua-frame timer
-            try:
-                wd_disarm(conn)
-            except Exception:
-                pass
-            # ensure the car stops
-            try:
-                conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                             gear=locals().get("fwd_gear"))
-                conn.step(3)
-            except Exception:
-                pass
-            # Remove the Tech camera/LiDAR sensors so a next attach process
-            # does not pile up sensors in the running game (leftover sensors
-            # made later camera polls fail intermittently).
-            try:
-                stack.close()
-            except Exception:
-                pass
-            try:
-                conn.close()
-            except Exception as _close_e:
-                _run_record["connection_close_error"] = str(_close_e)
-            # 关掉本次自己起的游戏（只关差集 + 创建时间校验；--attach 不碰）
-            if _pids_before is not None and _launch_t is not None:
-                try:
-                    from beamng_autopilot.experiments.collection import (
-                        close_started_game,
-                    )
-                    _gc = close_started_game(_pids_before,
-                                             launched_after=_launch_t,
-                                             verify_timeout_s=10.0)
-                    _run_record["cleanup"] = _gc
-                    print(f"[fsd-drive] 收尾关游戏：closed="
-                          f"{_gc.get('closed')} killed={_gc.get('killed')} "
-                          f"{_gc.get('reason') or _gc.get('note') or ''}",
-                          flush=True)
-                except Exception as _gc_e:
-                    _run_record["cleanup"] = {"closed": False, "reason": str(_gc_e)}
-                    print(f"[fsd-drive] 收尾关游戏失败（不吞）：{_gc_e}",
-                          flush=True)
-            if (_vis_index or []) and args.out:
-                try:
-                    Path(str(args.out) + ".vis_index.json").write_text(
-                        json.dumps(_vis_index, ensure_ascii=False, indent=1),
-                        encoding="utf-8")
-                    print(f"[fsd-drive] vis index -> {args.out}.vis_index.json "
-                          f"({len(_vis_index)} frames)", flush=True)
-                except Exception as _ve:
-                    print(f"[fsd-drive] vis index write failed: {_ve}")
-            if hist and args.out:
-                try:
-                    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-                    Path(args.out).write_text(
-                        json.dumps(hist, ensure_ascii=False), encoding="utf-8")
-                    print(f"[fsd-drive] telemetry -> {args.out} ({len(hist)} frames)")
-                except Exception as _e:
-                    print(f"[fsd-drive] telemetry write failed: {_e}")
-            if args.out:
-                try:
-                    _run_record["source_after"] = source_snapshot(config.PROJECT_ROOT)
-                    _run_record["source_unchanged"] = (
-                        _run_record["source_before"]["complete"]
-                        and _run_record["source_after"]["complete"]
-                        and _run_record["source_before"]["sha256"]
-                        == _run_record["source_after"]["sha256"])
-                    _audit_path = Path(str(args.out) + ".session.json")
-                    _audit_path.parent.mkdir(parents=True, exist_ok=True)
-                    _audit_tmp = _audit_path.with_suffix(".json.tmp")
-                    _audit_tmp.write_text(json.dumps(
-                        _run_record, ensure_ascii=False, indent=2), encoding="utf-8")
-                    os.replace(_audit_tmp, _audit_path)
-                except Exception as _audit_e:
-                    print(f"[fsd-drive] session audit write failed: {_audit_e}",
-                          flush=True)
+            self._finalize_session(
+                conn=conn, stack=locals().get("stack"), hist=hist,
+                _vis_index=_vis_index, args=args, _run_record=_run_record,
+                _pids_before=_pids_before, _launch_t=_launch_t,
+                _drive_monotonic_t=_drive_monotonic_t, _wall_t0=_wall_t0,
+                fwd_gear=locals().get("fwd_gear"),
+                watchdog_lost=locals().get("watchdog_lost", False),
+                exc=sys.exc_info(), source_snapshot=source_snapshot)
         return int(_run_record["exit_code"])
 
 
@@ -6078,6 +5924,202 @@ class FSDriveSession:
             "route_bear": _ref_bearing(route_local, pos),
             "best_bear": _ref_bearing(out.best_path, pos),
         }
+
+
+    def _emit_run_summary(self, *, hist, frames: int, stopps: int,
+                           substeps: int, steer_shaper, hold_frames: int,
+                           hold_offers: int, rec, t0: float) -> None:
+        """Print the end-of-run counters.
+
+        Extracted verbatim from ``run``'s post-loop block (2026-11-11
+        refactor).  Read-only: every statement only prints what ``hist``
+        already recorded, so ordering against the drive loop is the only
+        thing that can change.
+        """
+        _ll = [f["line_lat"] for f in hist if f.get("line_lat") is not None]
+        if _ll:
+            _arr = np.asarray(_ll, dtype=float)
+            print(f"[fsd-drive] painted line lateral (left=+): "
+                  f"mean={_arr.mean():+.2f}m p50="
+                  f"{np.percentile(_arr, 50):+.2f}m "
+                  f"min={_arr.min():+.2f} max={_arr.max():+.2f} "
+                  f"({int((_arr < -0.5).sum())} frames car left of line)")
+        _ps = [float(f.get("plc_shift", 0.0)) for f in hist]
+        _nplc = sum(1 for f in hist
+                    if abs(f.get("plc_shift", 0.0)) > PLC_MIN_ENGAGE_M)
+        if _nplc:
+            print(f"[fsd-drive] painted-line steady corrector: "
+                  f"active {_nplc}/{len(hist)} frames, "
+                  f"mean|shift|={np.mean(np.abs(_ps)):.2f}m")
+        _er = [(f.get("end_ref", 0), f.get("rem_end")) for f in hist
+               if f.get("rem_end") is not None
+               and f["rem_end"] < END_PULL_START_M]
+        if _er:
+            _n_live = sum(1 for _r, _ in _er if _r == 2)
+            _n_hold = sum(1 for _r, _ in _er if _r == 1)
+            _n_flat = sum(1 for _r, _ in _er if _r == 0)
+            print(f"[fsd-drive] end-zone ref: live-perception={_n_live} "
+                  f"last-good-hold={_n_hold} straight-hold={_n_flat}")
+        print(f"[fsd-drive] done: {frames} frames, {stopps} stops")
+        if SUBSTEP_HZ > 0.0 and substeps:
+            _run_s = max(1e-3, time.time() - t0)
+            print(f"[fsd-drive] control decoupling: {substeps} sub-steps "
+                  f"between {frames} ticks -> "
+                  f"{(frames + substeps) / _run_s:.1f} control "
+                  f"commands/s (target {SUBSTEP_HZ:.0f} Hz)")
+        if hist:
+            _n_cand_sw = sum(1 for f in hist if f.get("cand_switch"))
+            _n_cand_hold = sum(1 for f in hist
+                               if f.get("cand_reason") in ("min_dwell",
+                                                           "cost_margin"))
+            if _n_cand_sw or _n_cand_hold:
+                print(f"[fsd-drive] candidate hysteresis: "
+                      f"{_n_cand_sw} switch frames, "
+                      f"{_n_cand_hold} held frames "
+                      f"(total switches {hist[-1].get('cand_n_switch')})")
+        if steer_shaper.suppressed:
+            print(f"[fsd-drive] steering shaper: "
+                  f"{steer_shaper.suppressed} trim-wiggle reversals "
+                  f"suppressed (rate limit {FSD_STEER_RATE_PER_S}/s)")
+        if hold_frames or hold_offers:
+            # safe_stop_count and path_hold_count stay SEPARATE (plan
+            # phase B acceptance): a held tick is a degraded reuse of
+            # a verified path, not a stop.
+            print(f"[fsd-drive] path hold: {hold_frames}/{frames} "
+                  f"frames reused a bounded verified path "
+                  f"({hold_offers} verified offers) vs {stopps} "
+                  f"safe-stop frames")
+        _n_skip_fr = sum(1 for f in hist if f.get("budget_skips"))
+        if _n_skip_fr:
+            _n_skip_hd = sum(len(f.get("budget_skips") or [])
+                             for f in hist)
+            _max_budget = max(float(f.get("budget_s") or 0.0)
+                              for f in hist)
+            print(f"[fsd-drive] tick budget: {_n_skip_fr} frames "
+                  f"deferred {_n_skip_hd} heavy head(s) "
+                  f"(budget capped at {_max_budget:.2f}s)")
+        # Which scheduler policy this run actually used.  An A/B arm
+        # is only auditable if the log says which side of the switch
+        # it was on: the per-frame range_sched state shows it too, but
+        # only once the floor actually fires.
+        _ka = (f"ON (range {RANGE_KEEPALIVE_S:.1f}s, "
+               f"object {OBJECT_KEEPALIVE_S:.1f}s)"
+               if SCHED_KEEPALIVE_ENABLED
+               else "OFF (BEAMNG_SCHED_KEEPALIVE=1 enables it)")
+        print(f"[fsd-drive] scheduler keep-alive: {_ka}")
+        if rec is not None:
+            try:
+                _rec_out = rec.save()
+                if _rec_out:
+                    print(f"[fsd-drive] shadow episode saved -> {_rec_out}")
+                else:
+                    print("[fsd-drive] nothing recorded")
+            except Exception as _rec_e:
+                print(f"[fsd-drive] shadow episode save failed: {_rec_e}")
+
+
+    def _finalize_session(self, *, conn, stack, hist, _vis_index, args,
+                          _run_record, _pids_before, _launch_t,
+                          _drive_monotonic_t, _wall_t0, fwd_gear,
+                          watchdog_lost: bool, exc,
+                          source_snapshot) -> None:
+        """Always-run teardown: watchdog, car stop, sensors, game, files.
+
+        Extracted verbatim from ``run``'s ``finally`` block (2026-11-11
+        refactor).  The in-flight exception arrives as ``exc`` (a
+        ``sys.exc_info()`` snapshot taken at the call site) because
+        ``sys.exc_info()`` inside this method would describe the method's
+        own frame rather than the drive loop's.
+
+        Every teardown step keeps its own try/except: one failing step
+        must never strand the game process or skip the audit write.
+        """
+        if exc[0] is not None:
+            _run_record.update(exit_code=2, termination="exception",
+                               error=str(exc[1]))
+        elif watchdog_lost:
+            _run_record.update(exit_code=2, termination="watchdog_lost")
+        if _drive_monotonic_t is not None:
+            _run_record["drive_elapsed_s"] = max(
+                0.0, time.monotonic() - _drive_monotonic_t)
+        _run_record["wall_elapsed_s"] = max(0.0, time.monotonic() - _wall_t0)
+        _run_record["telemetry_frames"] = len(hist)
+        # input watchdog must always be lifted, even on a crash, so a
+        # later attach is not blocked by a stale Lua-frame timer
+        try:
+            wd_disarm(conn)
+        except Exception:
+            pass
+        # ensure the car stops
+        try:
+            conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                         gear=fwd_gear)
+            conn.step(3)
+        except Exception:
+            pass
+        # Remove the Tech camera/LiDAR sensors so a next attach process
+        # does not pile up sensors in the running game (leftover sensors
+        # made later camera polls fail intermittently).
+        try:
+            stack.close()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception as _close_e:
+            _run_record["connection_close_error"] = str(_close_e)
+        # 关掉本次自己起的游戏（只关差集 + 创建时间校验；--attach 不碰）
+        if _pids_before is not None and _launch_t is not None:
+            try:
+                from beamng_autopilot.experiments.collection import (
+                    close_started_game,
+                )
+                _gc = close_started_game(_pids_before,
+                                         launched_after=_launch_t,
+                                         verify_timeout_s=10.0)
+                _run_record["cleanup"] = _gc
+                print(f"[fsd-drive] 收尾关游戏：closed="
+                      f"{_gc.get('closed')} killed={_gc.get('killed')} "
+                      f"{_gc.get('reason') or _gc.get('note') or ''}",
+                      flush=True)
+            except Exception as _gc_e:
+                _run_record["cleanup"] = {"closed": False, "reason": str(_gc_e)}
+                print(f"[fsd-drive] 收尾关游戏失败（不吞）：{_gc_e}",
+                      flush=True)
+        if (_vis_index or []) and args.out:
+            try:
+                Path(str(args.out) + ".vis_index.json").write_text(
+                    json.dumps(_vis_index, ensure_ascii=False, indent=1),
+                    encoding="utf-8")
+                print(f"[fsd-drive] vis index -> {args.out}.vis_index.json "
+                      f"({len(vis_index)} frames)", flush=True)
+            except Exception as _ve:
+                print(f"[fsd-drive] vis index write failed: {_ve}")
+        if hist and args.out:
+            try:
+                Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+                Path(args.out).write_text(
+                    json.dumps(hist, ensure_ascii=False), encoding="utf-8")
+                print(f"[fsd-drive] telemetry -> {args.out} ({len(hist)} frames)")
+            except Exception as _e:
+                print(f"[fsd-drive] telemetry write failed: {_e}")
+        if args.out:
+            try:
+                _run_record["source_after"] = source_snapshot(config.PROJECT_ROOT)
+                _run_record["source_unchanged"] = (
+                    _run_record["source_before"]["complete"]
+                    and _run_record["source_after"]["complete"]
+                    and _run_record["source_before"]["sha256"]
+                    == _run_record["source_after"]["sha256"])
+                _audit_path = Path(str(args.out) + ".session.json")
+                _audit_path.parent.mkdir(parents=True, exist_ok=True)
+                _audit_tmp = _audit_path.with_suffix(".json.tmp")
+                _audit_tmp.write_text(json.dumps(
+                    _run_record, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(_audit_tmp, _audit_path)
+            except Exception as _audit_e:
+                print(f"[fsd-drive] session audit write failed: {_audit_e}",
+                      flush=True)
 
 def run(args) -> int:
     """Compatibility wrapper used by the thin script and benchmark."""
