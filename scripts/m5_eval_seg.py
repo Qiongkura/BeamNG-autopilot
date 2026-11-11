@@ -57,9 +57,16 @@ def main() -> None:
     ap.add_argument("--appearance-gate-rel", action="store_true",
                     help="低光外观门：额外接受「相对路面亮度够亮的暖白」"
                          "（预注册 T16_APPEARANCE_GATE_LOWLIGHT_PREREG）")
-    ap.add_argument("--post-light-banding", action="store_true",
-                    help="亮度分段后处理：按路面亮度选择两个实验开关的组合"
-                         "（预注册 T16_LIGHT_BANDING_POSTPROC_PREREG）")
+    ap.add_argument("--no-post-light-banding", dest="post_light_banding",
+                    action="store_false",
+                    help="关闭亮度分段后处理（**默认开启**，部署决策 "
+                         "T16_LIGHT_BANDING_DEPLOY_DECISION）。用这个开关"
+                         "做对照评测，复现旧行为")
+    ap.add_argument("--post-light-banding", dest="post_light_banding",
+                    action="store_true",
+                    help="显式开启亮度分段后处理（默认已是开启，保留此"
+                         "开关只为脚本兼容）")
+    ap.set_defaults(post_light_banding=True)
     ap.add_argument("--lowlight-new-comp-rel", type=float, default=None,
                     help="低光新增组件的亮度对比下限（预注册 "
                          "T16_LOWLIGHT_NEWCOMP_REL_PREREG；默认不启用）")
