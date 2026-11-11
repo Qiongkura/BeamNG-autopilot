@@ -125,6 +125,42 @@ def masked_cross_entropy(logits: torch.Tensor, target: torch.Tensor,
                            weight=weight, ignore_index=ignore_index)
 
 
+def boundary_band(mask: torch.Tensor, k: int = 1) -> torch.Tensor:
+    """掩码的外侧边界带：``dilate(mask) - mask``（``mask`` 是 (N,1,H,W)）。
+
+    用 max_pool 实现膨胀，AMP 安全且无额外依赖。``k=1`` 得到 1px 环带
+    （4x4 方块 → 6x6 膨胀 → 36-16=20 个环带像素）。
+
+    ``max_pool2d`` 的 padding 值固定为 0，对 0/1 掩码等价于"画面外全是
+    背景"：贴边的掩码不会在画面边缘外产生假边界，这正是想要的——那里
+    没有可监督的边界位置。
+    """
+    d = F.max_pool2d(mask, kernel_size=2 * k + 1, stride=1, padding=k)
+    return (d - mask).clamp(0.0, 1.0)
+
+
+def boundary_line_loss(prob: torch.Tensor, target: torch.Tensor,
+                       valid: torch.Tensor) -> torch.Tensor:
+    """边界带上的 Dice：直接惩罚"边界多出/少了 1-2px"。
+
+    为什么需要它：区域损失（CE/Tversky/clDice）对 1px 线宽膨胀几乎不敏感
+    ——膨胀 1px 只改变线区域面积的 1-2%，梯度被稀释。实测（T16
+    GROWTH_DIRECTION_NEGATIVE）低光假线正是"线宽膨胀 1-2px"，到 GT 距离
+    中位 1.0px。这一项把监督集中在边界位置本身。
+
+    ``prob`` / ``target`` 都是 (N,H,W) 的 line 概率与 0/1 目标。
+    """
+    p = (prob * valid).unsqueeze(1)
+    t = (target * valid).unsqueeze(1)
+    bp = boundary_band(p)
+    bt = boundary_band(t)
+    inter = (bp * bt).sum()
+    denom = bp.sum() + bt.sum()
+    if float(denom.detach()) < _EPS:
+        return prob.new_zeros(())
+    return 1.0 - 2.0 * inter / (denom + _EPS)
+
+
 class LineSegLoss(nn.Module):
     """Weighted CE + line-channel Tversky + soft-clDice.
 
@@ -137,7 +173,8 @@ class LineSegLoss(nn.Module):
                  w_tversky: float = 1.0, w_cldice: float = 1.0,
                  cldice_iters: int = CLDICE_ITERS,
                  tversky_alpha: float = 0.3,
-                 tversky_beta: float = 0.7) -> None:
+                 tversky_beta: float = 0.7,
+                 w_boundary: float = 0.0) -> None:
         super().__init__()
         self.ignore_index = int(ignore_index)
         self.w_tversky = float(w_tversky)
@@ -145,6 +182,7 @@ class LineSegLoss(nn.Module):
         self.cldice_iters = int(cldice_iters)
         self.tversky_alpha = float(tversky_alpha)
         self.tversky_beta = float(tversky_beta)
+        self.w_boundary = float(w_boundary)
         self.register_buffer("weight",
                              None if weight is None
                              else torch.as_tensor(weight, dtype=torch.float32),
@@ -187,7 +225,8 @@ class LineSegLoss(nn.Module):
         else:
             ce = F.cross_entropy(logits, target, weight=self.weight,
                                  ignore_index=self.ignore_index)
-        if not region_w or (self.w_tversky <= 0.0 and self.w_cldice <= 0.0):
+        if not region_w or (self.w_tversky <= 0.0 and self.w_cldice <= 0.0
+                            and self.w_boundary <= 0.0):
             return ce
         prob = F.softmax(logits.float(), dim=1)[:, LINE_CLASS]
         tgt = (target == LINE_CLASS).float()
@@ -195,10 +234,18 @@ class LineSegLoss(nn.Module):
         if line_frame_mask is not None:
             valid = valid * line_frame_mask.float()
         loss = ce
+        loss = self._add_region_terms(loss, prob, tgt, valid)
+        return loss
+
+    def _add_region_terms(self, loss, prob, tgt, valid):
+        """三项区域/边界损失按权重累加（权重 0 时逐位跳过）。"""
         if self.w_tversky > 0.0:
             loss = loss + self.w_tversky * tversky_line_loss(
                 prob, tgt, valid, self.tversky_alpha, self.tversky_beta)
         if self.w_cldice > 0.0:
             loss = loss + self.w_cldice * soft_cldice_line_loss(
                 prob, tgt, valid, self.cldice_iters)
+        if self.w_boundary > 0.0:
+            loss = loss + self.w_boundary * boundary_line_loss(
+                prob, tgt, valid)
         return loss
