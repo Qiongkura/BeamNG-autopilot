@@ -60,6 +60,9 @@ def main() -> None:
     ap.add_argument("--post-light-banding", action="store_true",
                     help="亮度分段后处理：按路面亮度选择两个实验开关的组合"
                          "（预注册 T16_LIGHT_BANDING_POSTPROC_PREREG）")
+    ap.add_argument("--lowlight-new-comp-rel", type=float, default=None,
+                    help="低光新增组件的亮度对比下限（预注册 "
+                         "T16_LOWLIGHT_NEWCOMP_REL_PREREG；默认不启用）")
     ap.add_argument("--ensemble-weights", default=None,
                     help="逗号分隔的集成权重（需与成员数一致；默认等权）")
     ap.add_argument("--model3", default=None,
@@ -118,19 +121,22 @@ def main() -> None:
                                 weights=_w,
                                 line_gate_road=args.line_gate_road,
                                 appearance_gate_rel=args.appearance_gate_rel,
-                                post_light_banding=args.post_light_banding)
+                                post_light_banding=args.post_light_banding,
+                        lowlight_new_comp_rel=args.lowlight_new_comp_rel)
         print(f"[eval] 部署集成加载: {seg.model_path}")
     else:
         seg = Segmenter(model_path=args.model, device=args.device,
                         temporal_smooth=args.temporal,
                         line_gate_road=args.line_gate_road,
                         appearance_gate_rel=args.appearance_gate_rel,
-                        post_light_banding=args.post_light_banding)
+                        post_light_banding=args.post_light_banding,
+                        lowlight_new_comp_rel=args.lowlight_new_comp_rel)
         print(f"[eval] 模型加载完成: {args.model} "
               f"(temporal_smooth={args.temporal}, "
               f"line_gate_road={args.line_gate_road}, "
               f"appearance_gate_rel={args.appearance_gate_rel}, "
-              f"post_light_banding={args.post_light_banding})")
+              f"post_light_banding={args.post_light_banding}, "
+              f"lowlight_new_comp_rel={args.lowlight_new_comp_rel})")
     seg2 = None
     if args.tta == "ens":
         if not args.model2:
@@ -139,7 +145,8 @@ def main() -> None:
                          temporal_smooth=args.temporal,
                          line_gate_road=args.line_gate_road,
                          appearance_gate_rel=args.appearance_gate_rel,
-                         post_light_banding=args.post_light_banding)
+                         post_light_banding=args.post_light_banding,
+                        lowlight_new_comp_rel=args.lowlight_new_comp_rel)
         print(f"[eval] 集成第二模型: {args.model2}")
 
     save_dir = config.LOGS_DIR / "m5_seg" / "eval"
