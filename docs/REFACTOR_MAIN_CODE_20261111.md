@@ -18,6 +18,9 @@
 | `fsd_stack.py` | `FSDStack.tick` | 1378 行 | **798 行** | −580（−42%） |
 | | 该文件最长函数 | 1378 行 | **798 行** | −580 |
 | `planner/core.py` | 文件行数 | 2155 行 | **1535 行** | −620 |
+| `lane/reference.py` | `select_lane_reference` | 374 行 | **177 行** | −197（−53%） |
+| | 该文件最长函数 | 374 行 | **177 行** | −197 |
+| | 文件行数 | 1330 行 | **1425 行** | +95（5 个 helper 的签名与 docstring） |
 | `planner/` | 新模块 `grid_search.py` / `speed_limit.py` / `edge_correction.py` | — | 275 / 210 / 266 行 | 纯几何与搜索，不依赖 LocalPlanner |
 | 全库 | 最长函数（债务棘轮分母） | 3433 行 | **2497 行** | −936（−27%） |
 | 全库 | `except_exception` / `silent_except` / `prints` | 331 / 58 / 169 | 331 / 58 / 169 | **不变** |
@@ -201,7 +204,55 @@
 | `scripts/m5_debt_meter.py --check` | `OK - 没有新增债务`（331 / 58 / 169 不变） |
 | `scripts/check_commit_scope.py --last 3` | 3 个提交各自单模块 |
 
-## 9. 未完成项（下一阶段）
+## 9. `lane/reference.py`：select_lane_reference 374 → 177
+
+按"信任顺序"的五个阶段拆开，函数体逐字搬移，只加 docstring 和 return：
+
+| 新函数 | 行数 | 职责 | 返回 |
+| --- | --- | --- | --- |
+| `_seed_sensor_lane` | 22 | 传感器中心 +（仅双侧）硬边界 | 5 元组 |
+| `_build_map_lane` | 13 | 惰性导入并构造地图先验车道；失败降级为 `None` | 1 值 |
+| `_gate_lane_candidate` | 57 | heading/corner/side 门；拒绝时中心与边界一起丢弃 | 8 元组 |
+| `_map_prior_reference` | 75 | `map` / `auto` / `sensor` 三种模式的车道选择 | 6 元组 |
+| `_strict_perception_reference` | 115 | strict 感知链：单边漆线 → 分隔线 → 路面边界 → 走廊回退 | 9 元组 |
+
+主函数保留最后的组装（BEV 回退、边界发布判定、几何门、`LaneReference`
+构造）。这一段读 18 个状态量；抽出去会变成 20 参数函数，正是 §10 说的
+"把复杂度换个地方"，所以留在原地。
+
+### 9.1 状态传递的边界
+
+- `gate_meta` 仍按原语义**原地可变**：门函数返回 verdict 的 dict，strict
+  函数往里写 `lane_drivable`，最后交给 `_reference_meta`。
+- `_divider` / `_divider_dbg` 在 strict 路径上由 helper 初始化并返回；非
+  strict 路径由调用方初始化 `None` / `{}`。两条路径都保证尾部读到值。
+- `map_lane` 在 strict 分支可能被清空（发布 sensor/paved 时），所以它既进
+  又出；`lane_left/right/width` 与 `sensor_paired` 同理。
+- `_build_map_lane` 把原来的
+  `map_lane = ...; except: map_lane = None; warn(...)` 改成
+  `return ...; except: warn(...); return None`，语义相同（异常分支原本也
+  不会再读该局部量）。
+
+### 9.2 参数表怎么来的
+
+对 1005-1097 / 1101-1159 / 1167-1265 三段跑确定赋值分析（§5 的
+`logs/_block_dataflow.py`），得到：第一段 0 个外部局部量；第二段 7 个
+既进又出；第三段 12 个，其中 `map_lane` 不带进就会在“发布 sensor/paved”
+路径上 `UnboundLocalError`。按分析结果写签名后，又对每个新函数做了一次
+"读前必写"检查，未发现遗漏。
+
+### 9.3 验证
+
+| 项 | 结果 |
+| --- | --- |
+| lane / planner 13 个测试文件 | 254 passed |
+| 依赖 `fsd_stack` 的 14 个文件 + pipeline | 332 passed |
+| `scripts/m5_offline_validate.py` | 329 项 `ALL PASS` |
+| `scripts/check_t16_regression.py` | 7 组 `PASS` |
+| `scripts/m5_debt_meter.py --check` | `OK`（`reference.py` 最长函数 374 → 177） |
+| `scripts/check_commit_scope.py --last 1` | 单模块 |
+
+## 10. 未完成项（下一阶段）
 
 `run()` 仍有 2497 行，其中驾驶主循环主体约 2200 行。剩下的都是细粒度、
 共享约 370 个每 tick 临时变量的语句；继续按"参数进、返回值出"拆会退化成
@@ -226,7 +277,6 @@
 
 | 函数 | 行数 | 备注 |
 | --- | --- | --- |
-| `lane/reference.py::select_lane_reference` | 374 | 纯函数，planner 50 项 + 208 项离线断言覆盖 |
 | `fsd_drive.py::_prewarm_and_place` | 324 | 启动阶段，pipeline 测试覆盖 |
 | `autopilot.py::_control_tick` | 1192 | 旧控制环；除 `test_head_trace` 外几乎无直接测试，**需要 live 预算** |
 | `vision/heads/semantic.py::run` | 350 | 纯视觉头，需确认语义输出契约测试 |
