@@ -62,6 +62,11 @@ _SOIL_STRIP_MIN_PAVED_FRAC = 0.70
 #: 图像上不可能触发。``_LIGHT_BAND_LOW`` 来自预注册 1 判据 1/2 的实测区间。
 _LIGHT_BAND_LOW = 170.0
 _LIGHT_BAND_HIGH = 212.5
+#: 低光新增组件的亮度对比下限（预注册 T16_LOWLIGHT_NEWCOMP_REL_PREREG）。
+#: 组件亮度中位 / 路面亮度中位 低于此值即删（只作用于分段新放行的组件）。
+#: 1.40 由 S8（训练站）选定：假线 100% 清除、真线保留 99.8%，且落在
+#: 真线 p10(1.46) 与假线 p90(1.34) 之间的空隙里。
+_REL_MIN_REF = 20.0
 
 
 def snow_or_soil_mask(frame_rgb: np.ndarray) -> np.ndarray:
@@ -655,7 +660,8 @@ class Segmenter:
                  post_norm_width: int | None = None,
                  line_gate_road: str = "stripped",
                  appearance_gate_rel: bool = False,
-                 post_light_banding: bool = False):
+                 post_light_banding: bool = False,
+                 lowlight_new_comp_rel: float | None = None):
         path = Path(model_path) if model_path else default_model_path()
         if path is None:
             raise FileNotFoundError(
@@ -696,6 +702,10 @@ class Segmenter:
         # 四臂分解实测：100–154.2 档假线增量全来自外观门、154.2–212.5 档
         # 全来自路面约束，所以两者应在不同亮度区间生效。
         self.post_light_banding = bool(post_light_banding)
+        # 低光新增组件的亮度对比下限（预注册 T16_LOWLIGHT_NEWCOMP_REL_PREREG，
+        # 默认 None = 不启用）：只删"分段相对现行新放行"的暗组件。
+        self.lowlight_new_comp_rel = (None if lowlight_new_comp_rel is None
+                                      else float(lowlight_new_comp_rel))
         # Which checkpoint is loaded decides how every map behaves, so it
         # is kept on the instance: an unpinned run must be attributable
         # instead of silently using whatever happens to be deployed.
@@ -943,6 +953,7 @@ class Segmenter:
         # 实例属性（避免跨帧状态泄漏）。
         gate_mode = self.line_gate_road
         gate_rel = getattr(self, "appearance_gate_rel", False)
+        band = "high"
         if getattr(self, "post_light_banding", False):
             band = self._light_band(road_raw, frame_rgb)
             if band == "low":
@@ -956,8 +967,59 @@ class Segmenter:
         line = filter_line_shape(line)
         line = self._appearance_gate_line(line, frame_rgb, road_raw,
                                           rel=gate_rel)
+        # 低光新增组件的亮度对比过滤（预注册
+        # T16_LOWLIGHT_NEWCOMP_REL_PREREG，默认 None = 不启用）。
+        # 只删"分段相对现行新放行"的暗组件：低光下漆线被前照灯直照、
+        # 路面是漫反射暗背景，真线 rel 分布与假线不重叠（S8 实测
+        # 真线 p10=1.46 / 假线 p90=1.34）。
+        rel_min = getattr(self, "lowlight_new_comp_rel", None)
+        if rel_min is not None and band == "low":
+            line = self._drop_dim_new_components(
+                line, frame_rgb, road_raw, float(rel_min), **_kw)
         line = self._dilate_line(line)
         return road, line
+
+    def _drop_dim_new_components(self, line, frame_rgb, road_raw, rel_min,
+                                 **_kw):
+        """删掉"分段新放行且亮度对比不足"的连通域（只删不加）。
+
+        现行实现的候选在本帧内重算（stripped 路面 + 绝对外观门），
+        与 ``line`` 的差集就是"新增"。只有这些新增组件受 ``rel_min``
+        约束——现行原本保留的组件一个都不动，所以原域指标结构上不会
+        变差。
+        """
+        m = np.asarray(line, dtype=bool)
+        if not m.any():
+            return m
+        road_b = np.asarray(road_raw, dtype=bool)
+        if not road_b.any():
+            return m
+        mx = np.asarray(frame_rgb)[:, :, :3].max(axis=2)
+        ref = float(np.median(mx[road_b]))
+        if ref < _REL_MIN_REF:
+            return m
+        # 现行实现的候选：同一帧、stripped 路面、绝对门、不开相对门。
+        road_stripped = strip_soil_from_road(
+            road_b, frame_rgb, route_is_dirt=self.route_is_dirt)
+        base = constrain_line_to_road(m, road_stripped, **_kw)
+        base = filter_line_shape(base)
+        base = self._appearance_gate_line(base, frame_rgb, road_b, rel=False)
+        new = m & ~base
+        if not new.any():
+            return m
+        n, labels, _stats, _ = cv2.connectedComponentsWithStats(
+            new.astype(np.uint8), 8)
+        if n <= 1:
+            return m
+        # 每个新增组件的亮度中位 / 路面亮度基准，一次算完（不逐块扫全帧）。
+        flat_lab = labels.ravel()
+        flat_mx = mx.ravel().astype(np.float64)
+        sums = np.bincount(flat_lab, weights=flat_mx, minlength=n)
+        cnts = np.bincount(flat_lab, minlength=n)
+        means = np.divide(sums, np.maximum(cnts, 1))
+        dim = (means < rel_min * ref)
+        dim[0] = False
+        return m & ~dim[labels]
 
     def _light_band(self, road_raw, frame_rgb) -> str:
         """本帧路面亮度分档：``low``(<170) / ``mid``(<212.5) / ``high``。
@@ -1345,7 +1407,8 @@ class EnsembleSegmenter:
                  weights: list[float] | None = None,
                  line_gate_road: str = "stripped",
                  appearance_gate_rel: bool = False,
-                 post_light_banding: bool = False):
+                 post_light_banding: bool = False,
+                 lowlight_new_comp_rel: float | None = None):
         if segmenters is None:
             if not model_paths or len(model_paths) < 2:
                 raise ValueError("EnsembleSegmenter 需要至少两个模型")
@@ -1354,7 +1417,8 @@ class EnsembleSegmenter:
                           post_norm_width=post_norm_width,
                           line_gate_road=line_gate_road,
                           appearance_gate_rel=appearance_gate_rel,
-                          post_light_banding=post_light_banding)
+                          post_light_banding=post_light_banding,
+                          lowlight_new_comp_rel=lowlight_new_comp_rel)
                 for p in model_paths]
         self.segmenters = list(segmenters)
         if len(self.segmenters) < 2:
@@ -1385,6 +1449,8 @@ class EnsembleSegmenter:
             getattr(self.segmenters[0], "appearance_gate_rel", False))
         self.post_light_banding = bool(
             getattr(self.segmenters[0], "post_light_banding", False))
+        self.lowlight_new_comp_rel = getattr(
+            self.segmenters[0], "lowlight_new_comp_rel", None)
         self.last_timing_ms: dict = {}
         self.last_reset_errors: list[str] = []
         self.route_is_dirt = False
