@@ -194,9 +194,16 @@ git push origin HEAD
 - [已重算] 用新评分器对**现有 12 格旧产物**重算：**12/12 UNKNOWN
   （`weather_readback_missing`）**，旧表 PASS 2 / FAIL 10 作废为历史结果；
   结果文档已加更正块（`T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md`）。
+- [已就绪 2026-11-12，离线] 重核写独立目录，旧证据不动（`c5dc732`）::
+
+      scripts/m5_proving_conditions.py --run \
+          --out-dir logs/m5_seg/proving_conditions_recheck_20261112
+      scripts/m5_proving_conditions.py --score \
+          --out-dir logs/m5_seg/proving_conditions_recheck_20261112
+
 - **仍阻塞（未执行）**：必须用 BeamNG Tech 重跑 12 格，逐格保留请求/读回
-  TOD 与天气读回，再更新 `conditions_table.json`；离线 fixture 不能替代
-  真实 TOD/天气状态。本次无 live 预算，故只登记不执行。
+  TOD 与天气读回，再更新新目录下的 `conditions_table.json`；离线 fixture
+  不能替代真实 TOD/天气状态。本次无 live 预算，故只登记不执行。
 
 ### 6.5 [已修 2026-11-06，b268382] 测试隔离
 - 全量 pytest 偶发失败：`test_acquire_port_rotates_around_a_busy_port`（端口）、`test_seg_resume::test_resume_equals_uninterrupted_on_the_deterministic_path`（状态残留）；单独跑都过。
