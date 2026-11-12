@@ -30,10 +30,11 @@ def test_cell_names_and_grid_size():
 
 
 def _log(tmp_path, tod="12:00", tod_after="12:00:00", weather="-",
-         weather_after="clear"):
+         weather_after="clear", readback_ok="1"):
     log = tmp_path / "x.run.log"
     log.write_text(f"[fsd-drive] environment -> tod={tod} weather={weather} "
-                   f"applied_tod={tod_after} weather_after={weather_after}\n",
+                   f"applied_tod={tod_after} weather_after={weather_after} "
+                   f"weather_readback_ok={readback_ok}\n",
                    encoding="utf-8")
     return log
 
@@ -99,6 +100,31 @@ def test_score_unknown_on_weather_mismatch(tmp_path):
 def test_score_clear_cell_rejects_rain_readback(tmp_path):
     m = _mod()
     row = m._score_cell(_report(), _log(tmp_path, weather_after="rainy"))
+    assert row["status"] == "UNKNOWN", row
+    assert "weather_readback_mismatch" in row["reasons"]
+
+
+def test_score_clear_cell_accepts_checked_nil_readback(tmp_path):
+    """clear 的引擎状态可以是 nil；查询成功即算有效读回。"""
+    m = _mod()
+    row = m._score_cell(_report(), _log(tmp_path, weather_after="?",
+                                        readback_ok="1"))
+    assert row["status"] == "PASS", row
+    assert row["weather_readback_ok"] is True
+
+
+def test_score_clear_cell_rejects_unchecked_nil_readback(tmp_path):
+    m = _mod()
+    row = m._score_cell(_report(), _log(tmp_path, weather_after="?",
+                                        readback_ok="0"))
+    assert row["status"] == "UNKNOWN", row
+    assert "weather_readback_missing" in row["reasons"]
+
+
+def test_score_rain_cell_rejects_nil_readback(tmp_path):
+    m = _mod()
+    row = m._score_cell(_report(), _log(
+        tmp_path, weather="rainy", weather_after="?", readback_ok="1"))
     assert row["status"] == "UNKNOWN", row
     assert "weather_readback_mismatch" in row["reasons"]
 

@@ -234,12 +234,16 @@ def _tod_matches(requested, observed) -> bool | None:
     return min(diff, 86400 - diff) <= TOD_TOLERANCE_S
 
 
-def _weather_matches(requested, observed) -> bool | None:
-    """天气读回：rain/fog 必须等于请求；clear 必须不是矩阵里的雨/雾。"""
-    if observed is None:
+def _weather_matches(requested, observed, checked) -> bool | None:
+    """天气读回：rain/fog 必须等于请求；clear 允许引擎返回 nil（无预设）。
+
+    ``checked`` 表示引擎查询本身成功；nil 只有在 checked 时才算 clear 证据，
+    查询失败不能伪装成 clear（§6.4 fail-closed）。
+    """
+    if not checked:
         return None
     if requested is None:
-        return observed not in CLEAR_EXCLUDE_PRESETS
+        return observed is None or observed not in CLEAR_EXCLUDE_PRESETS
     return observed == requested
 
 
@@ -247,6 +251,7 @@ def _env_applied(log_path: Path) -> dict:
     """从 run.log 读请求与引擎读回（§6.4 fail-closed 依据）。"""
     info = {"tod_requested": None, "tod_after": None,
             "weather_requested": None, "weather_after": None,
+            "weather_readback_ok": False,
             "tod_matches": None, "weather_matches": None,
             "applied_line": None}
     if not log_path.exists():
@@ -267,10 +272,13 @@ def _env_applied(log_path: Path) -> dict:
             elif key == "weather_after" and val not in (
                     "", "?", "-", "nil"):
                 info["weather_after"] = val
+            elif key == "weather_readback_ok":
+                info["weather_readback_ok"] = val == "1"
     info["tod_matches"] = _tod_matches(info["tod_requested"],
                                        info["tod_after"])
-    info["weather_matches"] = _weather_matches(info["weather_requested"],
-                                               info["weather_after"])
+    info["weather_matches"] = _weather_matches(
+        info["weather_requested"], info["weather_after"],
+        info["weather_readback_ok"])
     return info
 
 
@@ -283,7 +291,7 @@ def _env_reasons(env: dict) -> list[str]:
         reasons.append("environment_readback_missing")
     elif env["tod_matches"] is not True:
         reasons.append("tod_readback_mismatch")
-    if env["weather_after"] is None:
+    if not env["weather_readback_ok"]:
         reasons.append("weather_readback_missing")
     elif env["weather_matches"] is not True:
         reasons.append("weather_readback_mismatch")
@@ -325,6 +333,7 @@ def _score_cell(report: dict, log_path: Path) -> dict:
         "tod_matches": env["tod_matches"],
         "weather_requested": env["weather_requested"],
         "weather_after": env["weather_after"],
+        "weather_readback_ok": env["weather_readback_ok"],
         "weather_matches": env["weather_matches"],
         "status": status, "reasons": reasons,
     }
