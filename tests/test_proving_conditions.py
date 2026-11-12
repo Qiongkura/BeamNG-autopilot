@@ -160,11 +160,15 @@ def test_run_handles_cell_timeout_and_continues(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(m, "OUT_DIR", tmp_path)
     calls = []
 
-    def fake_cell(cmd, *, timeout_s):
+    def fake_cell(cmd, *, timeout_s, log_path):
         calls.append((cmd, timeout_s))
         if len(calls) == 1:
-            return -9, "partial stdout", "partial stderr", True
-        return 0, "ok out", "", False
+            log_path.write_text("partial stdout\n--- stderr ---\n"
+                                "partial stderr\n--- timeout (12.5s) ---\n",
+                                encoding="utf-8")
+            return -9, "", "", True
+        log_path.write_text("ok out\n", encoding="utf-8")
+        return 0, "", "", False
 
     monkeypatch.setattr(m, "_run_cell_process", fake_cell)
     assert m.run("clear", cell_timeout_s=12.5) == 0
@@ -191,8 +195,12 @@ def test_run_writes_to_explicit_out_dir_without_touching_default(
     sentinel = default / "keep.json"
     sentinel.write_text("{}", encoding="utf-8")
     monkeypatch.setattr(m, "OUT_DIR", default)
-    monkeypatch.setattr(m, "_run_cell_process",
-                        lambda *a, **k: (0, "ok out", "", False))
+
+    def fake_cell(cmd, *, timeout_s, log_path):
+        log_path.write_text("ok out\n", encoding="utf-8")
+        return 0, "", "", False
+
+    monkeypatch.setattr(m, "_run_cell_process", fake_cell)
     new = tmp_path / "recheck"
     assert m.run("clear", cell_timeout_s=1.0, out_dir=new) == 0
     assert (new / "gridmap_dawn_clear.probe.log").exists()
@@ -207,10 +215,9 @@ def test_score_writes_table_to_explicit_out_dir(tmp_path):
     assert table["counts"]["UNKNOWN"] == 12
 
 
-def test_timeout_path_kills_whole_process_tree(monkeypatch):
+def test_timeout_path_kills_whole_process_tree(tmp_path, monkeypatch):
     """超时必须杀进程树（taskkill /T），否则 drive/引擎残留占端口。"""
     import subprocess
-    from types import SimpleNamespace
 
     m = _mod()
     killed = []
@@ -218,22 +225,51 @@ def test_timeout_path_kills_whole_process_tree(monkeypatch):
     class FakeProc:
         pid = 4242
         returncode = None
+        timed_out = False
 
-        def communicate(self, timeout=None):
-            if timeout is not None and not killed:
+        def wait(self, timeout=None):
+            if timeout is not None and not self.timed_out:
+                self.timed_out = True
                 raise subprocess.TimeoutExpired(cmd="x", timeout=timeout)
-            return "partial", "err"
+            self.returncode = -9 if self.timed_out else 0
+            return self.returncode
 
         def kill(self):
-            pass
+            self.returncode = -9
 
     monkeypatch.setattr(m.subprocess, "Popen", lambda *a, **k: FakeProc())
     monkeypatch.setattr(m, "_game_pids", lambda: set())
     monkeypatch.setattr(m, "_kill_tree", lambda pid: killed.append(pid))
     monkeypatch.setattr(m, "_kill_new_game_pids", lambda before: None)
-    rc, _out, _err, timed_out = m._run_cell_process(["x"], timeout_s=0.01)
+    rc, _out, _err, timed_out = m._run_cell_process(
+        ["x"], timeout_s=0.01, log_path=tmp_path / "x.log")
     assert timed_out is True and rc == -9
     assert killed == [4242]
+
+
+def test_success_path_kills_new_game_processes(tmp_path, monkeypatch):
+    """attach 模式下 drive 不拥有引擎；成功格也必须由 runner 清掉。"""
+    m = _mod()
+    killed = []
+
+    class FakeProc:
+        pid = 4243
+        returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(m.subprocess, "Popen", lambda *a, **k: FakeProc())
+    monkeypatch.setattr(m, "_game_pids", lambda: {4243})
+    monkeypatch.setattr(m, "_kill_new_game_pids",
+                        lambda before: killed.append(before))
+    rc, _out, _err, timed_out = m._run_cell_process(
+        ["x"], timeout_s=1.0, log_path=tmp_path / "x.log")
+    assert rc == 0 and timed_out is False
+    assert killed == [{4243}]
 
 
 

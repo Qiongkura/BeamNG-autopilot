@@ -156,31 +156,40 @@ def _wait_engine_gone(timeout_s: float = 30.0) -> bool:
     return not _game_pids()
 
 
-def _run_cell_process(cmd: list[str], *, timeout_s: float):
-    """跑一格；超时杀掉**整棵进程树**和本次新起的引擎。
+def _run_cell_process(cmd: list[str], *, timeout_s: float, log_path: Path):
+    """跑一格；超时/成功都清理本次新起的引擎，stdout/stderr 落文件。
 
-    `subprocess.run(timeout=...)` 只杀直接子进程：探针拉起的 drive 与
-    BeamNG 会继续占用 RPC 端口，下一格连接直接失败（2026-11-05 实测）。
-    返回 ``(rc, stdout, stderr, timed_out)``。
+    不能用 PIPE：BeamNG 会继承探针的 stdout 句柄，探针退出后管道仍被
+    引擎握着，``communicate()`` 等 EOF 会一直挂到超时（2026-11-12 实测：
+    报告 10:22 已写完，runner 仍卡在 read）。超时只杀直接子进程也不够，
+    探针拉起的 drive/BeamNG 会继续占 RPC 端口（2026-11-05 实测）。
     """
     pids_before = _game_pids()
     extra: dict = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
                    if os.name == "nt" else {"start_new_session": True})
-    proc = subprocess.Popen(
-        cmd, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace", env=_run_env(), **extra)
-    try:
-        stdout, stderr = proc.communicate(timeout=float(timeout_s))
-        return proc.returncode, stdout or "", stderr or "", False
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc.pid)
-        _kill_new_game_pids(pids_before)
+    timed_out = False
+    with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+        proc = subprocess.Popen(
+            cmd, cwd=str(ROOT), stdout=log, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            env=_run_env(), **extra)
         try:
-            stdout, stderr = proc.communicate(timeout=30)
+            proc.wait(timeout=float(timeout_s))
         except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout, stderr = "", ""
-        return -9, stdout or "", stderr or "", True
+            timed_out = True
+            _kill_tree(proc.pid)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if timed_out:
+            log.write(f"\n--- timeout ({float(timeout_s):.1f}s) ---\n")
+        rc = -9 if timed_out else proc.returncode
+    # attach 模式下 drive 不拥有引擎（probe 的 finally 明确不杀），所以
+    # 编排侧必须在每格结束后清掉本次新起的引擎，避免下一格撞端口。
+    _kill_new_game_pids(pids_before)
+    return rc, "", "", timed_out
 
 
 def run(preset_filter: str | None = None, *,
@@ -199,15 +208,11 @@ def run(preset_filter: str | None = None, *,
         print(f"[run] {out.name} tod={tod} weather={preset or '-'}", flush=True)
         if not _wait_engine_gone():
             print(f"[warn] {out.name}: 上一格引擎未在 30s 内退出，仍尝试启动")
-        rc, stdout, stderr, timed_out = _run_cell_process(
-            _cell_cmd(tod, preset, out), timeout_s=float(cell_timeout_s))
         # 注意：探针自己会写 <out>.run.log（内含 drive 的 environment 读回）；
-        # runner 的 stdout 必须另存，否则会把环境证据覆盖掉（2026-11-05 踩过）。
-        (target / (out.stem + ".probe.log")).write_text(
-            stdout + "\n--- stderr ---\n" + stderr
-            + (f"\n--- timeout ({float(cell_timeout_s):.1f}s) ---\n"
-               if timed_out else ""),
-            encoding="utf-8")
+        # runner 的 stdout/stderr 另存 .probe.log，不能覆盖 run.log。
+        rc, _stdout, _stderr, timed_out = _run_cell_process(
+            _cell_cmd(tod, preset, out), timeout_s=float(cell_timeout_s),
+            log_path=target / (out.stem + ".probe.log"))
         row = {"cell": out.stem, "rc": rc, "out": str(out)}
         if timed_out:
             row["timeout"] = True
