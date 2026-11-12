@@ -99,11 +99,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "（如 192）运行再放大，修复 536 输入下细黄线被像素核"
                          "删除；见 T16_POST_NORM_RESULT_20261104")
     ap.add_argument("--pairing-research", choices=("off", "far_thin",
-                                                   "thin_near"),
+                                                   "thin_near", "width_near"),
                     default="off",
                     help="研究臂开关（默认 off = 现行行为）：far_thin 放行"
-                         "几何自洽的远场薄线对；thin_near 放宽薄线近场计数。"
-                         "仅用于预注册实验，不改变默认门限")
+                         "几何自洽的远场薄线对；thin_near 放宽薄线近场计数；"
+                         "width_near 世界宽度只取近场站点（等价 "
+                         "BEAMNG_PAIR_WIDTH_NEAR=1）。仅用于预注册实验，"
+                         "不改变默认门限")
     ap.add_argument("--pairing-probe-frames-dir", type=str, default=None,
                     help="回放诊断（默认关闭）：放置阶段逐 tick 保存 live 帧"
                          "+位姿+相机模型到该目录（npz），供离线 detect_lines 回放")

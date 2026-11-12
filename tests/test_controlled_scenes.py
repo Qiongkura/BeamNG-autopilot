@@ -1305,6 +1305,7 @@ def test_pairing_probe_wiring():
     root = Path(__file__).resolve().parents[1]
     drv = (root / "scripts" / "m5_fsd_drive.py").read_text("utf-8")
     assert '"--pairing-probe-out"' in drv
+    assert '"width_near"' in drv
     sess = (root / "beamng_autopilot" / "fsd_drive.py").read_text("utf-8")
     assert "pairing_probe_out" in sess and '"pair"' in sess
     assert 'width_near_allow=(_arm == "width_near")' in sess
