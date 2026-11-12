@@ -163,7 +163,10 @@ Stage 1 的“留一视角预测独立内参”判据作废；这是设计修正
   --frames-per-pose 2 --settle-s 0.6 --timeout-s 1800
 ```
 
-四站完成后联合拟合：
+四站完成后联合拟合。拟合前逐站读取 `attempt_result.json`：状态非
+`EVIDENCE_READY`、`engine_gone`/`ownership_verified` 非 true、帧清单
+无效或 `frame_count` 与 `calibration.saved` 不一致，直接拒绝，不把
+未完成/未清理的站点当样本：
 
 ```
 .venv/Scripts/python.exe scripts/m5_calibration_multiview_fit.py \
