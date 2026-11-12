@@ -667,6 +667,39 @@ def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
                     "docs/T16_CALIBRATION_LIVE_PREREG_20261112.md")
 
 
+def _attempt_ready(attempt: Path) -> dict:
+    """Refuse a Stage 2 attempt unless its own result gate says READY.
+
+    The fit must not turn a partial capture, an un-cleaned engine or an
+    invalid frame manifest into a calibration sample; those are UNKNOWN,
+    not extra evidence.  This is intentionally stricter than
+    ``run_multi``'s site/role checks.
+    """
+    path = Path(attempt) / "attempt_result.json"
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"attempt 缺 attempt_result.json: {attempt}") from exc
+    if rec.get("status") != "EVIDENCE_READY":
+        raise SystemExit(f"attempt 未就绪({rec.get('status')}): {attempt}")
+    if rec.get("engine_gone") is not True:
+        raise SystemExit(f"attempt engine_gone 非 true: {attempt}")
+    if rec.get("ownership_verified") is not True:
+        raise SystemExit(f"attempt ownership_verified 非 true: {attempt}")
+    fv = rec.get("frame_verification") or {}
+    if fv.get("valid") is not True:
+        raise SystemExit(f"attempt 帧清单无效: {attempt}")
+    frames = rec.get("frame_count")
+    if type(frames) is not int or frames <= 0:
+        raise SystemExit(f"attempt 帧数无效: {attempt}")
+    saved = (rec.get("calibration") or {}).get("saved")
+    if saved is not None and int(saved) != frames:
+        raise SystemExit(
+            f"attempt 帧数不一致({saved}!={frames}): {attempt}")
+    return {"status": rec["status"], "frame_count": frames,
+            "engine_gone": True, "ownership_verified": True}
+
+
 def run_multi(attempts: list[Path],
               roles_filter: list[str] | None = None) -> dict:
     """Fit one model across several site attempts (Stage 2)."""
@@ -675,9 +708,12 @@ def run_multi(attempts: list[Path],
     samples: list[dict] = []
     cals: list[dict] = []
     load_metas: list[dict] = []
+    attempt_results: list[dict] = []
     role_sets = set()
     sites = []
     for attempt in attempts:
+        attempt_results.append({"attempt": str(attempt),
+                                **_attempt_ready(attempt)})
         part, cal, load_meta = load_attempt(attempt)
         if roles_filter:
             part = [s for s in part if s["role"] in roles_filter]
@@ -707,6 +743,7 @@ def run_multi(attempts: list[Path],
         "errors": [e for m in load_metas for e in (m.get("errors") or [])],
         "n_frames": sum(int(m.get("n_frames") or 0) for m in load_metas),
         "sites": sites,
+        "attempt_results": attempt_results,
     }
     return _analyze(samples, combined_cal, combined_load, roles_filter,
                     {"attempts": [str(p) for p in attempts]},

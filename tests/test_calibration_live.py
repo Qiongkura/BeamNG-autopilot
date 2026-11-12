@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """独立标定 live：姿态生成、roll 视角往返、合成多视角拟合、路径保护。"""
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
@@ -237,6 +238,33 @@ def test_stage2_site_coverage_and_stability_path():
     assert payload["partial_identification"]["site_stability_pass"] is True
     assert payload["site_stability"]["gz_range"] is not None
     assert payload["site_stability"]["gz_range"] < 0.05
+
+
+def test_stage2_attempt_gate_requires_clean_evidence(tmp_path):
+    f = _fitmod()
+    good = {
+        "status": "EVIDENCE_READY",
+        "engine_gone": True,
+        "ownership_verified": True,
+        "frame_verification": {"valid": True},
+        "frame_count": 96,
+        "calibration": {"saved": 96},
+    }
+    path = tmp_path / "attempt_result.json"
+    path.write_text(json.dumps(good), encoding="utf-8")
+    rec = f._attempt_ready(tmp_path)
+    assert rec["frame_count"] == 96
+    assert rec["engine_gone"] is True
+
+    for key, value in (("status", "INCOMPLETE"),
+                       ("engine_gone", False),
+                       ("frame_verification", {"valid": False}),
+                       ("frame_count", 95)):
+        path.write_text(json.dumps({**good, key: value}), encoding="utf-8")
+        with pytest.raises(SystemExit):
+            f._attempt_ready(tmp_path)
+    with pytest.raises(SystemExit):
+        f._attempt_ready(tmp_path / "missing")
 
 
 def test_capture_cmd_uses_equals_for_negative_csv():
