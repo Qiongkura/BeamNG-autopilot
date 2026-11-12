@@ -131,3 +131,17 @@ def test_guard_refuses_pool_and_calibration_dirs():
         f._check_out_path(ROOT / "logs" / "m5_seg" / "proving_pool" / "x.json")
     with pytest.raises(SystemExit):
         f._check_out_path(ROOT / "logs" / "m5_seg" / "calibration_live" / "x.json")
+
+
+def test_capture_cmd_uses_equals_for_negative_csv():
+    spec = importlib.util.spec_from_file_location(
+        "m5_calibration_capture_test",
+        str(ROOT / "scripts" / "m5_calibration_capture.py"))
+    cap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cap)
+    cmd = cap.capture_cmd(
+        Path("probe.json"), roles=("front_main", "front_narrow"),
+        stations=(10.0, 18.0), laterals=(-2.0, 0.0, 2.0),
+        yaws=(-6.0, 0.0, 6.0), frames_per_pose=2, settle_s=0.6)
+    assert "--calibration-laterals=-2,0,2" in cmd
+    assert "--calibration-yaws=-6,0,6" in cmd
