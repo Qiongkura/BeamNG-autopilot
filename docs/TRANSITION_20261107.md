@@ -214,8 +214,12 @@ git push origin HEAD
 ### 6.6 [P2] 其他
 - ~~`git commit-graph` 警告未修~~ → 2026-11-11 重建 `.git/objects/info/commit-graphs`
   （旧 chain 指向不存在的 graph），警告消失；
-- `logs_paper_archive.tar.gz` 未跟踪未审计（运行时归档，未动）；
-- `EnsembleSegmenter.last_reset_errors` 无消费方（诊断需主动读）；
+- `logs_paper_archive.tar.gz` 已审计（2026-11-12，只读）：SHA256
+  `7ddcdb38…a2a98`，3461 个文件 / 183.5 MB 解压体积，顶层
+  `experiments/` 2944、`m5_seg/` 498、`m5_e2e/` 19；无绝对路径/`..`
+  条目、无敏感文件名命中。文件仍被 `*.tar.gz` 忽略、未跟踪、未移动。
+- `EnsembleSegmenter.last_reset_errors` 无消费方（诊断需主动读；生产路径
+  目前不调用 `SemanticHead.reset`，故只有测试直接断言该字段）；
 - `fsd_drive.py` 巨石：本次已拆 `drive/` 包 + `_prewarm_and_place`；`run()` 仍需
   `TickState` 状态对象重构，需 live 预算；
 - ~~采集格数 40 vs 36 文档错误~~ → `--run-all` 帮助与 `--plan` 均改为 40
