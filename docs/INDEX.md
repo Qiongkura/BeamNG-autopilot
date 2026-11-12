@@ -3,16 +3,17 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **346** 篇：交接 5 / 其它 91 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 105 / 计划 12 / 设计 2 / 证据 3 / 评审 8 / 预注册 86；预注册↔结果已配对 **142** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **347** 篇：交接 5 / 其它 91 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 105 / 计划 12 / 设计 2 / 证据 3 / 评审 8 / 预注册 87；预注册↔结果已配对 **142** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（243）
+## T16（244）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | 2026-11-12 | 预注册 | [T16_CALIBRATION_LIVE_PREREG_20261112.md](T16_CALIBRATION_LIVE_PREREG_20261112.md) | T16 独立物理标定 live 实验预注册（2026-11-12） | ↔ T16_CALIBRATION_LIVE_RESULT_20261112 | 1 |
-| 2026-11-12 | 结果 | [T16_CALIBRATION_LIVE_RESULT_20261112.md](T16_CALIBRATION_LIVE_RESULT_20261112.md) | T16 独立物理标定 live 结果（Stage 1，2026-11-12） | ↔ T16_CALIBRATION_LIVE_PREREG_20261112 | 3 |
+| 2026-11-12 | 结果 | [T16_CALIBRATION_LIVE_RESULT_20261112.md](T16_CALIBRATION_LIVE_RESULT_20261112.md) | T16 独立物理标定 live 结果（Stage 1，2026-11-12） | ↔ T16_CALIBRATION_LIVE_PREREG_20261112 | 4 |
+| 2026-11-12 | 预注册 | [T16_CALIBRATION_STAGE2_PREREG_20261112.md](T16_CALIBRATION_STAGE2_PREREG_20261112.md) | T16 独立物理标定 Stage 2 预注册（2026-11-12） |  | 3 |
 | 2026-11-12 | 其它 | [T16_CAMERA_RENDER_CALIBRATION_DIAGNOSTIC_20261112.md](T16_CAMERA_RENDER_CALIBRATION_DIAGNOSTIC_20261112.md) | T16 相机-渲染标定诊断：右线偏移结论的前提审计（2026-11-12） |  | 7 |
 | 2026-11-12 | 预注册 | [T16_CAMERA_RENDER_CALIBRATION_PREREG_20261112.md](T16_CAMERA_RENDER_CALIBRATION_PREREG_20261112.md) | T16 相机-渲染对齐标定实验预注册（2026-11-12） | ↔ T16_CAMERA_RENDER_CALIBRATION_RESULT_20261112 | 2 |
 | 2026-11-12 | 结果 | [T16_CAMERA_RENDER_CALIBRATION_RESULT_20261112.md](T16_CAMERA_RENDER_CALIBRATION_RESULT_20261112.md) | T16 相机-渲染对齐标定结果（2026-11-12） | ↔ T16_CAMERA_RENDER_CALIBRATION_PREREG_20261112 | 5 |

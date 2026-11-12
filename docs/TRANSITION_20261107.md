@@ -378,6 +378,12 @@ git push origin HEAD
   `cx` 仍 +9/+15 px、无竖直标靶/跨站点留出；R-5 仍 UNKNOWN。
   Stage 2 未授权、未执行。失败批 `attempt_trnsgg7y`（0 帧）保留。
   见 `T16_CALIBRATION_LIVE_RESULT_20261112.md`。
+- 标定 Stage 2 离线准备（**未授权、未执行，2026-11-12**）：预注册草案
+  `T16_CALIBRATION_STAGE2_PREREG_20261112.md` 冻结了 4 站点 × 12 姿态
+  × 4 视角（`front_main`/`front_narrow`/`cal_high`/`cal_roll`）的
+  留一站判据；`cal_high`/`cal_roll` 只进 `CALIBRATION_RING`，生产
+  八相机环不变；采集 `--site`、拟合 `--attempts` 与留一站验证已
+  实现并通过离线测试。未启动 BeamNG。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
