@@ -297,12 +297,12 @@ git push origin HEAD
      `--build-sites` 会继续用 80m 固定参考窗口（§6.3 边界）。
 5. ~~strict 场景参考 fail-closed（§6.3）+ 负例测试~~（✅ 2026-11-11，离线门禁全过；未 live 复跑）。
 6. ~~**[需 live] 2 seed 混练**（v28_sslA 起步，原池:新池=1:1）→ 重跑 12 格 + 原 4 折 + P 折~~（✅ 2026-11-11 已完成 2 seed × 4 折 + P 折；**负结果**：原域中位 −2.2pp，P 折 +2.5pp < +5pp 门，不晋级；12 格未用混练模型重跑。见 `T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md` §43）。
-7. **第 7 步（未全执行）**：`BEAMNG_PAIR_WIDTH_NEAR` 已提升为
+7. **第 7 步（暂缓 A，2026-11-12）**：`BEAMNG_PAIR_WIDTH_NEAR` 已提升为
    `PairingResearchPolicy.width_near_allow`，并接入
-   `--pairing-research width_near`（默认关、env 兼容，2026-11-12）；
-   集成默认化（需用户确认）与默认模型归位**未做**——第 6 步未过晋级门，
-   且缺 live IoU 参考、用户未确认。决策事实/选项/回滚见
-   `T16_STEP7_DECISION_BRIEF_20261112.md`。全绿后才谈。
+   `--pairing-research width_near`（默认关、env 兼容）；
+   **集成默认化与默认模型归位不执行**——第 6 步未过晋级门、缺 live IoU
+   参考、用户未确认。保持 `seg_model/` 缺失与 `--seg-model2` 显式开关。
+   决策事实/选项/回滚/重开条件见 `T16_STEP7_DECISION_BRIEF_20261112.md`。
 
 ## 11. 与用户的协作约定
 
