@@ -1,0 +1,554 @@
+# -*- coding: utf-8 -*-
+"""独立物理标定 live 数据的离线多视角拟合（只读诊断）。
+
+读取 ``logs/m5_seg/calibration_live/attempt_*/`` 的帧与 ``probe.built.json``，
+按视角分别测量漆线横向偏移，拟合：
+
+* 每个视角独立 ``fx``、``cx``；
+* 所有视角共享 ``gz_off``；
+* 可选每视角 ``pitch_off``/``roll_off``（敏感性）。
+
+验证：留一视角、留一姿态组、固定 fx 剖面。判定见
+``docs/T16_CALIBRATION_LIVE_PREREG_20261112.md``。不写池/采集/训练集，
+不改变门禁、阈值、模型或 R-5。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+from scipy.optimize import least_squares
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "scripts"))
+import m5_proving_export as X  # noqa: E402
+
+SCHEMA = "proving_calibration_multiview_fit_v1"
+CAL_DIR = ROOT / "logs" / "m5_seg" / "calibration_live"
+DIAG_DIR = ROOT / "logs" / "m5_seg" / "proving_diagnostics"
+DEFAULT_OUT = DIAG_DIR / "calibration_live_fit_20261112.json"
+WIDTH, HEIGHT = 536, 403
+MIN_DEPTH_M, MAX_DEPTH_M = 5.0, 25.0
+RADIUS_M = 1.6
+MAX_NODES = 8
+MAX_PIXELS_PER_NODE = 150
+MIN_PIXELS_PER_NODE = 20
+MIN_FRAMES = 2
+CAL_MED_MAX = 0.05
+CAL_MAX_MAX = 0.10
+NOT_IDENTIFIED_MED = 0.10
+FX_PROFILE_RATIO = 2.0
+GZ_RANGE_MAX = 0.05
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _git_head() -> str | None:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
+            text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _line_normal(nodes: np.ndarray) -> np.ndarray:
+    d = np.diff(np.asarray(nodes, float)[:, :2], axis=0)
+    seg = d[np.linalg.norm(d, axis=1) > 1e-6]
+    if not len(seg):
+        raise ValueError("degenerate node chain")
+    fwd = seg[len(seg) // 2]
+    fwd = fwd / np.linalg.norm(fwd)
+    return np.array([-fwd[1], fwd[0]])
+
+
+def declared_view(rec: dict) -> dict:
+    fov = float(rec["fov_deg"])
+    return {
+        "role": rec["role"],
+        "offset": np.asarray(rec["mount_offset"], float),
+        "fwd": np.asarray(rec["mount_fwd"], float),
+        "up": np.asarray(rec["mount_up"], float),
+        "fov_deg": fov,
+        "fx": (HEIGHT / 2.0) / np.tan(np.deg2rad(fov) / 2.0),
+        "cx": WIDTH / 2.0,
+        "cy": HEIGHT / 2.0,
+    }
+
+
+def view_axes(rec: dict, view: dict, params: dict) -> tuple:
+    """世界相机基（right,fwd,up）与相机中心；支持 pitch/roll 修正。"""
+    h = float(rec["heading"])
+    right_w = np.array([np.sin(h), -np.cos(h), 0.0])
+    fwd_w = np.array([np.cos(h), np.sin(h), 0.0])
+    up_w = np.array([0.0, 0.0, 1.0])
+    Rv = np.column_stack([right_w, fwd_w, up_w])
+    C = np.asarray(rec["pos"], float) + Rv @ np.asarray(view["offset"], float)
+    f0 = np.asarray(view["fwd"], float)
+    u0 = np.asarray(view["up"], float)
+    f0 = f0 / np.linalg.norm(f0)
+    r0 = np.cross(f0, u0)
+    r0 = r0 / np.linalg.norm(r0)
+    u0 = np.cross(r0, f0)
+    roll = np.deg2rad(float(params.get(f"roll_off_{view['role']}", 0.0)))
+    pitch = np.deg2rad(float(params.get(f"pitch_off_{view['role']}", 0.0)))
+    if abs(roll) > 0:
+        r1 = r0 * np.cos(roll) + u0 * np.sin(roll)
+        u1 = -r0 * np.sin(roll) + u0 * np.cos(roll)
+    else:
+        r1, u1 = r0, u0
+    if abs(pitch) > 0:
+        f1 = f0 * np.cos(pitch) + u1 * np.sin(pitch)
+        u2 = -f0 * np.sin(pitch) + u1 * np.cos(pitch)
+    else:
+        f1, u2 = f0, u1
+    Rw = Rv @ np.column_stack([r1, f1, u2])
+    return C, Rw[:, 0], Rw[:, 1], Rw[:, 2]
+
+
+def project(rec: dict, view: dict, params: dict, pts) -> tuple:
+    C, r, f, u = view_axes(rec, view, params)
+    pts = np.atleast_2d(np.asarray(pts, float))
+    d = pts - C
+    x, depth, z = d @ r, d @ f, d @ u
+    valid = depth > 0.1
+    fx = float(params.get(f"fx_{view['role']}", view["fx"]))
+    cx = float(params.get(f"cx_{view['role']}", view["cx"]))
+    cy = float(view["cy"])
+    uu = np.full(len(pts), np.nan)
+    vv = np.full(len(pts), np.nan)
+    uu[valid] = cx + fx * x[valid] / depth[valid]
+    vv[valid] = cy - fx * z[valid] / depth[valid]
+    return uu, vv, valid
+
+
+def back_project(rec: dict, view: dict, params: dict, pixels: np.ndarray,
+                 z_plane: float) -> np.ndarray:
+    C, r, f, u = view_axes(rec, view, params)
+    px = np.atleast_2d(np.asarray(pixels, float))
+    fx = float(params.get(f"fx_{view['role']}", view["fx"]))
+    cx = float(params.get(f"cx_{view['role']}", view["cx"]))
+    cy = float(view["cy"])
+    x = (px[:, 0] - cx) / fx
+    y = (cy - px[:, 1]) / fx
+    rays = f[None, :] + x[:, None] * r[None, :] + y[:, None] * u[None, :]
+    z_plane = float(z_plane) + float(params.get("gz_off", 0.0))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = (z_plane - C[2]) / rays[:, 2]
+    out = C[None, :] + t[:, None] * rays
+    out[~np.isfinite(out).all(axis=1) | (t <= 0)] = np.nan
+    return out
+
+
+def _load_lines(built_file: Path) -> dict[str, dict]:
+    doc = json.loads(built_file.read_text(encoding="utf-8"))
+    lines = X.validate_built_lines(doc)
+    out = {}
+    for line in lines:
+        nodes = np.asarray(line["nodes"], float)
+        out[line["role"]] = {"nodes": nodes,
+                             "normal": _line_normal(nodes)}
+    return out
+
+
+def _precompute(rec: dict, line: dict, view: dict) -> dict | None:
+    rgb = rec["frame"]
+    nodes = line["nodes"]
+    normal = line["normal"]
+    u, v, ok = project(rec, view, {"fx": view["fx"], "cx": view["cx"]}, nodes)
+    depth = np.linalg.norm(nodes[:, :2] - np.asarray(rec["pos"], float)[None, :2],
+                           axis=1)
+    h, w = rgb.shape[:2]
+    sel = (ok & np.isfinite(u) & np.isfinite(v)
+           & (u >= 0) & (u < w) & (v >= 0) & (v < h)
+           & (depth >= MIN_DEPTH_M) & (depth <= MAX_DEPTH_M))
+    idx = np.flatnonzero(sel)
+    if not len(idx):
+        return None
+    if len(idx) > MAX_NODES:
+        pick = np.linspace(0, len(idx) - 1, MAX_NODES).round().astype(int)
+        idx = idx[np.unique(pick)]
+    nodes_sel = nodes[idx]
+    u_sel, v_sel = u[idx], v[idx]
+    z_plane = float(np.median(nodes_sel[:, 2]))
+    paint_v, paint_u = np.nonzero(X.paint_mask(rgb))
+    paint = np.column_stack([paint_u, paint_v]).astype(float)
+    if not len(paint):
+        return None
+    chunks, owner = [], []
+    for k, (uk, vk, dk) in enumerate(zip(u_sel, v_sel, depth[idx])):
+        radius = float(np.clip(RADIUS_M * view["fx"] / max(dk, 1.0) + 4.0,
+                               12.0, 80.0))
+        d2 = (paint[:, 0] - uk) ** 2 + (paint[:, 1] - vk) ** 2
+        near = np.flatnonzero(d2 <= radius * radius)
+        if len(near) < MIN_PIXELS_PER_NODE:
+            continue
+        if len(near) > MAX_PIXELS_PER_NODE:
+            near = near[np.argsort(d2[near])[:MAX_PIXELS_PER_NODE]]
+        chunks.append(paint[near])
+        owner.append(np.full(len(near), k, np.int32))
+    if not chunks:
+        return None
+    return {
+        "rec": rec, "view": view, "nodes": nodes_sel, "normal": normal,
+        "z_plane": z_plane, "pixels": np.concatenate(chunks),
+        "pixel_node": np.concatenate(owner),
+    }
+
+
+def measure(sample: dict, params: dict) -> float | None:
+    world = back_project(sample["rec"], sample["view"], params,
+                         sample["pixels"], sample["z_plane"])
+    node_xy = sample["nodes"][:, :2]
+    lat = (world[:, :2] - node_xy[sample["pixel_node"]]) @ sample["normal"]
+    vals = []
+    for k in range(len(sample["nodes"])):
+        v = lat[(sample["pixel_node"] == k) & np.isfinite(lat)]
+        if len(v) >= MIN_PIXELS_PER_NODE:
+            vals.append(float(np.median(v)))
+    return float(np.median(vals)) if vals else None
+
+
+def load_attempt(attempt: Path) -> tuple[list[dict], dict, dict]:
+    attempt = Path(attempt)
+    probe = json.loads((attempt / "probe.json").read_text(encoding="utf-8"))
+    cal = probe.get("calibration") or {}
+    lines = _load_lines(attempt / "probe.built.json")
+    frames_dir = attempt / "probe.frames"
+    by_pose_role: dict[tuple[int, str], list[dict]] = {}
+    for fp in sorted(frames_dir.glob("frame_*.npz")):
+        with np.load(fp, allow_pickle=True) as z:
+            rec = {
+                "file": fp.name,
+                "frame": np.asarray(z["frame"], np.uint8),
+                "pos": np.asarray(z["pos"], float),
+                "heading": float(z["heading"]),
+                "role": str(z["role"]),
+                "mount_offset": np.asarray(z["mount_offset"], float),
+                "mount_fwd": np.asarray(z["mount_fwd"], float),
+                "mount_up": np.asarray(z["mount_up"], float),
+                "fov_deg": float(z["fov_deg"]),
+                "pose_station_m": float(z["pose_station_m"]),
+                "pose_lateral_m": float(z["pose_lateral_m"]),
+                "pose_yaw_deg": float(z["pose_yaw_deg"]),
+            }
+        pi = int(fp.name.split("_")[1])
+        by_pose_role.setdefault((pi, rec["role"]), []).append(rec)
+
+    samples, errors = [], []
+    for (pi, role), recs in sorted(by_pose_role.items()):
+        view = declared_view(recs[0])
+        for line_role, line in lines.items():
+            per_frame = []
+            for rec in recs:
+                sample = _precompute(rec, line, view)
+                if sample is None:
+                    continue
+                val = measure(sample, {})
+                if val is not None:
+                    per_frame.append((val, sample))
+            if len(per_frame) < MIN_FRAMES:
+                errors.append({"pose_index": pi, "role": role,
+                               "line_role": line_role,
+                               "error": "insufficient_measurements"})
+                continue
+            vals = [v for v, _ in per_frame]
+            samples.append({
+                "pose_index": pi, "role": role, "line_role": line_role,
+                "value": float(np.median(vals)),
+                "values": vals,
+                "sample": per_frame[0][1],
+                "pose_station_m": recs[0]["pose_station_m"],
+                "pose_lateral_m": recs[0]["pose_lateral_m"],
+                "pose_yaw_deg": recs[0]["pose_yaw_deg"],
+            })
+    return samples, cal, {"errors": errors, "n_frames": len(by_pose_role)}
+
+
+def _keys(samples: list[dict]) -> list[str]:
+    return [f"{s['pose_index']}/{s['role']}/{s['line_role']}" for s in samples]
+
+
+def _param_spec(roles: list[str], *, pitch: bool = False,
+                roll: bool = False) -> tuple[list[str], np.ndarray, np.ndarray, dict]:
+    names, lo, hi, defaults = [], [], [], {}
+    for role in roles:
+        names += [f"fx_{role}", f"cx_{role}"]
+    names.append("gz_off")
+    if pitch:
+        names += [f"pitch_off_{r}" for r in roles]
+    if roll:
+        names += [f"roll_off_{r}" for r in roles]
+    for name in names:
+        if name.startswith("fx_"):
+            role = name[3:]
+            f0 = _role_fx(role)
+            lo.append(f0 * 0.80); hi.append(f0 * 1.25); defaults[name] = f0
+        elif name.startswith("cx_"):
+            lo.append(WIDTH / 2 - 25.0); hi.append(WIDTH / 2 + 25.0)
+            defaults[name] = WIDTH / 2.0
+        elif name == "gz_off":
+            lo.append(-0.5); hi.append(0.5); defaults[name] = 0.0
+        elif name.startswith("pitch_off_"):
+            lo.append(-3.0); hi.append(3.0); defaults[name] = 0.0
+        elif name.startswith("roll_off_"):
+            lo.append(-15.0); hi.append(15.0); defaults[name] = 0.0
+    return names, np.asarray(lo), np.asarray(hi), defaults
+
+
+def _role_fx(role: str) -> float:
+    from beamng_autopilot.vision.ring import CAMERA_RING
+    mount = next(m for m in CAMERA_RING if m.role == role)
+    return (HEIGHT / 2.0) / np.tan(np.deg2rad(mount.fov_deg) / 2.0)
+
+
+def predict(samples: list[dict], params: dict) -> list[float | None]:
+    return [measure(s["sample"], params) for s in samples]
+
+
+def fit(samples: list[dict], roles: list[str], *, pitch=False,
+        roll=False, train_index=None) -> dict:
+    names, lo, hi, defaults = _param_spec(roles, pitch=pitch, roll=roll)
+    p0 = np.array([defaults[n] for n in names], float)
+    use = range(len(samples)) if train_index is None else train_index
+    use = list(use)
+    if not use:
+        return {"status": "empty", "params": {}, "values": []}
+    initial = predict(samples, _params_dict(p0, names))
+    if any(initial[i] is None for i in use):
+        return {"status": "unknown_missing", "params": {},
+                "values": initial, "missing": [i for i in use
+                                               if initial[i] is None]}
+
+    def residual(vec):
+        vals = predict(samples, _params_dict(vec, names))
+        return np.asarray([vals[i] for i in use], float)
+
+    result = least_squares(
+        residual, p0, bounds=(lo, hi), x_scale="jac",
+        max_nfev=3000, ftol=1e-12, xtol=1e-12, gtol=1e-12)
+    params = _params_dict(result.x, names)
+    vals = predict(samples, params)
+    jac = np.asarray(result.jac, float) * np.array(
+        [max(abs(hi[k] - lo[k]), 1e-9) for k in range(len(names))]
+    )[None, :]
+    try:
+        cond = float(np.linalg.cond(jac))
+    except np.linalg.LinAlgError:
+        cond = float("inf")
+    bound_hit = [
+        n for n, v, l, h in zip(names, result.x, lo, hi)
+        if (v <= l + 1e-6 * (h - l) or v >= h - 1e-6 * (h - l))
+    ]
+    return {"status": int(result.status), "params": params, "values": vals,
+            "condition_number": cond, "bound_hit": bound_hit,
+            "cost": float(result.cost), "nfev": int(result.nfev)}
+
+
+def _params_dict(vec, names) -> dict:
+    return {n: float(v) for n, v in zip(names, vec)}
+
+
+def _abs_stats(vals) -> tuple[float | None, float | None]:
+    arr = np.asarray([abs(v) for v in vals if v is not None], float)
+    if not len(arr):
+        return None, None
+    return float(np.median(arr)), float(np.max(arr))
+
+
+def _heldout(samples: list[dict], rec: dict, predicate) -> tuple[float | None, float | None]:
+    idx = [i for i, s in enumerate(samples) if predicate(s)]
+    vals = [rec["values"][i] for i in idx]
+    return _abs_stats(vals)
+
+
+def _fx_profile(samples: list[dict], roles: list[str], full: dict) -> dict:
+    out = {}
+    for role in roles:
+        base_fx = full["params"][f"fx_{role}"]
+        rows = []
+        for factor in (0.90, 0.95, 1.0, 1.05, 1.10):
+            if factor == 1.0:
+                med, _ = _abs_stats(full["values"])
+                rows.append({"factor": factor, "fx": base_fx,
+                             "abs_median": med})
+                continue
+            names, lo, hi, defaults = _param_spec(roles)
+            keep = [k for k, n in enumerate(names) if n != f"fx_{role}"]
+            fixed = base_fx * factor
+            p0 = np.array([full["params"][n] for n in names], float)[keep]
+
+            def residual(vec, _role=role, _keep=keep, _names=names,
+                         _fixed=fixed):
+                params = dict(full["params"])
+                params.update({n: float(v) for n, v in zip(
+                    [_names[k] for k in _keep], vec)})
+                params[f"fx_{_role}"] = _fixed
+                vals = predict(samples, params)
+                return np.asarray([v for v in vals if v is not None], float)
+
+            r = least_squares(residual, p0,
+                              bounds=(np.asarray(lo)[keep],
+                                      np.asarray(hi)[keep]),
+                              x_scale="jac", max_nfev=2000)
+            params = dict(full["params"])
+            params.update({n: float(v) for n, v in zip(
+                [names[k] for k in keep], r.x)})
+            params[f"fx_{role}"] = fixed
+            vals = predict(samples, params)
+            med, _ = _abs_stats(vals)
+            rows.append({"factor": factor, "fx": fixed, "abs_median": med})
+        base = next(r["abs_median"] for r in rows if r["factor"] == 1.0)
+        for r in rows:
+            r["ratio_vs_base"] = (None if base in (None, 0)
+                                  else float(r["abs_median"] / base))
+        out[role] = rows
+    return out
+
+
+def _check_out_path(path: Path) -> Path:
+    resolved = path.resolve()
+    blocked = (X.CAP_DIR.resolve(),
+               (ROOT / "logs" / "m5_seg" / "proving_pool").resolve(),
+               (ROOT / "logs" / "m5_seg" / "trainset_t16v2").resolve(),
+               CAL_DIR.resolve())
+    for root in blocked:
+        try:
+            resolved.relative_to(root)
+        except ValueError:
+            continue
+        raise SystemExit(f"拒绝写入池/采集/标定目录: {resolved}")
+    return resolved
+
+
+def run(attempt: Path) -> dict:
+    samples, cal, load_meta = load_attempt(attempt)
+    if not samples:
+        raise SystemExit("没有可用标定样本")
+    roles = sorted({s["role"] for s in samples})
+    expected_roles = [r for r in (cal.get("roles") or roles)]
+    missing_roles = [r for r in expected_roles if r not in roles]
+    full = fit(samples, roles)
+    if full.get("status") in ("empty", "unknown_missing"):
+        raise SystemExit(f"全数据拟合失败: {full.get('status')}")
+    view_holds = {}
+    for held in roles:
+        train = [i for i, s in enumerate(samples) if s["role"] != held]
+        rec = fit(samples, roles, train_index=train)
+        vals = [rec["values"][i] for i, s in enumerate(samples)
+                if s["role"] == held]
+        view_holds[held] = {
+            "median": _abs_stats(vals)[0], "max": _abs_stats(vals)[1],
+            "params": rec.get("params"), "status": rec.get("status"),
+            "bound_hit": rec.get("bound_hit"),
+        }
+    groups = {
+        "lat_pos": lambda s: s["pose_lateral_m"] > 0,
+        "lat_neg": lambda s: s["pose_lateral_m"] < 0,
+        "yaw_pos": lambda s: s["pose_yaw_deg"] > 0,
+        "yaw_neg": lambda s: s["pose_yaw_deg"] < 0,
+        "center": lambda s: (s["pose_lateral_m"] == 0
+                             and s["pose_yaw_deg"] == 0),
+    }
+    pose_holds = {}
+    for name, pred in groups.items():
+        train = [i for i, s in enumerate(samples) if not pred(s)]
+        hold = [i for i, s in enumerate(samples) if pred(s)]
+        if not hold or not train:
+            pose_holds[name] = {"median": None, "max": None,
+                                "status": "unknown_empty"}
+            continue
+        rec = fit(samples, roles, train_index=train)
+        vals = [rec["values"][i] for i in hold]
+        pose_holds[name] = {
+            "median": _abs_stats(vals)[0], "max": _abs_stats(vals)[1],
+            "status": rec.get("status"), "bound_hit": rec.get("bound_hit"),
+        }
+    profile = _fx_profile(samples, roles, full)
+    view_ok = all(v["median"] is not None and v["median"] <= CAL_MED_MAX
+                  and v["max"] is not None and v["max"] <= CAL_MAX_MAX
+                  for v in view_holds.values())
+    pose_ok = all(v["median"] is None or (
+        v["median"] <= CAL_MED_MAX and v["max"] <= CAL_MAX_MAX)
+        for v in pose_holds.values())
+    fx_ok = all(any(r["factor"] in (0.95, 1.05)
+                    and r["ratio_vs_base"] is not None
+                    and r["ratio_vs_base"] >= FX_PROFILE_RATIO
+                    for r in rows)
+                for rows in profile.values())
+    gz_vals = [v["params"].get("gz_off") for v in view_holds.values()
+               if v.get("params")]
+    gz_range = (max(gz_vals) - min(gz_vals)) if len(gz_vals) >= 2 else None
+    bound = any(v.get("bound_hit") for v in view_holds.values()) or \
+        any(v.get("bound_hit") for v in pose_holds.values()) or \
+        full.get("bound_hit")
+    if missing_roles:
+        verdict = "UNKNOWN"
+        reason = "missing_roles:" + ",".join(missing_roles)
+    elif bound or not view_ok or not pose_ok or not fx_ok:
+        verdict = "NOT_IDENTIFIED"
+        reason = ("bound" if bound else
+                  "view_holdout" if not view_ok else
+                  "pose_holdout" if not pose_ok else "fx_ridge")
+    elif gz_range is not None and gz_range > GZ_RANGE_MAX:
+        verdict = "NOT_IDENTIFIED"
+        reason = "gz_unstable"
+    else:
+        verdict = "CALIBRATED_MULTIVIEW"
+        reason = "view/pose holdout and fx profile pass"
+    return {
+        "schema": SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_head": _git_head(),
+        "prereg": "docs/T16_CALIBRATION_LIVE_PREREG_20261112.md",
+        "tool_sha256": _sha256(Path(__file__)),
+        "attempt": str(attempt),
+        "probe_calibration": cal,
+        "load": load_meta,
+        "n_samples": len(samples),
+        "roles": roles,
+        "full_fit": full,
+        "view_holdout": view_holds,
+        "pose_holdout": pose_holds,
+        "fx_profile": profile,
+        "gz_range": gz_range,
+        "verdict": {"verdict": verdict, "reason": reason},
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--attempt", type=Path, required=True)
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    args = ap.parse_args()
+    out = _check_out_path(args.out)
+    payload = run(args.attempt)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                   encoding="utf-8")
+    print(json.dumps({
+        "out": str(out),
+        "n_samples": payload["n_samples"],
+        "full_params": payload["full_fit"]["params"],
+        "view_holdout": payload["view_holdout"],
+        "verdict": payload["verdict"],
+    }, ensure_ascii=False, indent=1))
+
+
+if __name__ == "__main__":
+    main()

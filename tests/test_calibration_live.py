@@ -1,0 +1,133 @@
+# -*- coding: utf-8 -*-
+"""独立标定 live：姿态生成、roll 视角往返、合成多视角拟合、路径保护。"""
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _probe():
+    spec = importlib.util.spec_from_file_location(
+        "m5_pairing_probe_cal_test",
+        str(ROOT / "scripts" / "m5_pairing_probe.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _fitmod():
+    spec = importlib.util.spec_from_file_location(
+        "m5_calibration_multiview_fit_test",
+        str(ROOT / "scripts" / "m5_calibration_multiview_fit.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_calibration_poses_unique_and_expected():
+    p = _probe()
+    poses = p.calibration_poses((10.0, 14.0, 18.0, 26.0),
+                                (-2.0, 0.0, 2.0), (-6.0, 0.0, 6.0))
+    assert len(poses) == 12
+    keys = {(x["station_m"], x["lateral_m"], x["yaw_deg"]) for x in poses}
+    assert len(keys) == 12
+    assert (18.0, 0.0, 0.0) in keys
+    assert (18.0, 2.0, 6.0) in keys
+
+
+def _rec(role="front_main", heading=0.0):
+    from beamng_autopilot.vision.ring import CAMERA_RING
+    mount = next(m for m in CAMERA_RING if m.role == role)
+    return {
+        "role": role, "pos": np.zeros(3), "heading": heading,
+        "mount_offset": np.asarray(mount.offset, float),
+        "mount_fwd": np.asarray(mount.fwd_local, float),
+        "mount_up": np.asarray(mount.up_local, float),
+        "fov_deg": float(mount.fov_deg),
+    }
+
+
+def test_rolled_view_projection_roundtrip():
+    f = _fitmod()
+    rec = _rec("front_main")
+    view = f.declared_view(rec)
+    params = {"fx_front_main": view["fx"], "cx_front_main": view["cx"],
+              "roll_off_front_main": 90.0}
+    pts = np.array([[10.0, 2.0, 0.0], [20.0, -2.0, 0.0]])
+    u, v, ok = f.project(rec, view, params, pts)
+    assert ok.all()
+    world = f.back_project(rec, view, params, np.column_stack([u, v]), 0.0)
+    assert np.isfinite(world).all()
+    assert np.allclose(world[:, 2], 0.0, atol=1e-9)
+    assert np.allclose(world[:, 0], pts[:, 0], atol=1e-6)
+    assert np.allclose(world[:, 1], pts[:, 1], atol=1e-6)
+
+
+def _synthetic_sample(role, lat, fx, cx):
+    f = _fitmod()
+    rec = _rec(role)
+    view = f.declared_view(rec)
+    nodes = np.array([[x, lat, 0.0] for x in np.linspace(6.0, 24.0, 15)])
+    params = {f"fx_{role}": fx, f"cx_{role}": cx}
+    u, v, ok = f.project(rec, view, params, nodes)
+    assert ok.all()
+    pixels, owner = [], []
+    for k in range(len(nodes) - 1):
+        for t in np.linspace(0.0, 1.0, 24):
+            p = nodes[k] * (1 - t) + nodes[k + 1] * t
+            pu, pv, pok = f.project(rec, view, params, p[None, :])
+            if pok[0]:
+                pixels.append([pu[0], pv[0]])
+                owner.append(k)
+    return {
+        "rec": rec, "view": view, "nodes": nodes[:-1],
+        "normal": np.array([0.0, 1.0]), "z_plane": 0.0,
+        "pixels": np.asarray(pixels, float),
+        "pixel_node": np.asarray(owner, np.int32),
+    }
+
+
+def test_measure_and_fit_synthetic_multiview():
+    f = _fitmod()
+    roles = ["front_main", "front_narrow", "front_fisheye"]
+    true = {
+        "front_main": (330.0, 272.0),
+        "front_narrow": (650.0, 272.0),
+        "front_fisheye": (120.0, 272.0),
+    }
+    samples = []
+    for pi, (lat_l, lat_r) in enumerate(((0.9, -2.7), (1.1, -2.5))):
+        for role in roles:
+            fx, cx = true[role]
+            for line_role, lat in (("left", lat_l), ("right", lat_r)):
+                samples.append({
+                    "pose_index": pi, "role": role, "line_role": line_role,
+                    "value": 0.0,
+                    "values": [0.0, 0.0],
+                    "sample": _synthetic_sample(role, lat, fx, cx),
+                    "pose_station_m": 18.0, "pose_lateral_m": 0.0,
+                    "pose_yaw_deg": 0.0,
+                })
+    # 用真实参数测量，残差应接近 0；再用全模型拟合。
+    for s in samples:
+        role = s["role"]
+        fx, cx = true[role]
+        val = f.measure(s["sample"], {f"fx_{role}": fx,
+                                      f"cx_{role}": cx, "gz_off": 0.0})
+        assert val is not None
+        assert abs(val) < 0.05
+    rec = f.fit(samples, roles)
+    assert rec["status"] in (1, 2, 3, 4)
+    med, _ = f._abs_stats(rec["values"])
+    assert med < 0.05
+
+
+def test_guard_refuses_pool_and_calibration_dirs():
+    f = _fitmod()
+    with pytest.raises(SystemExit):
+        f._check_out_path(ROOT / "logs" / "m5_seg" / "proving_pool" / "x.json")
+    with pytest.raises(SystemExit):
+        f._check_out_path(ROOT / "logs" / "m5_seg" / "calibration_live" / "x.json")
