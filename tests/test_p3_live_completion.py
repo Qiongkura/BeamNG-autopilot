@@ -77,3 +77,34 @@ def test_guard_refuses_pool_and_capture(tmp_path):
     with pytest.raises(SystemExit):
         m.L._guard_out(ROOT / "logs" / "m5_seg" / "proving_pool" / "x.json")
     assert m.L._guard_out(tmp_path / "x.json") == (tmp_path / "x.json").resolve()
+
+
+def test_analyze_cell_maps_classify_category(tmp_path, monkeypatch):
+    """分类器返回键是 category；analyze_cell 必须写入 primary。"""
+    import numpy as np
+    m = _mod()
+    frames = tmp_path / "probe.frames"
+    frames.mkdir()
+    np.savez_compressed(
+        frames / "frame_00000.npz", frame=np.zeros((2, 2, 3), np.uint8),
+        pos=np.array([0.0, 0.0, 100.0]), heading=0.0,
+        cam=np.array([None], dtype=object))
+    (tmp_path / "probe.built.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(m.X, "validate_built_lines", lambda doc: [])
+    monkeypatch.setattr(m.X, "geometry_from_built", lambda lines: [])
+    monkeypatch.setattr(
+        m.X, "label_and_gate_frame",
+        lambda *a, **k: {"ok": False,
+                         "reasons": ["left_component_span_or_missing"],
+                         "metrics": {}})
+    monkeypatch.setattr(m.P3, "reason_flags", lambda reasons: ["component"])
+    monkeypatch.setattr(
+        m.P3, "classify_rejected",
+        lambda reasons, metrics: {"category": "component",
+                                  "flags": ["component"],
+                                  "flag_count": 1,
+                                  "component_subcause": "left_span_short"})
+    out = m.analyze_cell({"frames_dir": str(frames)})
+    assert out["kept"] == 0
+    assert out["frames"][0]["primary"] == "component"
+    assert out["by_component_subcause"] == {"left_span_short": 1}

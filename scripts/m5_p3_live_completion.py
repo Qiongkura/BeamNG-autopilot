@@ -70,7 +70,7 @@ def analyze_cell(rec: dict) -> dict:
             "file": fp.name, "ok": bool(g.get("ok")),
             "reasons": reasons,
             "flags": P3.reason_flags(reasons),
-            "primary": cls["primary"],
+            "primary": cls["category"],
             "component_subcause": cls["component_subcause"],
             "metrics": g.get("metrics"),
         })
