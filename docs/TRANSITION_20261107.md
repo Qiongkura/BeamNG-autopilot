@@ -84,7 +84,9 @@ beamng_autopilot/
                           # _scenario_road_reference(433) / _setup_scenario_and_env(2436) /
                           # drive循环帧保存 _save_probe_frame(419, 调用点在 drive 循环 frames+=1 后)
   lane/pairing.py         # 配对：_best_vision_pair / _resolve_pair_world_geometry /
-                          #   BEAMNG_THIN_MERGE(默认关) / BEAMNG_PAIR_WIDTH_NEAR(默认关)
+                          #   BEAMNG_THIN_MERGE(默认关) /
+                          #   BEAMNG_PAIR_WIDTH_NEAR(默认关；亦可用
+                          #   PairingResearchPolicy.width_near_allow 显式开启)
   lane/constants.py       # LANE_* 常量（LANE_PAIR_WIDTH_NEAR_M=10）
   lane/reference.py       # _lane_gate_verdict：strict 侧向门（side/corner/heading）
   vision/segmentation.py  # Segmenter/EnsembleSegmenter；default_model_path()=fail-closed；
@@ -294,7 +296,10 @@ git push origin HEAD
      `--build-sites` 会继续用 80m 固定参考窗口（§6.3 边界）。
 5. ~~strict 场景参考 fail-closed（§6.3）+ 负例测试~~（✅ 2026-11-11，离线门禁全过；未 live 复跑）。
 6. ~~**[需 live] 2 seed 混练**（v28_sslA 起步，原池:新池=1:1）→ 重跑 12 格 + 原 4 折 + P 折~~（✅ 2026-11-11 已完成 2 seed × 4 折 + P 折；**负结果**：原域中位 −2.2pp，P 折 +2.5pp < +5pp 门，不晋级；12 格未用混练模型重跑。见 `T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md` §43）。
-7. 全绿后才谈：集成默认化（需用户确认）、默认模型归位、`BEAMNG_PAIR_WIDTH_NEAR` 工程化。
+7. **第 7 步（未全执行）**：`BEAMNG_PAIR_WIDTH_NEAR` 已提升为
+   `PairingResearchPolicy.width_near_allow`（默认关、env 兼容，2026-11-12）；
+   集成默认化（需用户确认）与默认模型归位**未做**——第 6 步未过晋级门，
+   且用户尚未确认进入第 7 步。全绿后才谈。
 
 ## 11. 与用户的协作约定
 
