@@ -3,17 +3,19 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **330** 篇：交接 5 / 其它 89 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 98 / 计划 12 / 设计 2 / 证据 3 / 评审 8 / 预注册 79；预注册↔结果已配对 **128** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **332** 篇：交接 5 / 其它 89 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 99 / 计划 12 / 设计 2 / 证据 3 / 评审 8 / 预注册 80；预注册↔结果已配对 **130** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（227）
+## T16（229）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | 2026-11-12 | 证据 | [T16_EXPORT_EVIDENCE_AUDIT_20261112.md](T16_EXPORT_EVIDENCE_AUDIT_20261112.md) | T16 导出证据与残差门审计（2026-11-12） |  | 2 |
 | 2026-11-12 | 预注册 | [T16_P2_OFFLINE_VERIFY_PREREG_20261112.md](T16_P2_OFFLINE_VERIFY_PREREG_20261112.md) | T16 P2 离线独立核实预注册（2026-11-12） | ↔ T16_P2_OFFLINE_VERIFY_RESULT_20261112 | 1 |
 | 2026-11-12 | 结果 | [T16_P2_OFFLINE_VERIFY_RESULT_20261112.md](T16_P2_OFFLINE_VERIFY_RESULT_20261112.md) | T16 P2 离线独立核实结果（2026-11-12） | ↔ T16_P2_OFFLINE_VERIFY_PREREG_20261112 | 1 |
+| 2026-11-12 | 预注册 | [T16_P3_OFFLINE_FAILURE_PREREG_20261112.md](T16_P3_OFFLINE_FAILURE_PREREG_20261112.md) | T16 P3 离线失败分类预注册（2026-11-12） | ↔ T16_P3_OFFLINE_FAILURE_RESULT_20261112 | 1 |
+| 2026-11-12 | 结果 | [T16_P3_OFFLINE_FAILURE_RESULT_20261112.md](T16_P3_OFFLINE_FAILURE_RESULT_20261112.md) | T16 P3 离线失败分类结果（2026-11-12） | ↔ T16_P3_OFFLINE_FAILURE_PREREG_20261112 | 1 |
 | 2026-11-12 | 结果 | [T16_PROVING_CAPTURE_STEP4_RESULT_20261112.md](T16_PROVING_CAPTURE_STEP4_RESULT_20261112.md) | T16 试车场 40 格采集 + 导出（§10 第 4 步，2026-11-12） |  | 2 |
 | 2026-11-12 | 其它 | [T16_PROVING_GROUND_CONDITIONS_RECHECK_20261112.md](T16_PROVING_GROUND_CONDITIONS_RECHECK_20261112.md) | T16 试车场静止条件实验：§6.4 复核（2026-11-12） |  | 2 |
 | 2026-11-12 | 审计 | [T16_RESIDUAL_GATE_AUDIT_20261112.md](T16_RESIDUAL_GATE_AUDIT_20261112.md) | T16 左线残差门协议对照审计（2026-11-12） |  | 3 |
