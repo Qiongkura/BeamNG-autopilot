@@ -120,6 +120,35 @@ def fixed_fx_profile(cal, samples: list[dict], fx_values) -> list[dict]:
     return [_fit_cx_gz(cal, samples, keys, float(fx)) for fx in fx_values]
 
 
+def loso_fixed_fx(cal, samples: list[dict], fx_values) -> list[dict]:
+    """固定 fx，只在训练站拟合 cx/gz，留出站预测；检验脊是否可迁移。"""
+    out = []
+    for fx in fx_values:
+        sites = {}
+        for held in cal.SITES:
+            train = tuple(s for s in cal.SITES if s != held)
+            keys = [cal._sample_key(s, r) for s in train
+                    for r in ("left", "right")]
+            rec = _fit_cx_gz(cal, samples, keys, float(fx))
+            values = cal.predict(samples, {"fx": rec["fx"], "cx": rec["cx"],
+                                           "gz_off": rec["gz_off"]})
+            held_vals = [abs(values[cal._sample_key(held, r)])
+                         for r in ("left", "right")]
+            sites[held] = {
+                "mean_abs": float(np.mean(held_vals)),
+                "max_abs": float(np.max(held_vals)),
+                "cx": rec["cx"], "gz_off": rec["gz_off"],
+            }
+        means = [v["mean_abs"] for v in sites.values()]
+        out.append({
+            "fx": float(fx),
+            "held_site_mean_abs_median": float(np.median(means)),
+            "held_site_mean_abs_max": float(np.max(means)),
+            "sites": sites,
+        })
+    return out
+
+
 def _fit_vp(cal, samples: list[dict], keys: list[str], vp_u: float,
             yaw_deg: float) -> dict:
     tn = float(np.tan(np.deg2rad(yaw_deg)))
@@ -172,10 +201,12 @@ def run(cal, fx_values=DEFAULT_FX, vp_u=DEFAULT_VP_U,
         },
         "n_samples": len(samples),
         "fixed_fx_profile": fixed_fx_profile(cal, samples, fx_values),
+        "loso_fixed_fx": loso_fixed_fx(cal, samples, fx_values),
         "vp_constrained": vp_profile(cal, samples, vp_u, yaw_degrees),
         "notes": [
             "事后敏感性检查，不属于预注册判定；不改变 CALIBRATED 标签。",
             "固定 fx 剖面若在宽 fx 范围内残差都小，说明 fx/gz 不可识别。",
+            "loso_fixed_fx 在训练站拟合 cx/gz，预测留出站；检验脊的可迁移性。",
             "消失点约束用既有诊断的 u≈275.5、ego-线夹角 1.44°；"
             "未重新测量 VP。",
             "只读现有 noon_clear 帧；不写池/采集/训练集。",

@@ -225,3 +225,14 @@ def test_fixed_fx_profile_reports_finite_values():
     profile = s.fixed_fx_profile(m, samples, [316.2916, 360.0])
     assert len(profile) == 2
     assert all(np.isfinite(p["abs_median"]) for p in profile)
+
+
+def test_loso_fixed_fx_reports_finite_values():
+    m = _mod()
+    s = _sens()
+    samples = _synthetic_samples(m)
+    profile = s.loso_fixed_fx(m, samples, [316.2916, 360.0])
+    assert len(profile) == 2
+    assert all(np.isfinite(p["held_site_mean_abs_median"])
+               for p in profile)
+    assert all(set(p["sites"]) == set(m.SITES) for p in profile)
