@@ -178,9 +178,11 @@ git push origin HEAD
   3. 参考线前端按 `scene.lines[].nodes` 的实际生成长度裁剪；
   4. 每 tick 检查剩余前向弧长，驶出场景末端即刹停
      （`termination=scenario_reference_exhausted`），不再让 `local_route` 合成直线。
-- 已知边界：没有 `scene.lines[].nodes` 的手写最小 JSON（如 `gridmap_scene.json`）
-  无法从文件推断生成长度，仍沿用原 80m 窗口；这类场景要 fail-closed 需在 JSON 里补
-  节点或长度字段。
+- 已知边界：没有 `scene.lines[].nodes` 的手写最小 JSON 无法从文件推断生成
+  长度。已支持可选 `scene.length_m`（`7945131`）：无节点时按声明长度裁剪，
+  非法/非正值忽略，有节点仍以节点末端为准；采集 `site_doc` 已声明 50m
+  （`abeb61b`）。现有运行时文件 `logs/m5_seg/gridmap_scene.json` 仍无该字段
+  （日志产物未动），所以这类老场景在补字段前仍沿用 80m 窗口。
 - 验证：`tests/test_fsd_drive_helpers.py` 新增 6 项（裁剪/耗尽/strict 拒绝/失败记录）；
   fsd_drive 相关 115 项、离线 `ALL PASS`、T16 7 组 `PASS`、债务棘轮 `OK`。
   **未做实车复跑**（本次无 live 预算）；离线只证明判据与分支，真实制动距离仍需 live 验证。
