@@ -382,7 +382,10 @@ def _fx_profile(samples: list[dict], roles: list[str], full: dict) -> dict:
     for role in roles:
         base_fx = full["params"][f"fx_{role}"]
         rows = []
-        for factor in (0.90, 0.95, 1.0, 1.05, 1.10):
+        # 预注册判据只读 ±5%/±10%；±15%/±20% 仅用于检查脊外是否
+        # 还有第二个低残差盆地，不参与判定。
+        for factor in (0.80, 0.85, 0.90, 0.95, 1.0, 1.05, 1.10,
+                       1.15, 1.20, 1.25):
             if factor == 1.0:
                 med, _ = _abs_stats(full["values"])
                 rows.append({"factor": factor, "fx": base_fx,
@@ -436,12 +439,15 @@ def _check_out_path(path: Path) -> Path:
     return resolved
 
 
-def run(attempt: Path) -> dict:
+def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
     samples, cal, load_meta = load_attempt(attempt)
+    if roles_filter:
+        samples = [s for s in samples if s["role"] in roles_filter]
     if not samples:
         raise SystemExit("没有可用标定样本")
     roles = sorted({s["role"] for s in samples})
-    expected_roles = [r for r in (cal.get("roles") or roles)]
+    expected_roles = [r for r in (cal.get("roles") or roles)
+                      if not roles_filter or r in roles_filter]
     missing_roles = [r for r in expected_roles if r not in roles]
     full = fit(samples, roles)
     if full.get("status") in ("empty", "unknown_missing"):
@@ -478,6 +484,7 @@ def run(attempt: Path) -> dict:
         pose_holds[name] = {
             "median": _abs_stats(vals)[0], "max": _abs_stats(vals)[1],
             "status": rec.get("status"), "bound_hit": rec.get("bound_hit"),
+            "params": rec.get("params"),
         }
     profile = _fx_profile(samples, roles, full)
     view_ok = all(v["median"] is not None and v["median"] <= CAL_MED_MAX
@@ -511,6 +518,35 @@ def run(attempt: Path) -> dict:
     else:
         verdict = "CALIBRATED_MULTIVIEW"
         reason = "view/pose holdout and fx profile pass"
+    profile_5 = {
+        role: max((r["ratio_vs_base"] for r in rows
+                   if r["factor"] in (0.95, 1.05)
+                   and r["ratio_vs_base"] is not None), default=None)
+        for role, rows in profile.items()
+    }
+    pose_params = [v.get("params") for v in pose_holds.values()
+                   if v.get("params")]
+    param_ranges = {}
+    if pose_params:
+        for name in pose_params[0]:
+            vals = [p[name] for p in pose_params if name in p]
+            if len(vals) >= 2:
+                param_ranges[name] = float(max(vals) - min(vals))
+    declared = {r: _role_fx(r) for r in roles}
+    fx_close = all(abs(full["params"][f"fx_{r}"] - declared[r]) / declared[r]
+                   <= 0.05 for r in roles)
+    ridge_weakened = bool(
+        pose_ok and fx_close and all(
+            v is not None and v >= 1.30 for v in profile_5.values()))
+    partial = {
+        "pose_holdout_pass": bool(pose_ok),
+        "fx_profile_5pct": profile_5,
+        "param_ranges": param_ranges,
+        "fx_within_5pct_of_declared": bool(fx_close),
+        "ridge_weakened": ridge_weakened,
+        "note": ("预注册判据未通过时，仅用这些相对量描述退化是否减弱；"
+                 "不改变 verdict，也不作为门禁/标签依据。"),
+    }
     return {
         "schema": SCHEMA,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -527,6 +563,7 @@ def run(attempt: Path) -> dict:
         "pose_holdout": pose_holds,
         "fx_profile": profile,
         "gz_range": gz_range,
+        "partial_identification": partial,
         "verdict": {"verdict": verdict, "reason": reason},
     }
 
@@ -534,10 +571,12 @@ def run(attempt: Path) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--attempt", type=Path, required=True)
+    ap.add_argument("--roles", nargs="+", default=None,
+                    help="只用这些视角（默认全部；鱼眼不是针孔，建议排除）")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = ap.parse_args()
     out = _check_out_path(args.out)
-    payload = run(args.attempt)
+    payload = run(args.attempt, args.roles)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")
