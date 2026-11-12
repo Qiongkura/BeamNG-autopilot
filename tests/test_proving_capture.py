@@ -167,6 +167,8 @@ def test_site_doc_is_proving_lane():
     assert doc["scene_type"] == "proving_lane"
     assert doc["capture"]["split"] == "train"
     assert len(doc["scene"]["lines"]) == 2
+    # node-less scene: declared length lets the strict reference clip (§6.3)
+    assert doc["scene"]["length_m"] == m.PROVING_LANE_LENGTH_M > 0
 
 
 def test_cell_args_and_unknown():

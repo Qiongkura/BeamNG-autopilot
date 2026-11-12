@@ -102,6 +102,11 @@ V2_SITES = ("S4", "S5", "S6", "S7", "S8", "S9")
 
 CELLS_PER_SITE = 12
 
+#: 贴花线由 m5_controlled_scenes 沿 dir 生成 50m（LINE_NODE_SPAN_M）。
+#: site JSON 没有 nodes，显式写 length_m，strict 参考线才能按实际道路末端
+#: 裁剪（TRANSITION_20261107 §6.3 的 node-less 边界）。
+PROVING_LANE_LENGTH_M = 50.0
+
 
 def site_doc(site: str) -> dict:
     """站点 -> 探针可读的场景 JSON（right_lane 由 CLI 约定给定）。"""
@@ -115,6 +120,7 @@ def site_doc(site: str) -> dict:
             "mid": [float(x) for x in s["mid"]],
             "dir": [float(x) for x in s["dir"]],
             "half_width_m": 3.5,
+            "length_m": PROVING_LANE_LENGTH_M,
             "slope_pct": 0.0,
             "curve_deg": 0.0,
             "lines": [{"role": "left", "nodes": []},
