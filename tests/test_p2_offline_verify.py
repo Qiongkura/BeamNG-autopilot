@@ -178,6 +178,17 @@ def test_right_lateral_identity_and_material_report():
     assert r4["values"]["same_render_priority"] is True
 
 
+def test_right_missing_width_or_material_fails():
+    m = _mod()
+    doc, built = _doc_built()
+    for key in ("width_m", "material"):
+        broken = copy.deepcopy(built)
+        for line in broken["lines"]:
+            line.pop(key, None)
+        checks = m.check_right({"site_json": doc, "built": broken})
+        assert _status(checks)["R-4"] == "FAIL", key
+
+
 def test_right_wrong_lateral_fails():
     m = _mod()
     doc, built = _doc_built()

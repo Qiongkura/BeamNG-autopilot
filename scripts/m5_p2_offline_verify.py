@@ -421,9 +421,14 @@ def check_right(loaded: dict) -> list[dict]:
             for role, line in by_role.items()
         }
         width_ok = all(
-            abs(float(a["width_m"]) - 0.225) <= 1e-9
-            for a in attrs.values() if a.get("width_m") is not None)
-        same_mat = len({a.get("material") for a in attrs.values()}) == 1
+            a.get("width_m") is not None
+            and abs(float(a["width_m"]) - 0.225) <= 1e-9
+            for a in attrs.values())
+        same_mat = (len(attrs) == 2
+                    and all(a.get("material") is not None
+                            for a in attrs.values())
+                    and len({a.get("material")
+                             for a in attrs.values()}) == 1)
         same_priority = len({a.get("render_priority")
                              for a in attrs.values()}) == 1
         same_drive = len({a.get("drivability")
