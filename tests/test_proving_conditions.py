@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """试车场静止条件实验 runner：格名/门限/环境读回（fail-closed）。"""
 import importlib.util
+import json
 from pathlib import Path
 
 
@@ -144,6 +145,31 @@ def test_run_handles_cell_timeout_and_continues(tmp_path, monkeypatch, capsys):
     assert rows[0]["cell"] == "gridmap_dawn_clear"
     assert rows[0]["rc"] == -9 and rows[0]["timeout"] is True
     assert rows[1]["rc"] == 0
+
+
+def test_run_writes_to_explicit_out_dir_without_touching_default(
+        tmp_path, monkeypatch):
+    """§6.4 重核写新目录：旧格产物与 sentinel 都不能被碰。"""
+    m = _mod()
+    default = tmp_path / "old"
+    default.mkdir()
+    sentinel = default / "keep.json"
+    sentinel.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(m, "OUT_DIR", default)
+    monkeypatch.setattr(m, "_run_cell_process",
+                        lambda *a, **k: (0, "ok out", "", False))
+    new = tmp_path / "recheck"
+    assert m.run("clear", cell_timeout_s=1.0, out_dir=new) == 0
+    assert (new / "gridmap_dawn_clear.probe.log").exists()
+    assert not (default / "gridmap_dawn_clear.probe.log").exists()
+    assert sentinel.read_text(encoding="utf-8") == "{}"
+
+
+def test_score_writes_table_to_explicit_out_dir(tmp_path):
+    m = _mod()
+    assert m.score(out_dir=tmp_path) == 0
+    table = json.loads((tmp_path / "conditions_table.json").read_text("utf-8"))
+    assert table["counts"]["UNKNOWN"] == 12
 
 
 def test_timeout_path_kills_whole_process_tree(monkeypatch):

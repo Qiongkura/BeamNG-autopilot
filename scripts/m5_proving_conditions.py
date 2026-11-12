@@ -11,6 +11,13 @@ TOD×天气上变化。**静止采集**：不要求驾驶（试车场目前无�
     .venv\\Scripts\\python.exe scripts/m5_proving_conditions.py --run
     .venv\\Scripts\\python.exe scripts/m5_proving_conditions.py --score
 
+§6.4 重核必须写新目录，保留旧证据（`--run` 会跳过已存在的格）::
+
+    .venv\\Scripts\\python.exe scripts/m5_proving_conditions.py --run \\
+        --out-dir logs/m5_seg/proving_conditions_recheck_20261112
+    .venv\\Scripts\\python.exe scripts/m5_proving_conditions.py --score \\
+        --out-dir logs/m5_seg/proving_conditions_recheck_20261112
+
 纪束：产物只落 logs/；环境应用读回失败 → UNKNOWN（fail-closed）；
 不降门、不改默认、不晋级模型。
 """
@@ -62,11 +69,17 @@ def _cell_name(tod: str, wx: str) -> str:
     return f"gridmap_{tod}_{wx}"
 
 
-def plan() -> int:
+def _out_dir(out_dir: Path | str | None) -> Path:
+    """显式目录优先；None 用默认目录（重核写新目录以保留旧证据）。"""
+    return OUT_DIR if out_dir is None else Path(out_dir)
+
+
+def plan(out_dir: Path | str | None = None) -> int:
+    target = _out_dir(out_dir)
     print(f"{'cell':28s} {'tod':6s} {'weather':8s} out")
     for tod_name, tod, wx_name, preset in _cells():
         name = _cell_name(tod_name, wx_name)
-        print(f"{name:28s} {tod:6s} {wx_name:8s} {OUT_DIR / (name + '.json')}")
+        print(f"{name:28s} {tod:6s} {wx_name:8s} {target / (name + '.json')}")
     print(f"共 {len(list(_cells()))} 格；配置 {PROVING_ENV}")
     return 0
 
@@ -168,13 +181,15 @@ def _run_cell_process(cmd: list[str], *, timeout_s: float):
 
 
 def run(preset_filter: str | None = None, *,
-        cell_timeout_s: float = DEFAULT_CELL_TIMEOUT_S) -> int:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+        cell_timeout_s: float = DEFAULT_CELL_TIMEOUT_S,
+        out_dir: Path | str | None = None) -> int:
+    target = _out_dir(out_dir)
+    target.mkdir(parents=True, exist_ok=True)
     rows = []
     for tod_name, tod, wx_name, preset in _cells():
         if preset_filter and wx_name != preset_filter:
             continue
-        out = OUT_DIR / (_cell_name(tod_name, wx_name) + ".json")
+        out = target / (_cell_name(tod_name, wx_name) + ".json")
         if out.exists():
             print(f"[skip] {out.name} 已存在")
             continue
@@ -185,7 +200,7 @@ def run(preset_filter: str | None = None, *,
             _cell_cmd(tod, preset, out), timeout_s=float(cell_timeout_s))
         # 注意：探针自己会写 <out>.run.log（内含 drive 的 environment 读回）；
         # runner 的 stdout 必须另存，否则会把环境证据覆盖掉（2026-11-05 踩过）。
-        (OUT_DIR / (out.stem + ".probe.log")).write_text(
+        (target / (out.stem + ".probe.log")).write_text(
             stdout + "\n--- stderr ---\n" + stderr
             + (f"\n--- timeout ({float(cell_timeout_s):.1f}s) ---\n"
                if timed_out else ""),
@@ -315,11 +330,12 @@ def _score_cell(report: dict, log_path: Path) -> dict:
     }
 
 
-def score() -> int:
+def score(out_dir: Path | str | None = None) -> int:
+    target = _out_dir(out_dir)
     table = {}
     for tod_name, _tod, wx_name, _preset in _cells():
         name = _cell_name(tod_name, wx_name)
-        rep_path = OUT_DIR / (name + ".json")
+        rep_path = target / (name + ".json")
         if not rep_path.exists():
             table[name] = {"status": "UNKNOWN", "reasons": ["no_report"]}
             continue
@@ -329,7 +345,7 @@ def score() -> int:
             table[name] = {"status": "UNKNOWN",
                            "reasons": [f"bad_report:{exc}"]}
             continue
-        table[name] = _score_cell(report, OUT_DIR / (name + ".run.log"))
+        table[name] = _score_cell(report, target / (name + ".run.log"))
     counts: dict[str, int] = {}
     for v in table.values():
         counts[v["status"]] = counts.get(v["status"], 0) + 1
@@ -338,11 +354,11 @@ def score() -> int:
                "gates": {"true_rate": PASS_TRUE_RATE,
                          "cert_both": PASS_CERT_BOTH,
                          "min_ticks": MIN_TICKS}}
-    (OUT_DIR / "conditions_table.json").write_text(
+    (target / "conditions_table.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     for name, row in table.items():
         print(f"{name:32s} {row['status']:8s} {row.get('reasons')}")
-    print("counts", counts, "->", OUT_DIR / "conditions_table.json")
+    print("counts", counts, "->", target / "conditions_table.json")
     return 0
 
 
@@ -358,12 +374,16 @@ def main() -> int:
     ap.add_argument("--cell-timeout-s", type=float,
                     default=DEFAULT_CELL_TIMEOUT_S,
                     help="单格硬超时秒数（默认 480s）")
+    ap.add_argument("--out-dir", type=Path, default=None,
+                    help="产物目录（默认 logs/m5_seg/proving_conditions；"
+                         "§6.4 重核写新目录以保留旧证据）")
     args = ap.parse_args()
     if args.plan:
-        return plan()
+        return plan(args.out_dir)
     if args.run:
-        return run(args.weather, cell_timeout_s=args.cell_timeout_s)
-    return score()
+        return run(args.weather, cell_timeout_s=args.cell_timeout_s,
+                   out_dir=args.out_dir)
+    return score(args.out_dir)
 
 
 if __name__ == "__main__":
