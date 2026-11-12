@@ -205,6 +205,41 @@ def test_multi_site_analysis_groups_sites_and_holdout():
         assert rec["median"] < 0.05
 
 
+def test_stage2_four_view_four_site_analysis_path():
+    f = _fitmod()
+    roles = ["front_main", "front_narrow", "cal_high", "cal_roll"]
+    true = {
+        "front_main": (330.0, 272.0),
+        "front_narrow": (650.0, 272.0),
+        "cal_high": (330.0, 272.0),
+        "cal_roll": (330.0, 272.0),
+    }
+    sites = ("S1", "S2", "S3", "P")
+    samples = []
+    for site in sites:
+        for pi, station in enumerate((10.0, 18.0)):
+            for role in roles:
+                fx, cx = true[role]
+                for line_role, lat in (("left", 0.9), ("right", -2.7)):
+                    samples.append({
+                        "site": site, "pose_index": pi, "role": role,
+                        "line_role": line_role, "value": 0.0,
+                        "values": [0.0, 0.0],
+                        "sample": _synthetic_sample(role, lat, fx, cx),
+                        "pose_station_m": station, "pose_lateral_m": 0.0,
+                        "pose_yaw_deg": 0.0,
+                    })
+    payload = f._analyze(
+        samples, {"roles": roles}, {"errors": [], "n_frames": 32}, None,
+        {"attempts": list(sites)}, "test")
+    assert payload["sites"] == sorted(sites)
+    assert set(payload["site_holdout"]) == set(sites)
+    assert payload["partial_identification"]["site_holdout_pass"] is True
+    assert payload["partial_identification"]["site_stability_pass"] is True
+    assert payload["site_stability"]["gz_range"] is not None
+    assert payload["site_stability"]["gz_range"] < 0.05
+
+
 def test_capture_cmd_uses_equals_for_negative_csv():
     spec = importlib.util.spec_from_file_location(
         "m5_calibration_capture_test",
