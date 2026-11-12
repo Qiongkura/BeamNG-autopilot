@@ -3,17 +3,19 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **336** 篇：交接 5 / 其它 89 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 100 / 计划 12 / 设计 2 / 证据 3 / 评审 8 / 预注册 83；预注册↔结果已配对 **132** 篇；**39** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **338** 篇：交接 5 / 其它 89 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 102 / 计划 12 / 设计 2 / 证据 3 / 评审 8 / 预注册 83；预注册↔结果已配对 **136** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（233）
+## T16（235）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | 2026-11-12 | 证据 | [T16_EXPORT_EVIDENCE_AUDIT_20261112.md](T16_EXPORT_EVIDENCE_AUDIT_20261112.md) | T16 导出证据与残差门审计（2026-11-12） |  | 2 |
-| 2026-11-12 | 预注册 | [T16_P2_LIVE_RIGHTLINE_PREREG_20261112.md](T16_P2_LIVE_RIGHTLINE_PREREG_20261112.md) | T16 P2 live：右线对象分离对照预注册（2026-11-12） |  | 0 |
-| 2026-11-12 | 预注册 | [T16_P2_LIVE_S5_PREREG_20261112.md](T16_P2_LIVE_S5_PREREG_20261112.md) | T16 P2 live：S-5 指令航向 vs 实际航向复核预注册（2026-11-12） |  | 0 |
+| 2026-11-12 | 预注册 | [T16_P2_LIVE_RIGHTLINE_PREREG_20261112.md](T16_P2_LIVE_RIGHTLINE_PREREG_20261112.md) | T16 P2 live：右线对象分离对照预注册（2026-11-12） | ↔ T16_P2_LIVE_RIGHTLINE_RESULT_20261112 | 1 |
+| 2026-11-12 | 结果 | [T16_P2_LIVE_RIGHTLINE_RESULT_20261112.md](T16_P2_LIVE_RIGHTLINE_RESULT_20261112.md) | T16 P2 live：右线对象分离对照结果（2026-11-12） | ↔ T16_P2_LIVE_RIGHTLINE_PREREG_20261112 | 2 |
+| 2026-11-12 | 预注册 | [T16_P2_LIVE_S5_PREREG_20261112.md](T16_P2_LIVE_S5_PREREG_20261112.md) | T16 P2 live：S-5 指令航向 vs 实际航向复核预注册（2026-11-12） | ↔ T16_P2_LIVE_S5_RESULT_20261112 | 1 |
+| 2026-11-12 | 结果 | [T16_P2_LIVE_S5_RESULT_20261112.md](T16_P2_LIVE_S5_RESULT_20261112.md) | T16 P2 live：S-5 指令/实际航向复核结果（2026-11-12） | ↔ T16_P2_LIVE_S5_PREREG_20261112 | 2 |
 | 2026-11-12 | 预注册 | [T16_P2_OFFLINE_VERIFY_PREREG_20261112.md](T16_P2_OFFLINE_VERIFY_PREREG_20261112.md) | T16 P2 离线独立核实预注册（2026-11-12） | ↔ T16_P2_OFFLINE_VERIFY_RESULT_20261112 | 1 |
 | 2026-11-12 | 结果 | [T16_P2_OFFLINE_VERIFY_RESULT_20261112.md](T16_P2_OFFLINE_VERIFY_RESULT_20261112.md) | T16 P2 离线独立核实结果（2026-11-12） | ↔ T16_P2_OFFLINE_VERIFY_PREREG_20261112 | 3 |
 | 2026-11-12 | 预注册 | [T16_P3_OFFLINE_FAILURE_PREREG_20261112.md](T16_P3_OFFLINE_FAILURE_PREREG_20261112.md) | T16 P3 离线失败分类预注册（2026-11-12） | ↔ T16_P3_OFFLINE_FAILURE_RESULT_20261112 | 1 |
@@ -548,7 +550,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 1 |
 
-## 无正文入口（39）
+## 无正文入口（37）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -565,8 +567,6 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
-| 2026-11-12 | 预注册 | [T16_P2_LIVE_RIGHTLINE_PREREG_20261112.md](T16_P2_LIVE_RIGHTLINE_PREREG_20261112.md) | T16 P2 live：右线对象分离对照预注册（2026-11-12） |
-| 2026-11-12 | 预注册 | [T16_P2_LIVE_S5_PREREG_20261112.md](T16_P2_LIVE_S5_PREREG_20261112.md) | T16 P2 live：S-5 指令航向 vs 实际航向复核预注册（2026-11-12） |
 | 2026-11-06 | 其它 | [T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md](T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md) | 试车场位姿去重候选协议（提案，未冻结） |
 | 2026-11-04 | 预注册 | [T16_ENSEMBLE_DRIVE_PREREG_20261104.md](T16_ENSEMBLE_DRIVE_PREREG_20261104.md) | T16 集成接 drive 部署接线 · 预注册（2026-11-04） |
 | 2026-11-04 | 预注册 | [T16_MARKING_REPLAY_PREREG_20261104.md](T16_MARKING_REPLAY_PREREG_20261104.md) | T16 live 帧回放 + mask→marking 诊断 · 预注册（2026-11-04） |

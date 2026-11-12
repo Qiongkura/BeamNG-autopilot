@@ -289,6 +289,23 @@ git push origin HEAD
   整体 **26 PASS / 14 FAIL / 0 UNKNOWN**。池清单 40/40 与当前 attempt
   一致（kept 272、源帧 1080）。不改变右线 UNKNOWN，不改变残差协议或
   默认行为。见 `T16_P2_OFFLINE_VERIFY_RESULT_20261112.md`。
+- P2 live S-5（**live，2026-11-12**）：14 个 S-5 FAIL 格中 **13 格
+  `COMMAND_CONSISTENT`**，`S1/night_fog` 两次加载/连接失败保持
+  UNKNOWN。第 25 站冻结指令 `dyaw=+1.95328°`；13 格实际比指令高
+  **0.0817–0.1000°**，实际 `dyaw=2.0350–2.0533°`，站点/横向均在
+  容差内。S-5 的 2.05° 上限距指令只有 0.0967°，落稳漂移足以越界；
+  **S-5 仍按原预注册记 14 FAIL，不改阈值/不改判据**。见
+  `T16_P2_LIVE_S5_RESULT_20261112.md`。
+- P2 live 右线对象分离（**live，2026-11-12**）：S1/noon_clear 三臂
+  （左+右 / 仅左 / 仅右）各 27 帧。基线右线偏移 **−1.05 m**，
+  右线单独仍 **−1.05 m**；基线左线 −0.15 m，左线单独仍 −0.15 m；
+  对侧线移除后本侧偏移不变。**“两线相互作用”候选机制不被支持**；
+  右线偏移是右线 DecalRoad 自身属性（最近漆边缘口径）。正式组合
+  标签因左线 −0.15 超 0.10 阈值记 `LEFT_ONLY_ANOMALY` /
+  `RIGHT_ONLY_INTRINSIC` / `INCONCLUSIVE`；左线 −0.15 与半线宽
+  同量级，是口径差异。**R-5 全矩阵仍 UNKNOWN**，仅 S1/noon_clear
+  获得 live 因果证据；不重导出/不入池。见
+  `T16_P2_LIVE_RIGHTLINE_RESULT_20261112.md`。
 - P3 离线失败分类（**只读，2026-11-12**）：40 格 1080 帧逐帧重算门禁，
   与 40 份池 manifest 对账 **0 mismatch / 0 UNKNOWN**；kept 272、
   拒帧 808。主因：组件不可用 **714/808（88.4%）**、残差 72、偏移 19、
