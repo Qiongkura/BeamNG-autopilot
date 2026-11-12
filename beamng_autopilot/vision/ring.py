@@ -12,6 +12,8 @@ This module is the pure, game-free definition of that ring:
 * ``CameraMount``: one camera's calibration (offset + local axes + FOV),
   which is exactly what ``CameraModel`` needs.
 * ``CAMERA_RING``: the default eight-mount layout (FSD-style roles).
+* ``CALIBRATION_RING``: calibration-only extra views (high / rolled);
+  explicitly excluded from the production ring.
 * ``camera_ring_models()``: the matching ``CameraModel`` list/registry.
 
 The Steam front-only path stays the fallback; this ring is the Tech-side
@@ -36,6 +38,13 @@ PILLAR_RIGHT = "pillar_right"
 REAR_LEFT = "rear_left"
 REAR_RIGHT = "rear_right"
 REAR = "rear"
+
+# Calibration-only roles.  They deliberately stay out of ``CAMERA_RING`` /
+# ``RING_ROLES``: the production perception stack must keep its eight-camera
+# contract, while the offline calibration capture may request these extra
+# geometries for one experiment.
+CAL_HIGH = "cal_high"
+CAL_ROLL = "cal_roll"
 
 RING_ROLES = (
     FRONT_MAIN,
@@ -100,18 +109,49 @@ def _fwd(pan_deg: float, pitch_deg: float = 0.0) -> np.ndarray:
     ])
 
 
-def _mount(role: str, pan_deg: float, fov_deg: float,
-           fx_offset: float, fy_offset: float, z: float,
-           pitch_deg: float = 0.0) -> CameraMount:
-    """Build one mount with a level ``up_local`` axis."""
+def _mount_with_basis(role: str, pan_deg: float, fov_deg: float,
+                      fx_offset: float, fy_offset: float, z: float,
+                      fwd: np.ndarray, up: np.ndarray) -> CameraMount:
+    """Build one mount from an explicit local basis."""
     return CameraMount(
         role=role,
         pan_deg=pan_deg,
         fov_deg=fov_deg,
         offset=np.array([fx_offset, fy_offset, z], dtype=float),
-        fwd_local=_fwd(pan_deg, pitch_deg),
-        up_local=np.array([0.0, 0.0, 1.0], dtype=float),
+        fwd_local=fwd,
+        up_local=up,
     )
+
+
+def _mount(role: str, pan_deg: float, fov_deg: float,
+           fx_offset: float, fy_offset: float, z: float,
+           pitch_deg: float = 0.0) -> CameraMount:
+    """Build one mount with a level ``up_local`` axis."""
+    return _mount_with_basis(
+        role, pan_deg, fov_deg, fx_offset, fy_offset, z,
+        _fwd(pan_deg, pitch_deg), np.array([0.0, 0.0, 1.0], dtype=float))
+
+
+def _level_basis(pan_deg: float, pitch_deg: float) -> tuple:
+    """Return ``(fwd, right, up)`` for an unrolled view."""
+    fwd = _fwd(pan_deg, pitch_deg)
+    fwd = fwd / float(np.linalg.norm(fwd))
+    up = np.array([0.0, 0.0, 1.0]) - fwd * float(fwd[2])
+    up = up / float(np.linalg.norm(up))
+    right = np.cross(fwd, up)
+    return fwd, right / float(np.linalg.norm(right)), up
+
+
+def _rolled_mount(role: str, pan_deg: float, fov_deg: float,
+                  fx_offset: float, fy_offset: float, z: float,
+                  pitch_deg: float = 0.0,
+                  roll_deg: float = 0.0) -> CameraMount:
+    """Mount with ``up_local`` rolled about the view axis."""
+    fwd, right, level_up = _level_basis(pan_deg, pitch_deg)
+    r = math.radians(roll_deg)
+    up = -right * math.sin(r) + level_up * math.cos(r)
+    return _mount_with_basis(role, pan_deg, fov_deg, fx_offset, fy_offset,
+                             z, fwd, up / float(np.linalg.norm(up)))
 
 
 # Default eight-mount ring.  Footprints are those of an ETK800-class sedan
@@ -133,6 +173,18 @@ CAMERA_RING: tuple[CameraMount, ...] = (
     _mount(REAR_RIGHT, 155.0, 90.0, 0.95, -1.4, 1.3),
     # Rear window: straight backward.
     _mount(REAR, 180.0, 65.0, 0.0, -2.0, 1.35, pitch_deg=-2.0),
+)
+
+
+# Calibration Stage 2 views (see
+# ``docs/T16_CALIBRATION_STAGE2_PREREG_20261112.md``).  ``cal_high`` raises
+# the camera and pitches it down; ``cal_roll`` keeps the front-main height
+# but rolls +12 degrees.  They are requested explicitly by the calibration
+# capture and never enter the default ring.
+CALIBRATION_RING: tuple[CameraMount, ...] = (
+    _rolled_mount(CAL_HIGH, 0.0, 65.0, 0.0, 1.5, 2.2, pitch_deg=-8.0),
+    _rolled_mount(CAL_ROLL, 0.0, 65.0, 0.0, 1.5, 1.4, pitch_deg=-2.0,
+                  roll_deg=12.0),
 )
 
 
