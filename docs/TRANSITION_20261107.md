@@ -276,8 +276,15 @@ git push origin HEAD
 1. ~~**A1 对照采集** → 定右线偏移根因~~（✅ 2026-11-07）。
 2. ~~按 A1 结论修 `m5_proving_export.py`~~（✅ beb1419，pilot 1/51 入池）。
 3. ~~修采集状态门（§6.2 的 1/2/4）~~（✅ 3591c22/ca7fd92；深夜补修退出/管道挂死）。
-4. **[需 live] 重跑已完成的 4 格（旧门产物）+ 跑完剩余 36 格**（`m5_proving_capture.py --run-all --reclaim`；每格先查引擎集合为空）→ 导出。
-   - 2026-11-07 23:07 首跑：clear 格 5/5 全过（27 帧/格），fog/rain 格 9/9 因 **TOD 被天气动画回写**（读回 14:2x–14:5x）判 INCOMPLETE。续跑前先修 `_apply_environment` 的等待/轮询（见 blocker 文档"批次首跑观察"）。
+4. **[需 live] 重跑已完成的 4 格（旧门产物）+ 跑完剩余 36 格**：
+   ```
+   scripts/m5_proving_capture.py --build-sites   # 先重建 site JSON（含 length_m）
+   scripts/m5_proving_capture.py --run-all --reclaim
+   ```
+   每格先查引擎集合为空，逐格保留环境读回；跑完后导出。
+   - 2026-11-07 23:07 首跑：clear 格 5/5 全过（27 帧/格），fog/rain 格 9/9 因 **TOD 被天气动画回写**（读回 14:2x–14:5x）判 INCOMPLETE。`_apply_environment` 的等待/轮询已在 2026-11-07 修复，采集走 kinematic 分支。
+   - 现有 `logs/m5_seg/proving_sites/*.json` 是 `length_m` 之前生成的；不先
+     `--build-sites` 会继续用 80m 固定参考窗口（§6.3 边界）。
 5. ~~strict 场景参考 fail-closed（§6.3）+ 负例测试~~（✅ 2026-11-11，离线门禁全过；未 live 复跑）。
 6. **[需 live] 2 seed 混练**（v28_sslA 起步，原池:新池=1:1）→ 重跑 12 格 + 原 4 折 + P 折（晋级门见预注册 §5：12 格 ≥8 PASS、低照度 ≥5、宏平均 ≥0.534246、P 折 +0.05）。
 7. 全绿后才谈：集成默认化（需用户确认）、默认模型归位、`BEAMNG_PAIR_WIDTH_NEAR` 工程化。
