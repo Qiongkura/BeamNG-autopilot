@@ -257,12 +257,16 @@ def _s5_status(rec: dict) -> dict:
     return {"status": "COMMAND_CONSISTENT", "problems": [], "target": target}
 
 
-def run_s5(*, dry_run: bool, timeout_s: float, out_path: Path) -> int:
+def run_s5(*, dry_run: bool, timeout_s: float, out_path: Path,
+           cells: tuple[tuple[str, str], ...] | None = None,
+           tag: str | None = None) -> int:
+    targets = cells or S5_CELLS
     out_path = _guard_out(out_path)
-    cells = []
-    for index, (site, cell) in enumerate(S5_CELLS, 1):
-        out_dir = S5_OUT_DIR / f"{site}_{cell}"
-        print(f"[s5] {index}/{len(S5_CELLS)} {site}/{cell} -> {out_dir}",
+    cells_done = []
+    for index, (site, cell) in enumerate(targets, 1):
+        suffix = f"_{tag}" if tag else ""
+        out_dir = S5_OUT_DIR / f"{site}_{cell}{suffix}"
+        print(f"[s5] {index}/{len(targets)} {site}/{cell} -> {out_dir}",
               flush=True)
         if dry_run:
             continue
@@ -283,7 +287,7 @@ def run_s5(*, dry_run: bool, timeout_s: float, out_path: Path) -> int:
                 rec["frames"] = []
         rec["s5"] = _s5_status(rec) if rec.get("frames") is not None else {
             "status": "UNKNOWN", "problems": ["no_frames"]}
-        cells.append(rec)
+        cells_done.append(rec)
         print(f"  -> {rec['s5']['status']} "
               f"{(rec['s5'].get('target') or {}).get('delta_cmd_deg')}",
               flush=True)
@@ -296,14 +300,14 @@ def run_s5(*, dry_run: bool, timeout_s: float, out_path: Path) -> int:
                 Path(__file__).read_bytes()).hexdigest(),
             "scope": "live_read_only_no_pool_write",
             "complete": False,
-            "cells": cells,
+            "cells": cells_done,
         }
         _write(out_path, doc)
         if not rec.get("cleanup", {}).get("ownership_verified"):
             print("[s5] cleanup/ownership failure: stopping batch", flush=True)
             break
     summary = {}
-    for rec in cells:
+    for rec in cells_done:
         key = (rec.get("s5") or {}).get("status", "UNKNOWN")
         summary[key] = summary.get(key, 0) + 1
     doc = {
@@ -314,11 +318,11 @@ def run_s5(*, dry_run: bool, timeout_s: float, out_path: Path) -> int:
         "script_sha256": hashlib.sha256(
             Path(__file__).read_bytes()).hexdigest(),
         "scope": "live_read_only_no_pool_write",
-        "complete": bool(not dry_run and len(cells) == len(S5_CELLS)),
+        "complete": bool(not dry_run and len(cells_done) == len(targets)),
         "target": {"station_index": STATION_INDEX,
                    "station_m": STATION_M,
                    **command_at(STATION_INDEX)},
-        "summary": summary, "cells": cells,
+        "summary": summary, "cells": cells_done,
     }
     _write(out_path, doc)
     print(f"[s5] -> {out_path} summary={summary}", flush=True)
@@ -341,7 +345,8 @@ def _rightline_tags(baseline: dict, left_only: dict,
     if not tags:
         l_scan = (left_only.get("scan") or {}).get("left") or {}
         l_off = l_scan.get("offset_median_m")
-        l_phantom = (left_only.get("phantom") or {}).get("coverage")
+        l_phantom = (((left_only.get("phantom") or {}).get("right")
+                      or {}).get("coverage"))
         if (l_off is not None and abs(float(l_off)) <= 0.10
                 and l_phantom is not None and float(l_phantom) <= 0.05):
             tags.append("LEFT_ONLY_ZERO_AND_RIGHT_ABSENT")
@@ -351,6 +356,11 @@ def _rightline_tags(baseline: dict, left_only: dict,
                            f"right_phantom={l_phantom}")
         r_scan = (right_only.get("scan") or {}).get("right") or {}
         r_off = r_scan.get("offset_median_m")
+        r_left_phantom = (((right_only.get("phantom") or {}).get("left")
+                           or {}).get("coverage"))
+        if r_left_phantom is not None and float(r_left_phantom) > 0.05:
+            tags.append("RIGHT_ONLY_LEFT_PRESENT")
+            reasons.append(f"right_only_left_phantom={r_left_phantom}")
         if r_off is not None and abs(float(r_off)) <= 0.10:
             tags.append("RIGHT_ONLY_ZERO")
         elif r_off is not None and float(r_off) <= -0.50:
@@ -467,18 +477,40 @@ def _write(path: Path, doc: dict) -> None:
                     encoding="utf-8")
 
 
+def _parse_cells(text: str | None) -> tuple[tuple[str, str], ...] | None:
+    if not text:
+        return None
+    wanted = []
+    for part in text.split(","):
+        site, _, cell = part.strip().partition(":")
+        pair = (site, cell)
+        if pair not in S5_CELLS:
+            raise SystemExit(f"不在 S-5 预注册格内: {part!r}")
+        wanted.append(pair)
+    if len(set(wanted)) != len(wanted):
+        raise SystemExit("--cells 有重复格")
+    return tuple(wanted)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--mode", choices=("s5", "rightline"), required=True)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--cells", default=None,
+                    help="S-5 子集，如 S1:night_fog,S3:noon_fog")
+    ap.add_argument("--tag", default=None,
+                    help="子集重试的输出目录后缀，如 retry1")
     args = ap.parse_args()
     if args.mode == "s5":
         out = Path(args.out) if args.out else (
             DIAG_DIR / "p2_live_s5_20261112_v1.json")
         return run_s5(dry_run=args.dry_run, timeout_s=args.timeout,
-                      out_path=out)
+                      out_path=out, cells=_parse_cells(args.cells),
+                      tag=args.tag)
+    if args.cells or args.tag:
+        raise SystemExit("--cells/--tag 只用于 --mode s5")
     out = Path(args.out) if args.out else (
         DIAG_DIR / "p2_live_rightline_20261112_v1.json")
     return run_rightline(dry_run=args.dry_run, timeout_s=args.timeout,

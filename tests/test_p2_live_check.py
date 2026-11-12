@@ -100,7 +100,7 @@ def test_rightline_tags_interaction_supported():
     tags = m._rightline_tags(
         {"valid": True, "scan": {"right": {"offset_median_m": -0.90}}},
         {"valid": True, "scan": {"left": {"offset_median_m": 0.0}},
-         "phantom": {"coverage": 0.0}},
+         "phantom": {"right": {"coverage": 0.0}}},
         {"valid": True, "scan": {"right": {"offset_median_m": 0.0}}})
     assert "TWO_LINE_INTERACTION_SUPPORTED" in tags["tags"]
 
@@ -110,7 +110,7 @@ def test_rightline_tags_interaction_refuted():
     tags = m._rightline_tags(
         {"valid": True, "scan": {"right": {"offset_median_m": -0.90}}},
         {"valid": True, "scan": {"left": {"offset_median_m": 0.0}},
-         "phantom": {"coverage": 0.0}},
+         "phantom": {"right": {"coverage": 0.0}}},
         {"valid": True, "scan": {"right": {"offset_median_m": -0.90}}})
     assert "RIGHT_ONLY_INTRINSIC" in tags["tags"]
     assert "TWO_LINE_INTERACTION_REFUTED" in tags["tags"]
@@ -122,6 +122,44 @@ def test_rightline_tags_baseline_not_reproduced():
         {"valid": True, "scan": {"right": {"offset_median_m": -0.10}}},
         {"valid": True}, {"valid": True})
     assert tags["tags"] == ["BASELINE_NOT_REPRODUCED"]
+
+
+def test_parse_cells_accepts_only_preregistered_subset():
+    m = _mod()
+    assert m._parse_cells(None) is None
+    assert m._parse_cells("S1:night_fog,S3:noon_fog") == (
+        ("S1", "night_fog"), ("S3", "noon_fog"))
+    with pytest.raises(SystemExit):
+        m._parse_cells("S1:noon_clear")  # 不在 S-5 FAIL 列表
+    with pytest.raises(SystemExit):
+        m._parse_cells("S1:night_fog,S1:night_fog")
+
+
+def test_rightline_tags_uses_absent_role_coverage():
+    """phantom 是按 role 的字典；不能把整个字典当 coverage。"""
+    m = _mod()
+    tags = m._rightline_tags(
+        {"valid": True, "scan": {"right": {"offset_median_m": -1.05}}},
+        {"valid": True, "scan": {"left": {"offset_median_m": -0.15}},
+         "phantom": {"left": {"coverage": 0.95},
+                     "right": {"coverage": 0.0}}},
+        {"valid": True, "scan": {"right": {"offset_median_m": -1.05}},
+         "phantom": {"left": {"coverage": 0.0}}})
+    assert "LEFT_ONLY_ANOMALY" in tags["tags"]
+    assert any("right_phantom=0.0" in r for r in tags["reasons"])
+    assert "RIGHT_ONLY_INTRINSIC" in tags["tags"]
+    assert "INCONCLUSIVE" in tags["tags"]
+
+
+def test_rightline_tags_right_only_left_present():
+    m = _mod()
+    tags = m._rightline_tags(
+        {"valid": True, "scan": {"right": {"offset_median_m": -1.05}}},
+        {"valid": True, "scan": {"left": {"offset_median_m": 0.0}},
+         "phantom": {"right": {"coverage": 0.0}}},
+        {"valid": True, "scan": {"right": {"offset_median_m": -1.05}},
+         "phantom": {"left": {"coverage": 0.20}}})
+    assert "RIGHT_ONLY_LEFT_PRESENT" in tags["tags"]
 
 
 def test_guard_refuses_pool_and_capture(tmp_path):
