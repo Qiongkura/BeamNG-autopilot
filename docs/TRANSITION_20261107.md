@@ -324,6 +324,14 @@ git push origin HEAD
   不能把雾天中位数当改善。**C 只测量、不立门**：默认米制门、272 帧
   池、`training_qualified=false` 不变；右线仍 UNKNOWN。C 阈值与
   池重新资格化需另立预注册。见 `T16_RESIDUAL_C_RESULT_20261112.md`。
+- P3 live 雨雾同条件重采 pilot（**live，2026-11-12**）：6/6 格各 27 帧、
+  环境/清理有效，只读重算。fog S1/S2/S3 **0/81 kept**，81 个拒帧
+  全部组件的 `left_span_short`，判 **`FOG_STILL_ZERO`**——同条件重采
+  不能补出雾天数据，需改可见性/场景/协议并新预注册。rain **71/81**
+  （S1 18、S2 26、S3 27），现有同格 68，判
+  **`RAIN_REPRODUCIBLE`**；新帧是诊断 attempt，**未入池**。池仍
+  272 帧、`training_qualified=false`，默认门禁/模型不变。见
+  `T16_P3_LIVE_COMPLETION_RESULT_20261112.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
