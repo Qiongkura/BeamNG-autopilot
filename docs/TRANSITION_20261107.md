@@ -58,8 +58,13 @@
 
 ### 3.3 条件矩阵（12 格，TOD×天气）
 
-- 旧结果 **PASS 2（noon_clear、noon_fog）/ FAIL 10**（`logs/m5_seg/proving_conditions/conditions_table.json`）。
-- **⚠ 结论降级（2026-11-11 已落成判据）**：旧评分只查 `tod_after` 非空，**没比较请求时刻与读回**；天气无独立读回。新评分器按 §6.4 重算现有 12 格产物，结果 **12/12 UNKNOWN（`weather_readback_missing`）**；旧 PASS/FAIL 不得再当作环境有效证据。低照度 `no_markings` 与 noon_rain `none` 的感知判断大概率仍成立，但要等 live 重跑后才能重新判 PASS/FAIL。
+- 旧表 **PASS 2（noon_clear、noon_fog）/ FAIL 10** 已被 §6.4 重核取代：旧产物在新判据下 12/12 UNKNOWN（缺天气读回），且旧 runner 带 goal/1s、多格在放置阶段就失败。
+- **2026-11-12 live 重核（预注册静止口径：无 goal、12s、每格 12 tick）**：**PASS 6 / FAIL 6 / UNKNOWN 0**，12/12 TOD 请求与读回一致、12/12 天气读回有效（clear 的 nil 带 `weather_readback_ok=1`）。
+  - PASS：dawn_clear、dawn_rain、noon_clear、noon_fog、dusk_clear、night_clear；
+  - FAIL：dawn_fog、noon_rain、dusk_rain、dusk_fog、night_rain、night_fog。
+  - 证据：`logs/m5_seg/proving_conditions_recheck_v4_20261112/`；结果文档
+    `docs/T16_PROVING_GROUND_CONDITIONS_RECHECK_20261112.md`。每格仅 1 轮，**没有方差/稳定率**，不能外推为驾驶能力。
+- `cert_line_recall` 的真实含义：**候选横向位置落在 GT ±0.6m 内的 tick 比例**，不是逐像素认证。
 - `cert_line_recall` 的真实含义：**候选横向位置落在 GT ±0.6m 内的 tick 比例**，不是逐像素认证。
 
 ### 3.4 采集扩池（方向 2，当前主战场）
@@ -187,25 +192,26 @@ git push origin HEAD
   fsd_drive 相关 115 项、离线 `ALL PASS`、T16 7 组 `PASS`、债务棘轮 `OK`。
   **未做实车复跑**（本次无 live 预算）；离线只证明判据与分支，真实制动距离仍需 live 验证。
 
-### 6.4 [P1][需 live 预算] 条件矩阵可信度重核
+### 6.4 [已完成 2026-11-12，live] 条件矩阵可信度重核
 - [已完成 2026-11-11，离线] 评分加"请求时刻 vs 读回（容差 60s）"比较；
   不一致 → UNKNOWN（`c3ae332`，`scripts/m5_proving_conditions.py`）。
 - [已完成 2026-11-11，离线] 天气加独立读回：`fsd_drive` 环境块在设置后读
   `core_weather.getCurrentWeatherPreset()`，缺失记 None（`410b0e5`）；
-  评分侧缺读回 → UNKNOWN。
-- [已重算] 用新评分器对**现有 12 格旧产物**重算：**12/12 UNKNOWN
-  （`weather_readback_missing`）**，旧表 PASS 2 / FAIL 10 作废为历史结果；
-  结果文档已加更正块（`T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md`）。
-- [已就绪 2026-11-12，离线] 重核写独立目录，旧证据不动（`c5dc732`）::
-
-      scripts/m5_proving_conditions.py --run \
-          --out-dir logs/m5_seg/proving_conditions_recheck_20261112
-      scripts/m5_proving_conditions.py --score \
-          --out-dir logs/m5_seg/proving_conditions_recheck_20261112
-
-- **仍阻塞（未执行）**：必须用 BeamNG Tech 重跑 12 格，逐格保留请求/读回
-  TOD 与天气读回，再更新新目录下的 `conditions_table.json`；离线 fixture
-  不能替代真实 TOD/天气状态。本次无 live 预算，故只登记不执行。
+  查询失败与 clear 的 nil 用 `weather_readback_ok` 区分（`6ad2073`/
+  `5191158`）；评分侧缺读回 → UNKNOWN。
+- [已重算] 旧 12 格产物按新判据 **12/12 UNKNOWN**（缺天气读回），旧表
+  PASS 2 / FAIL 10 作废为历史结果；旧结果文档已加更正块。
+- [已完成 2026-11-12，live] 按预注册静止口径重跑 12 格（无 goal、12s、
+  每格 12 tick），写独立目录：
+  `logs/m5_seg/proving_conditions_recheck_v4_20261112/`。
+  **PASS 6 / FAIL 6 / UNKNOWN 0**；12/12 TOD 请求与读回一致，12/12 天气
+  读回有效。结果与判读见
+  `docs/T16_PROVING_GROUND_CONDITIONS_RECHECK_20261112.md`。
+- 采样修正：探针 `--no-goal` 的 `BooleanOptionalAction` 语义是反的，且
+  drive 日志/runner 都不能用管道（否则 BeamNG 继承句柄卡到超时）；修复见
+  `4c9be16`、`21c9d07`、`36470d4`。
+- **边界**：每格仅 1 轮，无方差/稳定率；静止感知结果不能外推为驾驶能力。
+  若要把 6/6 变成稳定结论，需按预注册同配置重复。
 
 ### 6.5 [已修 2026-11-06，b268382] 测试隔离
 - 全量 pytest 偶发失败：`test_acquire_port_rotates_around_a_busy_port`（端口）、`test_seg_resume::test_resume_equals_uninterrupted_on_the_deterministic_path`（状态残留）；单独跑都过。
