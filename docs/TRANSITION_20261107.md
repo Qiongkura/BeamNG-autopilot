@@ -281,12 +281,20 @@ git push origin HEAD
   **0/27**。两种门在 25 m 附近近似等价、近端米制门更宽（5 m 处允许
   5.06/10.12 px）。**默认门禁、阈值、池状态不变**；协议未决前不消费该池。
   见 `T16_RESIDUAL_GATE_AUDIT_20261112.md`。
+- P2 离线核实（**只读，2026-11-12**）：40 格 1080 帧核对相机模型、右线
+  真值定义、场景/构建几何。相机 CAM-1～7、右线 R-1～R-4、场景
+  S-1～S-4/S-3-flat/S-6 全部 40/40 PASS；R-5 按预注册不裁决
+  （`not_adjudicated_offline`）。S-5 有 **14/40** 格在 `frame_00024`
+  实测 `|dyaw|=2.0507–2.0554°`，超冻结 2.05° 上限，故这 14 格 FAIL，
+  整体 **26 PASS / 14 FAIL / 0 UNKNOWN**。池清单 40/40 与当前 attempt
+  一致（kept 272、源帧 1080）。不改变右线 UNKNOWN，不改变残差协议或
+  默认行为。见 `T16_P2_OFFLINE_VERIFY_RESULT_20261112.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
   `T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md` §43。
 - 离线门禁（pytest / T16 / m5_offline_validate）只证明代码不回归，**不能**替代上述
-  两步的 live/训练证据；没有对应证据的能力仍记 UNKNOWN。
+  live/训练证据；没有对应证据的能力仍记 UNKNOWN。
 
 1. ~~**A1 对照采集** → 定右线偏移根因~~（✅ 2026-11-07）。
 2. ~~按 A1 结论修 `m5_proving_export.py`~~（✅ beb1419，pilot 1/51 入池）。
