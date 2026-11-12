@@ -1601,7 +1601,8 @@ class FSDriveSession:
         _arm = str(getattr(args, "pairing_research", "off") or "off")
         stack.pairing_research = PairingResearchPolicy(
             far_thin_allow=(_arm == "far_thin"),
-            thin_near_relax=(_arm == "thin_near"))
+            thin_near_relax=(_arm == "thin_near"),
+            width_near_allow=(_arm == "width_near"))
         if getattr(args, "capture_range_replay", False):
             if stack.mode != "tech" or not args.out:
                 raise ValueError("range replay capture requires Tech and --out")
