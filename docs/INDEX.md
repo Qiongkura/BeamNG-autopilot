@@ -3,17 +3,18 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **327** 篇：交接 5 / 其它 89 / 协议 3 / 定因 7 / 审计 3 / 报告 13 / 状态 6 / 索引 1 / 结果 97 / 计划 12 / 设计 2 / 证据 3 / 评审 8 / 预注册 78；预注册↔结果已配对 **126** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **328** 篇：交接 5 / 其它 89 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 97 / 计划 12 / 设计 2 / 证据 3 / 评审 8 / 预注册 78；预注册↔结果已配对 **126** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（224）
+## T16（225）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-11-12 | 证据 | [T16_EXPORT_EVIDENCE_AUDIT_20261112.md](T16_EXPORT_EVIDENCE_AUDIT_20261112.md) | T16 导出证据与残差门审计（2026-11-12） |  | 1 |
+| 2026-11-12 | 证据 | [T16_EXPORT_EVIDENCE_AUDIT_20261112.md](T16_EXPORT_EVIDENCE_AUDIT_20261112.md) | T16 导出证据与残差门审计（2026-11-12） |  | 2 |
 | 2026-11-12 | 结果 | [T16_PROVING_CAPTURE_STEP4_RESULT_20261112.md](T16_PROVING_CAPTURE_STEP4_RESULT_20261112.md) | T16 试车场 40 格采集 + 导出（§10 第 4 步，2026-11-12） |  | 1 |
 | 2026-11-12 | 其它 | [T16_PROVING_GROUND_CONDITIONS_RECHECK_20261112.md](T16_PROVING_GROUND_CONDITIONS_RECHECK_20261112.md) | T16 试车场静止条件实验：§6.4 复核（2026-11-12） |  | 2 |
+| 2026-11-12 | 审计 | [T16_RESIDUAL_GATE_AUDIT_20261112.md](T16_RESIDUAL_GATE_AUDIT_20261112.md) | T16 左线残差门协议对照审计（2026-11-12） |  | 3 |
 | 2026-11-12 | 其它 | [T16_STEP7_DECISION_BRIEF_20261112.md](T16_STEP7_DECISION_BRIEF_20261112.md) | §10 第 7 步决策简报：集成默认化 / 默认模型归位（2026-11-12） |  | 1 |
 | 2026-11-11 | 其它 | [T16_APPEARANCE_GATE_CRITERION3_REVISION_20261111.md](T16_APPEARANCE_GATE_CRITERION3_REVISION_20261111.md) | 低光外观门：判据 3 修订预注册（2026-11-11） |  | 1 |
 | 2026-11-11 | 其它 | [T16_COMPONENT_JUDGE_ROUTE_CLOSED_20261111.md](T16_COMPONENT_JUDGE_ROUTE_CLOSED_20261111.md) | 逐组件判据路线关闭：六次尝试全部不可迁移（2026-11-11） |  | 3 |
