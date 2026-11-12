@@ -2083,15 +2083,19 @@ class FSDriveSession:
                 except (OSError, RuntimeError, ValueError, TypeError,
                         KeyError, AttributeError):
                     _tod_after = None
+                _wx_checked = False
                 try:
                     # §6.4: 天气必须有独立于请求回声的引擎侧读回；缺失时
                     # 记 None（评分侧 fail-closed 判 UNKNOWN），不伪造。
+                    # `nil` 是 clear 的合法引擎状态，但必须与"查询失败"
+                    # 分开记：`weather_readback_ok` 只表示查询本身成功。
                     _wx_after = str(
                         conn.bng.control.queue_lua_command(
                             "return tostring(extensions.core_weather"
                             ".getCurrentWeatherPreset())", response=True) or "")
                     if _wx_after in ("", "nil"):
                         _wx_after = None
+                    _wx_checked = True
                 except (OSError, RuntimeError, ValueError, TypeError,
                         KeyError, AttributeError):
                     _wx_after = None
@@ -2099,10 +2103,12 @@ class FSDriveSession:
                                               "applied": True,
                                               "order": "weather_then_tod",
                                               "tod_after": _tod_after,
-                                              "weather_after": _wx_after}
+                                              "weather_after": _wx_after,
+                                              "weather_readback_ok": _wx_checked}
                 print(f"[fsd-drive] environment -> tod={_tod_s or '-'} "
                            f"weather={_wx or '-'} applied_tod={_tod_after or '?'} "
-                           f"weather_after={_wx_after or '?'}",
+                           f"weather_after={_wx_after or '?'} "
+                           f"weather_readback_ok={int(_wx_checked)}",
                            flush=True)
             except Exception as exc:  # noqa: BLE001 — 环境应用失败不静默
                 _run_record["environment"] = {"tod": _tod_s, "weather_preset": _wx,

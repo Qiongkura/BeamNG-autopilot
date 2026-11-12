@@ -749,7 +749,7 @@ class _EnvConn:
             self.weather = weather
 
         def queue_lua_command(self, *a, **k):
-            if self.weather is None:
+            if self.weather == "raise":
                 raise RuntimeError("weather state unavailable")
             return self.weather
 
@@ -776,6 +776,7 @@ def test_environment_record_carries_weather_readback(monkeypatch):
     assert env["tod"] == "12:00" and env["tod_after"] == "12:00:01"
     assert env["weather_preset"] == "rainy"
     assert env["weather_after"] == "rainy"
+    assert env["weather_readback_ok"] is True
 
 
 def test_environment_record_weather_readback_failure_is_none(monkeypatch):
@@ -784,5 +785,18 @@ def test_environment_record_weather_readback_failure_is_none(monkeypatch):
     args = _env_args()
     record: dict = {}
     fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
-        _EnvConn(None), args, record)
+        _EnvConn("raise"), args, record)
     assert record["environment"]["weather_after"] is None
+    assert record["environment"]["weather_readback_ok"] is False
+
+
+def test_environment_record_clear_nil_is_checked(monkeypatch):
+    """clear 的引擎状态是 nil：查询成功但无预设，仍算有效读回。"""
+    monkeypatch.setattr(fsd_drive.time, "sleep", lambda _s: None)
+    args = _env_args(wx="")
+    record: dict = {}
+    fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
+        _EnvConn(None), args, record)
+    env = record["environment"]
+    assert env["weather_after"] is None
+    assert env["weather_readback_ok"] is True
