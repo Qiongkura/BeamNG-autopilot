@@ -1297,7 +1297,7 @@ def test_pairing_probe_summary_and_defaults():
     assert DEFAULT_PAIRING_RESEARCH.is_default()
     assert DEFAULT_PAIRING_RESEARCH.as_dict() == {
         "far_thin_allow": False, "thin_near_relax": False,
-        "mirror_road_center_ok": False}
+        "mirror_road_center_ok": False, "width_near_allow": False}
     assert PairingResearchPolicy().is_default()
 
 
