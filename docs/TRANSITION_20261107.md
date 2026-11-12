@@ -301,7 +301,8 @@ git push origin HEAD
    `PairingResearchPolicy.width_near_allow`，并接入
    `--pairing-research width_near`（默认关、env 兼容，2026-11-12）；
    集成默认化（需用户确认）与默认模型归位**未做**——第 6 步未过晋级门，
-   且用户尚未确认进入第 7 步。全绿后才谈。
+   且缺 live IoU 参考、用户未确认。决策事实/选项/回滚见
+   `T16_STEP7_DECISION_BRIEF_20261112.md`。全绿后才谈。
 
 ## 11. 与用户的协作约定
 
