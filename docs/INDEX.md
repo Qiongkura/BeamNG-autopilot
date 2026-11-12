@@ -3,14 +3,15 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **324** 篇：交接 5 / 其它 88 / 协议 3 / 定因 7 / 审计 3 / 报告 13 / 状态 6 / 索引 1 / 结果 96 / 计划 12 / 设计 2 / 证据 2 / 评审 8 / 预注册 78；预注册↔结果已配对 **126** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **325** 篇：交接 5 / 其它 88 / 协议 3 / 定因 7 / 审计 3 / 报告 13 / 状态 6 / 索引 1 / 结果 97 / 计划 12 / 设计 2 / 证据 2 / 评审 8 / 预注册 78；预注册↔结果已配对 **126** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（221）
+## T16（222）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
+| 2026-11-12 | 结果 | [T16_PROVING_CAPTURE_STEP4_RESULT_20261112.md](T16_PROVING_CAPTURE_STEP4_RESULT_20261112.md) | T16 试车场 40 格采集 + 导出（§10 第 4 步，2026-11-12） |  | 1 |
 | 2026-11-12 | 其它 | [T16_PROVING_GROUND_CONDITIONS_RECHECK_20261112.md](T16_PROVING_GROUND_CONDITIONS_RECHECK_20261112.md) | T16 试车场静止条件实验：§6.4 复核（2026-11-12） |  | 2 |
 | 2026-11-11 | 其它 | [T16_APPEARANCE_GATE_CRITERION3_REVISION_20261111.md](T16_APPEARANCE_GATE_CRITERION3_REVISION_20261111.md) | 低光外观门：判据 3 修订预注册（2026-11-11） |  | 1 |
 | 2026-11-11 | 其它 | [T16_COMPONENT_JUDGE_ROUTE_CLOSED_20261111.md](T16_COMPONENT_JUDGE_ROUTE_CLOSED_20261111.md) | 逐组件判据路线关闭：六次尝试全部不可迁移（2026-11-11） |  | 3 |
@@ -27,8 +28,8 @@
 | 2026-11-08 | 预注册 | [T16_PROVING_CAPTURE_PREREG_V2_20261108.md](T16_PROVING_CAPTURE_PREREG_V2_20261108.md) | 试车场采集扩量预注册修订 v2（2026-11-08） |  | 1 |
 | 2026-11-06 | 其它 | [T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md](T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md) | 试车场位姿去重候选协议（提案，未冻结） |  | 0 |
 | 2026-11-06 | 定因 | [T16_PROVING_RIGHTLINE_ATTRIB_20261106.md](T16_PROVING_RIGHTLINE_ATTRIB_20261106.md) | 试车场右线投影残差诊断（2026-11-06，原归因已撤回） |  | 1 |
-| 2026-11-05 | 预注册 | [T16_PROVING_CAPTURE_PREREG_20261105.md](T16_PROVING_CAPTURE_PREREG_20261105.md) | 试车场低照度/雨天采集扩池实验（预注册，2026-11-05） |  | 4 |
-| 2026-11-05 | 其它 | [T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md](T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md) | 试车场采集/导出 pilot：右线渲染偏移阻塞几何标签（2026-11-06 收尾） |  | 2 |
+| 2026-11-05 | 预注册 | [T16_PROVING_CAPTURE_PREREG_20261105.md](T16_PROVING_CAPTURE_PREREG_20261105.md) | 试车场低照度/雨天采集扩池实验（预注册，2026-11-05） |  | 5 |
+| 2026-11-05 | 其它 | [T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md](T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md) | 试车场采集/导出 pilot：右线渲染偏移阻塞几何标签（2026-11-06 收尾） |  | 3 |
 | 2026-11-05 | 预注册 | [T16_PROVING_GROUND_CONDITIONS_PREREG_20261105.md](T16_PROVING_GROUND_CONDITIONS_PREREG_20261105.md) | T16 试车场静止条件实验（预注册，2026-11-05） | ↔ T16_PROVING_GROUND_CONDITIONS_RESULT_20261105 | 2 |
 | 2026-11-05 | 结果 | [T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md](T16_PROVING_GROUND_CONDITIONS_RESULT_20261105.md) | T16 试车场静止条件实验：完整 12 格结果（2026-11-05） | ↔ T16_PROVING_GROUND_CONDITIONS_PREREG_20261105 | 4 |
 | 2026-11-05 | 其它 | [T16_PROVING_GROUND_DRIVE_FIX_20261105.md](T16_PROVING_GROUND_DRIVE_FIX_20261105.md) | T16 试车场驾驶打通：三处根因修复后行驶 29.4m（2026-11-05） |  | 2 |
@@ -528,7 +529,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-11-07 | 其它 | [TRANSITION_20261107.md](TRANSITION_20261107.md) | AI 转接文档（2026-11-07） |  | 1 |
+| 2026-11-07 | 其它 | [TRANSITION_20261107.md](TRANSITION_20261107.md) | AI 转接文档（2026-11-07） |  | 2 |
 
 ## tech（1）
 

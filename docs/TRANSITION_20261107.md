@@ -254,7 +254,8 @@ git push origin HEAD
 | 部署默认 | `logs/m5_seg/seg_model/best.pt` | **缺失**（fail-closed） |
 | 旧部署 | `logs/m5_seg/seg_model_v8_backup/` | 已灭失（别引用） |
 | 认证池 | `logs/m5_seg/`（71 族/214 帧，批次哈希在 evidence_archives） | 在 |
-| 试车场采集 | `logs/m5_seg/proving_capture/S1/*`（4 格，437-499 帧） | 在 |
+| 试车场采集 | `logs/m5_seg/proving_capture/{S1,S2,S3}/*`（12 格/站）+ `P/*`（4 格），27 帧/格 | 在（2026-11-12 重采） |
+| 试车场池 | `logs/m5_seg/proving_pool/`（40 格，272 帧；pilot） | 在（2026-11-12 重导出） |
 
 ## 9. 测试现状
 
@@ -266,17 +267,23 @@ git push origin HEAD
 
 ## 10. 下一步（建议执行顺序，全部来自已预注册/已审查的结论）
 
-**需 live 预算的阻塞项（离线不可替代，本次未执行）**
+**需 live 预算的阻塞项**
 
-- 第 4 步：剩余 36 格采集 + 导出——需要 BeamNG Tech，每格独占引擎实例并留环境读回。
-- 第 6 步：2 seed 混练 + 12 格重跑 + 4 折/P 折——需要训练算力与 live 驾驶。
+- 第 4 步：**已执行 2026-11-12**——40/40 格采集 `status=ok`、环境读回有效、
+  清理字段全 True；40/40 格重导出，272 帧入池（pilot）。见
+  `T16_PROVING_CAPTURE_STEP4_RESULT_20261112.md`。
+- 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
+  < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
+  混练模型重跑（晋级门已失败，不补跑）。见
+  `T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md` §43。
 - 离线门禁（pytest / T16 / m5_offline_validate）只证明代码不回归，**不能**替代上述
-  两步的结论；未跑之前对应能力一律记为 UNKNOWN。
+  两步的 live/训练证据；没有对应证据的能力仍记 UNKNOWN。
 
 1. ~~**A1 对照采集** → 定右线偏移根因~~（✅ 2026-11-07）。
 2. ~~按 A1 结论修 `m5_proving_export.py`~~（✅ beb1419，pilot 1/51 入池）。
 3. ~~修采集状态门（§6.2 的 1/2/4）~~（✅ 3591c22/ca7fd92；深夜补修退出/管道挂死）。
-4. **[需 live] 重跑已完成的 4 格（旧门产物）+ 跑完剩余 36 格**：
+4. ~~**[需 live] 重跑已完成的 4 格（旧门产物）+ 跑完剩余 36 格**~~（✅ 2026-11-12，
+   40/40 `ok`，272 帧重导出；见 `T16_PROVING_CAPTURE_STEP4_RESULT_20261112.md`）：
    ```
    scripts/m5_proving_capture.py --build-sites   # 先重建 site JSON（含 length_m）
    scripts/m5_proving_capture.py --run-all --reclaim
@@ -286,7 +293,7 @@ git push origin HEAD
    - 现有 `logs/m5_seg/proving_sites/*.json` 是 `length_m` 之前生成的；不先
      `--build-sites` 会继续用 80m 固定参考窗口（§6.3 边界）。
 5. ~~strict 场景参考 fail-closed（§6.3）+ 负例测试~~（✅ 2026-11-11，离线门禁全过；未 live 复跑）。
-6. **[需 live] 2 seed 混练**（v28_sslA 起步，原池:新池=1:1）→ 重跑 12 格 + 原 4 折 + P 折（晋级门见预注册 §5：12 格 ≥8 PASS、低照度 ≥5、宏平均 ≥0.534246、P 折 +0.05）。
+6. ~~**[需 live] 2 seed 混练**（v28_sslA 起步，原池:新池=1:1）→ 重跑 12 格 + 原 4 折 + P 折~~（✅ 2026-11-11 已完成 2 seed × 4 折 + P 折；**负结果**：原域中位 −2.2pp，P 折 +2.5pp < +5pp 门，不晋级；12 格未用混练模型重跑。见 `T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md` §43）。
 7. 全绿后才谈：集成默认化（需用户确认）、默认模型归位、`BEAMNG_PAIR_WIDTH_NEAR` 工程化。
 
 ## 11. 与用户的协作约定
