@@ -288,6 +288,11 @@ SCENES: dict[str, dict] = {
     # 由右线节点生成。诊断用途，不进认证/训练池。
     "proving_lane_left": {"lines": [("white", +1, "left")],
                           "line_width_m": 0.225},
+    # 仅右线的试车场变体（2026-11-12 P2 live 对象分离对照）：与
+    # proving_lane_left 完全对称，只生成右线；用于判定右线偏移是否是
+    # 单线自身属性。诊断用途，不进认证/训练池。
+    "proving_lane_right": {"lines": [("yellow", -1, "right")],
+                           "line_width_m": 0.225},
     # 两线隔离实验（2026-11-08）：单线场景左线偏移精确为 0、双线 -0.158m，
     # 指向"两条 DecalRoad 被引擎当成同一条路的两侧边界"。此变体保持双线
     # 几何/材质/宽度完全不变，只把 drivability 与 render_priority 拉开——

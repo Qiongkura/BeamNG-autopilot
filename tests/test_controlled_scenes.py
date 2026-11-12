@@ -129,6 +129,8 @@ def test_five_scene_classes_are_specified():
                              "proving_lane",
                              # 2026-11-07：A1 对照①（只画左线，验右线无幽灵）
                              "proving_lane_left",
+                             # 2026-11-12：P2 live 对象分离对照（只画右线）
+                             "proving_lane_right",
                              # 2026-11-08：两线隔离实验（drivability /
                              # render_priority 拉开，验偏移是否由两线被
                              # 当成同一条路的两侧边界导致）
