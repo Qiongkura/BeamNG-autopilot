@@ -102,6 +102,9 @@ def _cell_cmd(tod: str, preset: str | None, out: Path) -> list[str]:
         "--mat-gravel", "m_dirt_road_gravels",
         "--model", MODEL,
         "--frames", "12", "--save-frames",
+        # 预注册 §2：每格 12 tick、静止、无 goal。没有 --no-goal 时探针会
+        # 生成 60m 目标并只跑 1s，实测只产生 2 tick（< MIN_TICKS=8）。
+        "--no-goal", "--drive-seconds", "12.0",
         "--tod", tod,
         "--out", str(out),
     ]

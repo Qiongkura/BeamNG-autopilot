@@ -694,7 +694,12 @@ def collect(args) -> int:
           f"cert_both={s['cert_line_recall']['both_hit_rate']} "
           f"rejects={s['rejects']}", flush=True)
     print(f"[pairing-probe] -> {out}", flush=True)
-    return 0
+    # 报告已落盘；beamngpy/相机的非守护线程会让解释器卡在退出阶段，
+    # 编排侧会误判超时（2026-11-12 实测：报告 10:13 写完，进程拖到
+    # 480s 硬超时）。与 kinematic 分支一样强制退出。
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 def analyze(args) -> int:

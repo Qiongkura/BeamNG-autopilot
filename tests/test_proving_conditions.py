@@ -39,6 +39,15 @@ def _log(tmp_path, tod="12:00", tod_after="12:00:00", weather="-",
     return log
 
 
+def test_cell_cmd_is_static_12_ticks_without_goal(tmp_path):
+    """预注册 §2：12 tick、静止、无 goal；1s 带 goal 只产生 2 tick。"""
+    m = _mod()
+    cmd = m._cell_cmd("06:30", None, tmp_path / "x.json")
+    assert "--no-goal" in cmd
+    assert cmd[cmd.index("--drive-seconds") + 1] == "12.0"
+    assert cmd[cmd.index("--frames") + 1] == "12"
+
+
 def test_score_pass(tmp_path):
     m = _mod()
     row = m._score_cell(_report(), _log(tmp_path))
