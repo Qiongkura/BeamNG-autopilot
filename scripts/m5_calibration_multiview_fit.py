@@ -43,6 +43,7 @@ MAX_NODES = 8
 MAX_PIXELS_PER_NODE = 150
 MIN_PIXELS_PER_NODE = 20
 MIN_FRAMES = 2
+MIN_SITE_POSES = 8
 CAL_MED_MAX = 0.05
 CAL_MAX_MAX = 0.10
 NOT_IDENTIFIED_MED = 0.10
@@ -519,6 +520,17 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
                 "bound_hit": rec.get("bound_hit"),
                 "params": rec.get("params"),
             }
+    site_coverage = {}
+    coverage_ok = True
+    if site_holds:
+        for held in sites:
+            site_coverage[held] = {}
+            for role in roles:
+                n_poses = len({s["pose_index"] for s in samples
+                               if str(s.get("site") or "unknown") == held
+                               and s["role"] == role})
+                site_coverage[held][role] = n_poses
+                coverage_ok = coverage_ok and n_poses >= MIN_SITE_POSES
     profile = _fx_profile(samples, roles, full)
     view_ok = all(v["median"] is not None and v["median"] <= CAL_MED_MAX
                   and v["max"] is not None and v["max"] <= CAL_MAX_MAX
@@ -567,6 +579,9 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
     if missing_roles:
         verdict = "UNKNOWN"
         reason = "missing_roles:" + ",".join(missing_roles)
+    elif site_holds and not coverage_ok:
+        verdict = "UNKNOWN"
+        reason = "insufficient_site_poses"
     elif site_holds and not site_ok:
         verdict = "NOT_IDENTIFIED"
         reason = "site_holdout"
@@ -630,6 +645,7 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
         "view_holdout": view_holds,
         "pose_holdout": pose_holds,
         "site_holdout": site_holds,
+        "site_coverage": site_coverage,
         "site_stability": ({
             "param_ranges": site_param_ranges,
             "gz_range": site_gz_range,
@@ -721,6 +737,7 @@ def main() -> None:
         "view_holdout": payload["view_holdout"],
         "site_holdout": payload.get("site_holdout"),
         "site_stability": payload.get("site_stability"),
+        "site_coverage": payload.get("site_coverage"),
         "verdict": payload["verdict"],
     }, ensure_ascii=False, indent=1))
 
