@@ -818,7 +818,7 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
     """
     import time as _time
     import numpy as _np
-    from beamng_autopilot.vision.ring import CAMERA_RING
+    from beamng_autopilot.vision.ring import CALIBRATION_RING, CAMERA_RING
     from beamng_autopilot_tech.providers import TechCameraRingProvider
 
     values = (tuple(stations) + tuple(laterals) + tuple(yaws)
@@ -830,7 +830,8 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
         raise ValueError("invalid calibration capture parameters")
     if not roles:
         raise ValueError("calibration capture requires at least one role")
-    mounts = {m.role: m for m in CAMERA_RING}
+    mounts = {m.role: m for m in CAMERA_RING + CALIBRATION_RING}
+    mount_set = tuple(CAMERA_RING + CALIBRATION_RING)
     unknown = [r for r in roles if r not in mounts]
     if unknown:
         raise ValueError(f"unknown calibration roles: {unknown}")
@@ -848,7 +849,7 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
     poses = calibration_poses(stations, laterals, yaws)
 
     ring = TechCameraRingProvider(conn, width=536, height=403,
-                                  roles=tuple(roles))
+                                  roles=tuple(roles), mounts=mount_set)
     out_dir.mkdir(parents=True, exist_ok=True)
     files: list[dict] = []
     saved = 0

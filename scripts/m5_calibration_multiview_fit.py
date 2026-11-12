@@ -224,8 +224,15 @@ def measure(sample: dict, params: dict) -> float | None:
     return float(np.median(vals)) if vals else None
 
 
-def load_attempt(attempt: Path) -> tuple[list[dict], dict, dict]:
+def load_attempt(attempt: Path, site: str | None = None) -> tuple[list[dict], dict, dict]:
     attempt = Path(attempt)
+    if site is None:
+        manifest = attempt / "attempt_manifest.json"
+        try:
+            site = str((json.loads(manifest.read_text(encoding="utf-8"))
+                        or {}).get("site") or "unknown")
+        except (OSError, ValueError):
+            site = "unknown"
     probe = json.loads((attempt / "probe.json").read_text(encoding="utf-8"))
     cal = probe.get("calibration") or {}
     lines = _load_lines(attempt / "probe.built.json")
@@ -269,6 +276,7 @@ def load_attempt(attempt: Path) -> tuple[list[dict], dict, dict]:
                 continue
             vals = [v for v, _ in per_frame]
             samples.append({
+                "site": site,
                 "pose_index": pi, "role": role, "line_role": line_role,
                 "value": float(np.median(vals)),
                 "values": vals,
@@ -277,7 +285,8 @@ def load_attempt(attempt: Path) -> tuple[list[dict], dict, dict]:
                 "pose_lateral_m": recs[0]["pose_lateral_m"],
                 "pose_yaw_deg": recs[0]["pose_yaw_deg"],
             })
-    return samples, cal, {"errors": errors, "n_frames": len(by_pose_role)}
+    return samples, cal, {"errors": errors, "n_frames": len(by_pose_role),
+                          "site": site}
 
 
 def _keys(samples: list[dict]) -> list[str]:
@@ -312,8 +321,11 @@ def _param_spec(roles: list[str], *, pitch: bool = False,
 
 
 def _role_fx(role: str) -> float:
-    from beamng_autopilot.vision.ring import CAMERA_RING
-    mount = next(m for m in CAMERA_RING if m.role == role)
+    from beamng_autopilot.vision.ring import CALIBRATION_RING, CAMERA_RING
+    mount = next((m for m in CAMERA_RING + CALIBRATION_RING
+                  if m.role == role), None)
+    if mount is None:
+        raise KeyError(f"unknown camera role: {role}")
     return (HEIGHT / 2.0) / np.tan(np.deg2rad(mount.fov_deg) / 2.0)
 
 
@@ -439,8 +451,9 @@ def _check_out_path(path: Path) -> Path:
     return resolved
 
 
-def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
-    samples, cal, load_meta = load_attempt(attempt)
+def _analyze(samples: list[dict], cal: dict, load_meta: dict,
+             roles_filter: list[str] | None, source: dict,
+             prereg: str) -> dict:
     if roles_filter:
         samples = [s for s in samples if s["role"] in roles_filter]
     if not samples:
@@ -449,6 +462,7 @@ def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
     expected_roles = [r for r in (cal.get("roles") or roles)
                       if not roles_filter or r in roles_filter]
     missing_roles = [r for r in expected_roles if r not in roles]
+    sites = sorted({str(s.get("site") or "unknown") for s in samples})
     full = fit(samples, roles)
     if full.get("status") in ("empty", "unknown_missing"):
         raise SystemExit(f"全数据拟合失败: {full.get('status')}")
@@ -486,6 +500,25 @@ def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
             "status": rec.get("status"), "bound_hit": rec.get("bound_hit"),
             "params": rec.get("params"),
         }
+    # Site holdout is the Stage 2 identification test: camera intrinsics
+    # and the shared ground offset are fitted on three sites and must
+    # predict the fourth.  A single-site attempt keeps this empty so the
+    # Stage 1 verdict path is unchanged.
+    site_holds = {}
+    if len(sites) > 1:
+        for held in sites:
+            train = [i for i, s in enumerate(samples)
+                     if str(s.get("site") or "unknown") != held]
+            hold = [i for i, s in enumerate(samples)
+                    if str(s.get("site") or "unknown") == held]
+            rec = fit(samples, roles, train_index=train)
+            vals = [rec["values"][i] for i in hold]
+            site_holds[held] = {
+                "median": _abs_stats(vals)[0], "max": _abs_stats(vals)[1],
+                "status": rec.get("status"),
+                "bound_hit": rec.get("bound_hit"),
+                "params": rec.get("params"),
+            }
     profile = _fx_profile(samples, roles, full)
     view_ok = all(v["median"] is not None and v["median"] <= CAL_MED_MAX
                   and v["max"] is not None and v["max"] <= CAL_MAX_MAX
@@ -493,6 +526,32 @@ def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
     pose_ok = all(v["median"] is None or (
         v["median"] <= CAL_MED_MAX and v["max"] <= CAL_MAX_MAX)
         for v in pose_holds.values())
+    site_ok = all(v["median"] is not None and v["median"] <= CAL_MED_MAX
+                  and v["max"] is not None and v["max"] <= CAL_MAX_MAX
+                  for v in site_holds.values())
+    site_param_ranges = {}
+    site_gz_range = None
+    site_stable = None
+    if site_holds:
+        site_stable = False
+        site_params = [v.get("params") for v in site_holds.values()
+                       if v.get("params")]
+        if len(site_params) >= 2:
+            for name in site_params[0]:
+                vals = [p[name] for p in site_params if name in p]
+                if len(vals) >= 2:
+                    site_param_ranges[name] = float(max(vals) - min(vals))
+            fx_rel_ok = all(
+                site_param_ranges.get(f"fx_{r}", float("inf"))
+                / max(abs(float(np.mean([p[f"fx_{r}"] for p in site_params]))),
+                      1e-9) <= 0.05
+                for r in roles)
+            cx_ok = all(site_param_ranges.get(f"cx_{r}", float("inf")) <= 2.0
+                        for r in roles)
+            site_gz_range = site_param_ranges.get("gz_off")
+            site_stable = bool(fx_rel_ok and cx_ok
+                               and site_gz_range is not None
+                               and site_gz_range <= 0.05)
     fx_ok = all(any(r["factor"] in (0.95, 1.05)
                     and r["ratio_vs_base"] is not None
                     and r["ratio_vs_base"] >= FX_PROFILE_RATIO
@@ -503,21 +562,28 @@ def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
     gz_range = (max(gz_vals) - min(gz_vals)) if len(gz_vals) >= 2 else None
     bound = any(v.get("bound_hit") for v in view_holds.values()) or \
         any(v.get("bound_hit") for v in pose_holds.values()) or \
+        any(v.get("bound_hit") for v in site_holds.values()) or \
         full.get("bound_hit")
     if missing_roles:
         verdict = "UNKNOWN"
         reason = "missing_roles:" + ",".join(missing_roles)
-    elif bound or not view_ok or not pose_ok or not fx_ok:
+    elif site_holds and not site_ok:
+        verdict = "NOT_IDENTIFIED"
+        reason = "site_holdout"
+    elif bound or (not site_holds and not view_ok) or not pose_ok or not fx_ok:
         verdict = "NOT_IDENTIFIED"
         reason = ("bound" if bound else
-                  "view_holdout" if not view_ok else
+                  "view_holdout" if (not site_holds and not view_ok) else
                   "pose_holdout" if not pose_ok else "fx_ridge")
+    elif site_holds and site_stable is False:
+        verdict = "NOT_IDENTIFIED"
+        reason = "site_unstable"
     elif gz_range is not None and gz_range > GZ_RANGE_MAX:
         verdict = "NOT_IDENTIFIED"
         reason = "gz_unstable"
     else:
         verdict = "CALIBRATED_MULTIVIEW"
-        reason = "view/pose holdout and fx profile pass"
+        reason = "site/pose holdout and fx profile pass"
     profile_5 = {
         role: max((r["ratio_vs_base"] for r in rows
                    if r["factor"] in (0.95, 1.05)
@@ -540,6 +606,8 @@ def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
             v is not None and v >= 1.30 for v in profile_5.values()))
     partial = {
         "pose_holdout_pass": bool(pose_ok),
+        "site_holdout_pass": (bool(site_ok) if site_holds else None),
+        "site_stability_pass": site_stable,
         "fx_profile_5pct": profile_5,
         "param_ranges": param_ranges,
         "fx_within_5pct_of_declared": bool(fx_close),
@@ -547,44 +615,112 @@ def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
         "note": ("预注册判据未通过时，仅用这些相对量描述退化是否减弱；"
                  "不改变 verdict，也不作为门禁/标签依据。"),
     }
-    return {
+    payload = {
         "schema": SCHEMA,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "git_head": _git_head(),
-        "prereg": "docs/T16_CALIBRATION_LIVE_PREREG_20261112.md",
+        "prereg": prereg,
         "tool_sha256": _sha256(Path(__file__)),
-        "attempt": str(attempt),
         "probe_calibration": cal,
         "load": load_meta,
         "n_samples": len(samples),
         "roles": roles,
+        "sites": sites,
         "full_fit": full,
         "view_holdout": view_holds,
         "pose_holdout": pose_holds,
+        "site_holdout": site_holds,
+        "site_stability": ({
+            "param_ranges": site_param_ranges,
+            "gz_range": site_gz_range,
+            "stable": site_stable,
+        } if site_holds else {}),
         "fx_profile": profile,
         "gz_range": gz_range,
         "partial_identification": partial,
         "verdict": {"verdict": verdict, "reason": reason},
     }
+    payload.update(source)
+    return payload
+
+
+def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
+    samples, cal, load_meta = load_attempt(attempt)
+    return _analyze(samples, cal, load_meta, roles_filter,
+                    {"attempt": str(attempt)},
+                    "docs/T16_CALIBRATION_LIVE_PREREG_20261112.md")
+
+
+def run_multi(attempts: list[Path],
+              roles_filter: list[str] | None = None) -> dict:
+    """Fit one model across several site attempts (Stage 2)."""
+    if len(attempts) < 2:
+        raise SystemExit("跨站点拟合至少需要两个 attempt")
+    samples: list[dict] = []
+    cals: list[dict] = []
+    load_metas: list[dict] = []
+    role_sets = set()
+    sites = []
+    for attempt in attempts:
+        part, cal, load_meta = load_attempt(attempt)
+        if roles_filter:
+            part = [s for s in part if s["role"] in roles_filter]
+        if not part:
+            raise SystemExit(f"attempt 没有可用样本: {attempt}")
+        role_sets.add(frozenset(s["role"] for s in part))
+        sites.append(load_meta.get("site"))
+        samples.extend(part)
+        cals.append(cal)
+        load_metas.append(load_meta)
+    if len(role_sets) != 1:
+        raise SystemExit("跨站点 attempt 的视角集合不一致")
+    if len({str(s) for s in sites}) != len(attempts):
+        raise SystemExit("跨站点 attempt 的 site 标签重复或缺失")
+    first = cals[0]
+    combined_cal = {
+        "saved": sum(int(c.get("saved") or 0) for c in cals),
+        "roles": sorted(role_sets.pop()),
+        "frames_per_pose": first.get("frames_per_pose"),
+        "settle_s": first.get("settle_s"),
+        "poses": first.get("poses"),
+        "per_site": [{"site": m.get("site"), "saved": c.get("saved"),
+                      "n_frames": m.get("n_frames")}
+                     for c, m in zip(cals, load_metas)],
+    }
+    combined_load = {
+        "errors": [e for m in load_metas for e in (m.get("errors") or [])],
+        "n_frames": sum(int(m.get("n_frames") or 0) for m in load_metas),
+        "sites": sites,
+    }
+    return _analyze(samples, combined_cal, combined_load, roles_filter,
+                    {"attempts": [str(p) for p in attempts]},
+                    "docs/T16_CALIBRATION_STAGE2_PREREG_20261112.md")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--attempt", type=Path, required=True)
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--attempt", type=Path)
+    group.add_argument("--attempts", nargs="+", type=Path,
+                       help="多个站点的 attempt（Stage 2 跨站点留出）")
     ap.add_argument("--roles", nargs="+", default=None,
                     help="只用这些视角（默认全部；鱼眼不是针孔，建议排除）")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = ap.parse_args()
     out = _check_out_path(args.out)
-    payload = run(args.attempt, args.roles)
+    payload = (run(args.attempt, args.roles) if args.attempt
+               else run_multi(args.attempts, args.roles))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")
     print(json.dumps({
         "out": str(out),
         "n_samples": payload["n_samples"],
+        "sites": payload.get("sites"),
         "full_params": payload["full_fit"]["params"],
         "view_holdout": payload["view_holdout"],
+        "site_holdout": payload.get("site_holdout"),
+        "site_stability": payload.get("site_stability"),
         "verdict": payload["verdict"],
     }, ensure_ascii=False, indent=1))
 

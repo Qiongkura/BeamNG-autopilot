@@ -39,8 +39,9 @@ def test_calibration_poses_unique_and_expected():
 
 
 def _rec(role="front_main", heading=0.0):
-    from beamng_autopilot.vision.ring import CAMERA_RING
-    mount = next(m for m in CAMERA_RING if m.role == role)
+    from beamng_autopilot.vision.ring import CALIBRATION_RING, CAMERA_RING
+    mount = next(m for m in CAMERA_RING + CALIBRATION_RING
+                 if m.role == role)
     return {
         "role": role, "pos": np.zeros(3), "heading": heading,
         "mount_offset": np.asarray(mount.offset, float),
@@ -48,6 +49,48 @@ def _rec(role="front_main", heading=0.0):
         "mount_up": np.asarray(mount.up_local, float),
         "fov_deg": float(mount.fov_deg),
     }
+
+
+def test_calibration_ring_is_not_the_production_ring():
+    from beamng_autopilot.vision.ring import CALIBRATION_RING, CAMERA_RING
+    assert {m.role for m in CALIBRATION_RING}.isdisjoint(
+        {m.role for m in CAMERA_RING})
+    assert {m.role for m in CALIBRATION_RING} == {"cal_high", "cal_roll"}
+
+
+def test_stage2_mounts_encode_height_pitch_and_roll():
+    from beamng_autopilot.vision.ring import CALIBRATION_RING
+    by_role = {m.role: m for m in CALIBRATION_RING}
+    high = by_role["cal_high"]
+    roll = by_role["cal_roll"]
+    assert high.offset[2] == pytest.approx(2.2)
+    assert high.fwd_local[2] < 0.0          # pitched down
+    assert abs(float(roll.up_local[0])) > 0.1  # rolled basis, not level
+    assert float(np.linalg.norm(roll.up_local)) == pytest.approx(1.0)
+
+
+def test_rolled_calibration_mount_projection_roundtrip():
+    f = _fitmod()
+    rec = _rec("cal_roll")
+    view = f.declared_view(rec)
+    params = {"fx_cal_roll": view["fx"], "cx_cal_roll": view["cx"]}
+    pts = np.array([[10.0, 2.0, 0.0], [20.0, -2.0, 0.0]])
+    u, v, ok = f.project(rec, view, params, pts)
+    assert ok.all()
+    world = f.back_project(rec, view, params, np.column_stack([u, v]), 0.0)
+    assert np.isfinite(world).all()
+    assert np.allclose(world[:, 2], 0.0, atol=1e-9)
+    assert np.allclose(world[:, 0], pts[:, 0], atol=1e-6)
+    assert np.allclose(world[:, 1], pts[:, 1], atol=1e-6)
+
+
+def test_role_fx_accepts_calibration_roles():
+    f = _fitmod()
+    expected = (403.0 / 2.0) / np.tan(np.deg2rad(65.0) / 2.0)
+    assert f._role_fx("cal_high") == pytest.approx(expected)
+    assert f._role_fx("cal_roll") == pytest.approx(expected)
+    with pytest.raises(KeyError):
+        f._role_fx("not_a_camera")
 
 
 def test_rolled_view_projection_roundtrip():
@@ -133,6 +176,35 @@ def test_guard_refuses_pool_and_calibration_dirs():
         f._check_out_path(ROOT / "logs" / "m5_seg" / "calibration_live" / "x.json")
 
 
+def test_multi_site_analysis_groups_sites_and_holdout():
+    f = _fitmod()
+    roles = ["front_main", "front_narrow"]
+    true = {"front_main": (330.0, 272.0), "front_narrow": (650.0, 272.0)}
+    samples = []
+    for site in ("S1", "S2"):
+        for pi, station in enumerate((10.0, 18.0)):
+            for role in roles:
+                fx, cx = true[role]
+                for line_role, lat in (("left", 0.9), ("right", -2.7)):
+                    samples.append({
+                        "site": site, "pose_index": pi, "role": role,
+                        "line_role": line_role, "value": 0.0,
+                        "values": [0.0, 0.0],
+                        "sample": _synthetic_sample(role, lat, fx, cx),
+                        "pose_station_m": station, "pose_lateral_m": 0.0,
+                        "pose_yaw_deg": 0.0,
+                    })
+    payload = f._analyze(
+        samples, {"roles": roles}, {"errors": [], "n_frames": 16}, None,
+        {"attempts": ["S1", "S2"]}, "test")
+    assert payload["sites"] == ["S1", "S2"]
+    assert set(payload["site_holdout"]) == {"S1", "S2"}
+    assert payload["partial_identification"]["site_holdout_pass"] is True
+    for rec in payload["site_holdout"].values():
+        assert rec["median"] is not None
+        assert rec["median"] < 0.05
+
+
 def test_capture_cmd_uses_equals_for_negative_csv():
     spec = importlib.util.spec_from_file_location(
         "m5_calibration_capture_test",
@@ -142,6 +214,13 @@ def test_capture_cmd_uses_equals_for_negative_csv():
     cmd = cap.capture_cmd(
         Path("probe.json"), roles=("front_main", "front_narrow"),
         stations=(10.0, 18.0), laterals=(-2.0, 0.0, 2.0),
-        yaws=(-6.0, 0.0, 6.0), frames_per_pose=2, settle_s=0.6)
+        yaws=(-6.0, 0.0, 6.0), frames_per_pose=2, settle_s=0.6,
+        site="S2")
     assert "--calibration-laterals=-2,0,2" in cmd
     assert "--calibration-yaws=-6,0,6" in cmd
+    assert any(p.endswith("S2.json") for p in cmd)
+    with pytest.raises(ValueError):
+        cap.capture_cmd(
+            Path("probe.json"), roles=("front_main",),
+            stations=(10.0,), laterals=(0.0,), yaws=(0.0,),
+            frames_per_pose=1, settle_s=0.0, site="no_such_site")

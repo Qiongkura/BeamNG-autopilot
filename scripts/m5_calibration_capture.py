@@ -46,9 +46,12 @@ def _csv(values) -> str:
 
 
 def capture_cmd(out: Path, *, roles, stations, laterals, yaws,
-                frames_per_pose: int, settle_s: float) -> list[str]:
+                frames_per_pose: int, settle_s: float,
+                site: str = SITE) -> list[str]:
     cap = _load_capture_module()
-    scene = cap.SITES_DIR / f"{SITE}.json"
+    if site not in cap.SITES:
+        raise ValueError(f"unknown calibration site: {site}")
+    scene = cap.SITES_DIR / f"{site}.json"
     if not scene.is_file():
         # 站点 JSON 是采集输入，不是证据；缺失时按现有生成器重建。
         cap.build_sites()
@@ -76,11 +79,14 @@ def capture_cmd(out: Path, *, roles, stations, laterals, yaws,
     ]
 
 
-def capture(*, roles=DEFAULT_ROLES, stations=DEFAULT_STATIONS,
+def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
+            stations=DEFAULT_STATIONS,
             laterals=DEFAULT_LATERALS, yaws=DEFAULT_YAWS,
             frames_per_pose: int = 2, settle_s: float = 0.6,
             timeout_s: float = 1200.0) -> int:
     cap = _load_capture_module()
+    if site not in cap.SITES:
+        raise ValueError(f"unknown calibration site: {site}")
     if not cap._CAPTURE_ENABLED:
         raise RuntimeError("BLOCKED: 采集门禁未启用")
     if not cap._engine_ready():
@@ -95,7 +101,7 @@ def capture(*, roles=DEFAULT_ROLES, stations=DEFAULT_STATIONS,
     attempt = cap.create_attempt_dir(CAL_DIR)
     cap.write_attempt_manifest(attempt, {
         "schema": "calibration_attempt_v1",
-        "site": SITE, "cell": CELL, "tod": TOD,
+        "site": site, "cell": CELL, "tod": TOD,
         "roles": list(roles),
         "stations_m": [float(v) for v in stations],
         "laterals_m": [float(v) for v in laterals],
@@ -106,13 +112,13 @@ def capture(*, roles=DEFAULT_ROLES, stations=DEFAULT_STATIONS,
                                         time.gmtime()),
     })
     out = attempt / "probe.json"
-    print(f"[calibration] site={SITE} roles={roles} poses="
+    print(f"[calibration] site={site} roles={roles} poses="
           f"{len(stations) + len(laterals) * len(yaws) - 1} "
           f"attempt={attempt.name}", flush=True)
     cmd = capture_cmd(out, roles=roles, stations=stations,
                       laterals=laterals, yaws=yaws,
                       frames_per_pose=frames_per_pose,
-                      settle_s=settle_s)
+                      settle_s=settle_s, site=site)
     rc, timed_out = cap.run_probe_attempt(
         cmd, attempt / "probe.log", timeout_s=timeout_s)
 
@@ -195,7 +201,9 @@ def capture(*, roles=DEFAULT_ROLES, stations=DEFAULT_STATIONS,
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--run", action="store_true", required=True,
-                    help="执行一次 Stage 1 标定采集")
+                    help="执行一次标定采集")
+    ap.add_argument("--site", default=SITE,
+                    help="站点（S1/S2/S3/P；Stage 2 跨站点用）")
     ap.add_argument("--roles", nargs="+", default=list(DEFAULT_ROLES))
     ap.add_argument("--stations", nargs="+", type=float,
                     default=list(DEFAULT_STATIONS))
@@ -206,7 +214,8 @@ def main() -> int:
     ap.add_argument("--settle-s", type=float, default=0.6)
     ap.add_argument("--timeout-s", type=float, default=1200.0)
     args = ap.parse_args()
-    return capture(roles=tuple(args.roles), stations=tuple(args.stations),
+    return capture(site=args.site, roles=tuple(args.roles),
+                   stations=tuple(args.stations),
                    laterals=tuple(args.laterals), yaws=tuple(args.yaws),
                    frames_per_pose=args.frames_per_pose,
                    settle_s=args.settle_s, timeout_s=args.timeout_s)
