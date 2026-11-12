@@ -43,11 +43,11 @@
 
   ```
   .venv/Scripts/python.exe scripts/m5_p2_offline_verify.py --all \
-      --out logs/m5_seg/proving_diagnostics/p2_offline_verify_20261112_v2.json
+      --out logs/m5_seg/proving_diagnostics/p2_offline_verify_20261112_v3.json
   ```
 
-- 正式产物：`p2_offline_verify_20261112_v2.json`（gitignored）。
-  `v1` 保留未删，见 §6；正式结果以 v2 为准。
+- 正式产物：`p2_offline_verify_20261112_v3.json`（gitignored）。
+  `v1`/`v2` 保留未删，见 §6；正式结果以 v3 为准。
 
 ## 3. 相机模型（CAM-1～CAM-7）
 
@@ -147,6 +147,10 @@ P/noon_rain、P/dusk_clear、P/night_clear）。
   `weather`，导致 25 个雨/雾格 S-6 假 FAIL。修正字段名后重跑得到
   `v2`；v1/v2 的唯一差异就是这 25 个 S-6，v1 保留未删，作为执行
   偏差记录。
+- 提交后复核发现 R-4 对“两线都缺 `width_m`/`material`”会空集通过；
+  实际数据字段齐全，但工具不应允许缺失字段记 PASS。收紧后重跑得到
+  `v3`；v2/v3 逐格逐项状态 **0 处差异**，v2 保留未删。v3 的
+  `script_sha256` 与提交后的工具文件一致，作为正式产物。
 - 池清单只读核对（不参与判据）：40/40 格的
   `frames_source.path` 指向当前 attempt 的 `probe.frames`，
   `built_source.path/sha256`、`capture_source.sha256`、
@@ -185,14 +189,16 @@ P/noon_rain、P/dusk_clear、P/night_clear）。
   重新预注册，不能沿用 ≤0.05 m。
 - 不重算像素/米制残差门；不改变 P1 的协议待决状态；不训练、不
   评测、不消费最终集、不晋级模型。
-- 失败/隔离证据保留；v1 与 v2 诊断产物均保留，不覆盖历史 attempt。
+- 失败/隔离证据保留；v1、v2、v3 诊断产物均保留，不覆盖历史
+  attempt。
 
 ## 9. 产物与复现
 
 - 工具：`scripts/m5_p2_offline_verify.py`
-- 测试：`tests/test_p2_offline_verify.py`（13 项）
-- 正式诊断：`logs/m5_seg/proving_diagnostics/p2_offline_verify_20261112_v2.json`
-- 执行偏差记录：`p2_offline_verify_20261112_v1.json`
+- 测试：`tests/test_p2_offline_verify.py`（14 项）
+- 正式诊断：`logs/m5_seg/proving_diagnostics/p2_offline_verify_20261112_v3.json`
+- 执行偏差记录：`p2_offline_verify_20261112_v1.json`（S-6 字段名）、
+  `p2_offline_verify_20261112_v2.json`（R-4 收紧前）
 - 复现：
 
   ```
