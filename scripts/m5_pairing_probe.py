@@ -645,12 +645,15 @@ def collect(args) -> int:
         print(f"[pairing-probe] scene={Path(args.scene).name} "
               f"scenario_mode={not args.no_scenario} frames<={args.frames}",
               flush=True)
-        log = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                             text=True, encoding="utf-8", errors="replace",
-                             timeout=wall_s + 180, env=env)
-        (out.with_suffix(".run.log")).write_text(
-            (log.stdout or "") + "\n--- stderr ---\n" + (log.stderr or ""),
-            encoding="utf-8")
+        # 不能 capture_output：BeamNG 会继承 drive 的 stdout 句柄，drive
+        # 退出后管道仍被引擎握着，subprocess.run 会等到 timeout（2026-11-12
+        # 实测 noon_clear 卡满 309.6s）。直接写 .run.log，按进程结束返回。
+        with open(out.with_suffix(".run.log"), "w", encoding="utf-8",
+                  errors="replace") as _run_log:
+            subprocess.run(cmd, cwd=str(ROOT), stdout=_run_log,
+                           stderr=subprocess.STDOUT, text=True,
+                           encoding="utf-8", errors="replace",
+                           timeout=wall_s + 180, env=env)
     finally:
         try:
             conn.close()

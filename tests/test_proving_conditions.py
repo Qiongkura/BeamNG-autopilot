@@ -40,10 +40,14 @@ def _log(tmp_path, tod="12:00", tod_after="12:00:00", weather="-",
 
 
 def test_cell_cmd_is_static_12_ticks_without_goal(tmp_path):
-    """预注册 §2：12 tick、静止、无 goal；1s 带 goal 只产生 2 tick。"""
+    """预注册 §2：12 tick、静止、无 goal。
+
+    探针的 --no-goal 是 BooleanOptionalAction 且 default=True；显式传
+    --no-goal 会把它设成 False（反而生成 goal），所以命令里必须没有它。
+    """
     m = _mod()
     cmd = m._cell_cmd("06:30", None, tmp_path / "x.json")
-    assert "--no-goal" in cmd
+    assert "--no-goal" not in cmd
     assert cmd[cmd.index("--drive-seconds") + 1] == "12.0"
     assert cmd[cmd.index("--frames") + 1] == "12"
 

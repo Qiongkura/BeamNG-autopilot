@@ -102,9 +102,11 @@ def _cell_cmd(tod: str, preset: str | None, out: Path) -> list[str]:
         "--mat-gravel", "m_dirt_road_gravels",
         "--model", MODEL,
         "--frames", "12", "--save-frames",
-        # 预注册 §2：每格 12 tick、静止、无 goal。没有 --no-goal 时探针会
-        # 生成 60m 目标并只跑 1s，实测只产生 2 tick（< MIN_TICKS=8）。
-        "--no-goal", "--drive-seconds", "12.0",
+        # 预注册 §2：每格 12 tick、静止、无 goal。探针的 --no-goal 是
+        # BooleanOptionalAction 且 default=True，显式传它反而把 no_goal
+        # 设成 False（会生成 60m 目标并驶离），所以这里**不能传**；
+        # 只给足 drive 秒数，让静止放置循环攒到 12 tick。
+        "--drive-seconds", "12.0",
         "--tod", tod,
         "--out", str(out),
     ]
