@@ -117,6 +117,10 @@ Stage 1 的“留一视角预测独立内参”判据作废；这是设计修正
 - `gz` 极差 ≤ **0.05 m**；
 - 任何参数不得贴边（相对边界 1e-6）。
 
+拟合 JSON 的 `site_holdout` 记录每折残差，`site_stability` 记录
+参数极差/`gz_range`/`stable`，`site_coverage` 记录每站/视角的有效
+姿态数；判定只读这些冻结字段，不做事后挑选。
+
 ### 4.6 判定
 
 - `CALIBRATED_STAGE2`：留一站 4 折全部中位 ≤0.05 m、最大 ≤0.10 m；
@@ -125,7 +129,10 @@ Stage 1 的“留一视角预测独立内参”判据作废；这是设计修正
 - `NOT_IDENTIFIED`：任一留出中位/最大超限、任一剖面 <2×、参数
   不稳定或贴边。
 - `UNKNOWN`：缺帧、缺视角、站点 attempt 非 `EVIDENCE_READY`、
-  环境读回失败或帧清单不完整；UNKNOWN 不记通过。
+  环境读回失败、帧清单不完整，或任一站点/视角的有效姿态数
+  <8（拟合 JSON 的 `site_coverage` 会记录该计数）；UNKNOWN 不记
+  通过。判据只看 `site_holdout` / `site_stability` / `fx_profile`，
+  `site_coverage` 不足时先判 UNKNOWN。
 
 判据在看到 Stage 2 结果前冻结；不得因结果不理想而放宽 0.05/
 0.10/2×/5%/2 px/0.05 m。
