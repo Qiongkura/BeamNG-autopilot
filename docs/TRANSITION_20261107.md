@@ -329,9 +329,19 @@ git push origin HEAD
   全部组件的 `left_span_short`，判 **`FOG_STILL_ZERO`**——同条件重采
   不能补出雾天数据，需改可见性/场景/协议并新预注册。rain **71/81**
   （S1 18、S2 26、S3 27），现有同格 68，判
-  **`RAIN_REPRODUCIBLE`**；新帧是诊断 attempt，**未入池**。池仍
-  272 帧、`training_qualified=false`，默认门禁/模型不变。见
+  **`RAIN_REPRODUCIBLE`**；新帧是诊断 attempt，**未入池**。本轮
+  40 格范围仍 272 帧；全池 78 格 780 帧、训练集 738 帧，
+  `training_qualified=false`，默认门禁/模型不变。见
   `T16_P3_LIVE_COMPLETION_RESULT_20261112.md`。
+- P4 入口评估（**只读，2026-11-12**）：**P4 未进入**。训练集 737 +
+  P holdout 24，距 v2 预算 1080 差 343；`training_qualified=false`。
+  更根本的是真值链未收口：右线渲染/真值为仿射失配
+  （`rendered_lat=-0.349+1.211·node_lat`），R-5 仍 UNKNOWN；左线
+  −0.12～−0.20 m 口径偏移；残差协议未决，按 P1 约束不得消费该池。
+  上次训练 P 折 +2.5pp < +5pp，且结论是“需更强迁移信号，不是更多
+  同质数据”。解阻顺序：先修渲染/真值对齐，再定残差协议，再评估
+  多站点留出/域适应，最后才 P4。不训练/评测/晋级。见
+  `T16_P4_ENTRY_ASSESSMENT_20261112.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
