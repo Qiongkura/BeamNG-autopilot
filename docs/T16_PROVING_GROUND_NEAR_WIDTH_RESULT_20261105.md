@@ -39,8 +39,9 @@ true 0 / ambiguous 11。驾驶放置虽能过，但车道宽度/中心不可信�
 
 **2026-11-12 工程化**：该开关已提升为显式研究策略字段
 `PairingResearchPolicy.width_near_allow`（默认 False），`as_dict()` 会
-把它写进 policy provenance；`BEAMNG_PAIR_WIDTH_NEAR=1` 仍作为兼容入口
-保留。默认值、生产路径与实验脚本行为均未改变。
+把它写进 policy provenance；也可用 `--pairing-research width_near`
+开启。`BEAMNG_PAIR_WIDTH_NEAR=1` 仍作为兼容入口保留。默认值、生产路径
+与实验脚本行为均未改变。
 
 ## 复测（live）
 
