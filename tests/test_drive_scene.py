@@ -37,8 +37,32 @@ def test_scenario_reference_without_line_nodes_keeps_fixed_window(tmp_path):
     ref = drive_scene._scenario_road_reference(
         str(p), np.array([0.0, 0.0, 0.0]))
     assert ref is not None
-    # no node extent to clip against: legacy -10..+80 window
+    # no node extent and no length_m: legacy -10..+80 window
     assert float(ref[:, 0].max()) > 40.0
+
+
+def test_scenario_reference_uses_declared_length_without_nodes(tmp_path):
+    scene = {"scene": {"mid": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0],
+                       "length_m": 30.0}}
+    p = tmp_path / "scene.json"
+    p.write_text(json.dumps(scene), encoding="utf-8")
+    ref = drive_scene._scenario_road_reference(
+        str(p), np.array([0.0, 0.0, 0.0]))
+    assert ref is not None
+    assert float(ref[:, 0].max()) <= 30.0 + 1e-6
+    assert drive_scene._scenario_along_extent(scene) == 30.0
+
+
+def test_scenario_invalid_declared_length_is_ignored():
+    for bad in (0, -5, "x", None):
+        scene = {"scene": {"mid": [0.0, 0.0, 0.0],
+                           "dir": [1.0, 0.0, 0.0], "length_m": bad}}
+        assert drive_scene._scenario_along_extent(scene) is None
+    # nodes win over a declared length when both exist
+    scene = {"scene": {"mid": [0.0, 0.0, 0.0], "dir": [1.0, 0.0, 0.0],
+                       "length_m": 100.0,
+                       "lines": [{"nodes": [[0, 0, 0], [20, 0, 0]]}]}}
+    assert drive_scene._scenario_along_extent(scene) == 20.0
 
 
 def test_scenario_reference_exhausted_at_scene_end():

@@ -32,7 +32,8 @@ def _scenario_along_extent(doc) -> float | None:
 
     场景 JSON 的 ``scene.lines[].nodes`` 是贴花线的真实节点；最远节点就是
     这条路在游戏里被生成到的位置。没有节点（无线场景/手写最小 JSON）时
-    无法从文件判断长度，返回 None，调用方保持旧的固定窗口行为。
+    退到可选的 ``scene.length_m``；两者都没有才返回 None，调用方保持旧
+    的固定窗口行为。
     """
     try:
         sc = doc["scene"]
@@ -41,7 +42,8 @@ def _scenario_along_extent(doc) -> float | None:
         n = float(np.linalg.norm(d))
         if n <= 1e-9:
             return None
-        return _lines_max_extent(sc, mid, d / n)
+        hi = _lines_max_extent(sc, mid, d / n)
+        return hi if hi is not None else _declared_length(sc)
     except (OSError, ValueError, TypeError, KeyError):
         return None
 
@@ -56,6 +58,15 @@ def _lines_max_extent(sc, mid, d) -> float | None:
         hi = float(np.max((arr[:, :2] - mid) @ d))
         best = hi if best is None else max(best, hi)
     return best
+
+
+def _declared_length(sc) -> float | None:
+    """无节点场景的显式 ``scene.length_m``；缺失/非法/非正 -> None。"""
+    try:
+        length = float(sc.get("length_m"))
+    except (TypeError, ValueError):
+        return None
+    return length if math.isfinite(length) and length > 0.0 else None
 
 
 def _scenario_road_reference(scenario_json, pos, *, back_m: float = 10.0,
