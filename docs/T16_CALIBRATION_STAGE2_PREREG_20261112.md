@@ -1,11 +1,14 @@
 # T16 独立物理标定 Stage 2 预注册（2026-11-12）
 
-> 状态：**预注册草案，未获 live 授权、未执行**。Stage 1
+> 状态：**采集已按本预注册执行（2026-11-12，用户授权 live）；
+> 联合拟合未完成（求解器运行时间问题，已中止，未写盘、无 verdict）**。
+> 模型、判据与样本预算均未改动。Stage 1
 > （`T16_CALIBRATION_LIVE_RESULT_20261112.md`）按预注册判据为
-> `NOT_IDENTIFIED`；本文只定义 Stage 2 的采集、模型、判据与边界，
-> 不产生新证据。执行前必须再次获得用户 live 授权，并确认单实例窗口。
-> 本轮只做离线准备，不启动 BeamNG、不写池、不重导出、不改门禁/
-> 阈值/模型、不训练/评测/晋级。
+> `NOT_IDENTIFIED`。本文定义 Stage 2 的采集、模型、判据与边界；
+> 结果文档待联合拟合完成后补写。本轮只写
+> `logs/m5_seg/calibration_live/` 与 `proving_diagnostics/`，不写池、
+> 不重导出、不改门禁/阈值/模型、不训练/评测/晋级。§6 的采集命令
+> 形式在采集后做过一次 CLI 勘误（见该节），判据未因此改动。
 
 ## 1. 为什么需要 Stage 2
 
@@ -159,9 +162,17 @@ Stage 1 的“留一视角预测独立内参”判据作废；这是设计修正
 .venv/Scripts/python.exe scripts/m5_calibration_capture.py --run \
   --site S1 \
   --roles front_main front_narrow cal_high cal_roll \
-  --stations 10 14 18 26 --laterals=-2,0,2 --yaws=-6,0,6 \
+  --stations 10 14 18 26 --laterals -2 0 2 --yaws -6 0 6 \
   --frames-per-pose 2 --settle-s 0.6 --timeout-s 1800
 ```
+
+> **执行勘误（仅 CLI 形式）**：编排器 `m5_calibration_capture.py` 的
+> `--laterals/--yaws` 是空格分隔的 `nargs="+"`，写成
+> `--laterals=-2,0,2` 会被当成单个字符串并报
+> `invalid float value: '-2,0,2'`（Stage 1 的首个失败 attempt
+> `attempt_trnsgg7y` 即此因）。Stage 2 执行时使用上面的空格形式。
+> 探针内部的 `--calibration-laterals=-2,0,2` 仍由编排器生成，等号
+> 形式在那里是必需的。本文的模型、判据和样本预算未改动。
 
 四站完成后联合拟合。拟合前逐站读取 `attempt_result.json`：状态非
 `EVIDENCE_READY`、`engine_gone`/`ownership_verified` 非 true、帧清单
@@ -184,8 +195,10 @@ Stage 1 的“留一视角预测独立内参”判据作废；这是设计修正
 - 预注册：本文；
 - 采集：`logs/m5_seg/calibration_live/<attempt>/`（4 站，gitignored）；
 - 拟合：
-  `logs/m5_seg/proving_diagnostics/calibration_stage2_fit_20261112.json`；
-- 结果：`T16_CALIBRATION_STAGE2_RESULT_20261112.md`（执行后写）；
+  `logs/m5_seg/proving_diagnostics/calibration_stage2_fit_20261112.json`
+  （本次未生成：进程在留一视角折中止，未写盘）；
+- 结果：`T16_CALIBRATION_STAGE2_RESULT_20261112.md`（联合拟合完成
+  后写；本次未生成）；
 - 代码：
   - `beamng_autopilot/vision/ring.py`：`CALIBRATION_RING`、
     `_rolled_mount`（标定专用，不改生产 `CAMERA_RING`）；
@@ -211,4 +224,5 @@ Stage 1 的“留一视角预测独立内参”判据作废；这是设计修正
   预注册并由用户确认。
 - 结果只写 `calibration_live/` 与 `proving_diagnostics/`，不写
   `proving_capture` / `proving_pool` / `trainset_t16v2`。
-- 本文是草案；未经用户 live 授权，不执行第 6 节命令。
+- 判据在采集前冻结；执行后的唯一改动是 §6 的 CLI 形式勘误，不改
+  模型、阈值、样本预算或判定规则。
