@@ -269,7 +269,7 @@ def _make_capture(tmp_path: Path, n_frames: int = 4) -> Path:
                             frame=img, pos=pos, heading=0.0,
                             cam=np.array([cam], dtype=object), t=float(i))
     (tmp_path / "capture.json").write_text(json.dumps(
-        {"schema": "proving_capture_v1", "site": "S1", "cell": "x",
+        {"schema": "proving_capture_v1", "site": "S1", "cell": "cellx",
          "split": "train", "status": "ok",
          "env": {"tod_after": "12:00:00", "weather": "rainy"}}),
         encoding="utf-8")
@@ -299,11 +299,21 @@ def test_export_cell_writes_pool_with_provenance(tmp_path, monkeypatch):
     assert manifest["schema"] == "proving_pool_v2"
     assert manifest["pool_status"] == "pilot"
     assert manifest["training_qualified"] is False
+    gates = manifest["gates"]
+    assert gates["left_residual_med_max_m"] == 0.080
+    assert gates["left_residual_max_m"] == 0.160
+    assert gates["left_residual_pixel_thresholds_diagnostic_only"] == {
+        "median_px": 1.0, "max_px": 2.0}
+    assert gates["left_residual_protocol_status"] == (
+        "pixel_to_metric_approval_unverified")
     assert manifest["kept"] == 3
     assert manifest["built_source"]["sha256"] == m._sha256_file(built)
     assert len(manifest["frames"]) == 3
     for f in manifest["frames"]:
         assert len(f["sha256"]) == 64
+        assert f["source_npz_sha256"] == m._sha256_file(
+            cap / "probe.frames" / f["source_npz"])
+        assert f["source_npz_sha1_scope"] == "rgb_bytes_only_legacy"
         assert (out / f["file"]).is_file()
     # 每帧标签非空、road 覆盖 line
     z = np.load(out / manifest["frames"][0]["file"], allow_pickle=False)
@@ -329,6 +339,134 @@ def test_export_refuses_overwrite_and_force_preserves_quarantine(tmp_path, monke
     assert stales, "old artifacts must be moved into stale/"
     assert (q / "rejected_evidence.npz").read_bytes() == b"quarantine-evidence"
     assert json.loads((out / "manifest.json").read_text("utf-8"))["kept"] == 3
+
+
+def test_repeated_export_preserves_same_named_quarantine_and_stale(
+        tmp_path, monkeypatch):
+    m, cap, pool, built = _wire_dirs(monkeypatch, tmp_path)
+    out = pool / "S1" / "cellx"
+    legacy = out / "quarantine" / "frame_00000.npz"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b"old quarantine evidence")
+    monkeypatch.setattr(m.time, "strftime", lambda *args: "same_second")
+    monkeypatch.setattr(m, "label_and_gate_frame", lambda rgb, cam, pos, heading, geom: {
+        "ok": False, "reasons": ["test_rejection"], "metrics": {},
+        "line": np.zeros(rgb.shape[:2], dtype=np.uint8),
+        "road": np.zeros(rgb.shape[:2], dtype=np.uint8),
+    })
+    paths = []
+    for run in range(3):
+        assert m.export_cell("S1", "cellx", str(built), force=run > 0) == 0
+        manifest = json.loads((out / "manifest.json").read_text("utf-8"))
+        paths.append(out / manifest["rejections"][0]["quarantine_file"])
+        assert paths[-1].is_file()
+        if run == 0:
+            # Simulate a new attempt with identical source frame names.
+            import shutil
+            frames = cap / "probe.frames"
+            attempt = cap / "attempt_new"
+            attempt.mkdir()
+            shutil.move(str(frames), str(attempt / "probe.frames"))
+            env = {"valid": True, "tod_matches": True,
+                   "weather_matches": True, "tod_requested": "12:00",
+                   "weather_requested": None}
+            (attempt / "attempt_result.json").write_text(json.dumps(
+                {"status": "EVIDENCE_READY", "environment": env}),
+                encoding="utf-8")
+            (attempt / "attempt_manifest.json").write_text(json.dumps(
+                {"site": "S1", "cell": "cellx", "tod": "12:00"}), encoding="utf-8")
+            cap_doc = json.loads((cap / "capture.json").read_text("utf-8"))
+            cap_doc.update(attempt=attempt.name, env=env, tod="12:00")
+            (cap / "capture.json").write_text(json.dumps(cap_doc),
+                                               encoding="utf-8")
+            built = attempt / "probe.built.json"
+            built.write_text(json.dumps(_built_doc()), encoding="utf-8")
+            entries = [{"file": p.name, "sha256": m._sha256_file(p)}
+                       for p in sorted((attempt / "probe.frames").glob("*.npz"))]
+            (attempt / "probe.json").write_text(json.dumps(
+                {"kinematic": {"files": entries}}), encoding="utf-8")
+    assert len(set(paths)) == 3
+    assert all(path.is_file() for path in paths)
+    assert legacy.read_bytes() == b"old quarantine evidence"
+    archives = list((out / "stale").iterdir())
+    assert len(archives) == 2
+    assert all((archive / "manifest.json").is_file() for archive in archives)
+
+
+def test_attempt_binding_rejects_mismatches(tmp_path):
+    m = _mod()
+    attempt = tmp_path / "attempt_a"
+    frames = attempt / "probe.frames"
+    frames.mkdir(parents=True)
+    built = attempt / "probe.built.json"
+    built.write_text("{}", encoding="utf-8")
+    (attempt / "attempt_manifest.json").write_text(json.dumps(
+        {"site": "S1", "cell": "cellx", "tod": "12:00"}), encoding="utf-8")
+    env = {"valid": True, "tod_matches": True, "weather_matches": True,
+           "tod_requested": "12:00", "weather_requested": None}
+    cap = {"site": "S1", "cell": "cellx", "status": "ok", "tod": "12:00",
+           "attempt": "attempt_a", "env": env}
+    rec = {"status": "EVIDENCE_READY", "environment": env.copy()}
+    assert m.validate_attempt_binding("S1", "cellx", cap, frames, built, rec) == (
+        "identity_and_environment_consistent")
+    for changed, match in [({**cap, "cell": "other"}, "identity"),
+                           ({**cap, "attempt": "attempt_b"}, "attempt"),
+                           ({**cap, "env": {**env, "valid": False}}, "environment")]:
+        with pytest.raises(ValueError, match=match):
+            m.validate_attempt_binding("S1", "cellx", changed, frames, built, rec)
+    with pytest.raises(ValueError, match="built attempt"):
+        m.validate_attempt_binding("S1", "cellx", cap, frames, tmp_path / "other", rec)
+    with pytest.raises(ValueError, match="environment"):
+        m.validate_attempt_binding("S1", "cellx", cap, frames, built,
+                                   {**rec, "environment": {}})
+    with pytest.raises(ValueError, match="legacy fallback"):
+        m.validate_attempt_binding("S1", "cellx", cap, frames, built, None)
+    legacy_cap = {k: v for k, v in cap.items() if k != "attempt"}
+    assert m.validate_attempt_binding("S1", "cellx", legacy_cap, frames, built, None) == (
+        "legacy_unverified")
+
+
+@pytest.mark.parametrize("damage", ["tamper", "missing", "extra", "no_report"])
+def test_export_refuses_bad_frame_manifest_before_touching_pool(
+        tmp_path, monkeypatch, damage):
+    import shutil
+
+    m, cap, pool, built = _wire_dirs(monkeypatch, tmp_path)
+    attempt = cap / "attempt_a"
+    attempt.mkdir()
+    shutil.move(str(cap / "probe.frames"), str(attempt / "probe.frames"))
+    shutil.move(str(built), str(attempt / "probe.built.json"))
+    built = attempt / "probe.built.json"
+    env = {"valid": True, "tod_matches": True, "weather_matches": True,
+           "tod_requested": "12:00", "weather_requested": None}
+    (cap / "capture.json").write_text(json.dumps({
+        "site": "S1", "cell": "cellx", "status": "ok", "tod": "12:00",
+        "attempt": attempt.name, "env": env}), encoding="utf-8")
+    (attempt / "attempt_manifest.json").write_text(json.dumps({
+        "site": "S1", "cell": "cellx", "tod": "12:00"}), encoding="utf-8")
+    (attempt / "attempt_result.json").write_text(json.dumps({
+        "status": "EVIDENCE_READY", "environment": env}), encoding="utf-8")
+    frame_dir = attempt / "probe.frames"
+    files = sorted(frame_dir.glob("*.npz"))
+    entries = [{"file": p.name, "sha256": m._sha256_file(p)} for p in files]
+    if damage != "no_report":
+        (attempt / "probe.json").write_text(json.dumps(
+            {"kinematic": {"files": entries}}), encoding="utf-8")
+    if damage == "tamper":
+        files[0].write_bytes(b"tampered")
+    elif damage == "missing":
+        files[0].unlink()
+    elif damage == "extra":
+        (frame_dir / "extra.npz").write_bytes(b"extra")
+    out = pool / "S1" / "cellx"
+    out.mkdir(parents=True)
+    prior = out / "manifest.json"
+    prior.write_text("previous evidence", encoding="utf-8")
+    with pytest.raises(ValueError, match="frame manifest"):
+        m.export_cell("S1", "cellx", str(built), force=True)
+    assert prior.read_text(encoding="utf-8") == "previous evidence"
+    assert not (out / "stale").exists()
+    assert not (out / "quarantine").exists()
 
 
 def test_export_requires_built_geometry(tmp_path, monkeypatch):
