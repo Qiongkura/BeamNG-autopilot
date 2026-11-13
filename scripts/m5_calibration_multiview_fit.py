@@ -49,6 +49,16 @@ CAL_MAX_MAX = 0.10
 NOT_IDENTIFIED_MED = 0.10
 FX_PROFILE_RATIO = 2.0
 GZ_RANGE_MAX = 0.05
+# Solver settings (not part of the pre-registered model/criteria).  The
+# residual is a median of medians, so 1e-12 tolerances made every fit run
+# into max_nfev; 1e-9 is still far below the 1e-4 m sample resolution.
+FIT_MAX_NFEV = 1200
+FIT_TOL = 1e-9
+# Profile refits only need cx/gz at a fixed fx; the residual there is
+# nearly flat and 1e-8 made scipy crawl to max_nfev.  1e-6 is still well
+# below the 1e-4 m sample resolution.
+PROFILE_MAX_NFEV = 200
+PROFILE_TOL = 1e-6
 
 
 def _sha256(path: Path) -> str:
@@ -335,9 +345,12 @@ def predict(samples: list[dict], params: dict) -> list[float | None]:
 
 
 def fit(samples: list[dict], roles: list[str], *, pitch=False,
-        roll=False, train_index=None) -> dict:
+        roll=False, train_index=None, init: dict | None = None) -> dict:
     names, lo, hi, defaults = _param_spec(roles, pitch=pitch, roll=roll)
     p0 = np.array([defaults[n] for n in names], float)
+    if init:
+        p0 = np.clip(np.array([float(init.get(n, defaults[n]))
+                               for n in names], float), lo, hi)
     use = range(len(samples)) if train_index is None else train_index
     use = list(use)
     if not use:
@@ -354,7 +367,7 @@ def fit(samples: list[dict], roles: list[str], *, pitch=False,
 
     result = least_squares(
         residual, p0, bounds=(lo, hi), x_scale="jac",
-        max_nfev=3000, ftol=1e-12, xtol=1e-12, gtol=1e-12)
+        max_nfev=FIT_MAX_NFEV, ftol=FIT_TOL, xtol=FIT_TOL, gtol=FIT_TOL)
     params = _params_dict(result.x, names)
     vals = predict(samples, params)
     jac = np.asarray(result.jac, float) * np.array(
@@ -368,6 +381,9 @@ def fit(samples: list[dict], roles: list[str], *, pitch=False,
         n for n, v, l, h in zip(names, result.x, lo, hi)
         if (v <= l + 1e-6 * (h - l) or v >= h - 1e-6 * (h - l))
     ]
+    print(f"[fit] n={len(use)} k={len(names)} nfev={int(result.nfev)} "
+          f"status={int(result.status)} cost={float(result.cost):.6g}",
+          flush=True)
     return {"status": int(result.status), "params": params, "values": vals,
             "condition_number": cond, "bound_hit": bound_hit,
             "cost": float(result.cost), "nfev": int(result.nfev)}
@@ -394,46 +410,53 @@ def _fx_profile(samples: list[dict], roles: list[str], full: dict) -> dict:
     out = {}
     for role in roles:
         base_fx = full["params"][f"fx_{role}"]
+        names, lo, hi, _ = _param_spec(roles)
+        keep = [names.index(f"cx_{role}"), names.index("gz_off")]
+        idx = [i for i, s in enumerate(samples) if s["role"] == role]
+        own = [samples[i] for i in idx]
+        base = _abs_stats([full["values"][i] for i in idx])[0]
         rows = []
-        # 预注册判据只读 ±5%/±10%；±15%/±20% 仅用于检查脊外是否
-        # 还有第二个低残差盆地，不参与判定。
+        # 预注册 §4.4：固定该视角 fx，只重拟合该视角 cx 与共享 gz，
+        # 且只用该视角样本；其余视角参数保持联合拟合值。
+        # 判据只读 ±5%/±10%；±15%/±20% 仅检查脊外是否有第二个盆地。
         for factor in (0.80, 0.85, 0.90, 0.95, 1.0, 1.05, 1.10,
                        1.15, 1.20, 1.25):
             if factor == 1.0:
-                med, _ = _abs_stats(full["values"])
                 rows.append({"factor": factor, "fx": base_fx,
-                             "abs_median": med})
+                             "abs_median": base})
                 continue
-            names, lo, hi, defaults = _param_spec(roles)
-            keep = [k for k, n in enumerate(names) if n != f"fx_{role}"]
             fixed = base_fx * factor
-            p0 = np.array([full["params"][n] for n in names], float)[keep]
+            p0 = np.array([full["params"][names[k]] for k in keep], float)
 
-            def residual(vec, _role=role, _keep=keep, _names=names,
-                         _fixed=fixed):
+            def residual(vec, _keep=keep, _names=names, _fixed=fixed):
                 params = dict(full["params"])
                 params.update({n: float(v) for n, v in zip(
                     [_names[k] for k in _keep], vec)})
-                params[f"fx_{_role}"] = _fixed
-                vals = predict(samples, params)
+                params[f"fx_{role}"] = _fixed
+                vals = predict(own, params)
                 return np.asarray([v for v in vals if v is not None], float)
 
             r = least_squares(residual, p0,
                               bounds=(np.asarray(lo)[keep],
                                       np.asarray(hi)[keep]),
-                              x_scale="jac", max_nfev=2000)
+                              x_scale="jac",
+                              max_nfev=PROFILE_MAX_NFEV,
+                              ftol=PROFILE_TOL, xtol=PROFILE_TOL,
+                              gtol=PROFILE_TOL)
             params = dict(full["params"])
             params.update({n: float(v) for n, v in zip(
                 [names[k] for k in keep], r.x)})
             params[f"fx_{role}"] = fixed
-            vals = predict(samples, params)
-            med, _ = _abs_stats(vals)
-            rows.append({"factor": factor, "fx": fixed, "abs_median": med})
-        base = next(r["abs_median"] for r in rows if r["factor"] == 1.0)
+            med, _ = _abs_stats(predict(own, params))
+            rows.append({"factor": factor, "fx": fixed, "abs_median": med,
+                         "nfev": int(r.nfev), "status": int(r.status)})
         for r in rows:
             r["ratio_vs_base"] = (None if base in (None, 0)
                                   else float(r["abs_median"] / base))
         out[role] = rows
+        r5 = [r["ratio_vs_base"] for r in rows
+              if r["factor"] in (0.95, 1.05)]
+        print(f"[profile] {role} ±5%={r5}", flush=True)
     return out
 
 
@@ -470,7 +493,7 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
     view_holds = {}
     for held in roles:
         train = [i for i, s in enumerate(samples) if s["role"] != held]
-        rec = fit(samples, roles, train_index=train)
+        rec = fit(samples, roles, train_index=train, init=full["params"])
         vals = [rec["values"][i] for i, s in enumerate(samples)
                 if s["role"] == held]
         view_holds[held] = {
@@ -494,7 +517,7 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
             pose_holds[name] = {"median": None, "max": None,
                                 "status": "unknown_empty"}
             continue
-        rec = fit(samples, roles, train_index=train)
+        rec = fit(samples, roles, train_index=train, init=full["params"])
         vals = [rec["values"][i] for i in hold]
         pose_holds[name] = {
             "median": _abs_stats(vals)[0], "max": _abs_stats(vals)[1],
@@ -512,7 +535,8 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
                      if str(s.get("site") or "unknown") != held]
             hold = [i for i, s in enumerate(samples)
                     if str(s.get("site") or "unknown") == held]
-            rec = fit(samples, roles, train_index=train)
+            rec = fit(samples, roles, train_index=train,
+                      init=full["params"])
             vals = [rec["values"][i] for i in hold]
             site_holds[held] = {
                 "median": _abs_stats(vals)[0], "max": _abs_stats(vals)[1],
@@ -635,6 +659,10 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "git_head": _git_head(),
         "prereg": prereg,
+        "solver": {"max_nfev": FIT_MAX_NFEV, "tol": FIT_TOL,
+                   "profile_max_nfev": PROFILE_MAX_NFEV,
+                   "profile_tol": PROFILE_TOL,
+                   "warm_start": "full_fit_params"},
         "tool_sha256": _sha256(Path(__file__)),
         "probe_calibration": cal,
         "load": load_meta,
