@@ -511,10 +511,12 @@ def collect(args) -> int:
             site = _site_from_scene(scene_doc)
             _cal_target = ({
                 "id": "cal_target",
+                "kind": str(args.calibration_target_kind),
                 "station_m": float(args.calibration_target_station),
                 "lateral_m": float(args.calibration_target_lateral),
                 "model": str(args.calibration_target_model),
                 "color": str(args.calibration_target_color),
+                "asset": str(args.calibration_target_asset),
             } if getattr(args, "calibration_target", False) else None)
             scen, _rec = collector.build_scenario(
                 conn, [site], map_name=args.map,
@@ -850,7 +852,9 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
         raise ValueError(f"unknown calibration roles: {unknown}")
 
     target_veh = None
-    if target:
+    target_panel = bool(target and str(target.get("kind") or "vehicle")
+                        == "panel")
+    if target and not target_panel:
         from m5_vertical_target import bbox_array, bbox_depth
         tid = str(target.get("id") or "cal_target")
         deadline = _time.time() + 10.0
@@ -872,6 +876,20 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
     d = d / float(_np.linalg.norm(d))
     left = _np.array([-d[1], d[0]])
     yaw0 = float(_np.degrees(_np.arctan2(d[1], d[0])))
+
+    target_corners = None
+    if target_panel:
+        from m5_vertical_target import (DEFAULT_PANEL_ASSET, bbox_depth,
+                                        panel_corners, panel_pose)
+        from m5_controlled_scenes import _z_at
+        asset = str(target.get("asset") or DEFAULT_PANEL_ASSET)
+        tpos, tyaw = panel_pose(
+            sc["mid"], sc["dir"],
+            float(target.get("station_m", 35.0)),
+            float(target.get("lateral_m", 0.0)),
+            _z_at(sc, float(target.get("station_m", 35.0))),
+            float(target.get("yaw_deg", 0.0)), asset)
+        target_corners = panel_corners(tpos, tyaw, asset)
 
     poses = calibration_poses(stations, laterals, yaws)
 
@@ -909,6 +927,9 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
                     tdepth = bbox_depth(st.pos, tbbox)
                 except Exception:  # noqa: BLE001
                     tbbox = None
+            elif target_corners is not None:
+                tbbox = target_corners
+                tdepth = bbox_depth(st.pos, tbbox)
             for role in roles:
                 item = snap.get(role)
                 if item is None:
@@ -1149,9 +1170,15 @@ def main() -> int:
     ap.add_argument("--calibration-settle-s", type=float, default=0.6,
                     help="标定姿态传送后静置时间（秒）")
     ap.add_argument("--calibration-target", action="store_true",
-                    help="Stage 3：在标定场景生成蓝色目标车并逐帧记录 bbox")
+                    help="Stage 3：生成标定目标并逐帧记录 bbox")
+    ap.add_argument("--calibration-target-kind", default="vehicle",
+                    choices=("vehicle", "panel"),
+                    help="目标类型：车辆或静态蓝色靶面")
+    ap.add_argument("--calibration-target-asset",
+                    default="modular_01_blue",
+                    help="静态靶面资产名（Stage 3b）")
     ap.add_argument("--calibration-target-station", type=float, default=35.0,
-                    help="目标车沿道路的站点（米）")
+                    help="目标沿道路的站点（米）")
     ap.add_argument("--calibration-target-lateral", type=float, default=0.0,
                     help="目标车横向偏移（米，左正）")
     ap.add_argument("--calibration-target-model", default="pickup",
