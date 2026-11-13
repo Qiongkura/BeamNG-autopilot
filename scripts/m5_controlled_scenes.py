@@ -1069,18 +1069,28 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
             tpos, tyaw = panel_pose(
                 site0["mid"], site0["dir"], station, lateral,
                 _z_at(site0, station), yaw_off, asset_name)
+            spec = PANEL_ASSETS[asset_name]
+            panel_scale = tuple(float(v) for v in
+                                (spec.get("scale") or (1.0, 1.0, 1.0)))
+            opts = {"shapeName": spec["shape"]}
+            if spec.get("instance_color"):
+                opts["instanceColor"] = str(spec["instance_color"])
+            if spec.get("use_instance_render_data"):
+                opts["useInstanceRenderData"] = True
             oid = "cal_target"
             scen.add_object(ScenarioObject(
                 oid, oid, "TSStatic",
                 pos=tuple(float(v) for v in tpos),
-                scale=(1.0, 1.0, 1.0),
+                scale=panel_scale,
                 rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
-                shapeName=PANEL_ASSETS[asset_name]["shape"]))
+                **opts))
             corners = panel_corners(tpos, tyaw, asset_name)
             record["vehicles"]["cal_target"] = {
                 "kind": "panel", "pos": [float(v) for v in tpos],
                 "yaw_deg": float(tyaw), "station_m": station,
                 "lateral_m": lateral, "asset": asset_name,
+                "scale": list(panel_scale),
+                "instance_color": spec.get("instance_color"),
                 "corners": corners.tolist(),
             }
         else:
