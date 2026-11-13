@@ -86,7 +86,10 @@ Stage 3k 不再依赖实例色或自带材质：新建一个**本地最小 DAE +
   manifest 与 `attempt_result.json`；
 - 不删除、不改写既有 mod；不修改游戏安装目录；
 - 场景中的 `shapeName` 仍为
-  `art/shapes/m5_calibration/panel.dae`，由 mod 提供。
+  `art/shapes/m5_calibration/panel.dae`，由 mod 提供；
+- 客户端启动时 `loadDirRec("art/")` 早于 zip mod 挂载，材质文件
+  在 VFS 中可见但不会自动注册；因此采集前由探针显式调用
+  `loadJsonMaterialsFile`（见 §10）。mod 内文件与 SHA 不变。
 
 ## 4. 观测定义
 
@@ -194,3 +197,67 @@ Stage 3k 不再依赖实例色或自带材质：新建一个**本地最小 DAE +
 - 仍是 `noon_clear` 单时段、静态靶面；鱼眼、`cal_roll`、R-5、
   标签、池、训练集、模型、门禁均不改变；
 - 失败 attempt、smoke 帧和日志全部保留，不删除、不覆盖。
+
+## 10. 修正记录：材质未注册（live 后、复跑 smoke 前）
+
+> 本节写于首次 smoke **之后**、任何 96 帧采集**之前**。资产 SHA、
+> 几何、材质内容、姿态、观测定义和判据均**未改变**；只修正
+> “材质文件何时注册”的加载顺序缺陷。
+
+### 10.1 首次 smoke 事实
+
+- attempt：`logs/m5_seg/calibration_live/attempt_l4i91kfn`；
+- 4 帧采集、帧清单有效、`local_mod.staged=true` 且 SHA 一致；
+- 按原判据：4/4 帧最大蓝色连通区为 **0**，smoke 不通过；
+- 但预测框内**不是空的**：4 帧框内中位 RGB ≈ `[127, 12, 5]`
+  （暗红），框外天空/路面正常；说明靶面已渲染，只是颜色不是蓝；
+- `beamng.log` 对应行：
+  `[NO-MATERIAL] Unable to find material mapping to:
+  m5_calibration_blue in unknown`；
+- 结论：失败点是 **mod 材质未注册**，不是“靶面不可见/不可用”。
+
+### 10.2 运行时归因
+
+在游戏主菜单（同一 mod 已 staged）用 Lua 查询：
+
+- `FS:fileExists('/art/shapes/m5_calibration/main.materials.json')`
+  → `true`；
+- `FS:findFiles('art/', '*materials.json', -1, true, false)` 能找到
+  该文件；
+- 但 `scenetree.findObject('m5_calibration_blue')` → `nil`；
+- 显式调用
+  `loadJsonMaterialsFile('/art/shapes/m5_calibration/main.materials.json')`
+  后，`scenetree.findObject('m5_calibration_blue')` → 非 `nil`。
+
+原因是 `lua/ge/client/init.lua` 的 `loadDirRec("art/")` 在客户端
+初始化时执行，早于 zip mod 挂载；文件在 VFS 里可见，但没有被
+材质库注册。COLLADA 导入器随后找不到材质，退回使用 DAE 的
+diffuse 颜色（通道顺序相反，呈暗红）。
+
+### 10.3 修正（不改变资产/观测/判据）
+
+- `scripts/m5_pairing_probe.py`：
+  - 新增 `--calibration-target-materials`（VFS 路径）与
+    `--calibration-target-material`（材质名）；
+  - 在 `conn.load_scenario()` **之前**调用
+    `loadJsonMaterialsFile(path)`，并检查
+    `scenetree.findObject(material)`；
+  - 结果写入 `probe.json` 的 `calibration_target_materials`
+    （`required/applied/response/path/material`）；
+- `scripts/m5_calibration_capture.py`：
+  - 从 `PANEL_ASSETS[asset]["materials_vfs_path"]` 传入上述参数；
+  - 把 `target_materials` 写入 `attempt_result.json`；
+  - 若 `required=true` 且 `response != "ok"`，状态置 `UNKNOWN`；
+- `scripts/m5_vertical_target.py`：`local_blue_panel_v1` 增加
+  `materials_vfs_path`，指向
+  `/art/shapes/m5_calibration/main.materials.json`；
+- 测试覆盖：capture 命令携带材质参数、Lua 片段顺序、资产规格。
+
+### 10.4 证据边界
+
+- `attempt_l4i91kfn` 只作为“材质未注册”的诊断证据保留，**不进入**
+  目标门、拟合、profile 或留出，也不据此调整任何阈值；
+- 必须用**全新 attempt** 重跑 4 帧 smoke，通过条件仍为
+  ≥3/4 帧最大蓝色连通区 ≥300 px；
+- 若复跑 smoke 仍不通过，按 `UNKNOWN/target_not_usable` 记录，
+  不跑 96 帧；若通过，才进入 §5.2 的 96 帧采集。
