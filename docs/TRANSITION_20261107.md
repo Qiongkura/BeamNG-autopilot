@@ -487,6 +487,28 @@ git push origin HEAD
   不能区分“非单位缩放”“实例色选项”与“资产朝向/剔除”三者。
   R-5 仍 UNKNOWN，P4 不进入。见
   `T16_CALIBRATION_STAGE3G_RESULT_20261113.md`。
+- 独立物理标定 Stage 3h（**预注册、smoke 已执行，2026-11-13**）：
+  把已知可见的 `modular_01_blue` 只加创建期
+  `instanceColor`/`useInstanceRenderData`（单位缩放），4/4 帧
+  蓝色像素为 0、对象消失，判
+  **`INSTANCE_COLOR_NOT_VISIBLE`/`UNKNOWN`**；说明创建期实例色
+  选项会让 TSStatic 不可见。R-5 仍 UNKNOWN，P4 不进入。见
+  `T16_CALIBRATION_STAGE3H_RESULT_20261113.md`。
+- 独立物理标定 Stage 3i（**预注册、smoke 已执行，2026-11-13**）：
+  改为加载后 `obj.useInstanceRenderData=true;
+  obj:setField('instanceColor',0,'0 0 1 1')`。`applied=true`、
+  返回 `ok`，立方体可见、尺寸/位置正确，但材质
+  `m_plaster_worn_01` 无 `instanceDiffuse`，呈深灰色，0/4 帧
+  蓝色；判 **`UNKNOWN/target_not_usable`**。R-5 仍 UNKNOWN，
+  P4 不进入。见 `T16_CALIBRATION_STAGE3I_RESULT_20261113.md`。
+- 独立物理标定 Stage 3j（**预注册、smoke 已执行，2026-11-13**）：
+  换用带 `instanceDiffuse` 的 `m_arrow_floating` 2.6 m 球体
+  （`attempt_cyid7j1p`），球体可见但 emissive 项使其保持白色，
+  0/4 帧蓝色；判 **`UNKNOWN/target_not_usable`**。至此
+  “自带资产 + 实例色”路径停止；下一步需授权本地 DAE/材质、
+  改用轮廓/差分观测或车辆涂装网格，并另行预注册。R-5 仍
+  UNKNOWN，P4 不进入。见
+  `T16_CALIBRATION_STAGE3J_RESULT_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

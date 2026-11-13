@@ -207,9 +207,14 @@ P1 的“协议未决前不得消费该池”仍然有效。
    靶面（`attempt__upryfe4`，96 帧 `EVIDENCE_READY`）后 96/96 帧
    无蓝色像素、目标未渲染；Stage 3g 换用自带 `s_BAT_test_cube`
    并先做 4 帧 smoke，0/4 帧有蓝色连通区（预测框内也看不到
-   立方体），按预注册不跑 96 帧。两者均判
+   立方体），按预注册不跑 96 帧。Stage 3h 把已知可见容器只加
+   创建期实例色后对象消失；Stage 3i 改为加载后 `setField`，
+   立方体可见但材质不消费实例色（灰）；Stage 3j 换带
+   `instanceDiffuse` 的球体，仍为白色。五批均判
    **`UNKNOWN/target_not_usable`**，未拟合、未扩四站。0.55 与
-   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a–3f 帧未复用。
+   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a–3i 帧未复用。
+   “自带资产 + 实例色”路径已停止；下一步需授权本地 DAE/材质、
+   改用轮廓/差分观测、或改用车辆涂装网格，并另行预注册。
    此步未完成前：
 
    - 右线偏移量级、C 残差、跨度/偏移阈值都只是模型相对量；
@@ -242,6 +247,9 @@ P1 的“协议未决前不得消费该池”仍然有效。
 | 独立物理标定 Stage 3e（受光朝向网格材质） | 否 | **S1 可行性已执行**（`attempt_2vl46zu7`，96 帧 `EVIDENCE_READY`、`target_yaw=0`；9 帧/4 姿态过 0.55，IoU 中位 0.517–0.538；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
 | 独立物理标定 Stage 3f（均匀蓝色立方靶面） | 否 | **S1 可行性已执行**（`attempt__upryfe4`，96 帧 `EVIDENCE_READY`；96/96 帧无蓝色像素、目标未渲染；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
 | 独立物理标定 Stage 3g（自带 `s_BAT_test_cube` smoke） | 否 | **smoke 已执行**（`attempt_r74j5mj1`，1 姿态×4 视角×1 帧；0/4 帧蓝色连通区，预测框内无立方体；`UNKNOWN/target_not_usable`；按预注册未跑 96 帧） |
+| 独立物理标定 Stage 3h（创建期实例色归因） | 否 | **smoke 已执行**（`attempt_ueoxx7g_`；已知可见容器只加创建期实例色即消失，0/4 帧蓝色；`INSTANCE_COLOR_NOT_VISIBLE`/`UNKNOWN`；未跑 96 帧） |
+| 独立物理标定 Stage 3i（加载后实例色） | 否 | **smoke 已执行**（`attempt_nrp0pt9m`；`applied=true`/`ok`，立方体可见但材质无 `instanceDiffuse`，呈灰色，0/4 帧蓝色；`UNKNOWN/target_not_usable`；未跑 96 帧） |
+| 独立物理标定 Stage 3j（instanceDiffuse 球体） | 否 | **smoke 已执行**（`attempt_cyid7j1p`；球体可见但 emissive 致白色，0/4 帧蓝色；`UNKNOWN/target_not_usable`；未跑 96 帧） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |
