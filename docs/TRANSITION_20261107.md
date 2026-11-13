@@ -509,6 +509,18 @@ git push origin HEAD
   改用轮廓/差分观测或车辆涂装网格，并另行预注册。R-5 仍
   UNKNOWN，P4 不进入。见
   `T16_CALIBRATION_STAGE3J_RESULT_20261113.md`。
+- 独立物理标定 Stage 3k（**预注册、smoke、96 帧、目标门/拟合已执行，
+  2026-11-13**）：经用户授权新增本地纯蓝 DAE/材质。首次 smoke
+  （`attempt_l4i91kfn`）暴露材质未注册（`NO-MATERIAL`，客户端
+  `loadDirRec("art/")` 早于 zip mod 挂载），修正为场景加载前显式
+  `loadJsonMaterialsFile` 后，smoke `attempt_6xj9gfn7` 4/4 帧蓝色；
+  96 帧 `attempt_qvlrff69` `EVIDENCE_READY`，目标门 **PASS**
+  （4 视角各 8/8 姿态、96/96 帧、IoU 中位 0.6517–0.6635）；但九参数
+  单站拟合判 **`NOT_IDENTIFIED/view_holdout`**（`cal_low` 留一视角中位
+  0.1174 m、最大 3.2809 m；`center` 留一姿态 0.1105/1.2295 m；
+  ±5% `fx` 剖面最大 1.079×，无触边）。失败点从目标不可用转为近场/
+  参数识别；未扩四站、未产生 `CALIBRATED_STAGE3`。R-5 仍 UNKNOWN，
+  P4 不进入。见 `T16_CALIBRATION_STAGE3K_RESULT_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

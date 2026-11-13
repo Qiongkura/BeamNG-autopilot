@@ -211,10 +211,15 @@ P1 的“协议未决前不得消费该池”仍然有效。
    创建期实例色后对象消失；Stage 3i 改为加载后 `setField`，
    立方体可见但材质不消费实例色（灰）；Stage 3j 换带
    `instanceDiffuse` 的球体，仍为白色。五批均判
-   **`UNKNOWN/target_not_usable`**，未拟合、未扩四站。0.55 与
-   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a–3i 帧未复用。
-   “自带资产 + 实例色”路径已停止；下一步需授权本地 DAE/材质、
-   改用轮廓/差分观测、或改用车辆涂装网格，并另行预注册。
+   **`UNKNOWN/target_not_usable`**，未拟合、未扩四站。Stage 3k
+   经用户授权新增本地纯蓝 DAE/材质：首次 smoke 暴露材质未注册，
+   修正注册顺序后 smoke 4/4 帧蓝色、96 帧 `EVIDENCE_READY`，目标门
+   **PASS**（8/8 姿态/视角、IoU 中位 0.6517–0.6635）；但九参数
+   单站拟合判 **`NOT_IDENTIFIED/view_holdout`**（`cal_low` 中位
+   0.1174 m、最大 3.2809 m，`center` 0.1105/1.2295 m，±5% `fx`
+   剖面最大 1.079×）。失败点已从“目标不可用”转到近场/参数识别，
+   仍未拟合出可用参数、未扩四站。0.55 与
+   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a–3j 帧未复用。
    此步未完成前：
 
    - 右线偏移量级、C 残差、跨度/偏移阈值都只是模型相对量；
@@ -250,6 +255,7 @@ P1 的“协议未决前不得消费该池”仍然有效。
 | 独立物理标定 Stage 3h（创建期实例色归因） | 否 | **smoke 已执行**（`attempt_ueoxx7g_`；已知可见容器只加创建期实例色即消失，0/4 帧蓝色；`INSTANCE_COLOR_NOT_VISIBLE`/`UNKNOWN`；未跑 96 帧） |
 | 独立物理标定 Stage 3i（加载后实例色） | 否 | **smoke 已执行**（`attempt_nrp0pt9m`；`applied=true`/`ok`，立方体可见但材质无 `instanceDiffuse`，呈灰色，0/4 帧蓝色；`UNKNOWN/target_not_usable`；未跑 96 帧） |
 | 独立物理标定 Stage 3j（instanceDiffuse 球体） | 否 | **smoke 已执行**（`attempt_cyid7j1p`；球体可见但 emissive 致白色，0/4 帧蓝色；`UNKNOWN/target_not_usable`；未跑 96 帧） |
+| 独立物理标定 Stage 3k（本地纯蓝靶面） | 否 | **已执行**（smoke `attempt_6xj9gfn7` 4/4 帧蓝色；96 帧 `attempt_qvlrff69` `EVIDENCE_READY`；目标门 PASS，IoU 0.6517–0.6635；九参数 `NOT_IDENTIFIED/view_holdout`；未扩四站） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |

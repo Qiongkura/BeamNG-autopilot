@@ -25,7 +25,7 @@
 | 8 | 训练集预算 | 737/1080，差 **343 帧**；`training_qualified=false` | 同上 §2 |
 | 9 | 迁移门 | 上次 P 折 +2.5pp < +5pp；结论是“需更强迁移信号” | 同上 §1 |
 | 10 | 导出隔离/残差门口径 | 代码+测试已完成（`13f2bd3`），文档已补 | `T16_PROVING_EXPORT_ISOLATION_20261113.md` |
-| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧）；Stage 3d 网格材质在 `yaw=-90` 背光端面下 0/8、IoU 0.044–0.108；Stage 3e 受光朝向下 9 帧/4 姿态、IoU 中位 0.517–0.538；Stage 3f 均匀立方靶面 96/96 帧无蓝色像素（目标未渲染）；Stage 3g `s_BAT_test_cube` smoke 0/4 帧蓝色；Stage 3h 已知可见容器加创建期实例色即消失；Stage 3i 后置实例色使立方体可见但材质不消费颜色（灰）；Stage 3j `instanceDiffuse` 球体仍为白色 → 均为 `UNKNOWN/target_not_usable`，自带资产+实例色路径停止 | `T16_CALIBRATION_STAGE3J_RESULT_20261113.md` |
+| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧）；Stage 3d 网格材质在 `yaw=-90` 背光端面下 0/8、IoU 0.044–0.108；Stage 3e 受光朝向下 9 帧/4 姿态、IoU 中位 0.517–0.538；Stage 3f 均匀立方靶面 96/96 帧无蓝色像素（目标未渲染）；Stage 3g `s_BAT_test_cube` smoke 0/4 帧蓝色；Stage 3h 已知可见容器加创建期实例色即消失；Stage 3i 后置实例色使立方体可见但材质不消费颜色（灰）；Stage 3j `instanceDiffuse` 球体仍为白色 → 均为 `UNKNOWN/target_not_usable`，自带资产+实例色路径停止；Stage 3k 获授权新增本地纯蓝 DAE/材质，修正材质注册顺序后目标门 **PASS**（8/8 姿态、96/96 帧、IoU 中位 0.6517–0.6635），九参数单站拟合 `NOT_IDENTIFIED/view_holdout`（`cal_low` 中位 0.1174/最大 3.2809 m，`center` 0.1105/1.2295 m，±5% `fx` 剖面最大 1.079×） | `T16_CALIBRATION_STAGE3K_RESULT_20261113.md` |
 | 12 | 鱼眼标定 | 未标定；120° 不是针孔 | Stage 1 |
 | 13 | `cal_roll` | 未修复；Stage 2 后排除 | Stage 2 |
 | 14 | P4 训练/评测 | 未进入 | P4 入口评估 |
@@ -139,10 +139,18 @@ Stage 3h 把已知可见的 `modular_01_blue` 只加上创建期
 `T16_CALIBRATION_STAGE3J_RESULT_20261113.md`。
 
 **停止条件已触发**：自带资产 + 实例色在当前场景接线不能稳定
-产生蓝色观测；继续换自带资产只会重复材质限制。下一步必须由
-用户/新预注册选择：授权新增本地 DAE/材质（当前未授权）、改用
-不依赖颜色的轮廓/差分观测、或改用车辆蓝色涂装网格。0.55 与
-0.05/0.10/2×/5%/2 px/0.05 m 均不放宽。
+产生蓝色观测；继续换自带资产只会重复材质限制。Stage 3k 已按用户
+授权新增本地纯蓝 DAE/材质：首次 smoke 暴露材质未注册（客户端
+`loadDirRec("art/")` 早于 zip mod 挂载），修正为场景加载前显式
+`loadJsonMaterialsFile` 后，smoke 4/4 帧蓝色、96 帧
+`EVIDENCE_READY`、目标门 8/8 姿态全过。拟合仍判
+`NOT_IDENTIFIED/view_holdout`：`cal_low` 留一视角中位 0.1174 m、
+最大 3.2809 m，`center` 留一姿态 0.1105 m、最大 1.2295 m，
+±5% `fx` 剖面最大 1.079×；失败点是近场/参数识别，不再是目标
+不可用。0.55 与 0.05/0.10/2×/5%/2 px/0.05 m 均不放宽；下一步
+必须另行预注册处理 `cal_low`/`lat_pos` 的 3.3 m 级残差与 `fx` 脊，
+不能靠换靶面或复用旧帧。见
+`T16_CALIBRATION_STAGE3K_RESULT_20261113.md`。
 
 ## 5. 边界
 
