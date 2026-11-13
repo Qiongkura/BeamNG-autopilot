@@ -276,6 +276,22 @@ def test_uniform_blue_panel_asset_matches_scaled_cube():
     assert spec2["instance_color"] == "0 0 1 1"
 
 
+def test_uniform_blue_panel_v3_defers_instance_color_to_post_load():
+    m = _mod()
+    v2 = m.PANEL_ASSETS["uniform_blue_panel_v2"]
+    v3 = m.PANEL_ASSETS["uniform_blue_panel_v3"]
+    for key in ("shape", "scale", "min", "max", "mesh_path", "mesh_sha256",
+                "mesh_geometries", "blue_material", "blue_normal_z_max"):
+        assert v3[key] == v2[key]
+    assert "instance_color" not in v3
+    assert "use_instance_render_data" not in v3
+    assert v3["instance_color_post"] == "0 0 1 1"
+    assert v3["use_instance_render_data_post"] is True
+    corners = m.panel_corners(np.zeros(3), 0.0, "uniform_blue_panel_v3")
+    assert np.allclose(corners.min(axis=0), v3["min"])
+    assert np.allclose(corners.max(axis=0), v3["max"])
+
+
 def test_modular_blue_instance_is_same_geometry_with_instance_color():
     m = _mod()
     base = m.PANEL_ASSETS["modular_01_blue"]

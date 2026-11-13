@@ -446,6 +446,30 @@ def _apply_environment(conn, tod: str | None, weather: str | None,
     return rec
 
 
+def _apply_panel_post_load(conn, collector, rec: dict) -> dict:
+    """Apply the shipped instance color after scenario load (Stage 3i).
+
+    Stage 3h showed creation-time ``instanceColor`` makes a TSStatic vanish;
+    this follows the game's own ``useInstanceRenderData`` + ``setField``
+    sequence.  A missing object or Lua error is recorded, never reported as
+    success.
+    """
+    try:
+        chunk = collector.panel_post_load_lua(rec)
+    except AttributeError:
+        return {"applied": False, "reason": "collector_without_post_load"}
+    if not chunk:
+        return {"applied": False, "reason": "no_post_load_color"}
+    from beamngpy.logging import BNGError
+    try:
+        with conn.io_lock:
+            resp = conn.bng.control.queue_lua_command(chunk, response=True)
+        return {"applied": True, "response": resp}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError,
+            AttributeError, BNGError) as exc:
+        return {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def collect(args) -> int:
     if getattr(args, "kinematic_capture", False):
         # 运动学采集由编排侧（m5_proving_capture）门禁调用：引擎状态预检、
@@ -494,6 +518,7 @@ def collect(args) -> int:
             ensure_ascii=False), encoding="utf-8")
         conn.load_scenario()
         _cal_target = None
+        _post_load = {"applied": False, "reason": "no_scenario"}
         if not args.no_scenario:
             collector = _load_collector()
             # 关键：按地图切换材质档案（采集器在入口做；探针此前漏了，
@@ -549,6 +574,7 @@ def collect(args) -> int:
                 conn.bng.scenario.start()
             time.sleep(2.0)
             conn.attach_vehicle(already_open=True)
+            _post_load = _apply_panel_post_load(conn, collector, _rec)
             # GROUND_ALIGN（与采集器一致）：east/west 的地图路面 z 与 roadnet
             # 的中间 z 可差数十米；不对齐会让贴花埋在真实地面下（live 帧在
             # GT 位置只有沥青灰），ego 却被 ensure_above_ground 抬起。
@@ -578,6 +604,7 @@ def collect(args) -> int:
                         conn.bng.scenario.start()
                     time.sleep(2.0)
                     conn.attach_vehicle(already_open=True)
+                    _post_load = _apply_panel_post_load(conn, collector, _rec)
                     _ga["applied"] = True
             print(f"[pairing-probe] scenario loaded: {scen.name} "
                   f"(lines={len(site and scene_doc['scene'].get('lines') or [])}) "
@@ -620,6 +647,7 @@ def collect(args) -> int:
                 "scenario_mode": True,
                 "calibration": _k,
                 "calibration_target": _cal_target,
+                "calibration_target_post_load": _post_load,
                 "environment": _env,
                 "engine_pid": engine_pid,
                 "tod": args.tod,

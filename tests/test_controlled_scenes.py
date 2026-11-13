@@ -1893,3 +1893,17 @@ def test_build_scenario_samples_ground_only_for_sites_without_profile():
     # 已有 z_profile（road network 规划）的站点不得被 cast ray 覆盖
     assert 'if not (_site.get("z_profile") or []):' in src
     assert "_sample_ground_profile(conn, _site)" in src
+
+
+def test_panel_post_load_lua_uses_scenetree_and_set_field():
+    m = _load()
+    rec = {"vehicles": {"cal_target": {"post_load": {
+        "instance_color": "0 0 1 1",
+        "use_instance_render_data": True}}}}
+    chunk = m.panel_post_load_lua(rec)
+    assert "scenetree.findObject('cal_target')" in chunk
+    assert "o.useInstanceRenderData = true" in chunk
+    assert "o:setField('instanceColor', 0, '0 0 1 1')" in chunk
+    assert "return 'ok'" in chunk
+    assert m.panel_post_load_lua({"vehicles": {}}) is None
+    assert m.panel_post_load_lua({"vehicles": {"cal_target": {}}}) is None

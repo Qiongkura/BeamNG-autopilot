@@ -123,6 +123,26 @@ PANEL_ASSETS: dict[str, dict] = {
         "instance_color": "0 0 1 1",
         "use_instance_render_data": True,
     },
+    # Stage 3i: same shipped cube and dimensions as v2, but the instance
+    # color is applied *after* scenario load with the game's own
+    # ``useInstanceRenderData`` + ``setField('instanceColor', 0, ...)``
+    # sequence.  Creation-time instance options are omitted: Stage 3h showed
+    # they make even a known-visible TSStatic disappear.
+    "uniform_blue_panel_v3": {
+        "shape": "art/shapes/common/s_BAT_test_cube.dae",
+        "scale": (1.6, 0.2, 1.3),
+        "min": (-1.6, -0.2, 0.0),
+        "max": (1.6, 0.2, 2.6),
+        "mesh_zip": "content/art_shapes.zip",
+        "mesh_path": "art/shapes/common/s_BAT_test_cube.dae",
+        "mesh_sha256": ("6f4118f1cef183e7e3a4bc3900de777d16e0a44e"
+                        "8f95572f6ce527c753c2d0a6"),
+        "mesh_geometries": ("geom-s_BAT_test_cube",),
+        "blue_material": "m_plaster_worn_01",
+        "blue_normal_z_max": 1.0,
+        "instance_color_post": "0 0 1 1",
+        "use_instance_render_data_post": True,
+    },
 }
 DEFAULT_PANEL_ASSET = "modular_01_blue"
 

@@ -1077,6 +1077,14 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                 opts["instanceColor"] = str(spec["instance_color"])
             if spec.get("use_instance_render_data"):
                 opts["useInstanceRenderData"] = True
+            # Stage 3i: some assets apply the instance color after the
+            # scenario is loaded.  Creation-time instance options make a
+            # TSStatic disappear (Stage 3h), so keep them separate.
+            post = {}
+            if spec.get("instance_color_post"):
+                post["instance_color"] = str(spec["instance_color_post"])
+            if spec.get("use_instance_render_data_post"):
+                post["use_instance_render_data"] = True
             oid = "cal_target"
             scen.add_object(ScenarioObject(
                 oid, oid, "TSStatic",
@@ -1091,6 +1099,7 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                 "lateral_m": lateral, "asset": asset_name,
                 "scale": list(panel_scale),
                 "instance_color": spec.get("instance_color"),
+                "post_load": post or None,
                 "corners": corners.tolist(),
             }
         else:
@@ -1170,6 +1179,29 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                     "lateral_m": round(lat, 3), "station_m": round(s, 2),
                     "pos": [float(p[0]), float(p[1]), float(z)]})
     return scen, record
+
+
+def panel_post_load_lua(record: dict) -> str | None:
+    """Lua chunk applying the shipped instance color after scenario load.
+
+    Stage 3h showed that passing ``instanceColor``/``useInstanceRenderData``
+    as TSStatic creation options makes even a known-visible object vanish.
+    The game's own asset browser instead sets the property and calls
+    ``setField('instanceColor', 0, ...)`` after creation.
+    """
+    target = ((record.get("vehicles") or {}).get("cal_target") or {})
+    post = target.get("post_load") or {}
+    color = str(post.get("instance_color") or "").strip()
+    if not color:
+        return None
+    use = "true" if post.get("use_instance_render_data") else "false"
+    return (
+        "local o = scenetree.findObject('cal_target')\n"
+        "if o == nil then return 'missing' end\n"
+        f"o.useInstanceRenderData = {use}\n"
+        f"o:setField('instanceColor', 0, '{color}')\n"
+        "return 'ok'\n"
+    )
 
 
 def ndc_depth_to_meters(depth_ndc, *, near: float, far: float) -> np.ndarray:
