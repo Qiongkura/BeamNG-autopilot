@@ -470,6 +470,46 @@ def _apply_panel_post_load(conn, collector, rec: dict) -> dict:
         return {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def target_materials_lua(path: str, material: str) -> str:
+    """Lua chunk that registers a mod material before the scene loads it.
+
+    ``loadDirRec("art/")`` runs before zip mods are mounted, so a mod's
+    ``main.materials.json`` is present in the VFS but not registered; the
+    COLLADA importer then reports ``NO-MATERIAL`` and falls back to the
+    DAE's diffuse color.  Loading it explicitly here runs before the
+    scenario's TSStatic import.
+    """
+    return (
+        "local ok, res = pcall(loadJsonMaterialsFile, "
+        f"{json.dumps(str(path))})\n"
+        "if not ok then return 'load_error:' .. tostring(res) end\n"
+        "if res == false then return 'load_failed' end\n"
+        "if scenetree.findObject(" + json.dumps(str(material)) + ") == nil then\n"
+        "  return 'missing'\n"
+        "end\n"
+        "return 'ok'\n"
+    )
+
+
+def _apply_target_materials(conn, args) -> dict:
+    path = getattr(args, "calibration_target_materials", None)
+    if not path:
+        return {"required": False}
+    name = str(getattr(args, "calibration_target_material", None) or "")
+    from beamngpy.logging import BNGError
+    try:
+        with conn.io_lock:
+            resp = conn.bng.control.queue_lua_command(
+                target_materials_lua(str(path), name), response=True)
+        return {"required": True, "applied": str(resp) == "ok",
+                "response": resp, "path": str(path), "material": name}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError,
+            AttributeError, BNGError) as exc:
+        return {"required": True, "applied": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "path": str(path), "material": name}
+
+
 def collect(args) -> int:
     if getattr(args, "kinematic_capture", False):
         # 运动学采集由编排侧（m5_proving_capture）门禁调用：引擎状态预检、
@@ -516,6 +556,7 @@ def collect(args) -> int:
             {"schema": "pairing-probe-v2", "phase": "started",
              "engine_pid": engine_pid, "scene": str(args.scene)},
             ensure_ascii=False), encoding="utf-8")
+        _materials_load = _apply_target_materials(conn, args)
         conn.load_scenario()
         _cal_target = None
         _post_load = {"applied": False, "reason": "no_scenario"}
@@ -647,6 +688,7 @@ def collect(args) -> int:
                 "scenario_mode": True,
                 "calibration": _k,
                 "calibration_target": _cal_target,
+                "calibration_target_materials": _materials_load,
                 "calibration_target_post_load": _post_load,
                 "environment": _env,
                 "engine_pid": engine_pid,
@@ -1216,6 +1258,10 @@ def main() -> int:
                     help="目标车模型（默认 pickup）")
     ap.add_argument("--calibration-target-color", default="Blue",
                     help="目标车颜色（默认 Blue）")
+    ap.add_argument("--calibration-target-materials", default=None,
+                    help="靶面 mod 的 VFS materials.json（加载后显式注册）")
+    ap.add_argument("--calibration-target-material", default=None,
+                    help="显式注册后应存在的材质名")
     ap.add_argument("--goal", nargs=2, type=float, default=None,
                     metavar=("X", "Y"))
     args = ap.parse_args()

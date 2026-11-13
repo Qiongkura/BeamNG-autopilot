@@ -90,6 +90,16 @@ def capture_cmd(out: Path, *, roles, stations, laterals, yaws,
             "--calibration-target-model", str(target.get("model") or "pickup"),
             "--calibration-target-color", str(target.get("color") or "Blue"),
         ]
+        if str(target.get("kind")) == "panel":
+            from m5_vertical_target import PANEL_ASSETS
+            spec = PANEL_ASSETS.get(str(target.get("asset") or "")) or {}
+            mats = spec.get("materials_vfs_path")
+            if mats:
+                cmd += [
+                    "--calibration-target-materials", str(mats),
+                    "--calibration-target-material",
+                    str(spec.get("blue_material") or ""),
+                ]
     return cmd
 
 
@@ -164,6 +174,8 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
             report = {}
     engine_pid = report.get("engine_pid")
     cal = report.get("calibration") or {}
+    materials_load = (report.get("calibration_target_materials")
+                      or {"required": False})
     declared = cal.get("files") or []
     frames_dir = out.with_suffix(".frames")
     fver = cap.verify_frame_manifest(frames_dir, declared)
@@ -195,6 +207,12 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
     if not declared:
         result["reasons"].append("no_calibration_manifest")
         result["status"] = "INCOMPLETE"
+    if materials_load.get("required") and str(
+            materials_load.get("response")) != "ok":
+        result["reasons"].append(
+            "target_materials:" + str(materials_load.get("response")
+                                      or materials_load.get("error")))
+        result["status"] = "UNKNOWN"
 
     cap._write_attempt_result(attempt, {
         "schema": "calibration_attempt_result_v1",
@@ -215,6 +233,7 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
             "target": cal.get("target"),
         },
         "local_mod": local_mod,
+        "target_materials": materials_load,
         "engine_pid": engine_pid,
         "engine_cleanup_ok": cleanup_ok,
         "engine_sweep_ok": sweep_ok,

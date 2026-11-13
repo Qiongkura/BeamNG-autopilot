@@ -423,6 +423,28 @@ def test_capture_cmd_uses_equals_for_negative_csv():
                            "yaw_deg": -90.0,
                            "asset": "modular_01_blue"})
     assert yaw_cmd[yaw_cmd.index("--calibration-target-yaw") + 1] == "-90"
+    local_cmd = cap.capture_cmd(
+        Path("probe.json"), roles=("front_main",), stations=(10.0,),
+        laterals=(0.0,), yaws=(0.0,), frames_per_pose=1, settle_s=0.0,
+        site="S2", target={"id": "cal_target", "kind": "panel",
+                           "station_m": 35.0, "lateral_m": 0.0,
+                           "asset": "local_blue_panel_v1"})
+    assert "--calibration-target-materials" in local_cmd
+    assert ("/art/shapes/m5_calibration/main.materials.json"
+            in local_cmd)
+    assert "m5_calibration_blue" in local_cmd
+
+
+def test_target_materials_lua_registers_before_scene_load():
+    p = _probe()
+    chunk = p.target_materials_lua(
+        "/art/shapes/m5_calibration/main.materials.json",
+        "m5_calibration_blue")
+    assert "loadJsonMaterialsFile" in chunk
+    assert "/art/shapes/m5_calibration/main.materials.json" in chunk
+    assert 'scenetree.findObject("m5_calibration_blue")' in chunk
+    assert "return 'ok'" in chunk
+    assert chunk.index("loadJsonMaterialsFile") < chunk.index("return 'ok'")
 
 
 def _vmod():

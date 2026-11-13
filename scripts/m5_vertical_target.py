@@ -182,6 +182,11 @@ PANEL_ASSETS: dict[str, dict] = {
         "mesh_geometries": ("geom-m5_calibration_panel",),
         "blue_material": "m5_calibration_blue",
         "blue_normal_z_max": 1.0,
+        # loadDirRec("art/") runs before zip mods are mounted, so this file
+        # is in the VFS but is not registered automatically; the probe loads
+        # it explicitly before the scene imports the panel.
+        "materials_vfs_path": ("/art/shapes/m5_calibration/"
+                               "main.materials.json"),
         "local_mod_zip": ("assets/calibration_target/"
                           "m5_calibration_target.zip"),
         "local_mod_sha256": ("f957f1b7210ac82971e6a030405aae3742a978d1"

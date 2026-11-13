@@ -411,6 +411,7 @@ def test_local_blue_panel_asset_loads_from_repo_zip():
     assert np.allclose(spec["min"], (-1.6, -0.2, 0.0))
     assert np.allclose(spec["max"], (1.6, 0.2, 2.6))
     assert spec["blue_material"] == "m5_calibration_blue"
+    assert spec["materials_vfs_path"] ==         "/art/shapes/m5_calibration/main.materials.json"
     assert "instance_color" not in spec
     assert spec["local_mod_sha256"] == \
         "f957f1b7210ac82971e6a030405aae3742a978d1bd9012158e88c41e58d41ef5"
