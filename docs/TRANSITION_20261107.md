@@ -460,6 +460,16 @@ git push origin HEAD
   未进入拟合、未扩四站。诊断显示网格预测轮廓与渲染端面重合，
   失败点是背光波纹端面上的颜色观测。R-5 仍 UNKNOWN，P4 不进入。
   见 `T16_CALIBRATION_STAGE3D_RESULT_20261113.md`。
+- 独立物理标定 Stage 3e（**预注册、S1 已执行，2026-11-13**）：
+  保持网格/材质观测与全部门限，只把目标朝向改回受光侧面
+  （`target_yaw=0`）。全新 S1 `attempt_2vl46zu7` 为
+  `EVIDENCE_READY`、96/96 `target_present`；96/96 帧都有蓝色
+  连通区（无 `no_target`），84 帧 IoU 中位 0.517–0.538，但仅
+  9 帧/4 姿态过 0.55（`front_main` 3/8、`cal_low` 1/8、其余
+  0/8），判 **`UNKNOWN/target_not_usable`**；未进入拟合、未扩
+  四站。预测面积系统性是观测的 1.25–1.42 倍，同靶面朝向/阈值
+  微调已到边界。R-5 仍 UNKNOWN，P4 不进入。见
+  `T16_CALIBRATION_STAGE3E_RESULT_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

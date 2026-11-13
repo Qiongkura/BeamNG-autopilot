@@ -25,7 +25,7 @@
 | 8 | 训练集预算 | 737/1080，差 **343 帧**；`training_qualified=false` | 同上 §2 |
 | 9 | 迁移门 | 上次 P 折 +2.5pp < +5pp；结论是“需更强迁移信号” | 同上 §1 |
 | 10 | 导出隔离/残差门口径 | 代码+测试已完成（`13f2bd3`），文档已补 | `T16_PROVING_EXPORT_ISOLATION_20261113.md` |
-| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧）；Stage 3d 网格材质观测在 `yaw=-90` 背光端面下 0/8、IoU 0.044–0.108 → `UNKNOWN/target_not_usable` | `T16_CALIBRATION_STAGE3D_RESULT_20261113.md` |
+| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧）；Stage 3d 网格材质在 `yaw=-90` 背光端面下 0/8、IoU 0.044–0.108；Stage 3e 受光朝向下 9 帧/4 姿态、IoU 中位 0.517–0.538 → `UNKNOWN/target_not_usable` | `T16_CALIBRATION_STAGE3E_RESULT_20261113.md` |
 | 12 | 鱼眼标定 | 未标定；120° 不是针孔 | Stage 1 |
 | 13 | `cal_roll` | 未修复；Stage 2 后排除 | Stage 2 |
 | 14 | P4 训练/评测 | 未进入 | P4 入口评估 |
@@ -93,6 +93,20 @@ S1（`attempt_mz5n_pcx`，96 帧 `EVIDENCE_READY`、96/96 目标可见、
 若继续，下一份预注册应保持网格蓝色材质观测与全部门限，把目标
 朝向改回 Stage 3c 的受光侧面（`yaw=0`），并重新采集；不能复用
 `attempt_mz5n_pcx` 或 `attempt_54jon60x` 调参，也不能降门。
+
+Stage 3e 已按此执行（`attempt_2vl46zu7`，`target_yaw=0`，96 帧
+`EVIDENCE_READY`）：96/96 帧都有蓝色连通区（无 `no_target`），
+84 帧 IoU 0.486–0.566（中位 0.517–0.538），但仅 9 帧 / 4 个姿态
+通过 0.55（`front_main` 3/8、`cal_low` 1/8、其余 0/8），总可用
+目标帧 9/24，仍判 **`UNKNOWN/target_not_usable`**，未拟合、未扩
+四站。预测蓝色面积系统性是观测的 1.25–1.42 倍：网格材质把波纹
+暗部/被框架遮挡边缘也算作蓝面，颜色观测只覆盖较亮部分。同靶面
+的朝向/阈值微调已到边界，继续只会变成对旧帧调参。见
+`T16_CALIBRATION_STAGE3E_RESULT_20261113.md`。
+
+若继续，需要更换**蓝色覆盖完整、表面均匀**的靶面（或独立的
+已知高度几何激励），并另立预注册；不能复用任何既有 attempt 的
+帧调参，也不能降 0.55 与 0.05/0.10/2×/5%/2 px/0.05 m。
 
 ## 5. 边界
 
