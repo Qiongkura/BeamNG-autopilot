@@ -218,8 +218,15 @@ P1 的“协议未决前不得消费该池”仍然有效。
    单站拟合判 **`NOT_IDENTIFIED/view_holdout`**（`cal_low` 中位
    0.1174 m、最大 3.2809 m，`center` 0.1105/1.2295 m，±5% `fx`
    剖面最大 1.079×）。失败点已从“目标不可用”转到近场/参数识别，
-   仍未拟合出可用参数、未扩四站。0.55 与
-   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a–3j 帧未复用。
+   仍未拟合出可用参数、未扩四站。Stage 3l 改用目标尺寸/中心主
+   约束、中心直线估计 `gz`：全新 96 帧 `attempt_plvrqvwt` 目标门
+   PASS（IoU 中位 0.6539–0.6629），宽/高残差 8/8 折过 0.05/0.10、
+   ±5% `fx` 剖面 2.24–5.97×、多起点与参数稳定性通过；但目标
+   中心 u 残差 0/8 折中位过 0.05 m、最大 0.4066 m，判
+   **`NOT_IDENTIFIED/target_holdout`**。失败点进一步收窄到中心 u
+   的观测/模型不一致；R-5 仍 UNKNOWN，仍未拟合出可用参数、
+   未扩四站。0.55 与
+   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a–3l 帧未复用。
    此步未完成前：
 
    - 右线偏移量级、C 残差、跨度/偏移阈值都只是模型相对量；
@@ -256,6 +263,7 @@ P1 的“协议未决前不得消费该池”仍然有效。
 | 独立物理标定 Stage 3i（加载后实例色） | 否 | **smoke 已执行**（`attempt_nrp0pt9m`；`applied=true`/`ok`，立方体可见但材质无 `instanceDiffuse`，呈灰色，0/4 帧蓝色；`UNKNOWN/target_not_usable`；未跑 96 帧） |
 | 独立物理标定 Stage 3j（instanceDiffuse 球体） | 否 | **smoke 已执行**（`attempt_cyid7j1p`；球体可见但 emissive 致白色，0/4 帧蓝色；`UNKNOWN/target_not_usable`；未跑 96 帧） |
 | 独立物理标定 Stage 3k（本地纯蓝靶面） | 否 | **已执行**（smoke `attempt_6xj9gfn7` 4/4 帧蓝色；96 帧 `attempt_qvlrff69` `EVIDENCE_READY`；目标门 PASS，IoU 0.6517–0.6635；九参数 `NOT_IDENTIFIED/view_holdout`；未扩四站） |
+| 独立物理标定 Stage 3l（目标尺寸主约束） | 否 | **已执行**（96 帧 `attempt_plvrqvwt` `EVIDENCE_READY`；目标门 PASS，IoU 中位 0.6539–0.6629；宽/高 8/8 折过门、±5% 剖面 2.24–5.97×；中心 u 失败，`NOT_IDENTIFIED/target_holdout`；未扩四站） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |

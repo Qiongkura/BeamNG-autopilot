@@ -521,6 +521,17 @@ git push origin HEAD
   ±5% `fx` 剖面最大 1.079×，无触边）。失败点从目标不可用转为近场/
   参数识别；未扩四站、未产生 `CALIBRATED_STAGE3`。R-5 仍 UNKNOWN，
   P4 不进入。见 `T16_CALIBRATION_STAGE3K_RESULT_20261113.md`。
+- 独立物理标定 Stage 3l（**预注册、96 帧、目标门/拟合已执行，
+  2026-11-13**）：按 Stage 3k 诊断改 target-primary（目标宽/高/中心 +
+  中心直线 `gz`，`cal_low`/±2 m 只验证）。全新
+  `attempt_plvrqvwt` 96 帧 `EVIDENCE_READY`，目标门 PASS
+  （IoU 中位 0.6539–0.6629）；宽/高残差 8/8 折过 0.05/0.10，
+  ±5% `fx` 剖面 2.24–5.97×，三次多起点收敛到同一解，`fx` 相对
+  极差 ≤0.47%、`cx` ≤1.42 px、`gz` 0.00979 m。但目标中心 u 残差
+  0/8 折中位过 0.05 m、仅 2/8 折最大过 0.10 m（最大 0.4066 m），
+  判 **`NOT_IDENTIFIED/target_holdout`**。失败点收窄到中心 u 的
+  观测/模型不一致；未删分量、未调权重、未扩四站。R-5 仍 UNKNOWN，
+  P4 不进入。见 `T16_CALIBRATION_STAGE3L_RESULT_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
