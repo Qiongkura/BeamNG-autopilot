@@ -292,6 +292,58 @@ def test_uniform_blue_panel_v3_defers_instance_color_to_post_load():
     assert np.allclose(corners.max(axis=0), v3["max"])
 
 
+def test_uniform_blue_sphere_is_centimetre_asset_scaled_to_metres():
+    m = _mod()
+    spec = m.PANEL_ASSETS["uniform_blue_sphere_v1"]
+    assert spec["scale"] == (2.6, 2.6, 2.6)
+    # Local radius is 50 cm; x0.01 unit x2.6 scene scale => 1.3 m.
+    assert np.allclose(spec["min"], (-1.3, -1.3, -1.3))
+    assert np.allclose(spec["max"], (1.3, 1.3, 1.3))
+    assert spec["blue_material"] == "m_arrow_floating"
+    assert spec["instance_color_post"] == "0 0 1 1"
+    assert "instance_color" not in spec
+    corners = m.panel_corners(np.zeros(3), 0.0, "uniform_blue_sphere_v1")
+    assert np.allclose(corners.min(axis=0), spec["min"])
+    assert np.allclose(corners.max(axis=0), spec["max"])
+
+
+def test_load_panel_mesh_applies_dae_unit_meter(tmp_path, monkeypatch):
+    m = _mod()
+    dae = b"""<?xml version='1.0' encoding='utf-8'?>
+<COLLADA xmlns='http://www.collada.org/2005/11/COLLADASchema'
+         version='1.4.1'><asset><unit name='centimeter' meter='0.01'/>
+<up_axis>Z_UP</up_axis></asset><library_geometries><geometry id='g-mesh'>
+<mesh><source id='pos'><float_array id='a' count='9'>
+0 0 0 50 0 0 0 50 0</float_array><technique_common><accessor count='3'
+stride='3'><param name='X' type='float'/><param name='Y' type='float'/>
+<param name='Z' type='float'/></accessor></technique_common></source>
+<vertices id='v'><input semantic='POSITION' source='#pos'/></vertices>
+<triangles material='m_blue' count='1'>
+<input semantic='VERTEX' source='#v' offset='0'/><p>0 1 2</p>
+</triangles></mesh></geometry></library_geometries></COLLADA>"""
+    import hashlib
+    import zipfile
+    home = tmp_path / "BeamNG"
+    (home / "content").mkdir(parents=True)
+    with zipfile.ZipFile(home / "content" / "art_shapes.zip", "w") as zf:
+        zf.writestr("art/shapes/test.dae", dae)
+    spec = {
+        "shape": "x", "min": (0, 0, 0), "max": (1, 1, 1),
+        "mesh_zip": "content/art_shapes.zip",
+        "mesh_path": "art/shapes/test.dae",
+        "mesh_sha256": hashlib.sha256(dae).hexdigest(),
+        "mesh_geometries": ("g-mesh",),
+        "blue_material": "m_blue",
+        "blue_normal_z_max": 1.0,
+        "scale": (2.0, 2.0, 2.0),
+    }
+    monkeypatch.setitem(m.PANEL_ASSETS, "synthetic_cm", spec)
+    mesh = m.load_panel_mesh("synthetic_cm", beamng_home=home)
+    assert mesh["unit_meter"] == 0.01
+    assert np.allclose(mesh["triangles"][0],
+                       [[0, 0, 0], [1.0, 0, 0], [0, 1.0, 0]])
+
+
 def test_modular_blue_instance_is_same_geometry_with_instance_color():
     m = _mod()
     base = m.PANEL_ASSETS["modular_01_blue"]

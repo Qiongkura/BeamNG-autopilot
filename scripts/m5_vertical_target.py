@@ -143,6 +143,26 @@ PANEL_ASSETS: dict[str, dict] = {
         "instance_color_post": "0 0 1 1",
         "use_instance_render_data_post": True,
     },
+    # Stage 3j candidate: a shipped low-poly test sphere whose material
+    # (``m_arrow_floating``) declares ``instanceDiffuse``.  The DAE is
+    # authored in centimetres (radius 0.5 m); scene scale 2.6 gives a
+    # 2.6 m-diameter sphere.  Its silhouette is orientation-independent,
+    # so it is a clean known-height stimulus if the instance colour works.
+    "uniform_blue_sphere_v1": {
+        "shape": "art/shapes/common/s_test_sphere_oct.dae",
+        "scale": (2.6, 2.6, 2.6),
+        "min": (-1.3, -1.3, -1.3),
+        "max": (1.3, 1.3, 1.3),
+        "mesh_zip": "content/art_shapes.zip",
+        "mesh_path": "art/shapes/common/s_test_sphere_oct.dae",
+        "mesh_sha256": ("e6a94cd15fd05e2940e68301f3cad0d777b260bb"
+                        "ba832fd17241d67854ed6561"),
+        "mesh_geometries": ("geom-s_test_sphere_oct",),
+        "blue_material": "m_arrow_floating",
+        "blue_normal_z_max": 1.0,
+        "instance_color_post": "0 0 1 1",
+        "use_instance_render_data_post": True,
+    },
 }
 DEFAULT_PANEL_ASSET = "modular_01_blue"
 
@@ -291,10 +311,12 @@ def load_panel_mesh(asset: str = DEFAULT_PANEL_ASSET,
                     beamng_home: str | Path | None = None) -> dict:
     """Read the target's blue-paint mesh from the shipped COLLADA asset.
 
-    The returned arrays are in the asset's local frame.  The archive and
-    DAE SHA-256 are checked before use; a missing/different asset is an
-    ``invalid_mesh`` condition, never a reason to fall back to AABB
-    faces or to silently skip the frame.
+    The returned arrays are in the asset's local frame, converted to scene
+    metres: the DAE ``<unit meter=...>`` factor is applied first (some
+    shipped test primitives are authored in centimetres), then the declared
+    scene ``scale``.  The archive and DAE SHA-256 are checked before use; a
+    missing/different asset is an ``invalid_mesh`` condition, never a reason
+    to fall back to AABB faces or to silently skip the frame.
     """
     if asset not in PANEL_ASSETS:
         raise KeyError(f"unknown panel asset: {asset}")
@@ -373,15 +395,26 @@ def load_panel_mesh(asset: str = DEFAULT_PANEL_ASSET,
                 materials.append(mat)
     if not triangles:
         raise ValueError(f"no usable triangles for asset: {asset}")
+    unit_m = 1.0
+    for unit_el in root.findall(".//c:asset/c:unit", _COLLADA_NS):
+        try:
+            unit_m = float(unit_el.get("meter") or 1.0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"bad DAE unit for asset: {asset}") from exc
+        break
+    if not np.isfinite(unit_m) or unit_m <= 0:
+        raise ValueError(f"bad DAE unit for asset: {asset}")
     scale = np.asarray(spec.get("scale") or (1.0, 1.0, 1.0), float)
     if scale.shape != (3,) or not np.isfinite(scale).all() or (scale <= 0).any():
         raise ValueError(f"bad mesh scale for asset: {asset}")
+    factor = unit_m * scale
     return {
         "asset": asset,
         "sha256": digest,
-        "triangles": np.asarray(triangles, float) * scale[None, None, :],
+        "triangles": np.asarray(triangles, float) * factor[None, None, :],
         "materials": np.asarray(materials),
         "geometries": tuple(sorted(wanted)),
+        "unit_meter": unit_m,
         "scale": tuple(float(v) for v in scale),
         "blue_material": str(spec["blue_material"]),
         "blue_normal_z_max": float(spec["blue_normal_z_max"]),
