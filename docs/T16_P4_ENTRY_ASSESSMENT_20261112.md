@@ -162,12 +162,17 @@ P1 的“协议未决前不得消费该池”仍然有效。
    `cal_roll` 的三视角事后诊断让留一站四折通过（中位
    0.0151–0.0223 m、最大 0.0437–0.0950 m），但留姿态最大
    0.1039–0.1127 m、前视角 `fx` 剖面仅 1.16–1.52×，同判据下仍
-   `NOT_IDENTIFIED`。下一步不是放宽判据，而是另立 Stage 2b 预注册：
-   先修 `cal_roll` 的可见性/关联，再用
-   `front_main+front_narrow+cal_high` 加独立高度约束验证；
-   0.05/0.10/2× 门槛不变。Stage 2b 草案已写：
-   `T16_CALIBRATION_STAGE2B_PREREG_20261113.md`（新增 `cal_low`、
-   排除 `cal_roll`、576 帧；**未执行**）。此步未完成前：
+   `NOT_IDENTIFIED`。Stage 2b（排除 `cal_roll`、新增 `cal_low`、
+   4 站 × 576 帧）已执行：首采 `cal_low` 被车体遮挡，fail-closed 判
+   `UNKNOWN/missing_roles:cal_low`；修正几何重采后按预注册判
+   **`NOT_IDENTIFIED/site_holdout`**（留一站中位 0.0759–0.0879 m、
+   最大 3.26–3.29 m）。主因仍是 +2 m 右线的近场双峰关联：
+   `cal_low` p09–p11 近节点约 −2.3 m、远节点约 +2.7 m，四站一致；
+   `cal_low` 全数据中位 0.2558 m、最大 3.2841 m，`fx` 剖面仅
+   1.15–1.32×。见 `T16_CALIBRATION_STAGE2B_RESULT_20261113.md`。
+   下一步不是放宽判据，而是先预注册“可见性/单峰性”测量门，修
+   +2 m 的近场关联，再决定是否做 Stage 2c；0.05/0.10/2×/5%/2 px/
+   0.05 m 门槛不变。此步未完成前：
 
    - 右线偏移量级、C 残差、跨度/偏移阈值都只是模型相对量；
    - R-5 仍 UNKNOWN，不能修标签或改门。
@@ -190,7 +195,7 @@ P1 的“协议未决前不得消费该池”仍然有效。
 | 相机-渲染线位标定 | 是 | 已执行（预注册 + 结果） |
 | 独立物理标定 Stage 1 | 否 | **已执行**（S1/3 视角/12 姿态/72 帧；`NOT_IDENTIFIED`） |
 | 独立物理标定 Stage 2（cal_high/cal_roll/跨站点） | 否 | **已执行**（4 站 × 96 帧；`NOT_IDENTIFIED/site_holdout`；见结果文档） |
-| 独立物理标定 Stage 2b（cal_low/排除 cal_roll） | 否 | 预注册草案已写；live 未执行（需单实例窗口确认） |
+| 独立物理标定 Stage 2b（cal_low/排除 cal_roll） | 否 | **已执行**（4 站 × 576 帧；首采遮挡 `UNKNOWN`，重采 `NOT_IDENTIFIED/site_holdout`；见结果文档） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |

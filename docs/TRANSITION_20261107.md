@@ -342,7 +342,9 @@ git push origin HEAD
   结论是“需更强迁移信号，不是更多同质数据”。解阻顺序：先完成独立
   物理标定（Stage 1 live 已执行，判 `NOT_IDENTIFIED`；针孔子集把
   `fx` 约束到 ~1%、姿态留出通过，但 `cx/gz` 仍相关，无竖直标靶/
-  跨站点留出；Stage 2 已执行，判 `NOT_IDENTIFIED/site_holdout`），
+  跨站点留出；Stage 2 已执行，判 `NOT_IDENTIFIED/site_holdout`；
+  Stage 2b 已执行，首采遮挡 `UNKNOWN`、重采判
+  `NOT_IDENTIFIED/site_holdout`，主因 +2 m 右线近场关联），
   再复核真值链，
   再定残差协议，再评估多站点留出/域适应，最后才 P4。不训练/评测/
   晋级。见 `T16_P4_ENTRY_ASSESSMENT_20261112.md` 与
@@ -391,13 +393,21 @@ git push origin HEAD
   0.1039–0.1127、前视角 `fx` 剖面 1.16–1.52×，同判据下仍
   `NOT_IDENTIFIED`。R-5 仍 UNKNOWN，P4 不进入。见
   `T16_CALIBRATION_STAGE2_RESULT_20261112.md`。
-- 标定 Stage 2b 预注册（**未执行，2026-11-13**）：新增 `cal_low`
-  （z=0.8 m、pitch −6°）提供独立高度基线，排除未修复的 `cal_roll`；
-  4 站 × 12 姿态 × 4 视角 × 3 帧 = **576 帧**，门槛保持
-  0.05/0.10/2×/5%/2 px/0.05 m。`cal_low` 只进
-  `CALIBRATION_RING`，生产八相机环不变；采集/拟合命令与
-  `cal_low` 几何测试已离线准备。未启动 BeamNG。
-  见 `T16_CALIBRATION_STAGE2B_PREREG_20261113.md`。
+- 独立物理标定 Stage 2b（**预注册、live，2026-11-13**）：排除未修复
+  的 `cal_roll`，新增 `cal_low`（z=0.8 m、pitch −6°、前保险杠外
+  fwd 2.6 m）；4 站 × 12 姿态 × 4 视角 × 3 帧 = **576 帧**，门槛
+  0.05/0.10/2×/5%/2 px/0.05 m 不变。首采 `cal_low=(0,1.5,0.8)` 被
+  车体遮挡（漆像素 0），fail-closed 判 `UNKNOWN/missing_roles:cal_low`；
+  按预注册 §3.3 勘误几何后重采，四站均 `EVIDENCE_READY`、384 个
+  线位样本。按预注册判 **`NOT_IDENTIFIED/site_holdout`**：全数据
+  中位 0.0823 m/最大 3.2841 m；留一站中位 0.0759–0.0879、最大
+  3.26–3.29。主因是 +2 m 右线近场双峰关联：`cal_low` p09–p11
+  近节点约 −2.3 m、远节点约 +2.7 m，四站一致；`cal_low` 中位
+  0.2558 m/最大 3.2841 m，`fx` 剖面 1.15–1.32×。R-5 仍 UNKNOWN，
+  P4 不进入。见 `T16_CALIBRATION_STAGE2B_RESULT_20261113.md`。
+- 标定 Stage 2c（**未预注册、未执行**）：下一步先预注册测量
+  “可见性/单峰性”门，修 +2 m 近场关联；不先放宽门槛，也不把
+  Stage 2b 的 `cal_low` 结果当作内参识别。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

@@ -1,12 +1,12 @@
 # T16 独立物理标定 Stage 2b 预注册（2026-11-13）
 
-> 状态：**第一次 live 采集已执行（2026-11-13）；`cal_low` 安装
-> 位置被车体遮挡，首轮判定为 `UNKNOWN/missing_roles:cal_low`。
-> 几何勘误见 §3.3，随后重采；判据未改。** Stage 2 的预注册判定
-> （`T16_CALIBRATION_STAGE2_RESULT_20261112.md`）为
-> `NOT_IDENTIFIED/site_holdout`；本文**不改写**该判定，也不把
-> Stage 2 的事后三视角诊断当作通过。重采结果写入
-> `T16_CALIBRATION_STAGE2B_RESULT_20261113.md`。
+> 状态：**已执行（2026-11-13）。** 首采 `cal_low` 被车体遮挡，
+> fail-closed 判 `UNKNOWN/missing_roles:cal_low`；按 §3.3 勘误
+> 重采后按预注册判 **`NOT_IDENTIFIED/site_holdout`**。结果见
+> `T16_CALIBRATION_STAGE2B_RESULT_20261113.md`；判据未改。
+> Stage 2 的预注册判定（`T16_CALIBRATION_STAGE2_RESULT_20261112.md`）
+> 仍为 `NOT_IDENTIFIED/site_holdout`；本文**不改写**该判定，也不把
+> Stage 2 的事后三视角诊断当作通过。
 >
 > 本轮不写池、不重导出、不改门禁/阈值/模型、不训练/评测/晋级。
 
@@ -228,10 +228,13 @@ Stage 2b 要回答：**在不再使用不可信 `cal_roll` 测量、并增加一
 - 采集：`logs/m5_seg/calibration_live/<attempt>/`（4 站，gitignored）；
 - 拟合：
   `logs/m5_seg/proving_diagnostics/calibration_stage2b_fit_20261113.json`
-  （重采后）；首采遮挡版保留为
-  `calibration_stage2b_fit_20261113_occluded.json`，不作为判定；
-- 结果：`T16_CALIBRATION_STAGE2B_RESULT_20261113.md`（执行后写，
-  需同时记录首采 `UNKNOWN` 与重采 verdict）；
+  （重采，预注册 `NOT_IDENTIFIED/site_holdout`）；首采遮挡版保留为
+  `calibration_stage2b_fit_20261113_occluded.json`（工具缺陷前，
+  不作为判定）和
+  `calibration_stage2b_fit_20261113_firstrun_unknown.json`
+  （fail-closed `UNKNOWN/missing_roles:cal_low`）；
+- 结果：`T16_CALIBRATION_STAGE2B_RESULT_20261113.md`（已写，含首采
+  `UNKNOWN` 与重采 `NOT_IDENTIFIED`）；
 - 代码：
   - `beamng_autopilot/vision/ring.py`：`CAL_LOW` 与
     `CALIBRATION_RING`（生产 `CAMERA_RING` 不变）；
@@ -260,14 +263,14 @@ Stage 2b 要回答：**在不再使用不可信 `cal_roll` 测量、并增加一
 
 ## 9. 执行前检查清单
 
-- [ ] `CAL_LOW` 已加入 `CALIBRATION_RING`，投影往返/几何测试通过；
-- [ ] 生产 `CAMERA_RING` 仍为 8 个 mounts，测试确认无 `cal_low`；
-- [ ] 当前无 BeamNG 进程；单实例窗口可用；
-- [ ] 四站 attempt 目录不存在或为空，不覆盖历史 attempt；
-- [ ] 重采前抽检 `cal_low` 单帧漆像素 >0（首采为 0，已记录）；
-- [ ] 采集后逐站 `EVIDENCE_READY`、TOD/天气/帧清单/engine 清理通过；
-- [ ] 拟合 JSON 写出且 `solver` 记录完整；
-- [ ] 声明视角零样本时 JSON 必须为 `UNKNOWN/missing_roles`，
+- [x] `CAL_LOW` 已加入 `CALIBRATION_RING`，投影往返/几何测试通过；
+- [x] 生产 `CAMERA_RING` 仍为 8 个 mounts，测试确认无 `cal_low`；
+- [x] 当前无 BeamNG 进程；单实例窗口可用；
+- [x] 四站 attempt 目录不存在或为空，不覆盖历史 attempt；
+- [x] 重采前抽检 `cal_low` 单帧漆像素 >0（首采为 0，已记录）；
+- [x] 采集后逐站 `EVIDENCE_READY`、TOD/天气/帧清单/engine 清理通过；
+- [x] 拟合 JSON 写出且 `solver` 记录完整；
+- [x] 声明视角零样本时 JSON 必须为 `UNKNOWN/missing_roles`，
       不能被静默降级成少视角 `NOT_IDENTIFIED`；
-- [ ] 结果文档如实写 `CALIBRATED_STAGE2B` / `NOT_IDENTIFIED` /
+- [x] 结果文档如实写 `CALIBRATED_STAGE2B` / `NOT_IDENTIFIED` /
       `UNKNOWN`，不做事后阈值调整。
