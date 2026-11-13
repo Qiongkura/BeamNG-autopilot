@@ -12,7 +12,7 @@ This module is the pure, game-free definition of that ring:
 * ``CameraMount``: one camera's calibration (offset + local axes + FOV),
   which is exactly what ``CameraModel`` needs.
 * ``CAMERA_RING``: the default eight-mount layout (FSD-style roles).
-* ``CALIBRATION_RING``: calibration-only extra views (high / rolled);
+* ``CALIBRATION_RING``: calibration-only extra views (high / low / rolled);
   explicitly excluded from the production ring.
 * ``camera_ring_models()``: the matching ``CameraModel`` list/registry.
 
@@ -44,6 +44,7 @@ REAR = "rear"
 # contract, while the offline calibration capture may request these extra
 # geometries for one experiment.
 CAL_HIGH = "cal_high"
+CAL_LOW = "cal_low"
 CAL_ROLL = "cal_roll"
 
 RING_ROLES = (
@@ -176,13 +177,15 @@ CAMERA_RING: tuple[CameraMount, ...] = (
 )
 
 
-# Calibration Stage 2 views (see
-# ``docs/T16_CALIBRATION_STAGE2_PREREG_20261112.md``).  ``cal_high`` raises
-# the camera and pitches it down; ``cal_roll`` keeps the front-main height
-# but rolls +12 degrees.  They are requested explicitly by the calibration
-# capture and never enter the default ring.
+# Calibration Stage 2b views (see
+# ``docs/T16_CALIBRATION_STAGE2B_PREREG_20261113.md``).  ``cal_high`` raises
+# the camera and pitches it down; ``cal_low`` lowers it for an independent
+# height baseline; ``cal_roll`` keeps the front-main height but rolls +12
+# degrees.  They are requested explicitly by the calibration capture and
+# never enter the default ring.
 CALIBRATION_RING: tuple[CameraMount, ...] = (
     _rolled_mount(CAL_HIGH, 0.0, 65.0, 0.0, 1.5, 2.2, pitch_deg=-8.0),
+    _mount(CAL_LOW, 0.0, 65.0, 0.0, 1.5, 0.8, pitch_deg=-6.0),
     _rolled_mount(CAL_ROLL, 0.0, 65.0, 0.0, 1.5, 1.4, pitch_deg=-2.0,
                   roll_deg=12.0),
 )

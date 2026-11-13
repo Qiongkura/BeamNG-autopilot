@@ -56,16 +56,21 @@ def test_calibration_ring_is_not_the_production_ring():
     from beamng_autopilot.vision.ring import CALIBRATION_RING, CAMERA_RING
     assert {m.role for m in CALIBRATION_RING}.isdisjoint(
         {m.role for m in CAMERA_RING})
-    assert {m.role for m in CALIBRATION_RING} == {"cal_high", "cal_roll"}
+    assert {m.role for m in CALIBRATION_RING} == {
+        "cal_high", "cal_low", "cal_roll"}
 
 
 def test_stage2_mounts_encode_height_pitch_and_roll():
     from beamng_autopilot.vision.ring import CALIBRATION_RING
     by_role = {m.role: m for m in CALIBRATION_RING}
     high = by_role["cal_high"]
+    low = by_role["cal_low"]
     roll = by_role["cal_roll"]
     assert high.offset[2] == pytest.approx(2.2)
     assert high.fwd_local[2] < 0.0          # pitched down
+    assert low.offset[2] == pytest.approx(0.8)
+    assert low.fwd_local[2] < 0.0           # pitched down
+    assert low.up_local == pytest.approx([0.0, 0.0, 1.0])
     assert abs(float(roll.up_local[0])) > 0.1  # rolled basis, not level
     assert float(np.linalg.norm(roll.up_local)) == pytest.approx(1.0)
 
@@ -89,6 +94,7 @@ def test_role_fx_accepts_calibration_roles():
     f = _fitmod()
     expected = (403.0 / 2.0) / np.tan(np.deg2rad(65.0) / 2.0)
     assert f._role_fx("cal_high") == pytest.approx(expected)
+    assert f._role_fx("cal_low") == pytest.approx(expected)
     assert f._role_fx("cal_roll") == pytest.approx(expected)
     with pytest.raises(KeyError):
         f._role_fx("not_a_camera")
