@@ -581,7 +581,7 @@ def load_attempt(attempt: Path, site: str | None = None,
     if target:
         meta["target"] = {"enabled": True, "constants": _target_constants(),
                           "samples": target_rows}
-    return samples, cal, meta
+    return samples, cal, meta, target_samples
 
 
 def _keys(samples: list[dict]) -> list[str]:
