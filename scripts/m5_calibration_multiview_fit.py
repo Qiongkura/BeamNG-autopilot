@@ -539,7 +539,8 @@ def target_residuals(targets: list[dict], params: dict,
     return np.asarray(out, float)
 
 
-def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
+def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX,
+                      mesh: dict | None = None) -> dict:
     out = {
         "measurement": measurement,
         "min_iou": TARGET_MIN_IOU,
@@ -553,9 +554,17 @@ def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
         out["min_contour_points"] = MIN_CONTOUR_POINTS
         out["min_arc_points"] = MIN_ARC_POINTS
     if measurement == TARGET_MEASUREMENT_MESH:
-        out["blue_material"] = "si_metal_roof-material"
-        out["mesh_geometries"] = ("Mesh_3424-mesh", "Mesh_3981-mesh")
-        out["blue_normal_z_max"] = 0.5
+        if mesh is not None:
+            out["blue_material"] = mesh.get("blue_material")
+            out["mesh_geometries"] = list(mesh.get("geometries") or [])
+            out["blue_normal_z_max"] = mesh.get("blue_normal_z_max")
+            out["mesh_asset"] = mesh.get("asset")
+            out["mesh_sha256"] = mesh.get("sha256")
+            out["mesh_scale"] = list(mesh.get("scale") or [])
+        else:
+            out["blue_material"] = "si_metal_roof-material"
+            out["mesh_geometries"] = ["Mesh_3424-mesh", "Mesh_3981-mesh"]
+            out["blue_normal_z_max"] = 0.5
     return out
 
 
@@ -1017,7 +1026,7 @@ def load_attempt(attempt: Path, site: str | None = None,
     if target:
         meta["target"] = {
             "enabled": True,
-            "constants": _target_constants(target_measurement),
+            "constants": _target_constants(target_measurement, mesh),
             "samples": target_rows,
         }
         if target_measurement == TARGET_MEASUREMENT_MESH:
@@ -1025,7 +1034,9 @@ def load_attempt(attempt: Path, site: str | None = None,
                 "asset": mesh.get("asset"),
                 "sha256": mesh.get("sha256"),
                 "geometries": list(mesh.get("geometries") or []),
+                "scale": list(mesh.get("scale") or []),
                 "blue_material": mesh.get("blue_material"),
+                "blue_normal_z_max": mesh.get("blue_normal_z_max"),
             } if mesh is not None else {"error": mesh_error})
     return samples, cal, meta, target_samples
 
@@ -1821,9 +1832,13 @@ def run_multi(attempts: list[Path],
                         for row in ((m.get("gate") or {}).get("samples") or [])],
         }
     if target:
+        first_constants = next(
+            (m["target"]["constants"] for m in load_metas
+             if m.get("target") and m["target"].get("constants")), None)
         combined_load["target"] = {
             "enabled": True,
-            "constants": _target_constants(target_measurement),
+            "constants": (first_constants
+                          or _target_constants(target_measurement)),
             "samples": [row for m in load_metas
                         for row in ((m.get("target") or {}).get("samples")
                                     or [])],

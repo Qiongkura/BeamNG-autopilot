@@ -537,6 +537,24 @@ def _synthetic_mesh_frame(role="front_main", count=3, with_border=True):
     return f, frames, view, mesh, pred, stats
 
 
+def test_target_constants_follow_loaded_mesh():
+    f = _fitmod()
+    mesh = {
+        "asset": "uniform_blue_panel_v1",
+        "sha256": "x",
+        "geometries": ("cube_1m_c70_001-mesh",),
+        "scale": (3.2, 0.4, 2.6),
+        "blue_material": "BlankWhite-material",
+        "blue_normal_z_max": 1.0,
+    }
+    c = f._target_constants(f.TARGET_MEASUREMENT_MESH, mesh)
+    assert c["blue_material"] == "BlankWhite-material"
+    assert c["blue_normal_z_max"] == 1.0
+    assert c["mesh_geometries"] == ["cube_1m_c70_001-mesh"]
+    assert c["mesh_scale"] == [3.2, 0.4, 2.6]
+    assert c["mesh_asset"] == "uniform_blue_panel_v1"
+
+
 def test_mesh_material_target_sample_and_zero_arc_residual():
     f, frames, view, mesh, pred, stats = _synthetic_mesh_frame(
         with_border=False)
