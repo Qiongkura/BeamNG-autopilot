@@ -3,11 +3,11 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **364** 篇：交接 5 / 其它 92 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 113 / 计划 13 / 设计 2 / 证据 3 / 评审 8 / 预注册 94；预注册↔结果已配对 **158** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **365** 篇：交接 5 / 其它 92 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 113 / 计划 13 / 设计 2 / 证据 3 / 评审 8 / 预注册 95；预注册↔结果已配对 **158** 篇；**38** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（261）
+## T16（262）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
@@ -23,6 +23,7 @@
 | 2026-11-13 | 结果 | [T16_CALIBRATION_STAGE3D_RESULT_20261113.md](T16_CALIBRATION_STAGE3D_RESULT_20261113.md) | T16 独立物理标定 Stage 3d S1 可行性结果（2026-11-13） | ↔ T16_CALIBRATION_STAGE3D_PREREG_20261113 | 2 |
 | 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE3E_PREREG_20261113.md](T16_CALIBRATION_STAGE3E_PREREG_20261113.md) | T16 独立物理标定 Stage 3e 预注册：受光朝向下的网格/材质蓝色可见面（2026-11-13） | ↔ T16_CALIBRATION_STAGE3E_RESULT_20261113 | 1 |
 | 2026-11-13 | 结果 | [T16_CALIBRATION_STAGE3E_RESULT_20261113.md](T16_CALIBRATION_STAGE3E_RESULT_20261113.md) | T16 独立物理标定 Stage 3e S1 可行性结果（2026-11-13） | ↔ T16_CALIBRATION_STAGE3E_PREREG_20261113 | 2 |
+| 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE3F_PREREG_20261113.md](T16_CALIBRATION_STAGE3F_PREREG_20261113.md) | T16 独立物理标定 Stage 3f 预注册：均匀蓝色立方靶面（2026-11-13） |  | 0 |
 | 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE3_PREREG_20261113.md](T16_CALIBRATION_STAGE3_PREREG_20261113.md) | T16 独立物理标定 Stage 3 预注册：竖直标靶/已知高度（2026-11-13） | ↔ T16_CALIBRATION_STAGE3_RESULT_20261113 | 4 |
 | 2026-11-13 | 结果 | [T16_CALIBRATION_STAGE3_RESULT_20261113.md](T16_CALIBRATION_STAGE3_RESULT_20261113.md) | T16 独立物理标定 Stage 3 S1 可行性结果（2026-11-13） | ↔ T16_CALIBRATION_STAGE3_PREREG_20261113 | 3 |
 | 2026-11-13 | 其它 | [T16_PROVING_EXPORT_ISOLATION_20261113.md](T16_PROVING_EXPORT_ISOLATION_20261113.md) | T16 导出隔离证据与残差门口径（2026-11-13） |  | 1 |
@@ -576,7 +577,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 1 |
 
-## 无正文入口（37）
+## 无正文入口（38）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -593,6 +594,7 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
+| 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE3F_PREREG_20261113.md](T16_CALIBRATION_STAGE3F_PREREG_20261113.md) | T16 独立物理标定 Stage 3f 预注册：均匀蓝色立方靶面（2026-11-13） |
 | 2026-11-06 | 其它 | [T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md](T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md) | 试车场位姿去重候选协议（提案，未冻结） |
 | 2026-11-04 | 预注册 | [T16_ENSEMBLE_DRIVE_PREREG_20261104.md](T16_ENSEMBLE_DRIVE_PREREG_20261104.md) | T16 集成接 drive 部署接线 · 预注册（2026-11-04） |
 | 2026-11-04 | 预注册 | [T16_MARKING_REPLAY_PREREG_20261104.md](T16_MARKING_REPLAY_PREREG_20261104.md) | T16 live 帧回放 + mask→marking 诊断 · 预注册（2026-11-04） |
