@@ -276,6 +276,19 @@ def test_uniform_blue_panel_asset_matches_scaled_cube():
     assert spec2["instance_color"] == "0 0 1 1"
 
 
+def test_modular_blue_instance_is_same_geometry_with_instance_color():
+    m = _mod()
+    base = m.PANEL_ASSETS["modular_01_blue"]
+    inst = m.PANEL_ASSETS["modular_01_blue_instance"]
+    for key in ("shape", "min", "max", "mesh_path", "mesh_sha256",
+                "mesh_geometries", "blue_material", "blue_normal_z_max"):
+        assert inst[key] == base[key]
+    assert "scale" not in inst
+    assert base.get("instance_color") is None
+    assert inst["instance_color"] == "0 0 1 1"
+    assert inst["use_instance_render_data"] is True
+
+
 def test_load_panel_mesh_checks_sha_and_reads_zip(tmp_path, monkeypatch):
     m = _mod()
     dae = b"""<?xml version='1.0' encoding='utf-8'?>

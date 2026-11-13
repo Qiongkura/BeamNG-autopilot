@@ -66,6 +66,26 @@ PANEL_ASSETS: dict[str, dict] = {
         "blue_material": "si_metal_roof-material",
         "blue_normal_z_max": 0.5,
     },
+    # Stage 3h: the known-visible modular blue container plus the shipped
+    # instance-color path used by Stage 3f/3g.  Shape, unit scale, AABB and
+    # the asset's own blue material stay unchanged; only the instance-color
+    # options are added, isolating whether that path makes a TSStatic vanish.
+    "modular_01_blue_instance": {
+        "shape": ("art/shapes/objects/modular_container/"
+                  "modular_01_blue.dae"),
+        "min": (-1.670008, -1.281938, -0.07112306),
+        "max": (1.670004, 1.282496, 2.650644),
+        "mesh_zip": "content/art_shapes.zip",
+        "mesh_path": ("art/shapes/objects/modular_container/"
+                      "modular_01_blue.dae"),
+        "mesh_sha256": ("62cb911e2209027e4133c85af4a4268e9d105a23"
+                        "a7e056cb0a9730ca04e562ff"),
+        "mesh_geometries": ("Mesh_3424-mesh", "Mesh_3981-mesh"),
+        "blue_material": "si_metal_roof-material",
+        "blue_normal_z_max": 0.5,
+        "instance_color": "0 0 1 1",
+        "use_instance_render_data": True,
+    },
     # Stage 3f: a uniform blue calibration face built from a shipped
     # unit cube.  The DAE itself is white; the scene applies the shipped
     # instance-color path to paint it blue.  The scaled local AABB below
