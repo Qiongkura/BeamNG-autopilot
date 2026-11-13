@@ -265,6 +265,15 @@ def test_uniform_blue_panel_asset_matches_scaled_cube():
     assert spec["blue_material"] == "BlankWhite-material"
     assert spec["blue_normal_z_max"] == 1.0
     assert spec["instance_color"] == "0 0 1 1"
+    spec2 = m.PANEL_ASSETS["uniform_blue_panel_v2"]
+    sx, sy, sz = spec2["scale"]
+    assert np.allclose(spec2["min"], (-sx, -sy, 0.0))
+    assert np.allclose(spec2["max"], (sx, sy, 2.0 * sz))
+    corners = m.panel_corners(np.zeros(3), 0.0, "uniform_blue_panel_v2")
+    assert np.allclose(corners.min(axis=0), spec2["min"])
+    assert np.allclose(corners.max(axis=0), spec2["max"])
+    assert spec2["blue_material"] == "m_plaster_worn_01"
+    assert spec2["instance_color"] == "0 0 1 1"
 
 
 def test_load_panel_mesh_checks_sha_and_reads_zip(tmp_path, monkeypatch):
