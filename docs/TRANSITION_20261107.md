@@ -532,6 +532,17 @@ git push origin HEAD
   判 **`NOT_IDENTIFIED/target_holdout`**。失败点收窄到中心 u 的
   观测/模型不一致；未删分量、未调权重、未扩四站。R-5 仍 UNKNOWN，
   P4 不进入。见 `T16_CALIBRATION_STAGE3L_RESULT_20261113.md`。
+- 独立物理标定 Stage 3m（**预注册、96 帧、目标门/拟合已执行，
+  2026-11-13**）：只读诊断发现中心 u 残差满足 `a+b/depth`、四视角
+  `b/fx` 一致在 0.333–0.357 m，据此在 10 参数模型加共享
+  `cam_dx_off`。全新 `attempt_fpz2zh2p` 96 帧 `EVIDENCE_READY`，
+  目标门 PASS（96/96 帧、IoU 0.6271–0.6866）；8/8 折目标中位
+  0.0072–0.0219 m、最大 0.0404–0.0716 m，±5% `fx` 剖面
+  4.25–12.16×，`cam_dx_off=−0.3163 m`（折间极差 0.0087 m、
+  多起点极差 0.0023 m），`fx/cx/gz` 稳定且无贴边。五类判据全过，
+  判 **`UNKNOWN/single_site_target_feasibility`**（单站上限，
+  不是四站确认）；未产生 `CALIBRATED_STAGE3`。R-5 仍 UNKNOWN，
+  P4 不进入。见 `T16_CALIBRATION_STAGE3M_RESULT_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

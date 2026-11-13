@@ -3,11 +3,11 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **379** 篇：交接 5 / 其它 93 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 120 / 计划 13 / 设计 2 / 证据 3 / 评审 8 / 预注册 101；预注册↔结果已配对 **172** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **382** 篇：交接 5 / 其它 94 / 协议 3 / 定因 7 / 审计 4 / 报告 13 / 状态 6 / 索引 1 / 结果 121 / 计划 13 / 设计 2 / 证据 3 / 评审 8 / 预注册 102；预注册↔结果已配对 **174** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（276）
+## T16（279）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
@@ -36,8 +36,11 @@
 | 2026-11-13 | 其它 | [T16_CALIBRATION_STAGE3K_DIAGNOSTIC_20261113.md](T16_CALIBRATION_STAGE3K_DIAGNOSTIC_20261113.md) | T16 独立物理标定 Stage 3k 诊断：目标尺寸与 fx 可识别性（2026-11-13） |  | 1 |
 | 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE3K_PREREG_20261113.md](T16_CALIBRATION_STAGE3K_PREREG_20261113.md) | T16 独立物理标定 Stage 3k 预注册：本地纯蓝靶面（2026-11-13） | ↔ T16_CALIBRATION_STAGE3K_RESULT_20261113 | 1 |
 | 2026-11-13 | 结果 | [T16_CALIBRATION_STAGE3K_RESULT_20261113.md](T16_CALIBRATION_STAGE3K_RESULT_20261113.md) | T16 独立物理标定 Stage 3k 结果：本地纯蓝靶面（2026-11-13） | ↔ T16_CALIBRATION_STAGE3K_PREREG_20261113 | 2 |
+| 2026-11-13 | 其它 | [T16_CALIBRATION_STAGE3L_DIAGNOSTIC_20261113.md](T16_CALIBRATION_STAGE3L_DIAGNOSTIC_20261113.md) | T16 独立物理标定 Stage 3l 诊断：目标中心 u 与共享横向偏移（2026-11-13） |  | 1 |
 | 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE3L_PREREG_20261113.md](T16_CALIBRATION_STAGE3L_PREREG_20261113.md) | T16 独立物理标定 Stage 3l 预注册：目标尺寸主约束（2026-11-13） | ↔ T16_CALIBRATION_STAGE3L_RESULT_20261113 | 1 |
 | 2026-11-13 | 结果 | [T16_CALIBRATION_STAGE3L_RESULT_20261113.md](T16_CALIBRATION_STAGE3L_RESULT_20261113.md) | T16 独立物理标定 Stage 3l 结果：目标尺寸主约束（2026-11-13） | ↔ T16_CALIBRATION_STAGE3L_PREREG_20261113 | 2 |
+| 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE3M_PREREG_20261113.md](T16_CALIBRATION_STAGE3M_PREREG_20261113.md) | T16 独立物理标定 Stage 3m 预注册：共享相机横向偏移（2026-11-13） | ↔ T16_CALIBRATION_STAGE3M_RESULT_20261113 | 1 |
+| 2026-11-13 | 结果 | [T16_CALIBRATION_STAGE3M_RESULT_20261113.md](T16_CALIBRATION_STAGE3M_RESULT_20261113.md) | T16 独立物理标定 Stage 3m 结果：共享相机横向偏移（2026-11-13） | ↔ T16_CALIBRATION_STAGE3M_PREREG_20261113 | 2 |
 | 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE3_PREREG_20261113.md](T16_CALIBRATION_STAGE3_PREREG_20261113.md) | T16 独立物理标定 Stage 3 预注册：竖直标靶/已知高度（2026-11-13） | ↔ T16_CALIBRATION_STAGE3_RESULT_20261113 | 4 |
 | 2026-11-13 | 结果 | [T16_CALIBRATION_STAGE3_RESULT_20261113.md](T16_CALIBRATION_STAGE3_RESULT_20261113.md) | T16 独立物理标定 Stage 3 S1 可行性结果（2026-11-13） | ↔ T16_CALIBRATION_STAGE3_PREREG_20261113 | 3 |
 | 2026-11-13 | 其它 | [T16_PROVING_EXPORT_ISOLATION_20261113.md](T16_PROVING_EXPORT_ISOLATION_20261113.md) | T16 导出隔离证据与残差门口径（2026-11-13） |  | 1 |
