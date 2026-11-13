@@ -729,7 +729,8 @@ def _attempt_ready(attempt: Path) -> dict:
 
 
 def run_multi(attempts: list[Path],
-              roles_filter: list[str] | None = None) -> dict:
+              roles_filter: list[str] | None = None,
+              prereg: str | None = None) -> dict:
     """Fit one model across several site attempts (Stage 2)."""
     if len(attempts) < 2:
         raise SystemExit("跨站点拟合至少需要两个 attempt")
@@ -738,6 +739,7 @@ def run_multi(attempts: list[Path],
     load_metas: list[dict] = []
     attempt_results: list[dict] = []
     role_sets = set()
+    declared_sets = set()
     sites = []
     for attempt in attempts:
         attempt_results.append({"attempt": str(attempt),
@@ -747,19 +749,29 @@ def run_multi(attempts: list[Path],
             part = [s for s in part if s["role"] in roles_filter]
         if not part:
             raise SystemExit(f"attempt 没有可用样本: {attempt}")
-        role_sets.add(frozenset(s["role"] for s in part))
+        observed = frozenset(s["role"] for s in part)
+        role_sets.add(observed)
+        declared = frozenset(
+            r for r in (cal.get("roles") or [])
+            if not roles_filter or r in roles_filter)
+        declared_sets.add(declared or observed)
         sites.append(load_meta.get("site"))
         samples.extend(part)
         cals.append(cal)
         load_metas.append(load_meta)
     if len(role_sets) != 1:
         raise SystemExit("跨站点 attempt 的视角集合不一致")
+    if len(declared_sets) != 1:
+        raise SystemExit("跨站点 attempt 的声明视角集合不一致")
     if len({str(s) for s in sites}) != len(attempts):
         raise SystemExit("跨站点 attempt 的 site 标签重复或缺失")
+    declared_roles = declared_sets.pop()
     first = cals[0]
     combined_cal = {
         "saved": sum(int(c.get("saved") or 0) for c in cals),
-        "roles": sorted(role_sets.pop()),
+        # Declared roles, not the roles that happened to yield samples:
+        # a view with zero usable samples must surface as missing -> UNKNOWN.
+        "roles": sorted(declared_roles),
         "frames_per_pose": first.get("frames_per_pose"),
         "settle_s": first.get("settle_s"),
         "poses": first.get("poses"),
@@ -773,9 +785,12 @@ def run_multi(attempts: list[Path],
         "sites": sites,
         "attempt_results": attempt_results,
     }
+    if prereg is None:
+        prereg = ("docs/T16_CALIBRATION_STAGE2B_PREREG_20261113.md"
+                  if "cal_low" in declared_roles
+                  else "docs/T16_CALIBRATION_STAGE2_PREREG_20261112.md")
     return _analyze(samples, combined_cal, combined_load, roles_filter,
-                    {"attempts": [str(p) for p in attempts]},
-                    "docs/T16_CALIBRATION_STAGE2_PREREG_20261112.md")
+                    {"attempts": [str(p) for p in attempts]}, prereg)
 
 
 def main() -> None:
@@ -787,10 +802,12 @@ def main() -> None:
     ap.add_argument("--roles", nargs="+", default=None,
                     help="只用这些视角（默认全部；鱼眼不是针孔，建议排除）")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--prereg", default=None,
+                    help="写入 JSON 的预注册路径（默认按 cal_low 自动选择）")
     args = ap.parse_args()
     out = _check_out_path(args.out)
     payload = (run(args.attempt, args.roles) if args.attempt
-               else run_multi(args.attempts, args.roles))
+               else run_multi(args.attempts, args.roles, args.prereg))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")
