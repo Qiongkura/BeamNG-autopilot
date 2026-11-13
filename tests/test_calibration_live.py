@@ -415,6 +415,14 @@ def test_capture_cmd_uses_equals_for_negative_csv():
     assert "panel" in panel_cmd
     assert "--calibration-target-asset" in panel_cmd
     assert "modular_01_blue" in panel_cmd
+    yaw_cmd = cap.capture_cmd(
+        Path("probe.json"), roles=("front_main",), stations=(10.0,),
+        laterals=(0.0,), yaws=(0.0,), frames_per_pose=1, settle_s=0.0,
+        site="S2", target={"id": "cal_target", "kind": "panel",
+                           "station_m": 35.0, "lateral_m": 0.0,
+                           "yaw_deg": -90.0,
+                           "asset": "modular_01_blue"})
+    assert yaw_cmd[yaw_cmd.index("--calibration-target-yaw") + 1] == "-90"
 
 
 def _vmod():
@@ -460,6 +468,146 @@ def _panel_frames(role="front_main", count=3, shift_px=0, blue=True):
         })
         frames.append(item)
     return f, frames, view, faces
+
+
+def _synthetic_mesh_frame(role="front_main", count=3, with_border=True):
+    """Synthetic blue wall plus a nearer dark frame border (Stage 3d)."""
+    f, v = _fitmod(), _vmod()
+    rec = _rec(role)
+    view = f.declared_view(rec)
+    spec = v.PANEL_ASSETS[v.DEFAULT_PANEL_ASSET]
+    lo = np.asarray(spec["min"], float)
+    hi = np.asarray(spec["max"], float)
+    ground = -float(lo[2])
+    corners = v.panel_corners(np.array([12.0, 0.0, ground]), 90.0)
+
+    def quad(p0, p1, p2, p3):
+        # +y winding for the local +y wall (camera is at -x after yaw 90)
+        return [np.asarray([p0, p2, p1], float),
+                np.asarray([p0, p3, p2], float)]
+
+    y = float(hi[1])
+    z0, z1 = float(lo[2]), float(hi[2])
+    x0, x1 = float(lo[0]), float(hi[0])
+    tris = []
+    tris += quad([x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1])
+    b = 0.12
+    fy = y + 0.015
+    borders = [
+        ([x0, fy, z0], [x1, fy, z0], [x1, fy, z0 + b], [x0, fy, z0 + b]),
+        ([x0, fy, z1 - b], [x1, fy, z1 - b], [x1, fy, z1], [x0, fy, z1]),
+        ([x0, fy, z0], [x0 + b, fy, z0], [x0 + b, fy, z1], [x0, fy, z1]),
+        ([x1 - b, fy, z0], [x1, fy, z0], [x1, fy, z1], [x1 - b, fy, z1]),
+    ]
+    if with_border:
+        for q in borders:
+            tris += quad(*q)
+    n_blue = 2
+    n_dark = 2 * len(borders) if with_border else 0
+    mesh = {
+        "asset": v.DEFAULT_PANEL_ASSET,
+        "triangles": np.asarray(tris, float),
+        "materials": np.asarray(
+            [spec["blue_material"]] * n_blue
+            + ["ind_metal_trim-material"] * n_dark),
+        "blue_material": spec["blue_material"],
+        "blue_normal_z_max": float(spec["blue_normal_z_max"]),
+    }
+    cam = f.view_axes(rec, view, {})[0]
+    visible = v.panel_mesh_visible(mesh, corners, cam)
+    dummy = dict(rec)
+    dummy["frame"] = np.zeros((403, 536, 3), np.uint8)
+    pred, reason, stats = f._predicted_mesh_blue_mask(
+        dummy, view, {}, visible)
+    assert reason == "ok" and pred is not None
+    assert pred.sum() >= 300
+    frames = []
+    for i in range(count):
+        img = np.zeros((403, 536, 3), np.uint8)
+        img[pred] = [0, 0, 255]
+        item = dict(rec)
+        item.update({
+            "file": f"frame_{i}_0.npz", "frame": img,
+            "target_present": True, "target_bbox": corners,
+            "target_depth_m": f.bbox_depth(cam, corners),
+            "target_id": "cal_target", "pose_station_m": 12.0,
+            "pose_lateral_m": 0.0, "pose_yaw_deg": 0.0,
+        })
+        frames.append(item)
+    return f, frames, view, mesh, pred, stats
+
+
+def test_mesh_material_target_sample_and_zero_arc_residual():
+    f, frames, view, mesh, pred, stats = _synthetic_mesh_frame(
+        with_border=False)
+    sample, row = f._target_sample_mesh(
+        frames, view, "S1", 0, mesh)
+    assert row["accepted"] is True
+    assert row["n_ok"] == 3
+    assert row["median_iou"] > 0.99
+    assert sample["mesh_visible"]["blue"].sum() >= 2
+    assert stats["n_blue_triangles"] == 2
+    out = f.target_residuals(
+        [sample], {}, measurement=f.TARGET_MEASUREMENT_MESH)
+    assert out.shape == (4,)
+    assert np.allclose(out, 0.0)
+
+
+def test_analyze_mesh_material_target_runs_fit():
+    f = _fitmod()
+    roles = ["front_main", "front_narrow"]
+    targets, rows = [], []
+    for role in roles:
+        for pi in range(8):
+            _, frames, view, mesh, _pred, _stats = _synthetic_mesh_frame(
+                role=role, with_border=False)
+            target, row = f._target_sample_mesh(
+                frames, view, "S1", pi, mesh)
+            assert target is not None
+            targets.append(target)
+            rows.append(row)
+    samples = []
+    for role in roles:
+        fx = 312.32 if role == "front_main" else 639.08
+        for pi in range(8):
+            for line_role, lat in (("left", 0.9), ("right", -2.7)):
+                samples.append({
+                    "site": "S1", "pose_index": pi, "role": role,
+                    "line_role": line_role, "value": 0.0,
+                    "values": [0.0, 0.0],
+                    "sample": _synthetic_sample(role, lat, fx, 268.0),
+                    "pose_station_m": 10.0, "pose_lateral_m": 0.0,
+                    "pose_yaw_deg": 0.0,
+                })
+    payload = f._analyze(
+        samples, {"roles": roles},
+        {"errors": [], "n_frames": 96,
+         "target": {"enabled": True,
+                    "constants": f._target_constants(
+                        f.TARGET_MEASUREMENT_MESH),
+                    "samples": rows}},
+        None, {"attempt": "synthetic"}, "stage3d", targets=targets,
+        target_measurement=f.TARGET_MEASUREMENT_MESH)
+    assert payload["target"]["pass"] is True
+    assert payload["target_measurement"] == f.TARGET_MEASUREMENT_MESH
+    assert payload["target_fit"]["measurement"] == f.TARGET_MEASUREMENT_MESH
+    assert payload["full_fit"]["status"] != "not_run_target_gate"
+
+
+def test_mesh_material_target_rejects_missing_mesh_and_blank():
+    f, frames, view, mesh, _pred, _stats = _synthetic_mesh_frame()
+    sample, row = f._target_sample_mesh(
+        frames, view, "S1", 0, None, "sha mismatch")
+    assert sample is None
+    assert row["accepted"] is False
+    assert row["reason"] == "invalid_mesh"
+    for item in frames:
+        item["frame"] = np.zeros((403, 536, 3), np.uint8)
+    sample2, row2 = f._target_sample_mesh(
+        frames, view, "S1", 0, mesh)
+    assert sample2 is None
+    assert row2["accepted"] is False
+    assert "no_target" in {fg["reason"] for fg in row2["frame_gate"]}
 
 
 def test_visible_face_target_sample_and_zero_arc_residual():

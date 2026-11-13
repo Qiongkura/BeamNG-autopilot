@@ -32,10 +32,12 @@ if str(ROOT) not in sys.path:
 sys.path.insert(0, str(ROOT / "scripts"))
 import m5_proving_export as X  # noqa: E402
 from m5_vertical_target import (  # noqa: E402
-    MIN_ARC_POINTS, MIN_CONTOUR_POINTS, MIN_TARGET_AREA_PX, bbox_array,
-    bbox_center, bbox_depth, blue_mask, contour_arc_distances, edge_errors_m,
-    evaluate_target, largest_blob, mask_iou, outer_contour, panel_yaw_deg,
-    rasterize_face_polygons, visible_panel_faces)
+    DEFAULT_PANEL_ASSET, MIN_ARC_POINTS, MIN_CONTOUR_POINTS,
+    MIN_TARGET_AREA_PX, bbox_array, bbox_center, bbox_depth, blue_mask,
+    contour_arc_distances, edge_errors_m, evaluate_target, largest_blob,
+    load_panel_mesh, mask_iou, outer_contour, panel_mesh_visible,
+    panel_yaw_deg, rasterize_face_polygons, rasterize_mesh_materials,
+    visible_panel_faces)
 
 SCHEMA = "proving_calibration_multiview_fit_v1"
 CAL_DIR = ROOT / "logs" / "m5_seg" / "calibration_live"
@@ -90,7 +92,10 @@ TARGET_MIN_POSES = 6
 TARGET_MIN_SAMPLES = 24
 TARGET_MEASUREMENT_BBOX = "bbox"
 TARGET_MEASUREMENT_VISIBLE = "visible_face"
-TARGET_MEASUREMENTS = (TARGET_MEASUREMENT_BBOX, TARGET_MEASUREMENT_VISIBLE)
+TARGET_MEASUREMENT_MESH = "mesh_material"
+TARGET_MEASUREMENTS = (TARGET_MEASUREMENT_BBOX,
+                       TARGET_MEASUREMENT_VISIBLE,
+                       TARGET_MEASUREMENT_MESH)
 
 
 def _sha256(path: Path) -> str:
@@ -376,6 +381,102 @@ def _predicted_visible_mask(rec: dict, view: dict, params: dict,
     return mask, "ok", names
 
 
+def _visible_for_residual(rec: dict, view: dict, visible: dict,
+                          margin_px: float = 8.0) -> dict:
+    """Drop front-facing triangles that cannot occlude a blue fragment.
+
+    The target pose and camera centre are fixed, so a triangle whose
+    declared projection does not intersect the blue bounding box cannot
+    change the blue mask; only blue triangles and nearby occluders are
+    kept for repeated fit evaluations.  ``visible`` itself (used by the
+    per-frame gate) is not modified.
+    """
+    tris = np.asarray(visible.get("triangles", []), float)
+    blue = np.asarray(visible.get("blue", []), bool)
+    if tris.size == 0 or len(blue) == 0 or not blue.any():
+        return visible
+    bboxes = []
+    for tri in tris:
+        u, v, ok = project(rec, view, {}, tri)
+        if not bool(np.all(ok & np.isfinite(u) & np.isfinite(v))):
+            bboxes.append(None)
+        else:
+            bboxes.append((float(u.min()), float(u.max()),
+                           float(v.min()), float(v.max())))
+    blue_boxes = [b for b, is_blue in zip(bboxes, blue)
+                  if is_blue and b is not None]
+    if not blue_boxes:
+        return visible
+    bu0 = min(b[0] for b in blue_boxes) - float(margin_px)
+    bu1 = max(b[1] for b in blue_boxes) + float(margin_px)
+    bv0 = min(b[2] for b in blue_boxes) - float(margin_px)
+    bv1 = max(b[3] for b in blue_boxes) + float(margin_px)
+    keep = []
+    for box, is_blue in zip(bboxes, blue):
+        if is_blue:
+            keep.append(True)
+            continue
+        if box is None:
+            keep.append(False)
+            continue
+        keep.append(not (box[1] < bu0 or box[0] > bu1
+                         or box[3] < bv0 or box[2] > bv1))
+    keep = np.asarray(keep, bool)
+    out = dict(visible)
+    out["triangles"] = tris[keep]
+    out["blue"] = blue[keep]
+    out["normals"] = np.asarray(visible.get("normals", []))[keep] \
+        if len(visible.get("normals", [])) == len(keep) else visible.get("normals")
+    out["materials"] = np.asarray(visible.get("materials", []))[keep] \
+        if len(visible.get("materials", [])) == len(keep) else visible.get("materials")
+    return out
+
+
+def _predicted_mesh_blue_mask(rec: dict, view: dict, params: dict,
+                              visible: dict
+                              ) -> tuple[np.ndarray | None, str, dict]:
+    """Depth-buffered blue-material mask for a cached visible mesh.
+
+    ``visible`` comes from ``panel_mesh_visible`` at the declared camera
+    centre, so backface culling is fixed for the frame.  This function
+    only re-projects the surviving triangles with the current ``fx/cx``
+    and resolves per-pixel occlusion by nearest forward depth.
+    """
+    tris = np.asarray(visible.get("triangles", []), float)
+    blue = np.asarray(visible.get("blue", []), bool)
+    if tris.size == 0 or blue.size == 0:
+        return None, "invalid_mesh", {}
+    if tris.shape != (len(blue), 3, 3):
+        return None, "invalid_mesh", {}
+    cam, _r, fwd, _up = view_axes(rec, view, params)
+    polys: list[np.ndarray] = []
+    depths: list[np.ndarray] = []
+    flags: list[bool] = []
+    for tri, is_blue in zip(tris, blue):
+        u, v, ok = project(rec, view, params, tri)
+        if not bool(np.all(ok & np.isfinite(u) & np.isfinite(v))):
+            return None, "invalid_projection", {}
+        dep = (tri - cam) @ fwd
+        if not bool(np.all(dep > 0.1)):
+            return None, "invalid_projection", {}
+        polys.append(np.column_stack([u, v]))
+        depths.append(np.asarray(dep, float))
+        flags.append(bool(is_blue))
+    try:
+        mask = rasterize_mesh_materials(
+            np.asarray(polys, float), np.asarray(depths, float),
+            np.asarray(flags, bool), rec["frame"].shape[:2])
+    except (ValueError, IndexError):
+        return None, "invalid_mesh", {}
+    if int(mask.sum()) < MIN_TARGET_AREA_PX:
+        return None, "invalid_predicted_area", {}
+    return mask, "ok", {
+        "n_visible_triangles": int(len(flags)),
+        "n_blue_triangles": int(sum(flags)),
+        "predicted_area_px": int(mask.sum()),
+    }
+
+
 def target_residuals(targets: list[dict], params: dict,
                      weight: float = TARGET_WEIGHT,
                      measurement: str = TARGET_MEASUREMENT_BBOX
@@ -384,8 +485,10 @@ def target_residuals(targets: list[dict], params: dict,
 
     ``bbox`` keeps the Stage 3a/3b box-edge residual.  ``visible_face``
     rasterises only camera-facing AABB faces and compares four contour
-    arcs with a symmetric Chamfer distance (Stage 3c).  Invalid samples
-    contribute a fixed penalty so residual-vector length stays constant.
+    arcs with a symmetric Chamfer distance (Stage 3c).  ``mesh_material``
+    uses the depth-buffered blue-paint fragments of the target mesh
+    (Stage 3d).  Invalid samples contribute a fixed penalty so
+    residual-vector length stays constant.
     """
     if measurement not in TARGET_MEASUREMENTS:
         raise ValueError(f"unknown target measurement: {measurement}")
@@ -400,6 +503,24 @@ def target_residuals(targets: list[dict], params: dict,
             fx = float(params.get(f"fx_{t['view']['role']}",
                                   t["view"]["fx"]))
             err = edge_errors_m(t["observed_bbox"], pred, t["depth_m"], fx)
+            out.extend((weight * err).tolist())
+            continue
+        if measurement == TARGET_MEASUREMENT_MESH:
+            visible = t.get("mesh_visible")
+            mask = None
+            if visible is not None:
+                mask, _reason, _stats = _predicted_mesh_blue_mask(
+                    t["rec"], t["view"], params, visible)
+            contour = outer_contour(mask) if mask is not None else None
+            observed = t.get("observed_contour")
+            d_px = (contour_arc_distances(observed, contour)
+                    if contour is not None and observed is not None else None)
+            if d_px is None:
+                out.extend([TARGET_INVALID_M] * 4)
+                continue
+            fx = float(params.get(f"fx_{t['view']['role']}",
+                                  t["view"]["fx"]))
+            err = d_px * float(t["depth_m"]) / fx
             out.extend((weight * err).tolist())
             continue
         mask, _reason, _names = _predicted_visible_mask(
@@ -428,9 +549,13 @@ def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
         "min_poses": TARGET_MIN_POSES,
         "min_target_frames": TARGET_MIN_SAMPLES,
     }
-    if measurement == TARGET_MEASUREMENT_VISIBLE:
+    if measurement in (TARGET_MEASUREMENT_VISIBLE, TARGET_MEASUREMENT_MESH):
         out["min_contour_points"] = MIN_CONTOUR_POINTS
         out["min_arc_points"] = MIN_ARC_POINTS
+    if measurement == TARGET_MEASUREMENT_MESH:
+        out["blue_material"] = "si_metal_roof-material"
+        out["mesh_geometries"] = ("Mesh_3424-mesh", "Mesh_3981-mesh")
+        out["blue_normal_z_max"] = 0.5
     return out
 
 
@@ -613,21 +738,160 @@ def _target_sample_visible(recs: list[dict], view: dict, site: str,
     return sample, row
 
 
+def _target_sample_mesh(recs: list[dict], view: dict, site: str,
+                        pose_index: int, mesh: dict | None,
+                        mesh_error: str | None = None
+                        ) -> tuple[dict | None, dict]:
+    """Stage 3d pose sample: depth-buffered blue-material mask IoU."""
+    frame_gate: list[dict] = []
+    ok: list[dict] = []
+    if mesh is None:
+        error = mesh_error or "mesh_unavailable"
+        for rec in recs:
+            frame_gate.append({"frame": rec["file"],
+                               "reason": "invalid_mesh", "error": error})
+        return None, {
+            "site": site, "pose_index": pose_index, "role": view["role"],
+            "measurement": TARGET_MEASUREMENT_MESH,
+            "n_frames": len(recs), "n_ok": 0,
+            "accepted": False, "reason": "invalid_mesh",
+            "frame_gate": frame_gate, "median_iou": None, "ious": [],
+        }
+    for rec in recs:
+        if not rec.get("target_present"):
+            frame_gate.append({"frame": rec["file"], "reason": "no_target"})
+            continue
+        corners = np.asarray(rec.get("target_bbox"), float)
+        if corners.shape != (8, 3) or not np.isfinite(corners).all():
+            frame_gate.append({"frame": rec["file"], "reason": "bad_bbox"})
+            continue
+        cam = view_axes(rec, view, {})[0]
+        try:
+            visible = panel_mesh_visible(mesh, corners, cam)
+        except (KeyError, ValueError) as exc:
+            frame_gate.append({"frame": rec["file"],
+                               "reason": "invalid_mesh", "error": str(exc)})
+            continue
+        pred, reason, stats = _predicted_mesh_blue_mask(
+            rec, view, {}, visible)
+        if pred is None:
+            frame_gate.append({"frame": rec["file"], "reason": reason,
+                               **stats})
+            continue
+        blob = largest_blob(blue_mask(rec["frame"]))
+        if blob is None:
+            frame_gate.append({"frame": rec["file"], "reason": "no_target"})
+            continue
+        obs_mask, obs_area = blob
+        iou = mask_iou(obs_mask, pred)
+        if iou < TARGET_MIN_IOU:
+            frame_gate.append({
+                "frame": rec["file"], "reason": "target_iou", "iou": iou,
+                "observed_area_px": obs_area,
+                "predicted_area_px": int(pred.sum()),
+                "n_visible_triangles": stats.get("n_visible_triangles"),
+                "n_blue_triangles": stats.get("n_blue_triangles"),
+            })
+            continue
+        try:
+            depth = bbox_depth(cam, corners)
+        except ValueError:
+            frame_gate.append({"frame": rec["file"], "reason": "bad_bbox"})
+            continue
+        fit_visible = _visible_for_residual(rec, view, visible)
+        ys, xs = np.nonzero(obs_mask)
+        bbox = (float(xs.min()), float(xs.max()),
+                float(ys.min()), float(ys.max()))
+        contour = outer_contour(obs_mask)
+        if contour is None or len(contour) < MIN_CONTOUR_POINTS:
+            frame_gate.append({"frame": rec["file"],
+                               "reason": "invalid_contour",
+                               "contour_points": (0 if contour is None
+                                                  else int(len(contour)))})
+            continue
+        frame_gate.append({
+            "frame": rec["file"], "reason": "ok", "iou": iou,
+            "observed_area_px": obs_area,
+            "predicted_area_px": int(pred.sum()),
+            "n_visible_triangles": stats.get("n_visible_triangles"),
+            "n_blue_triangles": stats.get("n_blue_triangles"),
+            "contour_points": int(len(contour)),
+        })
+        ok.append({"rec": rec, "corners": corners, "depth": depth,
+                   "observed_bbox": bbox, "observed_area_px": obs_area,
+                   "observed_contour": contour,
+                   "mesh_visible": fit_visible,
+                   "predicted_area_px": int(pred.sum()), "iou": iou})
+    row = {
+        "site": site, "pose_index": pose_index, "role": view["role"],
+        "measurement": TARGET_MEASUREMENT_MESH,
+        "n_frames": len(recs), "n_ok": len(ok),
+        "frame_gate": frame_gate,
+    }
+    if len(ok) < TARGET_MIN_FRAMES:
+        row.update({"accepted": False,
+                    "reason": "insufficient_target_frames",
+                    "median_iou": None, "ious": []})
+        return None, row
+    areas = [item["observed_area_px"] for item in ok]
+    median_area = float(np.median(areas))
+    pick = min(ok, key=lambda item: (
+        abs(item["observed_area_px"] - median_area), item["rec"]["file"]))
+    ious = [float(item["iou"]) for item in ok]
+    sample = {
+        "site": site, "pose_index": pose_index, "role": view["role"],
+        "measurement": TARGET_MEASUREMENT_MESH,
+        "observed_bbox": pick["observed_bbox"],
+        "observed_contour": pick["observed_contour"],
+        "observed_area_px": pick["observed_area_px"],
+        "predicted_area_px": pick["predicted_area_px"],
+        "mesh_visible": pick["mesh_visible"],
+        "target_yaw_deg": panel_yaw_deg(pick["corners"]),
+        "depth_m": pick["depth"], "rec": pick["rec"], "view": view,
+        "corners": np.asarray(pick["corners"], float),
+        "median_iou": float(np.median(ious)),
+        "pose_station_m": pick["rec"]["pose_station_m"],
+        "pose_lateral_m": pick["rec"]["pose_lateral_m"],
+        "pose_yaw_deg": pick["rec"]["pose_yaw_deg"],
+    }
+    row.update({"accepted": True, "reason": "ok",
+                "median_iou": sample["median_iou"], "ious": ious,
+                "observed_area_px": int(pick["observed_area_px"]),
+                "predicted_area_px": int(pick["predicted_area_px"]),
+                "contour_points": int(len(pick["observed_contour"]))})
+    return sample, row
+
+
 def load_attempt(attempt: Path, site: str | None = None,
                  measurement_gate: bool = False,
                  target: bool = False,
-                 target_measurement: str = TARGET_MEASUREMENT_BBOX
+                 target_measurement: str = TARGET_MEASUREMENT_BBOX,
+                 target_asset: str | None = None,
+                 beamng_home: str | Path | None = None
                  ) -> tuple[list[dict], dict, dict, list[dict]]:
     if target_measurement not in TARGET_MEASUREMENTS:
         raise ValueError(f"unknown target measurement: {target_measurement}")
     attempt = Path(attempt)
+    manifest_data: dict = {}
+    try:
+        manifest_data = json.loads(
+            (attempt / "attempt_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest_data = {}
     if site is None:
-        manifest = attempt / "attempt_manifest.json"
+        site = str(manifest_data.get("site") or "unknown")
+    if target_asset is None:
+        target_asset = str(
+            (manifest_data.get("target") or {}).get("asset")
+            or DEFAULT_PANEL_ASSET)
+    mesh = None
+    mesh_error = None
+    if target and target_measurement == TARGET_MEASUREMENT_MESH:
         try:
-            site = str((json.loads(manifest.read_text(encoding="utf-8"))
-                        or {}).get("site") or "unknown")
-        except (OSError, ValueError):
-            site = "unknown"
+            mesh = load_panel_mesh(str(target_asset),
+                                   beamng_home=beamng_home)
+        except (OSError, ValueError, KeyError) as exc:
+            mesh_error = f"{type(exc).__name__}: {exc}"
     probe = json.loads((attempt / "probe.json").read_text(encoding="utf-8"))
     cal = probe.get("calibration") or {}
     lines = _load_lines(attempt / "probe.built.json")
@@ -667,7 +931,10 @@ def load_attempt(attempt: Path, site: str | None = None,
     for (pi, role), recs in sorted(by_pose_role.items()):
         view = declared_view(recs[0])
         if target:
-            if target_measurement == TARGET_MEASUREMENT_VISIBLE:
+            if target_measurement == TARGET_MEASUREMENT_MESH:
+                t_sample, t_row = _target_sample_mesh(
+                    recs, view, site, pi, mesh, mesh_error)
+            elif target_measurement == TARGET_MEASUREMENT_VISIBLE:
                 t_sample, t_row = _target_sample_visible(
                     recs, view, site, pi)
             else:
@@ -753,6 +1020,13 @@ def load_attempt(attempt: Path, site: str | None = None,
             "constants": _target_constants(target_measurement),
             "samples": target_rows,
         }
+        if target_measurement == TARGET_MEASUREMENT_MESH:
+            meta["target"]["mesh"] = ({
+                "asset": mesh.get("asset"),
+                "sha256": mesh.get("sha256"),
+                "geometries": list(mesh.get("geometries") or []),
+                "blue_material": mesh.get("blue_material"),
+            } if mesh is not None else {"error": mesh_error})
     return samples, cal, meta, target_samples
 
 
@@ -1360,7 +1634,9 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
                      "只在训练残差中使用，不改变线位留出判据。"
                      + (" 该批为目标框四边残差。"
                         if target_measurement == TARGET_MEASUREMENT_BBOX
-                        else " 该批为可见面轮廓弧段残差。")),
+                        else (" 该批为网格蓝色材质掩码轮廓弧段残差。"
+                              if target_measurement == TARGET_MEASUREMENT_MESH
+                              else " 该批为可见面轮廓弧段残差。"))),
         }
     partial = {
         "pose_holdout_pass": bool(pose_ok),
@@ -1415,11 +1691,16 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
 
 def run(attempt: Path, roles_filter: list[str] | None = None,
         measurement_gate: bool = False, target: bool = False,
-        target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
+        target_measurement: str = TARGET_MEASUREMENT_BBOX,
+        target_asset: str | None = None,
+        beamng_home: str | Path | None = None) -> dict:
     samples, cal, load_meta, targets = load_attempt(
         attempt, measurement_gate=measurement_gate, target=target,
-        target_measurement=target_measurement)
-    if target_measurement == TARGET_MEASUREMENT_VISIBLE:
+        target_measurement=target_measurement, target_asset=target_asset,
+        beamng_home=beamng_home)
+    if target_measurement == TARGET_MEASUREMENT_MESH:
+        prereg = "docs/T16_CALIBRATION_STAGE3D_PREREG_20261113.md"
+    elif target_measurement == TARGET_MEASUREMENT_VISIBLE:
         prereg = "docs/T16_CALIBRATION_STAGE3C_PREREG_20261113.md"
     elif target:
         prereg = "docs/T16_CALIBRATION_STAGE3_PREREG_20261113.md"
@@ -1468,7 +1749,9 @@ def run_multi(attempts: list[Path],
               prereg: str | None = None,
               measurement_gate: bool = False,
               target: bool = False,
-              target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
+              target_measurement: str = TARGET_MEASUREMENT_BBOX,
+              target_asset: str | None = None,
+              beamng_home: str | Path | None = None) -> dict:
     """Fit one model across several site attempts (Stage 2)."""
     if len(attempts) < 2:
         raise SystemExit("跨站点拟合至少需要两个 attempt")
@@ -1485,7 +1768,8 @@ def run_multi(attempts: list[Path],
                                 **_attempt_ready(attempt)})
         part, cal, load_meta, part_targets = load_attempt(
             attempt, measurement_gate=measurement_gate, target=target,
-            target_measurement=target_measurement)
+            target_measurement=target_measurement,
+            target_asset=target_asset, beamng_home=beamng_home)
         if roles_filter:
             part = [s for s in part if s["role"] in roles_filter]
             part_targets = [t for t in part_targets
@@ -1545,7 +1829,9 @@ def run_multi(attempts: list[Path],
                                     or [])],
         }
     if prereg is None:
-        if target and target_measurement == TARGET_MEASUREMENT_VISIBLE:
+        if target and target_measurement == TARGET_MEASUREMENT_MESH:
+            prereg = "docs/T16_CALIBRATION_STAGE3D_PREREG_20261113.md"
+        elif target and target_measurement == TARGET_MEASUREMENT_VISIBLE:
             prereg = "docs/T16_CALIBRATION_STAGE3C_PREREG_20261113.md"
         elif target:
             prereg = "docs/T16_CALIBRATION_STAGE3_PREREG_20261113.md"
@@ -1578,15 +1864,23 @@ def main() -> None:
                     help="启用 Stage 3 竖直目标：读取 target_* 帧并加入残差")
     ap.add_argument("--target-measurement", default=TARGET_MEASUREMENT_BBOX,
                     choices=TARGET_MEASUREMENTS,
-                    help="目标观测：bbox=Stage 3b 框边，visible_face=Stage 3c 可见面轮廓")
+                    help=("目标观测：bbox=Stage 3b 框边，"
+                          "visible_face=Stage 3c 可见面轮廓，"
+                          "mesh_material=Stage 3d 网格蓝色材质"))
+    ap.add_argument("--target-asset", default=None,
+                    help="目标资产（默认从 attempt_manifest 读取）")
+    ap.add_argument("--beamng-home", type=Path, default=None,
+                    help="BeamNG 安装目录（读取目标 DAE；默认自动探测）")
     args = ap.parse_args()
     out = _check_out_path(args.out)
     payload = (run(args.attempt, args.roles, args.measurement_gate,
-                   args.target, args.target_measurement)
+                   args.target, args.target_measurement, args.target_asset,
+                   args.beamng_home)
                if args.attempt
                else run_multi(args.attempts, args.roles, args.prereg,
                               args.measurement_gate, args.target,
-                              args.target_measurement))
+                              args.target_measurement, args.target_asset,
+                              args.beamng_home))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")
