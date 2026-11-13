@@ -493,6 +493,7 @@ def collect(args) -> int:
              "engine_pid": engine_pid, "scene": str(args.scene)},
             ensure_ascii=False), encoding="utf-8")
         conn.load_scenario()
+        _cal_target = None
         if not args.no_scenario:
             collector = _load_collector()
             # 关键：按地图切换材质档案（采集器在入口做；探针此前漏了，
@@ -508,11 +509,19 @@ def collect(args) -> int:
                   f"yellow={_profile.get('yellow')} "
                   f"width={_profile.get('line_width')}", flush=True)
             site = _site_from_scene(scene_doc)
+            _cal_target = ({
+                "id": "cal_target",
+                "station_m": float(args.calibration_target_station),
+                "lateral_m": float(args.calibration_target_lateral),
+                "model": str(args.calibration_target_model),
+                "color": str(args.calibration_target_color),
+            } if getattr(args, "calibration_target", False) else None)
             scen, _rec = collector.build_scenario(
                 conn, [site], map_name=args.map,
                 scene_types=[str(args.scene_type)], scene_names=[scene_name],
                 line_convention=str(args.line_convention),
-                edge_margin_m=float(args.edge_margin_m))
+                edge_margin_m=float(args.edge_margin_m),
+                cal_target=_cal_target)
             _built_lines = (_rec.get("sites", {}).get(scene_name, {})
                             .get("lines") or [])
             try:
@@ -558,7 +567,8 @@ def collect(args) -> int:
                         scene_types=[str(args.scene_type)],
                         scene_names=[scene_name],
                         line_convention=str(args.line_convention),
-                        edge_margin_m=float(args.edge_margin_m))
+                        edge_margin_m=float(args.edge_margin_m),
+                        cal_target=_cal_target)
                     with conn.io_lock:
                         scen.make(conn.bng)
                         conn.bng.scenario.load(scen)
@@ -596,7 +606,8 @@ def collect(args) -> int:
                 roles=tuple(str(v) for v in
                             str(args.calibration_roles).split(",")),
                 frames_per_pose=int(args.calibration_frames_per_pose),
-                settle_s=float(args.calibration_settle_s))
+                settle_s=float(args.calibration_settle_s),
+                target=_cal_target)
             print(f"[pairing-probe] calibration capture: {_k['saved']} frames",
                   flush=True)
             report = {
@@ -605,6 +616,7 @@ def collect(args) -> int:
                 "map": args.map,
                 "scenario_mode": True,
                 "calibration": _k,
+                "calibration_target": _cal_target,
                 "environment": _env,
                 "engine_pid": engine_pid,
                 "tod": args.tod,
@@ -809,7 +821,8 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
                         roles: tuple[str, ...] = (
                             "front_main", "front_narrow", "front_fisheye"),
                         frames_per_pose: int = 2,
-                        settle_s: float = 0.6) -> dict:
+                        settle_s: float = 0.6,
+                        target: dict | None = None) -> dict:
     """同一姿态抓多个视角，用于独立相机-渲染标定（只读诊断）。
 
     与 ``kinematic_capture`` 的区别：位姿是**显式设计**的（站点 × 横向
@@ -835,6 +848,20 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
     unknown = [r for r in roles if r not in mounts]
     if unknown:
         raise ValueError(f"unknown calibration roles: {unknown}")
+
+    target_veh = None
+    if target:
+        from m5_vertical_target import bbox_array, bbox_depth
+        tid = str(target.get("id") or "cal_target")
+        deadline = _time.time() + 10.0
+        while target_veh is None and _time.time() < deadline:
+            vehicles = conn.bng.get_current_vehicles()
+            target_veh = vehicles.get(tid)
+            if target_veh is None:
+                _time.sleep(0.5)
+        if target_veh is None:
+            raise RuntimeError(f"calibration target not in scenario: {tid}")
+        target_veh.connect(conn.bng)
 
     sc = scene_doc["scene"]
     mid = _np.asarray(sc["mid"], dtype=float)
@@ -874,6 +901,14 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
         for k in range(int(frames_per_pose)):
             snap = ring.grab_ring()
             st = conn.get_state()
+            tbbox = None
+            tdepth = 0.0
+            if target_veh is not None:
+                try:
+                    tbbox = bbox_array(target_veh.get_bbox())
+                    tdepth = bbox_depth(st.pos, tbbox)
+                except Exception:  # noqa: BLE001
+                    tbbox = None
             for role in roles:
                 item = snap.get(role)
                 if item is None:
@@ -894,11 +929,19 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
                     pose_station_m=float(pose["station_m"]),
                     pose_lateral_m=float(pose["lateral_m"]),
                     pose_yaw_deg=float(pose["yaw_deg"]),
+                    target_present=_np.array(tbbox is not None),
+                    target_bbox=(_np.zeros((8, 3), float) if tbbox is None
+                                 else tbbox),
+                    target_depth_m=float(tdepth),
+                    target_id=_np.array(
+                        str(target.get("id") or "cal_target")
+                        if target else ""),
                     t=float(_time.time()))
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()
                 files.append({"file": path.name, "sha256": digest,
                               "pose_index": pi, "role": role,
                               "frame_in_pose": k,
+                              "target_present": tbbox is not None,
                               "pos": [float(v) for v in st.pos],
                               "heading": float(st.heading)})
                 saved += 1
@@ -908,7 +951,8 @@ def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
         pass
     return {"saved": saved, "poses": poses, "roles": list(roles),
             "frames_per_pose": int(frames_per_pose),
-            "settle_s": float(settle_s), "files": files}
+            "settle_s": float(settle_s), "files": files,
+            "target": target}
 
 
 def kinematic_capture(conn, scene_doc: dict, out_dir: Path, *,
@@ -1104,6 +1148,16 @@ def main() -> int:
                     help="每个姿态每视角抓帧数")
     ap.add_argument("--calibration-settle-s", type=float, default=0.6,
                     help="标定姿态传送后静置时间（秒）")
+    ap.add_argument("--calibration-target", action="store_true",
+                    help="Stage 3：在标定场景生成蓝色目标车并逐帧记录 bbox")
+    ap.add_argument("--calibration-target-station", type=float, default=35.0,
+                    help="目标车沿道路的站点（米）")
+    ap.add_argument("--calibration-target-lateral", type=float, default=0.0,
+                    help="目标车横向偏移（米，左正）")
+    ap.add_argument("--calibration-target-model", default="pickup",
+                    help="目标车模型（默认 pickup）")
+    ap.add_argument("--calibration-target-color", default="Blue",
+                    help="目标车颜色（默认 Blue）")
     ap.add_argument("--goal", nargs=2, type=float, default=None,
                     metavar=("X", "Y"))
     args = ap.parse_args()
