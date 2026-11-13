@@ -117,6 +117,27 @@ def test_rolled_view_projection_roundtrip():
     assert np.allclose(world[:, 1], pts[:, 1], atol=1e-6)
 
 
+def test_predicted_target_bbox_uses_fitted_intrinsics():
+    f = _fitmod()
+    rec = _rec("front_main")
+    view = f.declared_view(rec)
+    corners = np.array([
+        [10.0, -1.6, 0.0], [10.0, 1.6, 0.0],
+        [10.0, -1.6, 2.6], [10.0, 1.6, 2.6],
+        [10.2, -1.6, 0.0], [10.2, 1.6, 0.0],
+        [10.2, -1.6, 2.6], [10.2, 1.6, 2.6],
+    ])
+    base = f._predicted_target_bbox(rec, view, {}, corners)
+    wide = f._predicted_target_bbox(
+        rec, view, {"fx_front_main": view["fx"] * 1.2,
+                    "cx_front_main": view["cx"]}, corners)
+    assert wide[1] - wide[0] > 1.15 * (base[1] - base[0])
+    shifted = f._predicted_target_bbox(
+        rec, view, {"fx_front_main": view["fx"],
+                    "cx_front_main": view["cx"] + 10.0}, corners)
+    assert shifted[0] - base[0] == pytest.approx(10.0, abs=1e-6)
+
+
 def _synthetic_sample(role, lat, fx, cx):
     f = _fitmod()
     rec = _rec(role)

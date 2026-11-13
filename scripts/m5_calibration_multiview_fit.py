@@ -342,10 +342,13 @@ def _gate_sample(sample: dict) -> dict:
 
 def _predicted_target_bbox(rec: dict, view: dict, params: dict,
                            corners: np.ndarray) -> tuple | None:
-    """Project the eight known bbox corners and return their image box."""
-    fx = float(params.get(f"fx_{view['role']}", view["fx"]))
-    cx = float(params.get(f"cx_{view['role']}", view["cx"]))
-    u, v, ok = project(rec, view, {"fx": fx, "cx": cx}, corners)
+    """Project the eight known bbox corners and return their image box.
+
+    ``project`` expects role-keyed ``fx_<role>``/``cx_<role>`` entries;
+    passing a flat ``{"fx": ...}`` dict would silently fall back to the
+    declared view and make the residual insensitive to fitted intrinsics.
+    """
+    u, v, ok = project(rec, view, params, corners)
     good = ok & np.isfinite(u) & np.isfinite(v)
     if int(good.sum()) < 4:
         return None
