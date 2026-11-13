@@ -1183,6 +1183,9 @@ def test_stage3n_four_site_joint_loso_and_stability_pass():
     assert all(payload["criteria"].values())
     assert payload["bound_hit"] == []
     assert set(payload["validation_lines"]) == set(sites)
+    assert payload["view_holdout"] == {}
+    assert payload["pose_folds"] == {}
+    assert payload["site_coverage"] == {}
 
 
 def test_stage3n_rejects_missing_duplicate_or_reordered_sites():
