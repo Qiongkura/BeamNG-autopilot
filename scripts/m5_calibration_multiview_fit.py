@@ -114,6 +114,8 @@ CAM_DX_RANGE_MAX = 0.05
 STAGE3N_SITES = ("S1", "S2", "S3", "P")
 STAGE3N_ROLES = ("front_main", "front_narrow", "cal_high", "cal_low")
 STAGE3N_FRAMES_PER_SITE = 96
+STAGE3N_TARGET_MOD_SHA = (
+    "f957f1b7210ac82971e6a030405aae3742a978d1bd9012158e88c41e58d41ef5")
 
 
 def _sha256(path: Path) -> str:
@@ -2700,8 +2702,21 @@ def _attempt_ready(attempt: Path) -> dict:
     if saved is not None and int(saved) != frames:
         raise SystemExit(
             f"attempt 帧数不一致({saved}!={frames}): {attempt}")
+    target_materials = rec.get("target_materials") or {}
+    if (target_materials.get("required") is True
+            and target_materials.get("response") != "ok"):
+        raise SystemExit(
+            f"attempt 目标材质未应用({target_materials.get('response')}): "
+            f"{attempt}")
+    environment = rec.get("environment") or {}
+    if environment and (environment.get("tod_matches") is not True
+                        or environment.get("valid") is not True):
+        raise SystemExit(f"attempt 环境读回无效: {attempt}")
     return {"status": rec["status"], "frame_count": frames,
-            "engine_gone": True, "ownership_verified": True}
+            "engine_gone": True, "ownership_verified": True,
+            "local_mod_sha256": (rec.get("local_mod") or {}).get("sha256"),
+            "target_materials": target_materials or None,
+            "environment": environment or None}
 
 
 def run_multi(attempts: list[Path],
@@ -2843,6 +2858,10 @@ def run_four_site(attempts: list[Path],
             errors.append(
                 f"{attempt}:frame_count={ready.get('frame_count')}"
                 f"!={STAGE3N_FRAMES_PER_SITE}")
+        if ready and ready.get("local_mod_sha256") != STAGE3N_TARGET_MOD_SHA:
+            errors.append(
+                f"{attempt}:target_mod_sha256="
+                f"{ready.get('local_mod_sha256')}")
     if errors:
         return _stage3n_early_payload(
             sites=[], roles=list(roles_filter or []),
