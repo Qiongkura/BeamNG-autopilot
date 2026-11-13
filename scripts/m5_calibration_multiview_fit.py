@@ -110,6 +110,10 @@ TARGET_PRIMARY_START_FACTORS = (1.0, 0.95, 1.05)
 CAM_DX_PARAM = "cam_dx_off"
 CAM_DX_BOUND = 1.0
 CAM_DX_RANGE_MAX = 0.05
+# Stage 3n: four-site confirmation uses exactly these fresh attempts.
+STAGE3N_SITES = ("S1", "S2", "S3", "P")
+STAGE3N_ROLES = ("front_main", "front_narrow", "cal_high", "cal_low")
+STAGE3N_FRAMES_PER_SITE = 96
 
 
 def _sha256(path: Path) -> str:
@@ -1295,6 +1299,122 @@ def fit_multistart(samples: list[dict], roles: list[str], *,
     }
 
 
+def _fit_converged(rec: dict | None) -> bool:
+    """A usable least-squares result must have parameters and status 1-4."""
+    return bool(rec and rec.get("params")
+                and rec.get("status") in (1, 2, 3, 4))
+
+
+def _param_range_report(params_list: list[dict], roles: list[str], *,
+                        lateral: bool = True) -> dict:
+    """Cross-fit parameter stability for Stage 3n (pre-registered §5).
+
+    ``params_list`` is one parameter dict per independent fit (four site
+    fits or four leave-one-site folds).  The caller keeps every fit; this
+    helper only reports and evaluates ranges, never selects a best fit.
+    """
+    params_list = [p for p in params_list if p]
+    ranges: dict[str, float] = {}
+    if params_list:
+        for name in params_list[0]:
+            vals = [float(p[name]) for p in params_list if name in p]
+            if len(vals) >= 2:
+                ranges[name] = float(max(vals) - min(vals))
+    fx_rel = {}
+    fx_ok = True
+    for role in roles:
+        vals = [float(p[f"fx_{role}"]) for p in params_list
+                if f"fx_{role}" in p]
+        if len(vals) < 2 or abs(float(np.mean(vals))) <= 1e-9:
+            fx_rel[role] = None
+            fx_ok = False
+            continue
+        fx_rel[role] = float(max(vals) - min(vals)) / float(np.mean(vals))
+        fx_ok = fx_ok and fx_rel[role] <= 0.05
+    cx_ranges = {f"cx_{r}": ranges.get(f"cx_{r}") for r in roles}
+    cx_ok = all(v is not None and v <= 2.0 for v in cx_ranges.values())
+    gz_range = ranges.get("gz_off")
+    gz_ok = gz_range is not None and gz_range <= GZ_RANGE_MAX
+    dx_range = ranges.get(CAM_DX_PARAM) if lateral else None
+    dx_ok = (not lateral
+             or (dx_range is not None and dx_range <= CAM_DX_RANGE_MAX))
+    return {
+        "n_fits": len(params_list),
+        "param_ranges": ranges,
+        "fx_relative_ranges": fx_rel,
+        "cx_ranges": cx_ranges,
+        "gz_range": gz_range,
+        "cam_dx_range": dx_range,
+        "pass": bool(fx_ok and cx_ok and gz_ok and dx_ok),
+    }
+
+
+def _stage3n_site_check(attempts: list[Path], sites: list[str]) -> None:
+    if len(attempts) != len(STAGE3N_SITES):
+        raise SystemExit(
+            "Stage 3n 需要且只接受 S1/S2/S3/P 四个 attempt")
+    if len({str(Path(a)) for a in attempts}) != len(attempts):
+        raise SystemExit("Stage 3n attempt 路径重复")
+    if len(set(sites)) != len(sites):
+        raise SystemExit("Stage 3n site 标签重复")
+    if list(sites) != list(STAGE3N_SITES):
+        raise SystemExit(
+            f"Stage 3n site 顺序/集合必须是 {list(STAGE3N_SITES)}，"
+            f"实际 {sites}")
+
+
+def _stage3n_target_counts(targets: list[dict], roles: list[str],
+                           sites: list[str]) -> dict:
+    out = {}
+    for site in sites:
+        out[site] = {}
+        for role in roles:
+            out[site][role] = sum(
+                1 for t in targets
+                if str(t.get("site")) == site and t.get("role") == role)
+    return out
+
+
+def _stage3n_early_payload(*, sites: list[str], roles: list[str],
+                           source: dict, prereg: str,
+                           data_gate: dict, target: dict | None,
+                           reason: str, n_samples: int = 0,
+                           n_targets: int = 0) -> dict:
+    payload = {
+        "schema": SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_head": _git_head(),
+        "prereg": prereg,
+        "solver": {"four_site": True,
+                   "lateral_offset_param": CAM_DX_PARAM,
+                   "start_factors": list(TARGET_PRIMARY_START_FACTORS),
+                   "gz_line_roles": list(TARGET_PRIMARY_GZ_ROLES)},
+        "tool_sha256": _sha256(Path(__file__)),
+        "roles": roles,
+        "sites": sites,
+        "n_samples": n_samples,
+        "n_targets": n_targets,
+        "n_params": 10,
+        "data_gate": data_gate,
+        "target": target,
+        "target_measurement": TARGET_MEASUREMENT_SIZE,
+        "full_fit": {"status": "not_run_data_gate", "params": {},
+                     "values": []},
+        "site_fits": {},
+        "site_holdout": {},
+        "site_stability": {},
+        "fold_stability": {},
+        "multi_start": {},
+        "fx_profile": {},
+        "validation_lines": {},
+        "target_fit": None,
+        "criteria": {},
+        "verdict": {"verdict": "UNKNOWN", "reason": reason},
+    }
+    payload.update(source)
+    return payload
+
+
 def _target_component_stats(targets: list[dict], params: dict) -> dict:
     """Unweighted Stage 3l target residuals in metres, per component."""
     comps: dict[str, list[float]] = {
@@ -1907,6 +2027,251 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
     return payload
 
 
+def _analyze_stage3n(samples: list[dict], targets: list[dict],
+                     target_rows: list[dict], roles: list[str],
+                     sites: list[str], source: dict, prereg: str,
+                     data_gate: dict | None = None) -> dict:
+    """Stage 3n four-site joint fit, LOSO and cross-site stability."""
+    data_gate = dict(data_gate or {})
+    counts = _stage3n_target_counts(targets, roles, sites)
+    counts_ok = bool(sites) and all(
+        counts[site].get(role) == 8 for site in sites for role in roles)
+    target_summary = _target_summary(
+        {"constants": _target_constants(TARGET_MEASUREMENT_SIZE),
+         "samples": target_rows}, sites, roles)
+    data_gate["target_counts"] = counts
+    data_gate["target_counts_ok"] = counts_ok
+    data_gate["target_gate"] = target_summary
+    data_gate["pass"] = bool(data_gate.get("pass", True)
+                             and counts_ok and target_summary.get("pass"))
+    if not data_gate["pass"]:
+        reason = ("target_not_usable"
+                  if not counts_ok or not target_summary.get("pass")
+                  else "data_not_ready")
+        return _stage3n_early_payload(
+            sites=sites, roles=roles, source=source, prereg=prereg,
+            data_gate=data_gate, target=target_summary, reason=reason,
+            n_samples=len(samples), n_targets=len(targets))
+    line_keep = _gz_line_keep(samples)
+    if not line_keep or not targets:
+        return _stage3n_early_payload(
+            sites=sites, roles=roles, source=source, prereg=prereg,
+            data_gate=data_gate, target=target_summary,
+            reason="target_feasibility_without_center_lines",
+            n_samples=len(samples), n_targets=len(targets))
+
+    full = fit_multistart(
+        samples, roles, targets=targets,
+        target_measurement=TARGET_MEASUREMENT_SIZE,
+        line_keep=line_keep, lateral=True)
+    if not _fit_converged(full):
+        raise SystemExit("Stage 3n 联合拟合未收敛")
+
+    site_fits = {}
+    site_params = []
+    site_bound: list[str] = []
+    for site in sites:
+        own = [s for s in samples if str(s.get("site")) == site]
+        own_t = [t for t in targets if str(t.get("site")) == site]
+        own_keep = _gz_line_keep(own)
+        rec = fit_multistart(
+            own, roles, targets=own_t,
+            target_measurement=TARGET_MEASUREMENT_SIZE,
+            line_keep=own_keep, lateral=True)
+        stats = (_target_component_stats(own_t, rec["params"])
+                 if rec.get("params") else None)
+        site_fits[site] = {
+            "n_samples": len(own), "n_targets": len(own_t),
+            "status": rec.get("status"), "cost": rec.get("cost"),
+            "params": rec.get("params"),
+            "bound_hit": list(rec.get("bound_hit") or []),
+            "target_fit": stats,
+        }
+        if rec.get("params"):
+            site_params.append(rec["params"])
+        site_bound.extend(rec.get("bound_hit") or [])
+
+    site_holdout = {}
+    fold_params = []
+    fold_bound: list[str] = []
+    for held in sites:
+        train = [s for s in samples if str(s.get("site")) != held]
+        train_t = [t for t in targets if str(t.get("site")) != held]
+        held_t = [t for t in targets if str(t.get("site")) == held]
+        held_s = [s for s in samples if str(s.get("site")) == held]
+        rec = fit_multistart(
+            train, roles, targets=train_t,
+            target_measurement=TARGET_MEASUREMENT_SIZE,
+            line_keep=_gz_line_keep(train), lateral=True)
+        stats = (_target_component_stats(held_t, rec["params"])
+                 if rec.get("params") else None)
+        held_vals = (predict(held_s, rec["params"])
+                     if rec.get("params") else [])
+        line_report = (_validation_line_report(
+            held_s, held_vals, _gz_line_keep(held_s))
+            if rec.get("params") else {})
+        site_holdout[held] = {
+            "n_samples": len(train), "n_targets": len(held_t),
+            "median_m": (stats["combined"]["median"] if stats else None),
+            "max_m": (stats["combined"]["max"] if stats else None),
+            "components": stats,
+            "line_validation": line_report,
+            "status": rec.get("status"), "cost": rec.get("cost"),
+            "params": rec.get("params"),
+            "bound_hit": list(rec.get("bound_hit") or []),
+        }
+        if rec.get("params"):
+            fold_params.append(rec["params"])
+        fold_bound.extend(rec.get("bound_hit") or [])
+    fold_ok = bool(site_holdout) and all(
+        f["median_m"] is not None and f["median_m"] <= CAL_MED_MAX
+        and f["max_m"] is not None and f["max_m"] <= CAL_MAX_MAX
+        for f in site_holdout.values())
+
+    profile = _fx_profile_target_primary(
+        samples, roles, full, targets,
+        target_measurement=TARGET_MEASUREMENT_SIZE,
+        line_keep=line_keep, lateral=True)
+    profile_5 = {}
+    fx_ok = True
+    profile_bound: list[str] = []
+    for role, rows in profile.items():
+        ratios = [r["ratio_vs_base"] for r in rows
+                  if r["factor"] in (0.95, 1.05)
+                  and r["ratio_vs_base"] is not None]
+        both = len(ratios) == 2 and min(ratios) >= FX_PROFILE_RATIO
+        profile_5[role] = {
+            "ratios": ratios,
+            "min": min(ratios) if ratios else None,
+            "max": max(ratios) if ratios else None,
+            "pass": bool(both),
+        }
+        fx_ok = fx_ok and both
+        for row in rows:
+            if row["factor"] in (0.95, 1.0, 1.05):
+                profile_bound.extend(row.get("bound_hit") or [])
+
+    starts = full.get("starts") or []
+    spread = full.get("fx_spread_ratio") or {}
+    valid_starts = sum(1 for s in starts if _fit_converged(s))
+    dx_starts = [float(s["params"][CAM_DX_PARAM]) for s in starts
+                 if s.get("params") and CAM_DX_PARAM in s["params"]]
+    dx_spread = ((max(dx_starts) - min(dx_starts))
+                 if len(dx_starts) >= 2 else None)
+    spread_ok = (valid_starts == len(TARGET_PRIMARY_START_FACTORS)
+                 and bool(spread)
+                 and all(v is not None and v <= 0.05
+                         for v in spread.values())
+                 and dx_spread is not None
+                 and dx_spread <= CAM_DX_RANGE_MAX)
+
+    site_stability = _param_range_report(site_params, roles, lateral=True)
+    fold_stability = _param_range_report(fold_params, roles, lateral=True)
+    site_fits_ok = all(
+        _fit_converged({"params": f.get("params"),
+                        "status": f.get("status")})
+        for f in site_fits.values())
+    fold_fits_ok = all(
+        _fit_converged({"params": f.get("params"),
+                        "status": f.get("status")})
+        for f in site_holdout.values())
+    bound_hit = sorted(set(
+        list(full.get("bound_hit") or []) + site_bound + fold_bound
+        + profile_bound))
+    criteria = {
+        "data_gate": bool(data_gate.get("pass")),
+        "target_gate": bool(target_summary.get("pass")),
+        "target_counts": bool(counts_ok),
+        "site_fits_converged": bool(site_fits_ok),
+        "site_holdout": bool(fold_ok),
+        "fx_profile": bool(fx_ok),
+        "site_stability": bool(site_stability.get("pass")),
+        "fold_stability": bool(fold_stability.get("pass")),
+        "multi_start": bool(spread_ok),
+        "no_bound": not bound_hit,
+    }
+    if bound_hit:
+        verdict, reason = "NOT_IDENTIFIED", "bound"
+    elif not fold_ok:
+        verdict, reason = "NOT_IDENTIFIED", "site_holdout"
+    elif not fx_ok:
+        verdict, reason = "NOT_IDENTIFIED", "fx_ridge"
+    elif (not site_fits_ok or not fold_fits_ok
+          or not site_stability.get("pass")
+          or not fold_stability.get("pass")):
+        verdict, reason = "NOT_IDENTIFIED", "site_stability"
+    elif not spread_ok:
+        verdict, reason = "NOT_IDENTIFIED", "multistart_unstable"
+    elif all(criteria.values()):
+        verdict, reason = "CALIBRATED_STAGE3", "four_site_confirmation"
+    else:
+        verdict, reason = "NOT_IDENTIFIED", "criteria"
+
+    target_stats = _target_component_stats(targets, full["params"])
+    weighted_med, weighted_max = _abs_stats(target_residuals(
+        targets, full["params"], measurement=TARGET_MEASUREMENT_SIZE))
+    validation = {}
+    for site in sites:
+        own = [s for s in samples if str(s.get("site")) == site]
+        validation[site] = _validation_line_report(
+            own, predict(own, full["params"]), _gz_line_keep(own))
+    payload = {
+        "schema": SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_head": _git_head(),
+        "prereg": prereg,
+        "solver": {"four_site": True,
+                   "max_nfev": FIT_MAX_NFEV, "tol": FIT_TOL,
+                   "profile_max_nfev": PROFILE_MAX_NFEV,
+                   "profile_tol": PROFILE_TOL,
+                   "lateral_offset_param": CAM_DX_PARAM,
+                   "start_factors": list(TARGET_PRIMARY_START_FACTORS),
+                   "gz_line_roles": list(TARGET_PRIMARY_GZ_ROLES)},
+        "tool_sha256": _sha256(Path(__file__)),
+        "roles": roles,
+        "sites": sites,
+        "n_samples": len(samples),
+        "n_targets": len(targets),
+        "n_params": 10,
+        "data_gate": data_gate,
+        "target": target_summary,
+        "target_measurement": TARGET_MEASUREMENT_SIZE,
+        "full_fit": full,
+        "site_fits": site_fits,
+        "site_holdout": site_holdout,
+        "site_stability": site_stability,
+        "fold_stability": fold_stability,
+        "multi_start": {
+            "factors": list(TARGET_PRIMARY_START_FACTORS),
+            "selected_factor": full.get("selected_factor"),
+            "starts": starts,
+            "valid_starts": valid_starts,
+            "fx_spread_ratio": spread,
+            "cam_dx_spread_m": dx_spread,
+            "pass": bool(spread_ok),
+        },
+        "fx_profile": profile,
+        "fx_profile_5pct": profile_5,
+        "validation_lines": validation,
+        "target_fit": {
+            "measurement": TARGET_MEASUREMENT_SIZE,
+            "n_targets": len(targets),
+            "n_residuals": 3 * len(targets),
+            "weight": TARGET_WEIGHT,
+            "median_m": target_stats["combined"]["median"],
+            "max_m": target_stats["combined"]["max"],
+            "components": target_stats,
+            "weighted_median_m": weighted_med,
+            "weighted_max_m": weighted_max,
+        },
+        "criteria": criteria,
+        "bound_hit": bound_hit,
+        "verdict": {"verdict": verdict, "reason": reason},
+    }
+    payload.update(source)
+    return payload
+
+
 def _analyze(samples: list[dict], cal: dict, load_meta: dict,
              roles_filter: list[str] | None, source: dict,
              prereg: str, targets: list[dict] | None = None,
@@ -2451,6 +2816,91 @@ def run_multi(attempts: list[Path],
                     target_measurement=target_measurement)
 
 
+def run_four_site(attempts: list[Path],
+                  roles_filter: list[str] | None = None,
+                  target_asset: str | None = None,
+                  beamng_home: str | Path | None = None,
+                  prereg: str | None = None) -> dict:
+    """Stage 3n: load four fresh attempts and run the frozen confirmation."""
+    if len(attempts) != len(STAGE3N_SITES):
+        raise SystemExit("Stage 3n 需要 S1/S2/S3/P 四个 attempt")
+    if prereg is None:
+        prereg = "docs/T16_CALIBRATION_STAGE3N_PREREG_20261113.md"
+    attempt_results = []
+    errors: list[str] = []
+    for attempt in attempts:
+        try:
+            ready = _attempt_ready(attempt)
+        except SystemExit as exc:
+            ready = None
+            errors.append(str(exc))
+        attempt_results.append({
+            "attempt": str(attempt),
+            **(ready or {}),
+            "error": None if ready else errors[-1],
+        })
+        if ready and ready.get("frame_count") != STAGE3N_FRAMES_PER_SITE:
+            errors.append(
+                f"{attempt}:frame_count={ready.get('frame_count')}"
+                f"!={STAGE3N_FRAMES_PER_SITE}")
+    if errors:
+        return _stage3n_early_payload(
+            sites=[], roles=list(roles_filter or []),
+            source={"attempts": [str(p) for p in attempts]},
+            prereg=prereg,
+            data_gate={"pass": False, "attempts": attempt_results,
+                       "errors": errors},
+            target=None, reason="data_not_ready")
+
+    samples: list[dict] = []
+    targets: list[dict] = []
+    target_rows: list[dict] = []
+    sites: list[str] = []
+    roles_seen: set[str] = set()
+    for attempt in attempts:
+        part, _cal, meta, part_targets = load_attempt(
+            attempt, target=True,
+            target_measurement=TARGET_MEASUREMENT_SIZE,
+            target_asset=target_asset, beamng_home=beamng_home)
+        if roles_filter:
+            part = [s for s in part if s["role"] in roles_filter]
+            part_targets = [t for t in part_targets
+                            if t["role"] in roles_filter]
+        site = str(meta.get("site") or "unknown")
+        sites.append(site)
+        roles_seen.update(s["role"] for s in part)
+        samples.extend(part)
+        targets.extend(part_targets)
+        target_rows.extend(
+            row for row in ((meta.get("target") or {}).get("samples") or [])
+            if not roles_filter or row.get("role") in roles_filter)
+    _stage3n_site_check(attempts, sites)
+    roles = sorted(roles_seen)
+    if set(roles) != set(STAGE3N_ROLES):
+        return _stage3n_early_payload(
+            sites=sites, roles=roles,
+            source={"attempts": [str(p) for p in attempts]},
+            prereg=prereg,
+            data_gate={"pass": False, "attempts": attempt_results,
+                       "errors": [f"roles={roles}"]},
+            target=None, reason="data_not_ready")
+    if not samples or not targets:
+        return _stage3n_early_payload(
+            sites=sites, roles=roles,
+            source={"attempts": [str(p) for p in attempts]},
+            prereg=prereg,
+            data_gate={"pass": False, "attempts": attempt_results,
+                       "errors": ["no_samples_or_targets"]},
+            target=None, reason="data_not_ready")
+    frames_per_site = {
+        str(r["attempt"]): r.get("frame_count") for r in attempt_results}
+    return _analyze_stage3n(
+        samples, targets, target_rows, roles, sites,
+        {"attempts": [str(p) for p in attempts]}, prereg,
+        data_gate={"pass": True, "attempts": attempt_results,
+                   "frames_per_site": frames_per_site, "sites": sites})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     group = ap.add_mutually_exclusive_group(required=True)
@@ -2477,22 +2927,37 @@ def main() -> None:
                           "cal_low 与 ±2 m 线位只验证"))
     ap.add_argument("--target-shared-dx", action="store_true",
                     help="Stage 3m：在 target-primary 上加共享 cam_dx_off")
+    ap.add_argument("--four-site", action="store_true",
+                    help=("Stage 3n：--attempts 为 S1/S2/S3/P 四个全新"
+                          " attempt，联合 10 参数 + LOSO + 站间稳定性"))
     ap.add_argument("--target-asset", default=None,
                     help="目标资产（默认从 attempt_manifest 读取）")
     ap.add_argument("--beamng-home", type=Path, default=None,
                     help="BeamNG 安装目录（读取目标 DAE；默认自动探测）")
     args = ap.parse_args()
     out = _check_out_path(args.out)
-    payload = (run(args.attempt, args.roles, args.measurement_gate,
-                   args.target, args.target_measurement, args.target_asset,
-                   args.beamng_home, args.target_primary,
-                   args.target_shared_dx)
-               if args.attempt
-               else run_multi(args.attempts, args.roles, args.prereg,
-                              args.measurement_gate, args.target,
-                              args.target_measurement, args.target_asset,
-                              args.beamng_home, args.target_primary,
-                              args.target_shared_dx))
+    if args.attempt:
+        if args.four_site:
+            raise SystemExit("--four-site 只接受 --attempts")
+        payload = run(args.attempt, args.roles, args.measurement_gate,
+                      args.target, args.target_measurement, args.target_asset,
+                      args.beamng_home, args.target_primary,
+                      args.target_shared_dx)
+    elif args.four_site:
+        if not (args.target and args.target_primary and args.target_shared_dx
+                and args.target_measurement == TARGET_MEASUREMENT_SIZE):
+            raise SystemExit(
+                "--four-site 需要 --target --target-measurement mesh_size "
+                "--target-primary --target-shared-dx")
+        payload = run_four_site(
+            args.attempts, args.roles, args.target_asset,
+            args.beamng_home, args.prereg)
+    else:
+        payload = run_multi(args.attempts, args.roles, args.prereg,
+                            args.measurement_gate, args.target,
+                            args.target_measurement, args.target_asset,
+                            args.beamng_home, args.target_primary,
+                            args.target_shared_dx)
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")

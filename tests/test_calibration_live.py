@@ -999,7 +999,7 @@ def test_analyze_target_pass_runs_fit_with_edge_residuals():
 
 
 def _synthetic_target(role, pose_index, station, lateral, fx, cx,
-                      camera_dx=0.0):
+                      camera_dx=0.0, site="S1"):
     """Target sample whose observed box is the true projection."""
     f = _fitmod()
     rec = _rec(role)
@@ -1019,7 +1019,7 @@ def _synthetic_target(role, pose_index, station, lateral, fx, cx,
     assert observed is not None
     depth = f.bbox_depth(f.view_axes(rec, view, {})[0], corners)
     return {
-        "site": "S1", "pose_index": pose_index, "role": role,
+        "site": site, "pose_index": pose_index, "role": role,
         "observed_bbox": observed, "depth_m": depth, "rec": rec,
         "view": view, "corners": corners, "median_iou": 0.9,
         "pose_station_m": station, "pose_lateral_m": lateral,
@@ -1130,6 +1130,101 @@ def test_target_primary_profile_refits_every_factor(monkeypatch):
     base = next(r for r in rows if r["factor"] == 1.0)
     assert base["ratio_vs_base"] == pytest.approx(1.0)
     assert all("nfev" in r for r in rows)
+
+
+def _stage3n_fixture():
+    f, roles, true, gz, camera_dx, one_samples, one_targets, _summary = \
+        _target_primary_fixture()
+    samples, targets, rows = [], [], []
+    for site in f.STAGE3N_SITES:
+        samples.extend(dict(s, site=site) for s in one_samples)
+        for target in one_targets:
+            targets.append(dict(target, site=site))
+            rows.append({
+                "site": site, "pose_index": target["pose_index"],
+                "role": target["role"], "accepted": True, "n_ok": 3,
+                "ious": [0.9],
+            })
+    return f, roles, true, gz, camera_dx, samples, targets, rows
+
+
+def test_stage3n_four_site_joint_loso_and_stability_pass():
+    f, roles, true, gz, camera_dx, samples, targets, rows = \
+        _stage3n_fixture()
+    sites = list(f.STAGE3N_SITES)
+    payload = f._analyze_stage3n(
+        samples, targets, rows, roles, sites,
+        {"attempts": ["synthetic"] * 4}, "stage3n",
+        data_gate={"pass": True})
+    params = payload["full_fit"]["params"]
+    for role in roles:
+        fx, cx = true[role]
+        assert params[f"fx_{role}"] == pytest.approx(fx, rel=0.01)
+        assert params[f"cx_{role}"] == pytest.approx(cx, abs=0.05)
+    assert params["gz_off"] == pytest.approx(gz, abs=0.01)
+    assert params["cam_dx_off"] == pytest.approx(camera_dx, abs=0.01)
+    assert payload["n_params"] == 10
+    assert payload["n_targets"] == 128
+    assert payload["verdict"] == {
+        "verdict": "CALIBRATED_STAGE3", "reason": "four_site_confirmation"}
+    assert set(payload["site_fits"]) == set(sites)
+    assert set(payload["site_holdout"]) == set(sites)
+    assert all(v["median_m"] <= 0.05 and v["max_m"] <= 0.10
+               for v in payload["site_holdout"].values())
+    assert all(v["line_validation"]["groups"]["fit_center"]["n"] == 36
+               for v in payload["site_holdout"].values())
+    assert payload["site_stability"]["n_fits"] == 4
+    assert payload["fold_stability"]["n_fits"] == 4
+    assert payload["site_stability"]["pass"] is True
+    assert payload["fold_stability"]["pass"] is True
+    assert payload["multi_start"]["pass"] is True
+    assert payload["fx_profile_5pct"]["front_main"]["pass"] is True
+    assert all(v["pass"] for v in payload["fx_profile_5pct"].values())
+    assert all(payload["criteria"].values())
+    assert payload["bound_hit"] == []
+    assert set(payload["validation_lines"]) == set(sites)
+
+
+def test_stage3n_rejects_missing_duplicate_or_reordered_sites():
+    f = _fitmod()
+    attempts = [Path(f"attempt_{i}") for i in range(4)]
+    with pytest.raises(SystemExit):
+        f._stage3n_site_check(attempts, ["S1", "S2", "S3"])
+    with pytest.raises(SystemExit):
+        f._stage3n_site_check(
+            attempts, ["S1", "S2", "S3", "S3"])
+    with pytest.raises(SystemExit):
+        f._stage3n_site_check(
+            attempts, ["S1", "S2", "S3", "S4"])
+    with pytest.raises(SystemExit):
+        f._stage3n_site_check(
+            attempts, ["S1", "S2", "P", "S3"])
+
+
+def test_stage3n_target_gate_failure_is_unknown_without_fit():
+    f, roles, _true, _gz, _dx, samples, targets, _rows = _stage3n_fixture()
+    payload = f._analyze_stage3n(
+        samples, targets, [], roles, list(f.STAGE3N_SITES),
+        {"attempts": ["synthetic"] * 4}, "stage3n",
+        data_gate={"pass": True})
+    assert payload["verdict"] == {
+        "verdict": "UNKNOWN", "reason": "target_not_usable"}
+    assert payload["full_fit"]["status"] == "not_run_data_gate"
+    assert payload["site_holdout"] == {}
+
+
+def test_stage3n_missing_evidence_is_unknown_without_loading(tmp_path):
+    f = _fitmod()
+    attempts = []
+    for site in f.STAGE3N_SITES:
+        path = tmp_path / site
+        path.mkdir()
+        attempts.append(path)
+    payload = f.run_four_site(attempts)
+    assert payload["verdict"] == {
+        "verdict": "UNKNOWN", "reason": "data_not_ready"}
+    assert payload["data_gate"]["pass"] is False
+    assert payload["full_fit"]["status"] == "not_run_data_gate"
 
 
 def test_fit_multistart_selects_lowest_cost(monkeypatch):
