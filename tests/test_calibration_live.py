@@ -526,3 +526,42 @@ def test_target_feasibility_without_lines_is_not_calibration_success():
     assert payload["verdict"] == {
         "verdict": "UNKNOWN",
         "reason": "target_feasibility_without_lines"}
+
+
+def test_load_attempt_reads_target_schema_and_returns_samples(tmp_path):
+    f, frames, _ = _target_frames()
+    att = tmp_path / "attempt"
+    (att / "probe.frames").mkdir(parents=True)
+    (att / "attempt_manifest.json").write_text(
+        json.dumps({"site": "S1"}), encoding="utf-8")
+    (att / "probe.json").write_text(json.dumps({
+        "calibration": {"roles": ["front_main"], "saved": 3,
+                        "frames_per_pose": 3,
+                        "poses": [{"station_m": 10.0, "lateral_m": 0.0,
+                                   "yaw_deg": 0.0}]},
+    }), encoding="utf-8")
+    lines = [{"role": role, "width_m": 0.12,
+              "nodes": [[x, lat, 0.0] for x in (6.0, 12.0, 18.0, 24.0)],
+              "truth_points": []}
+             for role, lat in (("left", 0.9), ("right", -2.7))]
+    (att / "probe.built.json").write_text(
+        json.dumps({"scene": "s", "lines": lines}), encoding="utf-8")
+    for i, rec in enumerate(frames):
+        np.savez_compressed(
+            att / "probe.frames" / f"frame_000_front_main_{i:02d}.npz",
+            frame=rec["frame"], pos=rec["pos"], heading=rec["heading"],
+            role="front_main", mount_offset=rec["mount_offset"],
+            mount_fwd=rec["mount_fwd"], mount_up=rec["mount_up"],
+            fov_deg=rec["fov_deg"], pose_station_m=10.0,
+            pose_lateral_m=0.0, pose_yaw_deg=0.0,
+            target_present=np.array(rec["target_present"]),
+            target_bbox=rec["target_bbox"],
+            target_depth_m=np.array(rec["target_depth_m"]),
+            target_id=np.array(rec["target_id"]))
+    samples, cal, meta, targets = f.load_attempt(att, target=True)
+    assert samples == []
+    assert cal["roles"] == ["front_main"]
+    assert len(targets) == 1
+    assert meta["target"]["samples"][0]["accepted"] is True
+    assert meta["target"]["samples"][0]["n_ok"] == 3
+    assert targets[0]["role"] == "front_main"
