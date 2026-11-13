@@ -344,7 +344,9 @@ git push origin HEAD
   `fx` 约束到 ~1%、姿态留出通过，但 `cx/gz` 仍相关，无竖直标靶/
   跨站点留出；Stage 2 已执行，判 `NOT_IDENTIFIED/site_holdout`；
   Stage 2b 已执行，首采遮挡 `UNKNOWN`、重采判
-  `NOT_IDENTIFIED/site_holdout`，主因 +2 m 右线近场关联），
+  `NOT_IDENTIFIED/site_holdout`，主因 +2 m 右线近场关联；
+  Stage 2c 已执行，测量门删除双峰样本后仍判
+  `NOT_IDENTIFIED/site_holdout`），
   再复核真值链，
   再定残差协议，再评估多站点留出/域适应，最后才 P4。不训练/评测/
   晋级。见 `T16_P4_ENTRY_ASSESSMENT_20261112.md` 与
@@ -405,9 +407,23 @@ git push origin HEAD
   近节点约 −2.3 m、远节点约 +2.7 m，四站一致；`cal_low` 中位
   0.2558 m/最大 3.2841 m，`fx` 剖面 1.15–1.32×。R-5 仍 UNKNOWN，
   P4 不进入。见 `T16_CALIBRATION_STAGE2B_RESULT_20261113.md`。
-- 标定 Stage 2c（**未预注册、未执行**）：下一步先预注册测量
-  “可见性/单峰性”门，修 +2 m 近场关联；不先放宽门槛，也不把
-  Stage 2b 的 `cal_low` 结果当作内参识别。
+- 独立物理标定 Stage 2c（**预注册、live，2026-11-13**）：为
+  +2 m 近场双峰关联增加可见性/单峰性测量门，判据
+  0.05/0.10/2×/5%/2 px/0.05 m 不变。先在 Stage 2b 帧上 replay
+  （开发集，诊断）：门只拒绝 12 个 `cal_low` +2 m 右线样本，
+  n=372，3 m 级残差消失，但 P 站最大 0.1047 m，判
+  `NOT_IDENTIFIED/site_holdout`。再四站新采 576 帧
+  （`attempt_7badb6ns`/`ndch4gc7`/`oml262p1`/`kuqmskb4`），
+  均 `EVIDENCE_READY`；确认集同样只拒 12 个目标样本，全数据
+  中位 0.0225 m/最大 0.1033 m，但 S3 留一站最大 0.1127 m、
+  三组姿态最大 0.1015–0.1712 m、`cal_low`/`front_main`/
+  `front_narrow` 的 `fx` 剖面 1.23–1.51×，判
+  **`NOT_IDENTIFIED/site_holdout`**。门修好了“双峰关联”，没有
+  修好“内参仍不识别”；R-5 仍 UNKNOWN，P4 不进入。见
+  `T16_CALIBRATION_STAGE2C_RESULT_20261113.md`。
+- 标定 Stage 2d（**未预注册、未执行**）：若继续，优先补竖直
+  标靶/已知高度等独立几何激励，或另立预注册改线位测量模型；
+  不放宽门槛，不重复同型地面线站点。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
