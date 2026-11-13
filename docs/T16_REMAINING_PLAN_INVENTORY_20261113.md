@@ -25,7 +25,7 @@
 | 8 | 训练集预算 | 737/1080，差 **343 帧**；`training_qualified=false` | 同上 §2 |
 | 9 | 迁移门 | 上次 P 折 +2.5pp < +5pp；结论是“需更强迁移信号” | 同上 §1 |
 | 10 | 导出隔离/残差门口径 | 代码+测试已完成（`13f2bd3`），文档已补 | `T16_PROVING_EXPORT_ISOLATION_20261113.md` |
-| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 已预注册（可见面轮廓），未实现/未执行 | `T16_CALIBRATION_STAGE3C_PREREG_20261113.md` |
+| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧，IoU 0.5537–0.5543）→ `UNKNOWN/target_not_usable` | `T16_CALIBRATION_STAGE3C_RESULT_20261113.md` |
 | 12 | 鱼眼标定 | 未标定；120° 不是针孔 | Stage 1 |
 | 13 | `cal_roll` | 未修复；Stage 2 后排除 | Stage 2 |
 | 14 | P4 训练/评测 | 未进入 | P4 入口评估 |
@@ -70,11 +70,19 @@ S1 96 帧（`attempt_0ttarst8`）目标框 IoU 仅 0.292–0.396，判
 `T16_CALIBRATION_STAGE3B_RESULT_20261113.md`。
 
 结论：完整 AABB 的整框 IoU 已能过 0.55，但 AABB 四边与可见蓝色
-表面的系统偏差仍主导拟合。Stage 3c 预注册已写定
-（`T16_CALIBRATION_STAGE3C_PREREG_20261113.md`）：预测改为可见面
-并集掩码，残差改为可见轮廓四段弧的对称 Chamfer 距离；0.55 与
-0.05/0.10/2×/5%/2 px/0.05 m 不变，且不复用 Stage 3a/3b 帧。
-该预注册尚未实现、未执行 live；在实现与合成测试通过前不得开跑。
+表面的系统偏差仍主导拟合。Stage 3c 已按预注册实现并执行全新 S1
+（`attempt_54jon60x`，96 帧 `EVIDENCE_READY`、96/96 目标可见）：
+可见面掩码 IoU 仅 `cal_low` 1/8 姿态、3 帧通过（0.5537–0.5543），
+其余视角 0/8，总可用目标帧 3/24，判 **`UNKNOWN/target_not_usable`**，
+未进入拟合。诊断显示观测蓝区 89%–93% 落在预测可见面内，但预测
+面积是观测的 1.6–1.7 倍：AABB 可见面包含深色框架/非蓝色部分，
+蓝色涂装只覆盖约 60%。Stage 3b 的 0.632–0.638 是矩形面积比，
+不能当作蓝面一致。0.55 未放宽，Stage 3a/3b 数据未复用。见
+`T16_CALIBRATION_STAGE3C_RESULT_20261113.md`。
+
+若继续，下一份预注册应把观测改为**网格/材质上的蓝色可见面**
+（只投影蓝色材质面片），或换蓝色覆盖完整 AABB 面的靶面，并重新
+采集；不能复用 `attempt_54jon60x`，也不能降门。
 
 ## 5. 边界
 

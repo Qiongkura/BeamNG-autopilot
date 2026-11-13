@@ -187,11 +187,14 @@ P1 的“协议未决前不得消费该池”仍然有效。
    96/96 目标帧、IoU 中位 0.632–0.638；但九参数单站拟合因
    `front_main`/`front_narrow` 的 `fx` 贴边判
    **`NOT_IDENTIFIED/bound`**（目标边残差中位 0.1540 m），未扩
-   四站。见 `T16_CALIBRATION_STAGE3B_RESULT_20261113.md`。下一步
-   不是放宽 0.55，而是把观测改为“只投影可见面”：
-   `T16_CALIBRATION_STAGE3C_PREREG_20261113.md` 已写定可见面掩码
-   + 轮廓弧段残差，0.55 与 0.05/0.10/2×/5%/2 px/0.05 m 不变；
-   该预注册尚未实现、未执行 live，且不得复用 Stage 3a/3b 帧。
+   四站。见 `T16_CALIBRATION_STAGE3B_RESULT_20261113.md`。Stage 3c
+   把观测改为“只投影可见面”并执行全新 S1
+   （`attempt_54jon60x`，96 帧 `EVIDENCE_READY`），但可见面掩码
+   IoU 仅 `cal_low` 1/8 姿态、3 帧通过，判
+   **`UNKNOWN/target_not_usable`**；诊断显示蓝色涂装只覆盖 AABB
+   可见面约 60%，未进入拟合。见
+   `T16_CALIBRATION_STAGE3C_RESULT_20261113.md`。0.55 与
+   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a/3b 帧未复用。
    此步未完成前：
 
    - 右线偏移量级、C 残差、跨度/偏移阈值都只是模型相对量；
@@ -219,7 +222,7 @@ P1 的“协议未决前不得消费该池”仍然有效。
 | 独立物理标定 Stage 2c（近场测量门） | 否 | **已执行**（replay + 4 站 × 576 帧新采集；`NOT_IDENTIFIED/site_holdout`；见结果文档） |
 | 独立物理标定 Stage 3（竖直目标） | 否 | **S1 可行性已执行**（96 帧 `EVIDENCE_READY`；目标 IoU 门失败 `UNKNOWN/target_not_usable`；未扩四站；见结果文档） |
 | 独立物理标定 Stage 3b（静态蓝色靶面） | 否 | **S1 可行性已执行**（96 帧 `EVIDENCE_READY`；目标门 PASS，IoU 0.632–0.638；九参数 `NOT_IDENTIFIED/bound`；未扩四站） |
-| 独立物理标定 Stage 3c（可见面轮廓） | 否 | **已预注册，未实现/未执行**（0.55 与 0.05/0.10/2×/5%/2 px/0.05 m 不变；不复用 Stage 3a/3b 帧） |
+| 独立物理标定 Stage 3c（可见面轮廓） | 否 | **S1 可行性已执行**（`attempt_54jon60x`，96 帧 `EVIDENCE_READY`；仅 `cal_low` 1/8、3 帧 IoU 0.5537–0.5543；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |

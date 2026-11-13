@@ -9,8 +9,12 @@
 > `attempt_c7wkix9l`、`attempt_l699nshj`）的帧**不得**进入 Stage 3c
 > 的目标门、拟合、剖面或留出，也不得用它们补判或调参。
 >
-> **执行状态**：截至本文写定，Stage 3c 代码尚未实现，live 未执行。
-> 实现与合成测试完成后，才允许另起一次 S1 采集。
+> **执行状态**：本文写定时代码尚未实现。2026-11-13 已实现
+> （`2710086`、`427dd3d`）并通过合成测试；随后执行全新 S1
+> `attempt_54jon60x`（`EVIDENCE_READY`，96/96 `target_present`）。
+> 目标门失败：仅 `cal_low` 1/8 姿态、3 帧通过，IoU 0.5537–0.5543；
+> 判 **`UNKNOWN/target_not_usable`**，未进入拟合。见
+> `T16_CALIBRATION_STAGE3C_RESULT_20261113.md`。0.55 未放宽。
 
 ## 1. 为什么另立 Stage 3c
 
@@ -315,8 +319,15 @@ r_k  = 0.5 * (d_op + d_po) * depth / fx
   - 目标门 2/3、6/8、24 帧路径；
   - Stage 3a/3b 帧不被 Stage 3c 读取的隔离测试。
 
-实现完成后先跑合成测试与既有 T16 回归，再另起 S1；本轮不执行
-live。
+**预注册时计划**：实现完成后先跑合成测试与既有 T16 回归，再另起
+S1；本文写定时不执行 live。
+
+**执行记录（2026-11-13 追加）**：可见面/掩码/弧残差与目标门已实现
+（`2710086`、`427dd3d`），合成测试与 T16 regression 通过；随后
+执行全新 S1 `attempt_54jon60x`（`EVIDENCE_READY`，96 帧，
+96/96 `target_present`）。目标门失败（`cal_low` 1/8 姿态、3 帧，
+IoU 0.5537–0.5543），判 `UNKNOWN/target_not_usable`，未拟合。
+见 `T16_CALIBRATION_STAGE3C_RESULT_20261113.md`。
 
 ## 11. 边界
 

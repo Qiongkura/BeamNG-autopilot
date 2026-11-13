@@ -441,12 +441,15 @@ git push origin HEAD
   0.1540 m），未扩四站、未产生 `CALIBRATED_STAGE3`。R-5 仍
   UNKNOWN，P4 不进入。见
   `T16_CALIBRATION_STAGE3B_RESULT_20261113.md`。
-- 标定 Stage 3c（**已预注册，未实现/未执行**）：预测改为
-  **只投影朝向相机的可见面**并光栅化为掩码，残差改为可见轮廓
-  四段弧的对称 Chamfer 距离；0.55 与 0.05/0.10/2×/5%/2 px/
-  0.05 m 不变，且必须用全新 S1 attempt、不得复用 Stage 3a/3b 帧。
-  预注册见 `T16_CALIBRATION_STAGE3C_PREREG_20261113.md`；在代码
-  与合成测试完成前不开跑 live。
+- 独立物理标定 Stage 3c（**预注册、实现、S1 已执行，2026-11-13**）：
+  预测改为**只投影朝向相机的可见面**并光栅化为掩码，残差为可见
+  轮廓四段弧的对称 Chamfer 距离；0.55 与 0.05/0.10/2×/5%/2 px/
+  0.05 m 不变。全新 S1 `attempt_54jon60x` 为 `EVIDENCE_READY`、
+  96/96 `target_present`，但可见面掩码 IoU 仅 `cal_low` 1/8 姿态、
+  3 帧通过（0.5537–0.5543），总可用目标帧 3/24，判
+  **`UNKNOWN/target_not_usable`**；未进入拟合、未扩四站。诊断显示
+  蓝色涂装只覆盖 AABB 可见面约 60%。R-5 仍 UNKNOWN，P4 不进入。
+  见 `T16_CALIBRATION_STAGE3C_RESULT_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
