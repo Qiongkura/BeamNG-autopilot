@@ -11,7 +11,7 @@
 独立物理标定识别 → 真值链复核（R-5/残差协议）→ 数据资格化 → P4 训练/评测
 ```
 
-当前第 1 步只到**单站可行性上限**（`UNKNOWN`），四站确认未做，
+当前第 1 步四站确认未通过（`NOT_IDENTIFIED/site_holdout`），
 后面全部未开始。
 
 | # | 条目 | 状态 | 证据 |
@@ -26,7 +26,7 @@
 | 8 | 训练集预算 | 737/1080，差 **343 帧**；`training_qualified=false` | 同上 §2 |
 | 9 | 迁移门 | 上次 P 折 +2.5pp < +5pp；结论是“需更强迁移信号” | 同上 §1 |
 | 10 | 导出隔离/残差门口径 | 代码+测试已完成（`13f2bd3`），文档已补 | `T16_PROVING_EXPORT_ISOLATION_20261113.md` |
-| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧）；Stage 3d 网格材质在 `yaw=-90` 背光端面下 0/8、IoU 0.044–0.108；Stage 3e 受光朝向下 9 帧/4 姿态、IoU 中位 0.517–0.538；Stage 3f 均匀立方靶面 96/96 帧无蓝色像素（目标未渲染）；Stage 3g `s_BAT_test_cube` smoke 0/4 帧蓝色；Stage 3h 已知可见容器加创建期实例色即消失；Stage 3i 后置实例色使立方体可见但材质不消费颜色（灰）；Stage 3j `instanceDiffuse` 球体仍为白色 → 均为 `UNKNOWN/target_not_usable`，自带资产+实例色路径停止；Stage 3k 获授权新增本地纯蓝 DAE/材质，修正材质注册顺序后目标门 **PASS**（8/8 姿态、96/96 帧、IoU 中位 0.6517–0.6635），九参数单站拟合 `NOT_IDENTIFIED/view_holdout`（`cal_low` 中位 0.1174/最大 3.2809 m，`center` 0.1105/1.2295 m，±5% `fx` 剖面最大 1.079×）；Stage 3l 用目标尺寸/中心主约束、中心直线估计 `gz`，全新 S1 `attempt_plvrqvwt` 目标门 PASS（IoU 中位 0.6539–0.6629），宽/高残差 8/8 折过 0.05/0.10、±5% 剖面 2.24–5.97×、多起点与参数稳定性通过，但中心 u 残差 0/8 折中位过 0.05、最大 0.4066 m，判 `NOT_IDENTIFIED/target_holdout`；Stage 3m 按只读诊断在 10 参数模型加共享 `cam_dx_off`，全新 S1 `attempt_fpz2zh2p` 目标门 PASS（96/96 帧、IoU 0.6271–0.6866），8/8 折目标中位 0.0072–0.0219/最大 0.0404–0.0716 m、±5% 剖面 4.25–12.16×、`cam_dx_off=−0.3163 m` 折间极差 0.0087 m、多起点极差 0.0023 m，五类判据全过，判 `UNKNOWN/single_site_target_feasibility`（单站上限，未扩四站）；Stage 3n 四站确认预注册已冻结（S1/S2/S3/P 各 96 帧、10 参数联合 + LOSO + 站间/折间稳定性），**尚未 live，待用户授权** | `T16_CALIBRATION_STAGE3K_RESULT_20261113.md`、`T16_CALIBRATION_STAGE3L_RESULT_20261113.md`、`T16_CALIBRATION_STAGE3M_RESULT_20261113.md`、`T16_CALIBRATION_STAGE3N_PREREG_20261113.md` |
+| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧）；Stage 3d 网格材质在 `yaw=-90` 背光端面下 0/8、IoU 0.044–0.108；Stage 3e 受光朝向下 9 帧/4 姿态、IoU 中位 0.517–0.538；Stage 3f 均匀立方靶面 96/96 帧无蓝色像素（目标未渲染）；Stage 3g `s_BAT_test_cube` smoke 0/4 帧蓝色；Stage 3h 已知可见容器加创建期实例色即消失；Stage 3i 后置实例色使立方体可见但材质不消费颜色（灰）；Stage 3j `instanceDiffuse` 球体仍为白色 → 均为 `UNKNOWN/target_not_usable`，自带资产+实例色路径停止；Stage 3k 获授权新增本地纯蓝 DAE/材质，修正材质注册顺序后目标门 **PASS**（8/8 姿态、96/96 帧、IoU 中位 0.6517–0.6635），九参数单站拟合 `NOT_IDENTIFIED/view_holdout`（`cal_low` 中位 0.1174/最大 3.2809 m，`center` 0.1105/1.2295 m，±5% `fx` 剖面最大 1.079×）；Stage 3l 用目标尺寸/中心主约束、中心直线估计 `gz`，全新 S1 `attempt_plvrqvwt` 目标门 PASS（IoU 中位 0.6539–0.6629），宽/高残差 8/8 折过 0.05/0.10、±5% 剖面 2.24–5.97×、多起点与参数稳定性通过，但中心 u 残差 0/8 折中位过 0.05、最大 0.4066 m，判 `NOT_IDENTIFIED/target_holdout`；Stage 3m 按只读诊断在 10 参数模型加共享 `cam_dx_off`，全新 S1 `attempt_fpz2zh2p` 目标门 PASS（96/96 帧、IoU 0.6271–0.6866），8/8 折目标中位 0.0072–0.0219/最大 0.0404–0.0716 m、±5% 剖面 4.25–12.16×、`cam_dx_off=−0.3163 m` 折间极差 0.0087 m、多起点极差 0.0023 m，五类判据全过，判 `UNKNOWN/single_site_target_feasibility`（单站上限，未扩四站）；Stage 3n 四站确认已执行（S1/S2/S3/P 各 96 帧、10 参数联合 + 4 折 LOSO + 站间/折间稳定性），目标门 4/4 站 PASS（IoU 0.6263–0.6873），LOSO 中位 0.0130–0.0158 m、最大 3/4 站过 0.10；S3 `cal_low` 14 m 宽度 0.1162 m 超 0.10，判 `NOT_IDENTIFIED/site_holdout`；站间/折间参数稳定、±5% 剖面 3.986–8.050×、多起点与无贴边通过 | `T16_CALIBRATION_STAGE3K_RESULT_20261113.md`、`T16_CALIBRATION_STAGE3L_RESULT_20261113.md`、`T16_CALIBRATION_STAGE3M_RESULT_20261113.md`、`T16_CALIBRATION_STAGE3N_RESULT_20261113.md` |
 | 12 | 鱼眼标定 | 未标定；120° 不是针孔 | Stage 1 |
 | 13 | `cal_roll` | 未修复；Stage 2 后排除 | Stage 2 |
 | 14 | P4 训练/评测 | 未进入 | P4 入口评估 |
@@ -180,16 +180,17 @@ Stage 3l 的只读诊断把中心 u 残差分解为 `a + b/depth`，四视角
 不产生 `CALIBRATED_STAGE3`，四站确认须另行预注册。见
 `T16_CALIBRATION_STAGE3M_RESULT_20261113.md`。
 
-Stage 3n 四站确认预注册已冻结：S1/S2/S3/P 各一个全新 attempt、
+Stage 3n 四站确认已执行：S1/S2/S3/P 各一个全新 attempt、
 每站 96 帧，四站联合 10 参数（每视角 `fx/cx` + 共享 `gz_off` +
 共享 `cam_dx_off`），并做 4 折留一站点、每站独立拟合、
-站间/折间稳定性、联合 `fx` 剖面和多起点。判据保留
-0.55、0.05/0.10、2×、5%、2 px、0.05 m，新增站间/折间
-`fx/cx/gz/cam_dx` 极差门；全部通过才允许
-`CALIBRATED_STAGE3`。该预注册**尚未 live**，需用户明确授权；
-未授权前不启动 BeamNG；四站联合/LOSO/站间稳定性分析与合成测试
-已实现（`ea2f3b3`、`13a7920`），但未采集、未产生判定。见
-`T16_CALIBRATION_STAGE3N_PREREG_20261113.md`。
+站间/折间稳定性、联合 `fx` 剖面和多起点。目标门 4/4 站 PASS
+（IoU 0.6263–0.6873），LOSO 中位 0.0130–0.0158 m、最大
+0.0667–0.1162 m；S3 `cal_low` 14 m 宽度 **0.1162 m > 0.10**，
+判 **`NOT_IDENTIFIED/site_holdout`**。站间/折间参数稳定、
+±5% 剖面 3.986–8.050×、多起点与无贴边通过；失败是单条
+尾部残差，不是参数不稳。不删站/分量、不改 0.10；R-5 仍
+UNKNOWN，P4 不进入，未产生 `CALIBRATED_STAGE3`。见
+`T16_CALIBRATION_STAGE3N_RESULT_20261113.md`。
 
 ## 5. 边界
 

@@ -543,16 +543,16 @@ git push origin HEAD
   判 **`UNKNOWN/single_site_target_feasibility`**（单站上限，
   不是四站确认）；未产生 `CALIBRATED_STAGE3`。R-5 仍 UNKNOWN，
   P4 不进入。见 `T16_CALIBRATION_STAGE3M_RESULT_20261113.md`。
-- 独立物理标定 Stage 3n（**预注册已冻结，未 live，2026-11-13**）：
-  四站确认 S1/S2/S3/P 各 96 帧，10 参数联合（每视角 `fx/cx` +
-  共享 `gz_off` + 共享 `cam_dx_off`），4 折留一站点、每站独立
-  拟合、站间/折间稳定性、联合 `fx` 剖面与多起点。判据保留
-  0.55、0.05/0.10、2×、5%、2 px、0.05 m；全部通过才允许
-  `CALIBRATED_STAGE3`。**尚未采集，需用户明确授权**；不得把
-  Stage 3m 单站参数写成运行时标定。四站联合/LOSO/站间稳定性
-  分析与合成测试已实现（`ea2f3b3`、`13a7920`），但未采集、
-  未产生判定。见
-  `T16_CALIBRATION_STAGE3N_PREREG_20261113.md`。
+- 独立物理标定 Stage 3n（**已执行四站 live，2026-11-13**）：
+  S1/S2/S3/P 各 96 帧，10 参数联合（每视角 `fx/cx` + 共享
+  `gz_off` + 共享 `cam_dx_off`），4 折留一站点、每站独立拟合、
+  站间/折间稳定性、联合 `fx` 剖面与多起点。目标门 4/4 站 PASS
+  （IoU 0.6263–0.6873），LOSO 中位 0.0130–0.0158 m、最大
+  0.0667–0.1162 m；S3 `cal_low` 14 m 宽度 0.1162 m 超 0.10，
+  判 **`NOT_IDENTIFIED/site_holdout`**。站间/折间参数稳定、
+  ±5% 剖面 3.986–8.050×、多起点与无贴边通过。未产生
+  `CALIBRATED_STAGE3`，未删站/分量、未改 0.10；R-5 仍 UNKNOWN，
+  P4 不进入。见 `T16_CALIBRATION_STAGE3N_RESULT_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
