@@ -8,8 +8,9 @@
 * 所有视角共享 ``gz_off``；
 * 可选每视角 ``pitch_off``/``roll_off``（敏感性）。
 
-验证：留一视角、留一姿态组、固定 fx 剖面。判定见
-``docs/T16_CALIBRATION_LIVE_PREREG_20261112.md``。不写池/采集/训练集，
+Stage 3l 另有 target-primary 模型：``mesh_size`` 目标宽/高/中心
+约束 ``fx/cx``，仅中心直线位估计 ``gz_off``，``cal_low`` 与
+±2 m 线位只作验证。判定见各阶段预注册；不写池/采集/训练集，
 不改变门禁、阈值、模型或 R-5。
 """
 from __future__ import annotations
@@ -93,9 +94,18 @@ TARGET_MIN_SAMPLES = 24
 TARGET_MEASUREMENT_BBOX = "bbox"
 TARGET_MEASUREMENT_VISIBLE = "visible_face"
 TARGET_MEASUREMENT_MESH = "mesh_material"
+# Stage 3l: target size/centre residual.  Width/height are translation
+# invariant and constrain fx; only the u centre is constrained, because
+# the model has no per-view cy/pitch.
+TARGET_MEASUREMENT_SIZE = "mesh_size"
 TARGET_MEASUREMENTS = (TARGET_MEASUREMENT_BBOX,
                        TARGET_MEASUREMENT_VISIBLE,
-                       TARGET_MEASUREMENT_MESH)
+                       TARGET_MEASUREMENT_MESH,
+                       TARGET_MEASUREMENT_SIZE)
+# Stage 3l target-primary model: gz comes from centre lines only, and
+# cal_low / lateral lines are validation-only.
+TARGET_PRIMARY_GZ_ROLES = ("front_main", "front_narrow", "cal_high")
+TARGET_PRIMARY_START_FACTORS = (1.0, 0.95, 1.05)
 
 
 def _sha256(path: Path) -> str:
@@ -480,23 +490,56 @@ def _predicted_mesh_blue_mask(rec: dict, view: dict, params: dict,
     }
 
 
+def _size_residual_components(target: dict, params: dict
+                              ) -> tuple[float, float, float] | None:
+    """Unweighted metre residuals: width, height, horizontal centre.
+
+    Width and height are differences between observed and predicted pixel
+    extents, converted with the fitted ``fx`` and the measured depth.
+    They are translation invariant and therefore identify ``fx`` without
+    relying on ``gz``.  The u-centre term constrains ``cx``; v is omitted
+    because the model fixes ``cy=HEIGHT/2``.
+    """
+    pred = _predicted_target_bbox(target["rec"], target["view"], params,
+                                  target["corners"])
+    if pred is None:
+        return None
+    fx = float(params.get(f"fx_{target['view']['role']}",
+                          target["view"]["fx"]))
+    scale = float(target["depth_m"]) / fx
+    obs = target["observed_bbox"]
+    return (
+        float((obs[1] - obs[0]) - (pred[1] - pred[0])) * scale,
+        float((obs[3] - obs[2]) - (pred[3] - pred[2])) * scale,
+        float(((obs[0] + obs[1]) - (pred[0] + pred[1])) / 2.0) * scale,
+    )
+
+
 def target_residuals(targets: list[dict], params: dict,
                      weight: float = TARGET_WEIGHT,
                      measurement: str = TARGET_MEASUREMENT_BBOX
                      ) -> np.ndarray:
-    """Four metric target residuals per sample.
+    """Metric target residuals per sample.
 
     ``bbox`` keeps the Stage 3a/3b box-edge residual.  ``visible_face``
     rasterises only camera-facing AABB faces and compares four contour
     arcs with a symmetric Chamfer distance (Stage 3c).  ``mesh_material``
     uses the depth-buffered blue-paint fragments of the target mesh
-    (Stage 3d).  Invalid samples contribute a fixed penalty so
-    residual-vector length stays constant.
+    (Stage 3d).  ``mesh_size`` compares width/height and the u centre
+    (Stage 3l) and has three residuals per sample.  Invalid samples
+    contribute a fixed penalty so residual-vector length stays constant.
     """
     if measurement not in TARGET_MEASUREMENTS:
         raise ValueError(f"unknown target measurement: {measurement}")
     out: list[float] = []
     for t in targets:
+        if measurement == TARGET_MEASUREMENT_SIZE:
+            comp = _size_residual_components(t, params)
+            if comp is None:
+                out.extend([TARGET_INVALID_M] * 3)
+                continue
+            out.extend((weight * np.asarray(comp, float)).tolist())
+            continue
         if measurement == TARGET_MEASUREMENT_BBOX:
             pred = _predicted_target_bbox(t["rec"], t["view"], params,
                                           t["corners"])
@@ -546,6 +589,8 @@ def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX,
                       mesh: dict | None = None) -> dict:
     out = {
         "measurement": measurement,
+        "residuals_per_sample": 3 if measurement == TARGET_MEASUREMENT_SIZE
+        else 4,
         "min_iou": TARGET_MIN_IOU,
         "weight": TARGET_WEIGHT,
         "invalid_penalty_m": TARGET_INVALID_M,
@@ -553,6 +598,9 @@ def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX,
         "min_poses": TARGET_MIN_POSES,
         "min_target_frames": TARGET_MIN_SAMPLES,
     }
+    if measurement == TARGET_MEASUREMENT_SIZE:
+        out["components"] = ["width_m", "height_m", "center_u_m"]
+        out["v_center_diagnostic_only"] = True
     if measurement in (TARGET_MEASUREMENT_VISIBLE, TARGET_MEASUREMENT_MESH):
         out["min_contour_points"] = MIN_CONTOUR_POINTS
         out["min_arc_points"] = MIN_ARC_POINTS
@@ -949,6 +997,14 @@ def load_attempt(attempt: Path, site: str | None = None,
             elif target_measurement == TARGET_MEASUREMENT_VISIBLE:
                 t_sample, t_row = _target_sample_visible(
                     recs, view, site, pi)
+            elif target_measurement == TARGET_MEASUREMENT_SIZE:
+                # Stage 3l reuses the Stage 3 gate observation (largest
+                # blue blob + IoU against the engine-corner box) and only
+                # changes the residual after the gate.
+                t_sample, t_row = _target_sample(recs, view, site, pi)
+                t_row["measurement"] = TARGET_MEASUREMENT_SIZE
+                if t_sample is not None:
+                    t_sample["measurement"] = TARGET_MEASUREMENT_SIZE
             else:
                 t_sample, t_row = _target_sample(recs, view, site, pi)
             target_rows.append(t_row)
@@ -1091,7 +1147,8 @@ def predict(samples: list[dict], params: dict) -> list[float | None]:
 def fit(samples: list[dict], roles: list[str], *, pitch=False,
         roll=False, train_index=None, init: dict | None = None,
         targets: list[dict] | None = None,
-        target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
+        target_measurement: str = TARGET_MEASUREMENT_BBOX,
+        line_keep: set[int] | None = None) -> dict:
     if target_measurement not in TARGET_MEASUREMENTS:
         raise ValueError(f"unknown target measurement: {target_measurement}")
     names, lo, hi, defaults = _param_spec(roles, pitch=pitch, roll=roll)
@@ -1101,6 +1158,8 @@ def fit(samples: list[dict], roles: list[str], *, pitch=False,
                                for n in names], float), lo, hi)
     use = range(len(samples)) if train_index is None else train_index
     use = list(use)
+    if line_keep is not None:
+        use = [i for i in use if i in line_keep]
     if not use:
         return {"status": "empty", "params": {}, "values": []}
     initial = predict(samples, _params_dict(p0, names))
@@ -1145,6 +1204,114 @@ def fit(samples: list[dict], roles: list[str], *, pitch=False,
 
 def _params_dict(vec, names) -> dict:
     return {n: float(v) for n, v in zip(names, vec)}
+
+
+def _gz_line_keep(samples: list[dict]) -> set[int]:
+    """Indices of the lines allowed to estimate gz in Stage 3l.
+
+    Pre-registered model: lines observed at lateral=0, yaw=0 poses from
+    front_main, front_narrow and cal_high only.  cal_low and every +/-2 m
+    line stay out of the fit and are reported as validation diagnostics.
+    """
+    return {
+        i for i, s in enumerate(samples)
+        if s["role"] in TARGET_PRIMARY_GZ_ROLES
+        and abs(float(s.get("pose_lateral_m") or 0.0)) <= 1e-9
+        and abs(float(s.get("pose_yaw_deg") or 0.0)) <= 1e-9
+    }
+
+
+def _fx_spread_ratio(starts: list[dict], roles: list[str]) -> dict:
+    out = {}
+    for role in roles:
+        vals = [float(s["params"][f"fx_{role}"])
+                for s in starts if s.get("params")]
+        if len(vals) < 2:
+            out[role] = None
+        else:
+            mean = float(np.mean(vals))
+            out[role] = (float(max(vals) - min(vals)) / mean
+                         if abs(mean) > 1e-9 else None)
+    return out
+
+
+def fit_multistart(samples: list[dict], roles: list[str], *,
+                   targets: list[dict],
+                   target_measurement: str = TARGET_MEASUREMENT_SIZE,
+                   line_keep: set[int] | None = None,
+                   factors=TARGET_PRIMARY_START_FACTORS) -> dict:
+    """Fit from declared/0.95x/1.05x fx and keep the lowest-cost start."""
+    names, _lo, _hi, defaults = _param_spec(roles)
+    starts = []
+    for factor in factors:
+        init = {n: defaults[n] for n in names}
+        for role in roles:
+            init[f"fx_{role}"] = defaults[f"fx_{role}"] * float(factor)
+        rec = fit(samples, roles, init=init, targets=targets,
+                  target_measurement=target_measurement,
+                  line_keep=line_keep)
+        starts.append({
+            "factor": float(factor),
+            "status": rec.get("status"),
+            "cost": rec.get("cost"),
+            "nfev": rec.get("nfev"),
+            "bound_hit": rec.get("bound_hit"),
+            "params": rec.get("params"),
+        })
+    valid = [s for s in starts if s.get("cost") is not None and s.get("params")]
+    if not valid:
+        return {"status": "empty", "params": {}, "values": [],
+                "starts": starts, "selected_factor": None,
+                "fx_spread_ratio": {r: None for r in roles}}
+    pick = min(valid, key=lambda s: float(s["cost"]))
+    params = dict(pick["params"])
+    return {
+        "status": pick.get("status"),
+        "params": params,
+        "values": predict(samples, params),
+        "cost": float(pick["cost"]),
+        "nfev": pick.get("nfev"),
+        "bound_hit": list(pick.get("bound_hit") or []),
+        "selected_factor": pick["factor"],
+        "starts": starts,
+        "fx_spread_ratio": _fx_spread_ratio(starts, roles),
+    }
+
+
+def _target_component_stats(targets: list[dict], params: dict) -> dict:
+    """Unweighted Stage 3l target residuals in metres, per component."""
+    comps: dict[str, list[float]] = {
+        "width_m": [], "height_m": [], "center_u_m": []}
+    for t in targets:
+        comp = _size_residual_components(t, params)
+        if comp is None:
+            for key in comps:
+                comps[key].append(TARGET_INVALID_M)
+            continue
+        for key, val in zip(comps, comp):
+            comps[key].append(float(val))
+    out = {}
+    all_vals: list[float] = []
+    for key, vals in comps.items():
+        arr = np.asarray(vals, float)
+        all_vals.extend(np.abs(arr).tolist())
+        out[key] = {
+            "median": float(np.median(np.abs(arr))) if len(arr) else None,
+            "max": float(np.max(np.abs(arr))) if len(arr) else None,
+            "n": int(len(arr)),
+        }
+    all_arr = np.asarray(all_vals, float)
+    out["combined"] = {
+        "median": float(np.median(all_arr)) if len(all_arr) else None,
+        "max": float(np.max(all_arr)) if len(all_arr) else None,
+        "n": int(len(all_arr)),
+    }
+    return out
+
+
+def _abs_median(vals: list[float]) -> float | None:
+    arr = np.asarray([abs(float(v)) for v in vals if v is not None], float)
+    return float(np.median(arr)) if len(arr) else None
 
 
 def _abs_stats(vals) -> tuple[float | None, float | None]:
@@ -1231,6 +1398,112 @@ def _fx_profile(samples: list[dict], roles: list[str], full: dict,
         r5 = [r["ratio_vs_base"] for r in rows
               if r["factor"] in (0.95, 1.05)]
         print(f"[profile] {role} ±5%={r5}", flush=True)
+    return out
+
+
+def _fx_profile_target_primary(
+        samples: list[dict], roles: list[str], full: dict,
+        targets: list[dict],
+        target_measurement: str = TARGET_MEASUREMENT_SIZE,
+        line_keep: set[int] | None = None) -> dict:
+    """Stage 3l profile: refit cx/gz at every factor, including 1.0.
+
+    The reported statistic is the median of |eligible line residual| plus
+    |target size/centre residual|; both components are unweighted metres.
+    cal_low has no eligible line, so its profile is target-only.
+    """
+    if line_keep is None:
+        line_keep = _gz_line_keep(samples)
+    out = {}
+    names, lo, hi, _ = _param_spec(roles)
+    keep = [names.index("gz_off")]
+    for role in roles:
+        base_fx = full["params"][f"fx_{role}"]
+        keep_role = [names.index(f"cx_{role}")] + keep
+        own = [s for s in samples if s["role"] == role]
+        own_line = [s for i, s in enumerate(samples)
+                    if s["role"] == role and i in line_keep]
+        own_targets = [t for t in targets if t["role"] == role]
+        rows = []
+        for factor in (0.80, 0.85, 0.90, 0.95, 1.0, 1.05, 1.10,
+                       1.15, 1.20, 1.25):
+            fixed = base_fx * factor
+            p0 = np.array([full["params"][names[k]] for k in keep_role],
+                          float)
+
+            def residual(vec, _keep=keep_role, _fixed=fixed):
+                params = dict(full["params"])
+                params.update({n: float(v) for n, v in zip(
+                    [names[k] for k in _keep], vec)})
+                params[f"fx_{role}"] = _fixed
+                line_vals = np.asarray(
+                    [v for v in predict(own_line, params)
+                     if v is not None], float)
+                if own_targets:
+                    return np.concatenate([
+                        line_vals,
+                        target_residuals(own_targets, params,
+                                         measurement=target_measurement)])
+                return line_vals
+
+            r = least_squares(
+                residual, p0,
+                bounds=(np.asarray(lo)[keep_role],
+                        np.asarray(hi)[keep_role]),
+                x_scale="jac", max_nfev=PROFILE_MAX_NFEV,
+                ftol=PROFILE_TOL, xtol=PROFILE_TOL, gtol=PROFILE_TOL)
+            params = dict(full["params"])
+            params.update({n: float(v) for n, v in zip(
+                [names[k] for k in keep_role], r.x)})
+            params[f"fx_{role}"] = fixed
+            line_vals = [v for v in predict(own_line, params)
+                         if v is not None]
+            target_stats = _target_component_stats(own_targets, params)
+            target_vals = []
+            for t in own_targets:
+                comp = _size_residual_components(t, params)
+                target_vals.extend(
+                    [TARGET_INVALID_M] * 3 if comp is None else comp)
+            combined = ([abs(float(v)) for v in line_vals]
+                        + [abs(float(v)) for v in target_vals])
+            rows.append({
+                "factor": factor,
+                "fx": fixed,
+                "line_median_m": _abs_median(line_vals),
+                "target_median_m": target_stats["combined"]["median"],
+                "target_max_m": target_stats["combined"]["max"],
+                "combined_median_m": _abs_median(combined),
+                "target_components": target_stats,
+                "n_line": len(line_vals),
+                "n_targets": len(own_targets),
+                "nfev": int(r.nfev),
+                "status": int(r.status),
+                "bound_hit": [
+                    n for n, v, l, h in zip(
+                        [names[k] for k in keep_role], r.x,
+                        np.asarray(lo)[keep_role],
+                        np.asarray(hi)[keep_role])
+                    if (v <= l + 1e-6 * (h - l)
+                        or v >= h - 1e-6 * (h - l))],
+            })
+        base = next(r["combined_median_m"] for r in rows
+                    if r["factor"] == 1.0)
+        # A perfect synthetic baseline can be exactly zero.  Treat
+        # zero/zero as ratio 1 and any movement as maximally inconsistent
+        # so the ratio stays finite and JSON-safe.
+        for row in rows:
+            combined = row["combined_median_m"]
+            if combined is None:
+                row["ratio_vs_base"] = None
+            elif base is not None and base > 1e-9:
+                row["ratio_vs_base"] = float(combined / base)
+            else:
+                row["ratio_vs_base"] = 1.0 if combined <= 1e-12 else 1e9
+        out[role] = rows
+        r5 = [round(r["ratio_vs_base"], 3) for r in rows
+              if r["factor"] in (0.95, 1.05)
+              and r["ratio_vs_base"] is not None]
+        print(f"[profile3l] {role} ±5%={r5}", flush=True)
     return out
 
 
@@ -1349,12 +1622,258 @@ def _target_early_payload(samples: list[dict], cal: dict, load_meta: dict,
     return payload
 
 
+def _line_stats(values: list[float | None]) -> dict:
+    med, mx = _abs_stats(values)
+    return {"median": med, "max": mx,
+            "n": sum(1 for v in values if v is not None)}
+
+
+def _validation_line_report(samples: list[dict], values: list,
+                            line_keep: set[int]) -> dict:
+    """Report fit and validation lines without letting them change verdict."""
+    def grouped(predicate) -> dict:
+        idx = [i for i, s in enumerate(samples) if predicate(i, s)]
+        return _line_stats([values[i] for i in idx])
+
+    def center(s: dict) -> bool:
+        return (abs(float(s.get("pose_lateral_m") or 0.0)) <= 1e-9
+                and abs(float(s.get("pose_yaw_deg") or 0.0)) <= 1e-9)
+
+    groups = {
+        "fit_center": grouped(
+            lambda i, s: center(s) and s["role"] in TARGET_PRIMARY_GZ_ROLES),
+        "cal_low_center": grouped(
+            lambda i, s: center(s) and s["role"] == "cal_low"),
+        "lat_pos": grouped(
+            lambda i, s: float(s.get("pose_lateral_m") or 0.0) > 0),
+        "lat_neg": grouped(
+            lambda i, s: float(s.get("pose_lateral_m") or 0.0) < 0),
+    }
+    by_role = {}
+    for role in sorted({s["role"] for s in samples}):
+        by_role[role] = grouped(lambda i, s, r=role: s["role"] == r)
+    validation = {
+        "in_fit": grouped(lambda i, s: i in line_keep),
+        "validation_only": grouped(lambda i, s: i not in line_keep),
+        "groups": groups,
+        "by_role": by_role,
+        "note": ("fit_center 参与 gz 拟合；cal_low_center 与 ±2 m 仅验证，"
+                 "不进入拟合或 verdict。"),
+    }
+    return validation
+
+
+def _analyze_target_primary(samples: list[dict], cal: dict,
+                            load_meta: dict, roles: list[str],
+                            sites: list[str], source: dict, prereg: str,
+                            targets: list[dict],
+                            target_summary: dict,
+                            target_measurement: str) -> dict:
+    """Stage 3l target-primary fit: size/centre + centre-line gz."""
+    missing_roles = [r for r in (cal.get("roles") or roles)
+                     if r not in roles]
+    line_keep = _gz_line_keep(samples)
+    if not targets:
+        return _target_early_payload(
+            samples, cal, load_meta, target_summary, sites, roles, source,
+            prereg, "target_feasibility_without_targets")
+    if not line_keep:
+        return _target_early_payload(
+            samples, cal, load_meta, target_summary, sites, roles, source,
+            prereg, "target_feasibility_without_center_lines")
+    full = fit_multistart(
+        samples, roles, targets=targets,
+        target_measurement=target_measurement, line_keep=line_keep)
+    if full.get("status") in ("empty", "unknown_missing"):
+        raise SystemExit(f"target-primary 全数据拟合失败: {full.get('status')}")
+
+    poses = sorted({int(s["pose_index"]) for s in samples}
+                   | {int(t["pose_index"]) for t in targets})
+    pose_folds = {}
+    for pose in poses:
+        train = [i for i, s in enumerate(samples)
+                 if int(s["pose_index"]) != pose]
+        held_targets = [t for t in targets
+                        if int(t["pose_index"]) == pose]
+        train_targets = [t for t in targets
+                         if int(t["pose_index"]) != pose]
+        if not train:
+            pose_folds[str(pose)] = {
+                "pose_index": pose, "n_targets": len(held_targets),
+                "median_m": None, "max_m": None, "components": None,
+                "status": "empty", "params": {}, "bound_hit": [],
+            }
+            continue
+        rec = fit(samples, roles, train_index=train,
+                  init=full["params"], targets=train_targets,
+                  target_measurement=target_measurement,
+                  line_keep=line_keep)
+        stats = (_target_component_stats(held_targets, rec["params"])
+                 if rec.get("params") else None)
+        pose_folds[str(pose)] = {
+            "pose_index": pose,
+            "n_targets": len(held_targets),
+            "median_m": (stats["combined"]["median"] if stats else None),
+            "max_m": (stats["combined"]["max"] if stats else None),
+            "components": stats,
+            "status": rec.get("status"),
+            "params": rec.get("params"),
+            "bound_hit": rec.get("bound_hit"),
+        }
+    fold_ok = bool(pose_folds) and all(
+        f["median_m"] is not None and f["median_m"] <= CAL_MED_MAX
+        and f["max_m"] is not None and f["max_m"] <= CAL_MAX_MAX
+        for f in pose_folds.values())
+    fold_params = [f.get("params") for f in pose_folds.values()
+                   if f.get("params")]
+    param_ranges = {}
+    if fold_params:
+        for name in fold_params[0]:
+            vals = [p[name] for p in fold_params if name in p]
+            if len(vals) >= 2:
+                param_ranges[name] = float(max(vals) - min(vals))
+    fx_rel = {}
+    fx_range_ok = True
+    for role in roles:
+        vals = [p[f"fx_{role}"] for p in fold_params if f"fx_{role}" in p]
+        if len(vals) < 2 or abs(float(np.mean(vals))) <= 1e-9:
+            fx_rel[role] = None
+            fx_range_ok = False
+            continue
+        fx_rel[role] = float(max(vals) - min(vals)) / float(np.mean(vals))
+        fx_range_ok = fx_range_ok and fx_rel[role] <= 0.05
+    cx_range_ok = all(param_ranges.get(f"cx_{r}", float("inf")) <= 2.0
+                      for r in roles)
+    gz_range = param_ranges.get("gz_off")
+    gz_range_ok = gz_range is not None and gz_range <= GZ_RANGE_MAX
+    param_ok = bool(fx_range_ok and cx_range_ok and gz_range_ok)
+
+    profile = _fx_profile_target_primary(
+        samples, roles, full, targets,
+        target_measurement=target_measurement, line_keep=line_keep)
+    profile_5 = {}
+    fx_ok = True
+    for role, rows in profile.items():
+        ratios = [r["ratio_vs_base"] for r in rows
+                  if r["factor"] in (0.95, 1.05)
+                  and r["ratio_vs_base"] is not None]
+        profile_5[role] = max(ratios) if ratios else None
+        fx_ok = fx_ok and bool(ratios) and max(ratios) >= FX_PROFILE_RATIO
+    spread = full.get("fx_spread_ratio") or {}
+    starts = full.get("starts") or []
+    valid_starts = sum(1 for s in starts if s.get("params"))
+    spread_ok = (valid_starts == len(TARGET_PRIMARY_START_FACTORS)
+                 and bool(spread)
+                 and all(v is not None and v <= 0.05
+                         for v in spread.values()))
+    bound_hit = list(full.get("bound_hit") or [])
+    for fold in pose_folds.values():
+        bound_hit.extend(fold.get("bound_hit") or [])
+
+    validation = _validation_line_report(
+        samples, full.get("values") or [], line_keep)
+    target_stats = _target_component_stats(targets, full["params"])
+    weighted_med, weighted_max = _abs_stats(target_residuals(
+        targets, full["params"], measurement=target_measurement))
+    target_fit = {
+        "measurement": target_measurement,
+        "n_targets": len(targets),
+        "n_residuals": 3 * len(targets),
+        "weight": TARGET_WEIGHT,
+        "median_m": target_stats["combined"]["median"],
+        "max_m": target_stats["combined"]["max"],
+        "components": target_stats,
+        "weighted_median_m": weighted_med,
+        "weighted_max_m": weighted_max,
+        "note": ("Stage 3l 目标残差：宽/高/中心 u，单位米；判据用未加权值，"
+                 "拟合内部乘权重 0.5。v 中心不进入拟合。"),
+    }
+    partial = {
+        "target_feasibility_pass": bool(target_summary.get("pass")),
+        "pose_fold_pass": bool(fold_ok),
+        "fx_profile_5pct": profile_5,
+        "param_ranges": param_ranges,
+        "fx_relative_ranges": fx_rel,
+        "gz_range": gz_range,
+        "multi_start_pass": bool(spread_ok),
+        "multi_start_fx_spread": spread,
+        "bound_hit": sorted(set(bound_hit)),
+        "note": ("Stage 3l 只以目标尺寸/中心折与参数稳定性判定；线位"
+                 "（cal_low、±2 m）只报告，不参与 verdict。"),
+    }
+    if missing_roles:
+        verdict, reason = "UNKNOWN", "missing_roles:" + ",".join(missing_roles)
+    elif bound_hit:
+        verdict, reason = "NOT_IDENTIFIED", "bound"
+    elif not fold_ok:
+        verdict, reason = "NOT_IDENTIFIED", "target_holdout"
+    elif not fx_ok:
+        verdict, reason = "NOT_IDENTIFIED", "fx_ridge"
+    elif not param_ok:
+        verdict, reason = "NOT_IDENTIFIED", "param_stability"
+    elif not spread_ok:
+        verdict, reason = "NOT_IDENTIFIED", "multistart_unstable"
+    else:
+        verdict, reason = "UNKNOWN", "single_site_target_feasibility"
+    payload = {
+        "schema": SCHEMA,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "git_head": _git_head(),
+        "prereg": prereg,
+        "solver": {"max_nfev": FIT_MAX_NFEV, "tol": FIT_TOL,
+                   "profile_max_nfev": PROFILE_MAX_NFEV,
+                   "profile_tol": PROFILE_TOL,
+                   "warm_start": "full_fit_params",
+                   "target_primary": True,
+                   "start_factors": list(TARGET_PRIMARY_START_FACTORS),
+                   "gz_line_roles": list(TARGET_PRIMARY_GZ_ROLES)},
+        "tool_sha256": _sha256(Path(__file__)),
+        "probe_calibration": cal,
+        "load": load_meta,
+        "n_samples": len(samples),
+        "roles": roles,
+        "sites": sites,
+        "full_fit": full,
+        "view_holdout": {},
+        "pose_holdout": {},
+        "pose_folds": pose_folds,
+        "site_holdout": {},
+        "site_coverage": {},
+        "site_stability": {},
+        "multi_start": {
+            "factors": list(TARGET_PRIMARY_START_FACTORS),
+            "selected_factor": full.get("selected_factor"),
+            "starts": full.get("starts"),
+            "valid_starts": valid_starts,
+            "start_bound_hits": {
+                str(s["factor"]): list(s.get("bound_hit") or [])
+                for s in starts},
+            "fx_spread_ratio": spread,
+            "pass": bool(spread_ok),
+        },
+        "fx_profile": profile,
+        "validation_lines": validation,
+        "gz_range": gz_range,
+        "measurement_gate": None,
+        "target": target_summary,
+        "target_measurement": target_measurement,
+        "target_fit": target_fit,
+        "partial_identification": partial,
+        "verdict": {"verdict": verdict, "reason": reason},
+    }
+    payload.update(source)
+    return payload
+
+
 def _analyze(samples: list[dict], cal: dict, load_meta: dict,
              roles_filter: list[str] | None, source: dict,
              prereg: str, targets: list[dict] | None = None,
-             target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
+             target_measurement: str = TARGET_MEASUREMENT_BBOX,
+             target_primary: bool = False) -> dict:
     if target_measurement not in TARGET_MEASUREMENTS:
         raise ValueError(f"unknown target measurement: {target_measurement}")
+    if target_primary and target_measurement != TARGET_MEASUREMENT_SIZE:
+        raise ValueError("target_primary requires mesh_size measurement")
     targets = list(targets or [])
     if roles_filter:
         samples = [s for s in samples if s["role"] in roles_filter]
@@ -1385,6 +1904,12 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
             return _target_early_payload(
                 samples, cal, load_meta, target_summary, sites, roles,
                 source, prereg, "target_feasibility_without_lines")
+    if target_primary:
+        if target_summary is None:
+            raise SystemExit("target_primary 需要 --target")
+        return _analyze_target_primary(
+            samples, cal, load_meta, roles, sites, source, prereg, targets,
+            target_summary, target_measurement)
     expected_roles = [r for r in (cal.get("roles") or roles)
                       if not roles_filter or r in roles_filter]
     missing_roles = [r for r in expected_roles if r not in roles]
@@ -1707,12 +2232,17 @@ def run(attempt: Path, roles_filter: list[str] | None = None,
         measurement_gate: bool = False, target: bool = False,
         target_measurement: str = TARGET_MEASUREMENT_BBOX,
         target_asset: str | None = None,
-        beamng_home: str | Path | None = None) -> dict:
+        beamng_home: str | Path | None = None,
+        target_primary: bool = False) -> dict:
     samples, cal, load_meta, targets = load_attempt(
         attempt, measurement_gate=measurement_gate, target=target,
         target_measurement=target_measurement, target_asset=target_asset,
         beamng_home=beamng_home)
-    if target_measurement == TARGET_MEASUREMENT_MESH:
+    if target_primary and target_measurement != TARGET_MEASUREMENT_SIZE:
+        raise SystemExit("--target-primary 只接受 --target-measurement mesh_size")
+    if target_measurement == TARGET_MEASUREMENT_SIZE:
+        prereg = "docs/T16_CALIBRATION_STAGE3L_PREREG_20261113.md"
+    elif target_measurement == TARGET_MEASUREMENT_MESH:
         prereg = "docs/T16_CALIBRATION_STAGE3D_PREREG_20261113.md"
     elif target_measurement == TARGET_MEASUREMENT_VISIBLE:
         prereg = "docs/T16_CALIBRATION_STAGE3C_PREREG_20261113.md"
@@ -1722,7 +2252,8 @@ def run(attempt: Path, roles_filter: list[str] | None = None,
         prereg = "docs/T16_CALIBRATION_LIVE_PREREG_20261112.md"
     return _analyze(samples, cal, load_meta, roles_filter,
                     {"attempt": str(attempt)}, prereg, targets=targets,
-                    target_measurement=target_measurement)
+                    target_measurement=target_measurement,
+                    target_primary=target_primary)
 
 
 def _attempt_ready(attempt: Path) -> dict:
@@ -1765,10 +2296,13 @@ def run_multi(attempts: list[Path],
               target: bool = False,
               target_measurement: str = TARGET_MEASUREMENT_BBOX,
               target_asset: str | None = None,
-              beamng_home: str | Path | None = None) -> dict:
+              beamng_home: str | Path | None = None,
+              target_primary: bool = False) -> dict:
     """Fit one model across several site attempts (Stage 2)."""
     if len(attempts) < 2:
         raise SystemExit("跨站点拟合至少需要两个 attempt")
+    if target_primary or target_measurement == TARGET_MEASUREMENT_SIZE:
+        raise SystemExit("mesh_size/target-primary 只按 Stage 3l 单站预注册执行")
     samples: list[dict] = []
     targets: list[dict] = []
     cals: list[dict] = []
@@ -1884,7 +2418,11 @@ def main() -> None:
                     choices=TARGET_MEASUREMENTS,
                     help=("目标观测：bbox=Stage 3b 框边，"
                           "visible_face=Stage 3c 可见面轮廓，"
-                          "mesh_material=Stage 3d 网格蓝色材质"))
+                          "mesh_material=Stage 3d 网格蓝色材质，"
+                          "mesh_size=Stage 3l 目标尺寸/中心"))
+    ap.add_argument("--target-primary", action="store_true",
+                    help=("Stage 3l：目标尺寸/中心 + 中心直线 gz；"
+                          "cal_low 与 ±2 m 线位只验证"))
     ap.add_argument("--target-asset", default=None,
                     help="目标资产（默认从 attempt_manifest 读取）")
     ap.add_argument("--beamng-home", type=Path, default=None,
@@ -1893,12 +2431,12 @@ def main() -> None:
     out = _check_out_path(args.out)
     payload = (run(args.attempt, args.roles, args.measurement_gate,
                    args.target, args.target_measurement, args.target_asset,
-                   args.beamng_home)
+                   args.beamng_home, args.target_primary)
                if args.attempt
                else run_multi(args.attempts, args.roles, args.prereg,
                               args.measurement_gate, args.target,
                               args.target_measurement, args.target_asset,
-                              args.beamng_home))
+                              args.beamng_home, args.target_primary))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")
@@ -1914,6 +2452,9 @@ def main() -> None:
         "target": payload.get("target"),
         "target_measurement": payload.get("target_measurement"),
         "target_fit": payload.get("target_fit"),
+        "pose_folds": payload.get("pose_folds"),
+        "multi_start": payload.get("multi_start"),
+        "validation_lines": payload.get("validation_lines"),
         "verdict": payload["verdict"],
     }, ensure_ascii=False, indent=1))
 
