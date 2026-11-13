@@ -47,7 +47,8 @@ def _csv(values) -> str:
 
 def capture_cmd(out: Path, *, roles, stations, laterals, yaws,
                 frames_per_pose: int, settle_s: float,
-                site: str = SITE) -> list[str]:
+                site: str = SITE,
+                target: dict | None = None) -> list[str]:
     cap = _load_capture_module()
     if site not in cap.SITES:
         raise ValueError(f"unknown calibration site: {site}")
@@ -55,7 +56,7 @@ def capture_cmd(out: Path, *, roles, stations, laterals, yaws,
     if not scene.is_file():
         # 站点 JSON 是采集输入，不是证据；缺失时按现有生成器重建。
         cap.build_sites()
-    return [
+    cmd = [
         sys.executable, str(ROOT / "scripts" / "m5_pairing_probe.py"),
         "--map", "gridmap_v2", "--scene", str(scene),
         "--scene-type", "proving_lane",
@@ -77,13 +78,23 @@ def capture_cmd(out: Path, *, roles, stations, laterals, yaws,
         "--tod", TOD,
         "--out", str(out),
     ]
+    if target:
+        cmd += [
+            "--calibration-target",
+            "--calibration-target-station", f"{float(target['station_m']):g}",
+            "--calibration-target-lateral", f"{float(target['lateral_m']):g}",
+            "--calibration-target-model", str(target.get("model") or "pickup"),
+            "--calibration-target-color", str(target.get("color") or "Blue"),
+        ]
+    return cmd
 
 
 def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
             stations=DEFAULT_STATIONS,
             laterals=DEFAULT_LATERALS, yaws=DEFAULT_YAWS,
             frames_per_pose: int = 2, settle_s: float = 0.6,
-            timeout_s: float = 1200.0) -> int:
+            timeout_s: float = 1200.0,
+            target: dict | None = None) -> int:
     cap = _load_capture_module()
     if site not in cap.SITES:
         raise ValueError(f"unknown calibration site: {site}")
@@ -108,6 +119,7 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
         "yaws_deg": [float(v) for v in yaws],
         "frames_per_pose": int(frames_per_pose),
         "settle_s": float(settle_s),
+        "target": target,
         "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                         time.gmtime()),
     })
@@ -118,7 +130,7 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
     cmd = capture_cmd(out, roles=roles, stations=stations,
                       laterals=laterals, yaws=yaws,
                       frames_per_pose=frames_per_pose,
-                      settle_s=settle_s, site=site)
+                      settle_s=settle_s, site=site, target=target)
     rc, timed_out = cap.run_probe_attempt(
         cmd, attempt / "probe.log", timeout_s=timeout_s)
 
@@ -178,6 +190,7 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
             "poses": cal.get("poses"),
             "roles": cal.get("roles"),
             "frames_per_pose": cal.get("frames_per_pose"),
+            "target": cal.get("target"),
         },
         "engine_pid": engine_pid,
         "engine_cleanup_ok": cleanup_ok,
@@ -213,12 +226,24 @@ def main() -> int:
     ap.add_argument("--frames-per-pose", type=int, default=2)
     ap.add_argument("--settle-s", type=float, default=0.6)
     ap.add_argument("--timeout-s", type=float, default=1200.0)
+    ap.add_argument("--target", action="store_true",
+                    help="Stage 3：生成蓝色目标车并逐帧记录 bbox")
+    ap.add_argument("--target-station", type=float, default=35.0)
+    ap.add_argument("--target-lateral", type=float, default=0.0)
+    ap.add_argument("--target-model", default="pickup")
+    ap.add_argument("--target-color", default="Blue")
     args = ap.parse_args()
+    target = ({
+        "id": "cal_target", "station_m": float(args.target_station),
+        "lateral_m": float(args.target_lateral),
+        "model": str(args.target_model), "color": str(args.target_color),
+    } if args.target else None)
     return capture(site=args.site, roles=tuple(args.roles),
                    stations=tuple(args.stations),
                    laterals=tuple(args.laterals), yaws=tuple(args.yaws),
                    frames_per_pose=args.frames_per_pose,
-                   settle_s=args.settle_s, timeout_s=args.timeout_s)
+                   settle_s=args.settle_s, timeout_s=args.timeout_s,
+                   target=target)
 
 
 if __name__ == "__main__":
