@@ -1,14 +1,14 @@
 # T16 独立物理标定 Stage 2b 预注册（2026-11-13）
 
-> 状态：**预注册草案，未执行；live 采集未启动**。本文定义 Stage 2b
-> 的视角、采集、模型、判据与边界，不产生新证据。执行前必须确认
-> 单实例窗口并按 §6 逐站运行。Stage 2 的预注册判定
+> 状态：**第一次 live 采集已执行（2026-11-13）；`cal_low` 安装
+> 位置被车体遮挡，首轮判定为 `UNKNOWN/missing_roles:cal_low`。
+> 几何勘误见 §3.3，随后重采；判据未改。** Stage 2 的预注册判定
 > （`T16_CALIBRATION_STAGE2_RESULT_20261112.md`）为
 > `NOT_IDENTIFIED/site_holdout`；本文**不改写**该判定，也不把
-> Stage 2 的事后三视角诊断当作通过。
+> Stage 2 的事后三视角诊断当作通过。重采结果写入
+> `T16_CALIBRATION_STAGE2B_RESULT_20261113.md`。
 >
-> 本轮只做离线准备：不启动 BeamNG、不写池、不重导出、不改门禁/
-> 阈值/模型、不训练/评测/晋级。
+> 本轮不写池、不重导出、不改门禁/阈值/模型、不训练/评测/晋级。
 
 ## 1. 为什么需要 Stage 2b
 
@@ -36,9 +36,10 @@ Stage 2b 要回答：**在不再使用不可信 `cal_roll` 测量、并增加一
   这不是“看到失败后删样本”：Stage 2 的失败发生在旧数据上，
   Stage 2b 是另一次采集；排除理由在采集前冻结，且 `cal_roll` 的
   渲染/关联问题仍未被解释。修复 `cal_roll` 需单独预注册。
-- **新增 `cal_low`**：把相机降到 0.8 m、pitch −6°，与
-  `front_main`（1.4 m/−2°）、`cal_high`（2.2 m/−8°）形成三个
-  高度/俯仰基线，给共享 `gz` 一个独立于单一高度的约束。
+- **新增 `cal_low`**：把相机降到 0.8 m、pitch −6°，放到前保险杠外
+  （fwd 2.6 m），与 `front_main`（1.4 m/−2°）、`cal_high`
+  （2.2 m/−8°）形成三个高度/俯仰基线，给共享 `gz` 一个独立于单一
+  高度的约束。
 - 不把 `cal_low` 说成三维标靶：它仍是地面漆线视角，只是高度
   多样性；`gz/pitch` 仍只能被削弱，不能被完全分离。
 
@@ -51,7 +52,7 @@ Stage 2b 要回答：**在不再使用不可信 `cal_roll` 测量、并增加一
 | `front_main` | 65° | (0, 1.5, 1.4) | −2° | 0° | 生产相机 |
 | `front_narrow` | 35° | (0, 1.5, 1.4) | −2° | 0° | 第二焦距 |
 | `cal_high` | 65° | (0, 1.5, 2.2) | −8° | 0° | 高位 |
-| `cal_low` | 65° | (0, 1.5, 0.8) | −6° | 0° | 低位/高度基线 |
+| `cal_low` | 65° | (0, 2.6, 0.8) | −6° | 0° | 低位/高度基线 |
 
 - `cal_low` 只存在于 `CALIBRATION_RING`，**不进入** `CAMERA_RING`/
   生产八相机环；默认运行时行为不变。
@@ -72,6 +73,27 @@ Stage 2b 要回答：**在不再使用不可信 `cal_roll` 测量、并增加一
 若某视角在某姿态无法测到足够漆像素，该姿态/线位样本丢弃并计数；
 每站每视角至少保留 **8 个姿态**（**16 个线位样本**），且每个
 姿态/线位至少 **2 帧**有效，否则该站/视角记 `UNKNOWN`，不进入判定。
+
+### 3.3 首采几何勘误（2026-11-13，首采后、重采前）
+
+第一次 Stage 2b live 使用 `cal_low=(0,1.5,0.8)`。采集本身四站各
+144 帧、`EVIDENCE_READY`，但离线检查发现 `cal_low` 帧的漆像素为
+**0**：相机位于引擎盖/车体内部，画面只有车体（
+`frame_000_cal_low_00.npz` 可复核）。拟合工具按 fail-closed 规则
+把“声明了但零样本”的视角判为
+`UNKNOWN/missing_roles:cal_low`，不是 `NOT_IDENTIFIED`。
+
+- 这是**安装位置实现错误**，不是判据失败：该视角没有测到任何
+  地面线，不能当作“低机位标定失败”的证据。
+- 在重采前把 `cal_low` 改到前保险杠外：
+  `offset=(0, 2.6, 0.8)`、pitch −6°、vfov 65°；高度/俯仰设计
+  意图不变，判据不变。
+- 首采四站 attempt（`attempt_7fha3fzm`、`attempt_gqo5p911`、
+  `attempt_lxjsvrmp`、`attempt_rcq0tv17`）和
+  `calibration_stage2b_fit_20261113_occluded.json` 保留为
+  失败几何证据，不删除、不重写；重采使用新的 attempt 目录。
+- 重采前的冻结内容：视角表、12 姿态、3 帧、576 帧预算、
+  9 参数模型、0.05/0.10/2×/5%/2 px/0.05 m 判据，均不变。
 
 ## 4. 模型
 
@@ -205,8 +227,11 @@ Stage 2b 要回答：**在不再使用不可信 `cal_roll` 测量、并增加一
 - 预注册：本文；
 - 采集：`logs/m5_seg/calibration_live/<attempt>/`（4 站，gitignored）；
 - 拟合：
-  `logs/m5_seg/proving_diagnostics/calibration_stage2b_fit_20261113.json`；
-- 结果：`T16_CALIBRATION_STAGE2B_RESULT_20261113.md`（执行后写）；
+  `logs/m5_seg/proving_diagnostics/calibration_stage2b_fit_20261113.json`
+  （重采后）；首采遮挡版保留为
+  `calibration_stage2b_fit_20261113_occluded.json`，不作为判定；
+- 结果：`T16_CALIBRATION_STAGE2B_RESULT_20261113.md`（执行后写，
+  需同时记录首采 `UNKNOWN` 与重采 verdict）；
 - 代码：
   - `beamng_autopilot/vision/ring.py`：`CAL_LOW` 与
     `CALIBRATION_RING`（生产 `CAMERA_RING` 不变）；
@@ -239,7 +264,10 @@ Stage 2b 要回答：**在不再使用不可信 `cal_roll` 测量、并增加一
 - [ ] 生产 `CAMERA_RING` 仍为 8 个 mounts，测试确认无 `cal_low`；
 - [ ] 当前无 BeamNG 进程；单实例窗口可用；
 - [ ] 四站 attempt 目录不存在或为空，不覆盖历史 attempt；
+- [ ] 重采前抽检 `cal_low` 单帧漆像素 >0（首采为 0，已记录）；
 - [ ] 采集后逐站 `EVIDENCE_READY`、TOD/天气/帧清单/engine 清理通过；
 - [ ] 拟合 JSON 写出且 `solver` 记录完整；
+- [ ] 声明视角零样本时 JSON 必须为 `UNKNOWN/missing_roles`，
+      不能被静默降级成少视角 `NOT_IDENTIFIED`；
 - [ ] 结果文档如实写 `CALIBRATED_STAGE2B` / `NOT_IDENTIFIED` /
       `UNKNOWN`，不做事后阈值调整。
