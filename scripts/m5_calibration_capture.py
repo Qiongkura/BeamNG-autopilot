@@ -114,6 +114,23 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
         return 1
     CAL_DIR.mkdir(parents=True, exist_ok=True)
     attempt = cap.create_attempt_dir(CAL_DIR)
+    from beamng_autopilot import config
+    from m5_vertical_target import ensure_local_mod
+    local_mod = {"required": False}
+    target_asset = str((target or {}).get("asset") or "")
+    if target and str(target.get("kind")) == "panel" and target_asset:
+        try:
+            local_mod = ensure_local_mod(target_asset, config.runtime_user())
+        except (OSError, ValueError, KeyError) as exc:
+            cap._write_attempt_result(attempt, {
+                "schema": "calibration_attempt_result_v1",
+                "status": "UNKNOWN",
+                "reasons": [f"local_mod:{type(exc).__name__}: {exc}"],
+                "target": target,
+                "local_mod": {"required": True, "staged": False},
+            })
+            print(f"[FAIL] local mod staging failed: {exc}", flush=True)
+            return 1
     cap.write_attempt_manifest(attempt, {
         "schema": "calibration_attempt_v1",
         "site": site, "cell": CELL, "tod": TOD,
@@ -124,6 +141,7 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
         "frames_per_pose": int(frames_per_pose),
         "settle_s": float(settle_s),
         "target": target,
+        "local_mod": local_mod,
         "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ",
                                         time.gmtime()),
     })
@@ -196,6 +214,7 @@ def capture(*, site: str = SITE, roles=DEFAULT_ROLES,
             "frames_per_pose": cal.get("frames_per_pose"),
             "target": cal.get("target"),
         },
+        "local_mod": local_mod,
         "engine_pid": engine_pid,
         "engine_cleanup_ok": cleanup_ok,
         "engine_sweep_ok": sweep_ok,

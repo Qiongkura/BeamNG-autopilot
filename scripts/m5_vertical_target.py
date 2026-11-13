@@ -23,6 +23,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import math
+import shutil
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -30,6 +31,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
+
+ROOT = Path(__file__).resolve().parents[1]
 
 try:  # optional speedup; pure NumPy fallback below
     from numba import njit
@@ -162,6 +165,27 @@ PANEL_ASSETS: dict[str, dict] = {
         "blue_normal_z_max": 1.0,
         "instance_color_post": "0 0 1 1",
         "use_instance_render_data_post": True,
+    },
+    # Stage 3k: a minimal local mod with a solid blue material.  Unlike
+    # Stage 3f-3j this does not depend on instanceColor or on a shipped
+    # material's lighting/emissive behaviour; the DAE and its
+    # .materials.json are packaged together under assets/.
+    "local_blue_panel_v1": {
+        "shape": "art/shapes/m5_calibration/panel.dae",
+        "scale": (1.0, 1.0, 1.0),
+        "min": (-1.6, -0.2, 0.0),
+        "max": (1.6, 0.2, 2.6),
+        "mesh_zip": "assets/calibration_target/m5_calibration_target.zip",
+        "mesh_path": "art/shapes/m5_calibration/panel.dae",
+        "mesh_sha256": ("3079263bd3a4f570af895d4e6ec2b69f2745ef22"
+                        "dcf1ee9c26cff4781005b32b"),
+        "mesh_geometries": ("geom-m5_calibration_panel",),
+        "blue_material": "m5_calibration_blue",
+        "blue_normal_z_max": 1.0,
+        "local_mod_zip": ("assets/calibration_target/"
+                          "m5_calibration_target.zip"),
+        "local_mod_sha256": ("f957f1b7210ac82971e6a030405aae3742a978d1"
+                             "bd9012158e88c41e58d41ef5"),
     },
 }
 DEFAULT_PANEL_ASSET = "modular_01_blue"
@@ -338,6 +362,12 @@ def load_panel_mesh(asset: str = DEFAULT_PANEL_ASSET,
             zip_path = cand
             break
     if zip_path is None:
+        # Stage 3k: local calibration mods live in the repository, not in
+        # the game install.  Resolve relative to the project root.
+        cand = ROOT / str(spec["mesh_zip"])
+        if cand.is_file():
+            zip_path = cand
+    if zip_path is None:
         raise FileNotFoundError(
             f"target mesh archive not found: {spec['mesh_zip']}")
     with zipfile.ZipFile(zip_path) as zf:
@@ -418,6 +448,49 @@ def load_panel_mesh(asset: str = DEFAULT_PANEL_ASSET,
         "scale": tuple(float(v) for v in scale),
         "blue_material": str(spec["blue_material"]),
         "blue_normal_z_max": float(spec["blue_normal_z_max"]),
+    }
+
+
+def ensure_local_mod(asset: str, user_dir: str | Path) -> dict:
+    """Stage an asset's local mod zip into the game's active mods folder.
+
+    The source and any existing destination must match the declared
+    SHA-256; a different existing file is an error and is never
+    overwritten.  Returns an evidence dict for the attempt manifest.
+    """
+    spec = PANEL_ASSETS.get(asset) or {}
+    rel = spec.get("local_mod_zip")
+    if not rel:
+        return {"required": False}
+    src = Path(str(rel))
+    if not src.is_absolute():
+        src = ROOT / src
+    if not src.is_file():
+        raise FileNotFoundError(f"local mod zip not found: {src}")
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    expected = str(spec.get("local_mod_sha256") or "")
+    if not expected or digest != expected:
+        raise ValueError(f"local mod SHA mismatch: {digest}")
+    base = Path(user_dir)
+    mods = base / "current" / "mods" if (base / "current").is_dir() \
+        else base / "mods"
+    mods.mkdir(parents=True, exist_ok=True)
+    dst = mods / src.name
+    reused = dst.exists()
+    if reused:
+        if hashlib.sha256(dst.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"existing mod differs (not overwritten): {dst}")
+    else:
+        shutil.copy2(src, dst)
+        if hashlib.sha256(dst.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"staged mod SHA mismatch: {dst}")
+    return {
+        "required": True,
+        "staged": True,
+        "reused": reused,
+        "path": str(dst),
+        "source": str(src),
+        "sha256": digest,
     }
 
 

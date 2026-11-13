@@ -402,3 +402,47 @@ stride='3'><param name='X' type='float'/><param name='Y' type='float'/>
     monkeypatch.setitem(m.PANEL_ASSETS, "bad_panel", bad)
     with np.testing.assert_raises(ValueError):
         m.load_panel_mesh("bad_panel", beamng_home=home)
+
+
+def test_local_blue_panel_asset_loads_from_repo_zip():
+    m = _mod()
+    spec = m.PANEL_ASSETS["local_blue_panel_v1"]
+    assert spec["scale"] == (1.0, 1.0, 1.0)
+    assert np.allclose(spec["min"], (-1.6, -0.2, 0.0))
+    assert np.allclose(spec["max"], (1.6, 0.2, 2.6))
+    assert spec["blue_material"] == "m5_calibration_blue"
+    assert "instance_color" not in spec
+    assert spec["local_mod_sha256"] == \
+        "f957f1b7210ac82971e6a030405aae3742a978d1bd9012158e88c41e58d41ef5"
+    mesh = m.load_panel_mesh("local_blue_panel_v1")
+    assert mesh["triangles"].shape == (12, 3, 3)
+    assert set(mesh["materials"]) == {"m5_calibration_blue"}
+    assert np.allclose(mesh["triangles"].reshape(-1, 3).min(axis=0),
+                       spec["min"])
+    assert np.allclose(mesh["triangles"].reshape(-1, 3).max(axis=0),
+                       spec["max"])
+
+
+def test_ensure_local_mod_stages_and_reuses(tmp_path):
+    m = _mod()
+    (tmp_path / "current" / "mods").mkdir(parents=True)
+    first = m.ensure_local_mod("local_blue_panel_v1", tmp_path)
+    assert first["required"] is True and first["staged"] is True
+    assert first["reused"] is False
+    dst = tmp_path / "current" / "mods" / "m5_calibration_target.zip"
+    assert dst.is_file()
+    assert first["sha256"] == \
+        "f957f1b7210ac82971e6a030405aae3742a978d1bd9012158e88c41e58d41ef5"
+    second = m.ensure_local_mod("local_blue_panel_v1", tmp_path)
+    assert second["reused"] is True
+    assert second["sha256"] == first["sha256"]
+
+
+def test_ensure_local_mod_refuses_to_overwrite_different_file(tmp_path):
+    m = _mod()
+    (tmp_path / "current" / "mods").mkdir(parents=True)
+    dst = tmp_path / "current" / "mods" / "m5_calibration_target.zip"
+    dst.write_bytes(b"not the declared mod")
+    with np.testing.assert_raises(ValueError):
+        m.ensure_local_mod("local_blue_panel_v1", tmp_path)
+    assert dst.read_bytes() == b"not the declared mod"
