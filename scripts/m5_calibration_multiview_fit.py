@@ -32,7 +32,10 @@ if str(ROOT) not in sys.path:
 sys.path.insert(0, str(ROOT / "scripts"))
 import m5_proving_export as X  # noqa: E402
 from m5_vertical_target import (  # noqa: E402
-    bbox_array, bbox_center, bbox_depth, edge_errors_m, evaluate_target)
+    MIN_ARC_POINTS, MIN_CONTOUR_POINTS, MIN_TARGET_AREA_PX, bbox_array,
+    bbox_center, bbox_depth, blue_mask, contour_arc_distances, edge_errors_m,
+    evaluate_target, largest_blob, mask_iou, outer_contour, panel_yaw_deg,
+    rasterize_face_polygons, visible_panel_faces)
 
 SCHEMA = "proving_calibration_multiview_fit_v1"
 CAL_DIR = ROOT / "logs" / "m5_seg" / "calibration_live"
@@ -85,6 +88,9 @@ TARGET_INVALID_M = 10.0
 TARGET_MIN_FRAMES = 2
 TARGET_MIN_POSES = 6
 TARGET_MIN_SAMPLES = 24
+TARGET_MEASUREMENT_BBOX = "bbox"
+TARGET_MEASUREMENT_VISIBLE = "visible_face"
+TARGET_MEASUREMENTS = (TARGET_MEASUREMENT_BBOX, TARGET_MEASUREMENT_VISIBLE)
 
 
 def _sha256(path: Path) -> str:
@@ -342,30 +348,79 @@ def _predicted_target_bbox(rec: dict, view: dict, params: dict,
             float(v[good].min()), float(v[good].max()))
 
 
-def target_residuals(targets: list[dict], params: dict,
-                     weight: float = TARGET_WEIGHT) -> np.ndarray:
-    """Four metric box-edge residuals per target sample.
+def _predicted_visible_mask(rec: dict, view: dict, params: dict,
+                            corners: np.ndarray,
+                            yaw_deg: float | None = None
+                            ) -> tuple[np.ndarray | None, str, list[str]]:
+    """Rasterised union of the AABB faces facing the declared camera."""
+    cam = view_axes(rec, view, {})[0]
+    try:
+        faces = visible_panel_faces(corners, cam, yaw_deg)
+    except ValueError:
+        return None, "invalid_visibility", []
+    names = [str(f["name"]) for f in faces]
+    if not faces:
+        return None, "invalid_visibility", names
+    polys = []
+    for face in faces:
+        u, v, ok = project(rec, view, params, face["points"])
+        if not bool(np.all(ok & np.isfinite(u) & np.isfinite(v))):
+            return None, "invalid_projection", names
+        polys.append(np.column_stack([u, v]))
+    try:
+        mask = rasterize_face_polygons(polys, rec["frame"].shape[:2])
+    except ValueError:
+        return None, "invalid_projection", names
+    if int(mask.sum()) < MIN_TARGET_AREA_PX:
+        return None, "invalid_predicted_area", names
+    return mask, "ok", names
 
-    ``targets`` entries carry ``observed_bbox``, ``depth_m``, ``rec``,
-    ``view`` and ``corners``.  A projection that falls outside the image
-    (e.g. the target left the frame under an implausible fit) contributes
-    a fixed penalty so the residual vector length never changes.
+
+def target_residuals(targets: list[dict], params: dict,
+                     weight: float = TARGET_WEIGHT,
+                     measurement: str = TARGET_MEASUREMENT_BBOX
+                     ) -> np.ndarray:
+    """Four metric target residuals per sample.
+
+    ``bbox`` keeps the Stage 3a/3b box-edge residual.  ``visible_face``
+    rasterises only camera-facing AABB faces and compares four contour
+    arcs with a symmetric Chamfer distance (Stage 3c).  Invalid samples
+    contribute a fixed penalty so residual-vector length stays constant.
     """
+    if measurement not in TARGET_MEASUREMENTS:
+        raise ValueError(f"unknown target measurement: {measurement}")
     out: list[float] = []
     for t in targets:
-        pred = _predicted_target_bbox(t["rec"], t["view"], params,
-                                      t["corners"])
-        if pred is None:
+        if measurement == TARGET_MEASUREMENT_BBOX:
+            pred = _predicted_target_bbox(t["rec"], t["view"], params,
+                                          t["corners"])
+            if pred is None:
+                out.extend([TARGET_INVALID_M] * 4)
+                continue
+            fx = float(params.get(f"fx_{t['view']['role']}",
+                                  t["view"]["fx"]))
+            err = edge_errors_m(t["observed_bbox"], pred, t["depth_m"], fx)
+            out.extend((weight * err).tolist())
+            continue
+        mask, _reason, _names = _predicted_visible_mask(
+            t["rec"], t["view"], params, t["corners"],
+            t.get("target_yaw_deg"))
+        contour = outer_contour(mask) if mask is not None else None
+        observed = t.get("observed_contour")
+        d_px = (contour_arc_distances(observed, contour)
+                if contour is not None and observed is not None else None)
+        if d_px is None:
             out.extend([TARGET_INVALID_M] * 4)
             continue
         fx = float(params.get(f"fx_{t['view']['role']}", t["view"]["fx"]))
-        err = edge_errors_m(t["observed_bbox"], pred, t["depth_m"], fx)
+        err = d_px * float(t["depth_m"]) / fx
         out.extend((weight * err).tolist())
     return np.asarray(out, float)
 
 
-def _target_constants() -> dict:
-    return {
+def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
+    out = {
+        "measurement": measurement,
         "min_iou": TARGET_MIN_IOU,
         "weight": TARGET_WEIGHT,
         "invalid_penalty_m": TARGET_INVALID_M,
@@ -373,6 +428,10 @@ def _target_constants() -> dict:
         "min_poses": TARGET_MIN_POSES,
         "min_target_frames": TARGET_MIN_SAMPLES,
     }
+    if measurement == TARGET_MEASUREMENT_VISIBLE:
+        out["min_contour_points"] = MIN_CONTOUR_POINTS
+        out["min_arc_points"] = MIN_ARC_POINTS
+    return out
 
 
 def _target_sample(recs: list[dict], view: dict, site: str,
@@ -451,10 +510,116 @@ def _target_sample(recs: list[dict], view: dict, site: str,
     return sample, row
 
 
+def _target_sample_visible(recs: list[dict], view: dict, site: str,
+                           pose_index: int) -> tuple[dict | None, dict]:
+    """Stage 3c pose sample: visible-face mask IoU + observed contour."""
+    frame_gate: list[dict] = []
+    ok: list[dict] = []
+    for rec in recs:
+        if not rec.get("target_present"):
+            frame_gate.append({"frame": rec["file"], "reason": "no_target"})
+            continue
+        corners = np.asarray(rec.get("target_bbox"), float)
+        if corners.shape != (8, 3) or not np.isfinite(corners).all():
+            frame_gate.append({"frame": rec["file"], "reason": "bad_bbox"})
+            continue
+        try:
+            yaw = panel_yaw_deg(corners)
+        except ValueError:
+            frame_gate.append({"frame": rec["file"], "reason": "bad_bbox"})
+            continue
+        cam = view_axes(rec, view, {})[0]
+        pred, reason, faces = _predicted_visible_mask(
+            rec, view, {}, corners, yaw)
+        if pred is None:
+            frame_gate.append({"frame": rec["file"], "reason": reason,
+                               "visible_faces": faces})
+            continue
+        blob = largest_blob(blue_mask(rec["frame"]))
+        if blob is None:
+            frame_gate.append({"frame": rec["file"], "reason": "no_target"})
+            continue
+        obs_mask, obs_area = blob
+        iou = mask_iou(obs_mask, pred)
+        if iou < TARGET_MIN_IOU:
+            frame_gate.append({"frame": rec["file"],
+                               "reason": "target_iou", "iou": iou,
+                               "observed_area_px": obs_area,
+                               "predicted_area_px": int(pred.sum()),
+                               "visible_faces": faces})
+            continue
+        try:
+            depth = bbox_depth(cam, corners)
+        except ValueError:
+            frame_gate.append({"frame": rec["file"], "reason": "bad_bbox"})
+            continue
+        ys, xs = np.nonzero(obs_mask)
+        bbox = (float(xs.min()), float(xs.max()),
+                float(ys.min()), float(ys.max()))
+        contour = outer_contour(obs_mask)
+        frame_gate.append({
+            "frame": rec["file"], "reason": "ok", "iou": iou,
+            "observed_area_px": obs_area,
+            "predicted_area_px": int(pred.sum()),
+            "visible_faces": faces,
+            "contour_points": (int(len(contour)) if contour is not None
+                               else 0),
+        })
+        ok.append({"rec": rec, "corners": corners, "yaw": yaw,
+                   "depth": depth, "observed_bbox": bbox,
+                   "observed_area_px": obs_area,
+                   "observed_contour": contour, "visible_faces": faces,
+                   "predicted_area_px": int(pred.sum()), "iou": iou})
+    row = {
+        "site": site, "pose_index": pose_index, "role": view["role"],
+        "measurement": TARGET_MEASUREMENT_VISIBLE,
+        "n_frames": len(recs), "n_ok": len(ok),
+        "frame_gate": frame_gate,
+    }
+    if len(ok) < TARGET_MIN_FRAMES:
+        row.update({"accepted": False,
+                    "reason": "insufficient_target_frames",
+                    "median_iou": None, "ious": []})
+        return None, row
+    areas = [item["observed_area_px"] for item in ok]
+    median_area = float(np.median(areas))
+    pick = min(ok, key=lambda item: (
+        abs(item["observed_area_px"] - median_area), item["rec"]["file"]))
+    ious = [float(item["iou"]) for item in ok]
+    sample = {
+        "site": site, "pose_index": pose_index, "role": view["role"],
+        "measurement": TARGET_MEASUREMENT_VISIBLE,
+        "observed_bbox": pick["observed_bbox"],
+        "observed_contour": pick["observed_contour"],
+        "observed_area_px": pick["observed_area_px"],
+        "predicted_area_px": pick["predicted_area_px"],
+        "visible_faces": pick["visible_faces"],
+        "target_yaw_deg": pick["yaw"],
+        "depth_m": pick["depth"], "rec": pick["rec"], "view": view,
+        "corners": np.asarray(pick["corners"], float),
+        "median_iou": float(np.median(ious)),
+        "pose_station_m": pick["rec"]["pose_station_m"],
+        "pose_lateral_m": pick["rec"]["pose_lateral_m"],
+        "pose_yaw_deg": pick["rec"]["pose_yaw_deg"],
+    }
+    row.update({"accepted": True, "reason": "ok",
+                "median_iou": sample["median_iou"], "ious": ious,
+                "observed_area_px": int(pick["observed_area_px"]),
+                "predicted_area_px": int(pick["predicted_area_px"]),
+                "visible_faces": pick["visible_faces"],
+                "contour_points": (int(len(pick["observed_contour"]))
+                                   if pick["observed_contour"] is not None
+                                   else 0)})
+    return sample, row
+
+
 def load_attempt(attempt: Path, site: str | None = None,
                  measurement_gate: bool = False,
-                 target: bool = False
-                 ) -> tuple[list[dict], dict, dict]:
+                 target: bool = False,
+                 target_measurement: str = TARGET_MEASUREMENT_BBOX
+                 ) -> tuple[list[dict], dict, dict, list[dict]]:
+    if target_measurement not in TARGET_MEASUREMENTS:
+        raise ValueError(f"unknown target measurement: {target_measurement}")
     attempt = Path(attempt)
     if site is None:
         manifest = attempt / "attempt_manifest.json"
@@ -502,7 +667,11 @@ def load_attempt(attempt: Path, site: str | None = None,
     for (pi, role), recs in sorted(by_pose_role.items()):
         view = declared_view(recs[0])
         if target:
-            t_sample, t_row = _target_sample(recs, view, site, pi)
+            if target_measurement == TARGET_MEASUREMENT_VISIBLE:
+                t_sample, t_row = _target_sample_visible(
+                    recs, view, site, pi)
+            else:
+                t_sample, t_row = _target_sample(recs, view, site, pi)
             target_rows.append(t_row)
             if t_sample is not None:
                 target_samples.append(t_sample)
@@ -579,8 +748,11 @@ def load_attempt(attempt: Path, site: str | None = None,
         meta["gate"] = {"enabled": True, "constants": _gate_constants(),
                         "samples": gate_samples}
     if target:
-        meta["target"] = {"enabled": True, "constants": _target_constants(),
-                          "samples": target_rows}
+        meta["target"] = {
+            "enabled": True,
+            "constants": _target_constants(target_measurement),
+            "samples": target_rows,
+        }
     return samples, cal, meta, target_samples
 
 
@@ -630,7 +802,10 @@ def predict(samples: list[dict], params: dict) -> list[float | None]:
 
 def fit(samples: list[dict], roles: list[str], *, pitch=False,
         roll=False, train_index=None, init: dict | None = None,
-        targets: list[dict] | None = None) -> dict:
+        targets: list[dict] | None = None,
+        target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
+    if target_measurement not in TARGET_MEASUREMENTS:
+        raise ValueError(f"unknown target measurement: {target_measurement}")
     names, lo, hi, defaults = _param_spec(roles, pitch=pitch, roll=roll)
     p0 = np.array([defaults[n] for n in names], float)
     if init:
@@ -651,7 +826,9 @@ def fit(samples: list[dict], roles: list[str], *, pitch=False,
         vals = predict(samples, params)
         base = np.asarray([vals[i] for i in use], float)
         if targets:
-            return np.concatenate([base, target_residuals(targets, params)])
+            return np.concatenate([
+                base, target_residuals(targets, params,
+                                       measurement=target_measurement)])
         return base
 
     result = least_squares(
@@ -696,7 +873,8 @@ def _heldout(samples: list[dict], rec: dict, predicate) -> tuple[float | None, f
 
 
 def _fx_profile(samples: list[dict], roles: list[str], full: dict,
-                targets: list[dict] | None = None) -> dict:
+                targets: list[dict] | None = None,
+                target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
     out = {}
     for role in roles:
         base_fx = full["params"][f"fx_{role}"]
@@ -717,7 +895,8 @@ def _fx_profile(samples: list[dict], roles: list[str], full: dict,
                              "abs_median": base,
                              "target_weighted_abs_median": (
                                  _abs_stats(target_residuals(
-                                     own_targets, full["params"]))[0]
+                                     own_targets, full["params"],
+                                     measurement=target_measurement))[0]
                                  if own_targets else None)})
                 continue
             fixed = base_fx * factor
@@ -733,7 +912,9 @@ def _fx_profile(samples: list[dict], roles: list[str], full: dict,
                     [v for v in vals if v is not None], float)
                 if own_targets:
                     return np.concatenate([
-                        base_vals, target_residuals(own_targets, params)])
+                        base_vals, target_residuals(
+                            own_targets, params,
+                            measurement=target_measurement)])
                 return base_vals
 
             r = least_squares(residual, p0,
@@ -751,7 +932,8 @@ def _fx_profile(samples: list[dict], roles: list[str], full: dict,
             rows.append({"factor": factor, "fx": fixed, "abs_median": med,
                          "target_weighted_abs_median": (
                              _abs_stats(target_residuals(
-                                 own_targets, params))[0]
+                                 own_targets, params,
+                                 measurement=target_measurement))[0]
                              if own_targets else None),
                          "nfev": int(r.nfev), "status": int(r.status)})
         for r in rows:
@@ -869,6 +1051,8 @@ def _target_early_payload(samples: list[dict], cal: dict, load_meta: dict,
         "gz_range": None,
         "measurement_gate": None,
         "target": target,
+        "target_measurement": ((target.get("constants") or {}).get(
+            "measurement", TARGET_MEASUREMENT_BBOX)),
         "target_fit": None,
         "partial_identification": {},
         "verdict": {"verdict": "UNKNOWN", "reason": reason},
@@ -879,7 +1063,10 @@ def _target_early_payload(samples: list[dict], cal: dict, load_meta: dict,
 
 def _analyze(samples: list[dict], cal: dict, load_meta: dict,
              roles_filter: list[str] | None, source: dict,
-             prereg: str, targets: list[dict] | None = None) -> dict:
+             prereg: str, targets: list[dict] | None = None,
+             target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
+    if target_measurement not in TARGET_MEASUREMENTS:
+        raise ValueError(f"unknown target measurement: {target_measurement}")
     targets = list(targets or [])
     if roles_filter:
         samples = [s for s in samples if s["role"] in roles_filter]
@@ -913,7 +1100,8 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
     expected_roles = [r for r in (cal.get("roles") or roles)
                       if not roles_filter or r in roles_filter]
     missing_roles = [r for r in expected_roles if r not in roles]
-    full = fit(samples, roles, targets=targets)
+    full = fit(samples, roles, targets=targets,
+               target_measurement=target_measurement)
     if full.get("status") in ("empty", "unknown_missing"):
         raise SystemExit(f"全数据拟合失败: {full.get('status')}")
     view_holds = {}
@@ -921,7 +1109,8 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
         train = [i for i, s in enumerate(samples) if s["role"] != held]
         train_targets = [t for t in targets if t["role"] != held]
         rec = fit(samples, roles, train_index=train, init=full["params"],
-                  targets=train_targets)
+                  targets=train_targets,
+                  target_measurement=target_measurement)
         vals = [rec["values"][i] for i, s in enumerate(samples)
                 if s["role"] == held]
         view_holds[held] = {
@@ -1003,7 +1192,8 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
                                 "status": "unknown_empty"}
             continue
         rec = fit(samples, roles, train_index=train, init=full["params"],
-                  targets=[t for t in targets if not pred(t)])
+                  targets=[t for t in targets if not pred(t)],
+                  target_measurement=target_measurement)
         vals = [rec["values"][i] for i in hold]
         pose_holds[name] = {
             "median": _abs_stats(vals)[0], "max": _abs_stats(vals)[1],
@@ -1024,7 +1214,8 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
             rec = fit(samples, roles, train_index=train,
                       init=full["params"],
                       targets=[t for t in targets
-                               if str(t.get("site") or "unknown") != held])
+                               if str(t.get("site") or "unknown") != held],
+                      target_measurement=target_measurement)
             vals = [rec["values"][i] for i in hold]
             site_holds[held] = {
                 "median": _abs_stats(vals)[0], "max": _abs_stats(vals)[1],
@@ -1043,7 +1234,8 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
                                and s["role"] == role})
                 site_coverage[held][role] = n_poses
                 coverage_ok = coverage_ok and n_poses >= MIN_SITE_POSES
-    profile = _fx_profile(samples, roles, full, targets)
+    profile = _fx_profile(samples, roles, full, targets,
+                          target_measurement=target_measurement)
     view_ok = all(v["median"] is not None and v["median"] <= CAL_MED_MAX
                   and v["max"] is not None and v["max"] <= CAL_MAX_MAX
                   for v in view_holds.values())
@@ -1148,21 +1340,27 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
         by_role = {}
         for role in roles:
             arr = target_residuals(
-                [t for t in targets if t["role"] == role], full["params"])
+                [t for t in targets if t["role"] == role], full["params"],
+                measurement=target_measurement)
             med, mx = _abs_stats(arr)
             by_role[role] = {"n_targets": sum(
                 1 for t in targets if t["role"] == role),
                 "weighted_median_m": med, "weighted_max_m": mx}
-        med, mx = _abs_stats(target_residuals(targets, full["params"]))
+        med, mx = _abs_stats(target_residuals(
+            targets, full["params"], measurement=target_measurement))
         target_fit = {
+            "measurement": target_measurement,
             "n_targets": len(targets),
             "n_residuals": 4 * len(targets),
             "weight": TARGET_WEIGHT,
             "weighted_median_m": med,
             "weighted_max_m": mx,
             "by_role": by_role,
-            "note": ("目标边残差已乘预注册权重 0.5，单位仍为米；"
-                     "只在训练残差中使用，不改变线位留出判据。"),
+            "note": ("目标残差已乘预注册权重 0.5，单位仍为米；"
+                     "只在训练残差中使用，不改变线位留出判据。"
+                     + (" 该批为目标框四边残差。"
+                        if target_measurement == TARGET_MEASUREMENT_BBOX
+                        else " 该批为可见面轮廓弧段残差。")),
         }
     partial = {
         "pose_holdout_pass": bool(pose_ok),
@@ -1206,6 +1404,7 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
         "gz_range": gz_range,
         "measurement_gate": gate_summary,
         "target": target_summary,
+        "target_measurement": target_measurement,
         "target_fit": target_fit,
         "partial_identification": partial,
         "verdict": {"verdict": verdict, "reason": reason},
@@ -1215,14 +1414,20 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
 
 
 def run(attempt: Path, roles_filter: list[str] | None = None,
-        measurement_gate: bool = False, target: bool = False) -> dict:
+        measurement_gate: bool = False, target: bool = False,
+        target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
     samples, cal, load_meta, targets = load_attempt(
-        attempt, measurement_gate=measurement_gate, target=target)
-    prereg = ("docs/T16_CALIBRATION_STAGE3_PREREG_20261113.md"
-              if target else
-              "docs/T16_CALIBRATION_LIVE_PREREG_20261112.md")
+        attempt, measurement_gate=measurement_gate, target=target,
+        target_measurement=target_measurement)
+    if target_measurement == TARGET_MEASUREMENT_VISIBLE:
+        prereg = "docs/T16_CALIBRATION_STAGE3C_PREREG_20261113.md"
+    elif target:
+        prereg = "docs/T16_CALIBRATION_STAGE3_PREREG_20261113.md"
+    else:
+        prereg = "docs/T16_CALIBRATION_LIVE_PREREG_20261112.md"
     return _analyze(samples, cal, load_meta, roles_filter,
-                    {"attempt": str(attempt)}, prereg, targets=targets)
+                    {"attempt": str(attempt)}, prereg, targets=targets,
+                    target_measurement=target_measurement)
 
 
 def _attempt_ready(attempt: Path) -> dict:
@@ -1262,7 +1467,8 @@ def run_multi(attempts: list[Path],
               roles_filter: list[str] | None = None,
               prereg: str | None = None,
               measurement_gate: bool = False,
-              target: bool = False) -> dict:
+              target: bool = False,
+              target_measurement: str = TARGET_MEASUREMENT_BBOX) -> dict:
     """Fit one model across several site attempts (Stage 2)."""
     if len(attempts) < 2:
         raise SystemExit("跨站点拟合至少需要两个 attempt")
@@ -1278,7 +1484,8 @@ def run_multi(attempts: list[Path],
         attempt_results.append({"attempt": str(attempt),
                                 **_attempt_ready(attempt)})
         part, cal, load_meta, part_targets = load_attempt(
-            attempt, measurement_gate=measurement_gate, target=target)
+            attempt, measurement_gate=measurement_gate, target=target,
+            target_measurement=target_measurement)
         if roles_filter:
             part = [s for s in part if s["role"] in roles_filter]
             part_targets = [t for t in part_targets
@@ -1332,13 +1539,15 @@ def run_multi(attempts: list[Path],
     if target:
         combined_load["target"] = {
             "enabled": True,
-            "constants": _target_constants(),
+            "constants": _target_constants(target_measurement),
             "samples": [row for m in load_metas
                         for row in ((m.get("target") or {}).get("samples")
                                     or [])],
         }
     if prereg is None:
-        if target:
+        if target and target_measurement == TARGET_MEASUREMENT_VISIBLE:
+            prereg = "docs/T16_CALIBRATION_STAGE3C_PREREG_20261113.md"
+        elif target:
             prereg = "docs/T16_CALIBRATION_STAGE3_PREREG_20261113.md"
         elif measurement_gate:
             prereg = "docs/T16_CALIBRATION_STAGE2C_PREREG_20261113.md"
@@ -1348,7 +1557,8 @@ def run_multi(attempts: list[Path],
             prereg = "docs/T16_CALIBRATION_STAGE2_PREREG_20261112.md"
     return _analyze(samples, combined_cal, combined_load, roles_filter,
                     {"attempts": [str(p) for p in attempts]}, prereg,
-                    targets=targets)
+                    targets=targets,
+                    target_measurement=target_measurement)
 
 
 def main() -> None:
@@ -1365,14 +1575,18 @@ def main() -> None:
     ap.add_argument("--measurement-gate", action="store_true",
                     help="启用 Stage 2c 可见性/单峰性测量门（拟合前拒样本）")
     ap.add_argument("--target", action="store_true",
-                    help="启用 Stage 3 竖直目标：读取 target_* 帧并加入边残差")
+                    help="启用 Stage 3 竖直目标：读取 target_* 帧并加入残差")
+    ap.add_argument("--target-measurement", default=TARGET_MEASUREMENT_BBOX,
+                    choices=TARGET_MEASUREMENTS,
+                    help="目标观测：bbox=Stage 3b 框边，visible_face=Stage 3c 可见面轮廓")
     args = ap.parse_args()
     out = _check_out_path(args.out)
     payload = (run(args.attempt, args.roles, args.measurement_gate,
-                   args.target)
+                   args.target, args.target_measurement)
                if args.attempt
                else run_multi(args.attempts, args.roles, args.prereg,
-                              args.measurement_gate, args.target))
+                              args.measurement_gate, args.target,
+                              args.target_measurement))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")
@@ -1386,6 +1600,7 @@ def main() -> None:
         "site_stability": payload.get("site_stability"),
         "site_coverage": payload.get("site_coverage"),
         "target": payload.get("target"),
+        "target_measurement": payload.get("target_measurement"),
         "target_fit": payload.get("target_fit"),
         "verdict": payload["verdict"],
     }, ensure_ascii=False, indent=1))

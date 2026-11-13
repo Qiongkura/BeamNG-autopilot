@@ -417,6 +417,131 @@ def test_capture_cmd_uses_equals_for_negative_csv():
     assert "modular_01_blue" in panel_cmd
 
 
+def _vmod():
+    spec = importlib.util.spec_from_file_location(
+        "m5_vertical_target_cal_test",
+        str(ROOT / "scripts" / "m5_vertical_target.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _panel_frames(role="front_main", count=3, shift_px=0, blue=True):
+    """Synthetic frames showing one broad face of the real panel AABB."""
+    f, v = _fitmod(), _vmod()
+    rec = _rec(role)
+    view = f.declared_view(rec)
+    ground = -float(v.PANEL_ASSETS[v.DEFAULT_PANEL_ASSET]["min"][2])
+    corners = v.panel_corners(np.array([12.0, 0.0, ground]), 90.0)
+    dummy = dict(rec)
+    dummy["frame"] = np.zeros((403, 536, 3), np.uint8)
+    pred, _, faces = f._predicted_visible_mask(dummy, view, {}, corners, 90.0)
+    assert pred is not None and pred.sum() >= 300
+    depth = f.bbox_depth(f.view_axes(rec, view, {})[0], corners)
+    frames = []
+    for i in range(count):
+        img = np.zeros((403, 536, 3), np.uint8)
+        if blue:
+            shown = pred
+            if shift_px:
+                shown = np.zeros_like(pred)
+                if shift_px > 0:
+                    shown[:, shift_px:] = pred[:, :-shift_px]
+                else:
+                    shown[:, :shift_px] = pred[:, -shift_px:]
+            img[shown] = [0, 0, 255]
+        item = dict(rec)
+        item.update({
+            "file": f"frame_{i}_0.npz", "frame": img,
+            "target_present": True, "target_bbox": corners,
+            "target_depth_m": depth, "target_id": "cal_target",
+            "pose_station_m": 10.0, "pose_lateral_m": 0.0,
+            "pose_yaw_deg": 0.0,
+        })
+        frames.append(item)
+    return f, frames, view, faces
+
+
+def test_visible_face_target_sample_and_zero_arc_residual():
+    f, frames, view, faces = _panel_frames()
+    assert faces == ["left"]
+    sample, row = f._target_sample_visible(frames, view, "S1", 0)
+    assert row["accepted"] is True
+    assert row["n_ok"] == 3
+    assert row["median_iou"] > 0.99
+    assert sample["visible_faces"] == ["left"]
+    assert sample["observed_contour"] is not None
+    out = f.target_residuals(
+        [sample], {}, measurement=f.TARGET_MEASUREMENT_VISIBLE)
+    assert out.shape == (4,)
+    assert np.allclose(out, 0.0)
+
+
+def test_visible_face_target_rejects_blank_and_shifted_frames():
+    f, blank, view, _ = _panel_frames(blue=False)
+    sample, row = f._target_sample_visible(blank, view, "S1", 0)
+    assert sample is None
+    assert row["accepted"] is False
+    assert row["reason"] == "insufficient_target_frames"
+    assert {fg["reason"] for fg in row["frame_gate"]} == {"no_target"}
+
+    f2, shifted, view2, _ = _panel_frames(shift_px=60)
+    sample2, row2 = f2._target_sample_visible(shifted, view2, "S1", 0)
+    assert sample2 is None
+    assert row2["accepted"] is False
+    assert "target_iou" in {fg["reason"] for fg in row2["frame_gate"]}
+
+
+def test_visible_face_residual_penalises_missing_contour():
+    f, frames, view, _ = _panel_frames()
+    sample, _ = f._target_sample_visible(frames, view, "S1", 0)
+    bad = dict(sample)
+    bad["observed_contour"] = None
+    out = f.target_residuals(
+        [bad], {}, measurement=f.TARGET_MEASUREMENT_VISIBLE)
+    assert out.shape == (4,)
+    assert np.allclose(out, f.TARGET_INVALID_M)
+
+
+def test_analyze_visible_face_target_runs_fit():
+    f = _fitmod()
+    roles = ["front_main", "front_narrow"]
+    targets, rows = [], []
+    for role in roles:
+        for pi in range(8):
+            _, frames, view, _ = _panel_frames(role=role)
+            target, row = f._target_sample_visible(frames, view, "S1", pi)
+            assert target is not None
+            targets.append(target)
+            rows.append(row)
+    samples = []
+    for role in roles:
+        fx = 312.32 if role == "front_main" else 639.08
+        for pi in range(8):
+            for line_role, lat in (("left", 0.9), ("right", -2.7)):
+                samples.append({
+                    "site": "S1", "pose_index": pi, "role": role,
+                    "line_role": line_role, "value": 0.0,
+                    "values": [0.0, 0.0],
+                    "sample": _synthetic_sample(role, lat, fx, 268.0),
+                    "pose_station_m": 10.0, "pose_lateral_m": 0.0,
+                    "pose_yaw_deg": 0.0,
+                })
+    payload = f._analyze(
+        samples, {"roles": roles},
+        {"errors": [], "n_frames": 96,
+         "target": {"enabled": True,
+                    "constants": f._target_constants(
+                        f.TARGET_MEASUREMENT_VISIBLE),
+                    "samples": rows}},
+        None, {"attempt": "synthetic"}, "stage3c", targets=targets,
+        target_measurement=f.TARGET_MEASUREMENT_VISIBLE)
+    assert payload["target"]["pass"] is True
+    assert payload["target_measurement"] == f.TARGET_MEASUREMENT_VISIBLE
+    assert payload["target_fit"]["measurement"] == f.TARGET_MEASUREMENT_VISIBLE
+    assert payload["full_fit"]["status"] != "not_run_target_gate"
+
+
 def _target_frames(blue=True, count=3, role="front_main"):
     """Synthetic frames whose blue body matches the projected target box."""
     f = _fitmod()
@@ -575,6 +700,52 @@ def test_load_attempt_reads_target_schema_and_returns_samples(tmp_path):
     assert meta["target"]["samples"][0]["accepted"] is True
     assert meta["target"]["samples"][0]["n_ok"] == 3
     assert targets[0]["role"] == "front_main"
+
+
+def test_load_attempt_visible_face_measurement(tmp_path):
+    f, frames, _, _ = _panel_frames()
+    att = tmp_path / "attempt"
+    (att / "probe.frames").mkdir(parents=True)
+    (att / "attempt_manifest.json").write_text(
+        json.dumps({"site": "S1"}), encoding="utf-8")
+    (att / "probe.json").write_text(json.dumps({
+        "calibration": {"roles": ["front_main"], "saved": 3,
+                        "frames_per_pose": 3,
+                        "poses": [{"station_m": 10.0, "lateral_m": 0.0,
+                                   "yaw_deg": 0.0}]},
+    }), encoding="utf-8")
+    lines = [{"role": role, "width_m": 0.12,
+              "nodes": [[x, lat, 0.0] for x in (6.0, 12.0, 18.0, 24.0)],
+              "truth_points": []}
+             for role, lat in (("left", 0.9), ("right", -2.7))]
+    (att / "probe.built.json").write_text(
+        json.dumps({"scene": "s", "lines": lines}), encoding="utf-8")
+    for i, rec in enumerate(frames):
+        np.savez_compressed(
+            att / "probe.frames" / f"frame_000_front_main_{i:02d}.npz",
+            frame=rec["frame"], pos=rec["pos"], heading=rec["heading"],
+            role="front_main", mount_offset=rec["mount_offset"],
+            mount_fwd=rec["mount_fwd"], mount_up=rec["mount_up"],
+            fov_deg=rec["fov_deg"], pose_station_m=10.0,
+            pose_lateral_m=0.0, pose_yaw_deg=0.0,
+            target_present=np.array(rec["target_present"]),
+            target_bbox=rec["target_bbox"],
+            target_depth_m=np.array(rec["target_depth_m"]),
+            target_id=np.array(rec["target_id"]))
+    samples, cal, meta, targets = f.load_attempt(
+        att, target=True,
+        target_measurement=f.TARGET_MEASUREMENT_VISIBLE)
+    assert cal["roles"] == ["front_main"]
+    assert len(targets) == 1
+    assert targets[0]["measurement"] == f.TARGET_MEASUREMENT_VISIBLE
+    assert targets[0]["observed_contour"] is not None
+    assert meta["target"]["constants"]["measurement"] == \
+        f.TARGET_MEASUREMENT_VISIBLE
+    assert meta["target"]["samples"][0]["accepted"] is True
+    out = f.target_residuals(
+        targets, {}, measurement=f.TARGET_MEASUREMENT_VISIBLE)
+    assert out.shape == (4,)
+    assert float(np.abs(out).max()) < 0.1
 
 
 def test_analyze_target_pass_runs_fit_with_edge_residuals():
