@@ -86,6 +86,7 @@ def capture_cmd(out: Path, *, roles, stations, laterals, yaws,
             str(target.get("asset") or "modular_01_blue"),
             "--calibration-target-station", f"{float(target['station_m']):g}",
             "--calibration-target-lateral", f"{float(target['lateral_m']):g}",
+            "--calibration-target-yaw", f"{float(target.get('yaw_deg', 0.0)):g}",
             "--calibration-target-model", str(target.get("model") or "pickup"),
             "--calibration-target-color", str(target.get("color") or "Blue"),
         ]
@@ -238,6 +239,8 @@ def main() -> int:
                     help="静态靶面资产名（Stage 3b）")
     ap.add_argument("--target-station", type=float, default=35.0)
     ap.add_argument("--target-lateral", type=float, default=0.0)
+    ap.add_argument("--target-yaw", type=float, default=0.0,
+                    help="静态靶面相对站点方向的额外 yaw（Stage 3d 用 -90）")
     ap.add_argument("--target-model", default="pickup")
     ap.add_argument("--target-color", default="Blue")
     args = ap.parse_args()
@@ -245,6 +248,7 @@ def main() -> int:
         "id": "cal_target", "kind": str(args.target_kind),
         "station_m": float(args.target_station),
         "lateral_m": float(args.target_lateral),
+        "yaw_deg": float(args.target_yaw),
         "model": str(args.target_model), "color": str(args.target_color),
         "asset": str(args.target_asset),
     } if args.target else None)

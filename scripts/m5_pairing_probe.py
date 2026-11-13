@@ -514,6 +514,7 @@ def collect(args) -> int:
                 "kind": str(args.calibration_target_kind),
                 "station_m": float(args.calibration_target_station),
                 "lateral_m": float(args.calibration_target_lateral),
+                "yaw_deg": float(args.calibration_target_yaw),
                 "model": str(args.calibration_target_model),
                 "color": str(args.calibration_target_color),
                 "asset": str(args.calibration_target_asset),
@@ -1181,6 +1182,8 @@ def main() -> int:
                     help="目标沿道路的站点（米）")
     ap.add_argument("--calibration-target-lateral", type=float, default=0.0,
                     help="目标车横向偏移（米，左正）")
+    ap.add_argument("--calibration-target-yaw", type=float, default=0.0,
+                    help="静态靶面额外 yaw（度；Stage 3d 用 -90）")
     ap.add_argument("--calibration-target-model", default="pickup",
                     help="目标车模型（默认 pickup）")
     ap.add_argument("--calibration-target-color", default="Blue",
