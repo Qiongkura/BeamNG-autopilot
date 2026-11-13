@@ -431,10 +431,20 @@ git push origin HEAD
   完整 3D bbox 轮廓 vs 蓝色车身掩码的测量定义，不是采集失败。
   R-5 仍 UNKNOWN，P4 不进入。见
   `T16_CALIBRATION_STAGE3_RESULT_20261113.md`。
-- 标定 Stage 3b（**未预注册、未执行**）：若继续竖直目标路线，
-  需另立预注册，预先定义能与完整 3D 包围盒达到 IoU≥0.55 的观测
-  （如大面积均匀靶面/可见面框），并重做 S1 可行性；不放宽门槛，
-  不拿本次 S1 帧补判。
+- 独立物理标定 Stage 3b（**预注册、S1 可行性已执行，2026-11-13**）：
+  改用 BeamNG 自带 `modular_01_blue` 静态蓝色靶面，完整 AABB 约
+  3.340×2.564×2.722 m，仍用完整 8 角点投影 vs 最大蓝色连通块，
+  IoU 门仍 0.55。S1 96 帧（`attempt_72m_i6m1`）`EVIDENCE_READY`、
+  96/96 目标帧；8/8 姿态/视角通过，IoU 中位 0.632–0.638，目标门
+  **PASS**。但九参数单站拟合因 `front_main`/`front_narrow` 的
+  `fx` 贴边判 **`NOT_IDENTIFIED/bound`**（目标边残差中位
+  0.1540 m），未扩四站、未产生 `CALIBRATED_STAGE3`。R-5 仍
+  UNKNOWN，P4 不进入。见
+  `T16_CALIBRATION_STAGE3B_RESULT_20261113.md`。
+- 标定 Stage 3c（**未预注册、未执行**）：若继续竖直目标路线，
+  需另立预注册，把目标残差改为**只投影可见面**（或另设靶面），
+  不拿 Stage 3a/3b 旧帧补判；0.55 和 0.05/0.10/2×/5%/2 px/
+  0.05 m 不放宽。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
