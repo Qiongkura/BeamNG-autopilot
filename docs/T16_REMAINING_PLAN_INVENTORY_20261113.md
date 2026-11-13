@@ -187,7 +187,8 @@ Stage 3n 四站确认预注册已冻结：S1/S2/S3/P 各一个全新 attempt、
 0.55、0.05/0.10、2×、5%、2 px、0.05 m，新增站间/折间
 `fx/cx/gz/cam_dx` 极差门；全部通过才允许
 `CALIBRATED_STAGE3`。该预注册**尚未 live**，需用户明确授权；
-未授权前不启动 BeamNG。见
+未授权前不启动 BeamNG；四站联合/LOSO/站间稳定性分析与合成测试
+已实现（`ea2f3b3`、`13a7920`），但未采集、未产生判定。见
 `T16_CALIBRATION_STAGE3N_PREREG_20261113.md`。
 
 ## 5. 边界
