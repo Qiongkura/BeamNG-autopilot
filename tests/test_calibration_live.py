@@ -68,6 +68,7 @@ def test_stage2_mounts_encode_height_pitch_and_roll():
     roll = by_role["cal_roll"]
     assert high.offset[2] == pytest.approx(2.2)
     assert high.fwd_local[2] < 0.0          # pitched down
+    assert low.offset[1] == pytest.approx(2.6)   # ahead of the bumper
     assert low.offset[2] == pytest.approx(0.8)
     assert low.fwd_local[2] < 0.0           # pitched down
     assert low.up_local == pytest.approx([0.0, 0.0, 1.0])
@@ -210,6 +211,33 @@ def test_multi_site_analysis_groups_sites_and_holdout():
     for rec in payload["site_holdout"].values():
         assert rec["median"] is not None
         assert rec["median"] < 0.05
+
+
+def test_declared_but_missing_role_forces_unknown():
+    """A declared view with zero usable samples must not be silently dropped."""
+    f = _fitmod()
+    roles = ["front_main", "front_narrow"]
+    true = {"front_main": (330.0, 272.0), "front_narrow": (650.0, 272.0)}
+    samples = []
+    for site in ("S1", "S2"):
+        for pi, station in enumerate((10.0, 18.0)):
+            for role in roles:
+                fx, cx = true[role]
+                for line_role, lat in (("left", 0.9), ("right", -2.7)):
+                    samples.append({
+                        "site": site, "pose_index": pi, "role": role,
+                        "line_role": line_role, "value": 0.0,
+                        "values": [0.0, 0.0],
+                        "sample": _synthetic_sample(role, lat, fx, cx),
+                        "pose_station_m": station, "pose_lateral_m": 0.0,
+                        "pose_yaw_deg": 0.0,
+                    })
+    payload = f._analyze(
+        samples, {"roles": roles + ["cal_low"]},
+        {"errors": [], "n_frames": 16}, None,
+        {"attempts": ["S1", "S2"]}, "test")
+    assert payload["verdict"]["verdict"] == "UNKNOWN"
+    assert "cal_low" in payload["verdict"]["reason"]
 
 
 def test_stage2_site_coverage_and_stability_path():

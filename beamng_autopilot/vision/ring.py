@@ -179,13 +179,13 @@ CAMERA_RING: tuple[CameraMount, ...] = (
 
 # Calibration Stage 2b views (see
 # ``docs/T16_CALIBRATION_STAGE2B_PREREG_20261113.md``).  ``cal_high`` raises
-# the camera and pitches it down; ``cal_low`` lowers it for an independent
-# height baseline; ``cal_roll`` keeps the front-main height but rolls +12
-# degrees.  They are requested explicitly by the calibration capture and
-# never enter the default ring.
+# the camera and pitches it down; ``cal_low`` sits just ahead of the front
+# bumper (fwd 2.6 m) so the body does not occlude it; ``cal_roll`` keeps the
+# front-main height but rolls +12 degrees.  They are requested explicitly by
+# the calibration capture and never enter the default ring.
 CALIBRATION_RING: tuple[CameraMount, ...] = (
     _rolled_mount(CAL_HIGH, 0.0, 65.0, 0.0, 1.5, 2.2, pitch_deg=-8.0),
-    _mount(CAL_LOW, 0.0, 65.0, 0.0, 1.5, 0.8, pitch_deg=-6.0),
+    _mount(CAL_LOW, 0.0, 65.0, 0.0, 2.6, 0.8, pitch_deg=-6.0),
     _rolled_mount(CAL_ROLL, 0.0, 65.0, 0.0, 1.5, 1.4, pitch_deg=-2.0,
                   roll_deg=12.0),
 )
