@@ -24,6 +24,7 @@ import math
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 
 BLUE_HUE_MIN = 95
@@ -46,6 +47,21 @@ PANEL_ASSETS: dict[str, dict] = {
     },
 }
 DEFAULT_PANEL_ASSET = "modular_01_blue"
+
+#: Local AABB faces.  Vertex order follows ``panel_corners`` and is used
+#: only for rasterisation; visibility is decided by the outward normal.
+PANEL_FACES: dict[str, dict] = {
+    "front": {"normal": (1.0, 0.0, 0.0), "indices": (0, 1, 3, 2)},
+    "rear": {"normal": (-1.0, 0.0, 0.0), "indices": (4, 6, 7, 5)},
+    "left": {"normal": (0.0, 1.0, 0.0), "indices": (0, 2, 6, 4)},
+    "right": {"normal": (0.0, -1.0, 0.0), "indices": (1, 5, 7, 3)},
+    "top": {"normal": (0.0, 0.0, 1.0), "indices": (2, 3, 7, 6)},
+    "bottom": {"normal": (0.0, 0.0, -1.0), "indices": (0, 4, 5, 1)},
+}
+
+#: Stage 3c contour floors (pre-registered 2026-11-13).
+MIN_CONTOUR_POINTS = 20
+MIN_ARC_POINTS = 5
 
 #: Fixed order for the eight points returned by BeamNGpy
 #: ``Vehicle.get_bbox()``.  The order is part of the frame schema; never
@@ -129,6 +145,174 @@ def panel_corners(pos, yaw_deg: float,
     out[:, 0] = local[:, 0] * c - local[:, 1] * s
     out[:, 1] = local[:, 0] * s + local[:, 1] * c
     return out + np.asarray(pos, float)[None, :]
+
+
+def panel_yaw_deg(corners: np.ndarray) -> float:
+    """Recover the panel yaw from its eight world corners.
+
+    Stage 3c fits frames that carry only ``target_bbox``; deriving yaw
+    from the front/rear and left/right face centres avoids a new frame
+    schema and keeps old attempts readable.
+    """
+    arr = np.asarray(corners, float)
+    if arr.shape != (8, 3) or not np.isfinite(arr).all():
+        raise ValueError("corners must be a finite (8, 3) array")
+    front = arr[[0, 1, 2, 3]].mean(axis=0)
+    rear = arr[[4, 5, 6, 7]].mean(axis=0)
+    left = arr[[0, 2, 4, 6]].mean(axis=0)
+    right = arr[[1, 3, 5, 7]].mean(axis=0)
+    x_axis = front - rear
+    y_axis = left - right
+    if float(np.linalg.norm(x_axis[:2])) >= 1e-9:
+        return float(math.degrees(math.atan2(x_axis[1], x_axis[0])))
+    if float(np.linalg.norm(y_axis[:2])) >= 1e-9:
+        return float(math.degrees(math.atan2(-y_axis[0], y_axis[1])))
+    raise ValueError("degenerate panel corners: no yaw")
+
+
+def visible_panel_faces(corners: np.ndarray, camera_pos: np.ndarray,
+                        yaw_deg: float | None = None,
+                        eps: float = 1e-9) -> list[dict]:
+    """World polygons of the AABB faces facing ``camera_pos``.
+
+    The test is ``dot(C - face_center, outward_normal) > eps`` using
+    only the declared camera centre.  Edge-on faces are excluded.  The
+    returned list is empty when the camera sees no face (invalid pose).
+    """
+    arr = np.asarray(corners, float)
+    if arr.shape != (8, 3) or not np.isfinite(arr).all():
+        raise ValueError("corners must be a finite (8, 3) array")
+    cam = np.asarray(camera_pos, float)
+    if cam.shape != (3,) or not np.isfinite(cam).all():
+        raise ValueError("camera_pos must be a finite 3-vector")
+    yaw = panel_yaw_deg(arr) if yaw_deg is None else float(yaw_deg)
+    c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    out: list[dict] = []
+    for name, spec in PANEL_FACES.items():
+        pts = arr[list(spec["indices"])]
+        normal = rot @ np.asarray(spec["normal"], float)
+        center = pts.mean(axis=0)
+        facing = float(np.dot(cam - center, normal))
+        if facing > float(eps):
+            out.append({"name": name, "normal": normal.tolist(),
+                        "points": pts.copy(), "facing": facing})
+    return out
+
+
+def rasterize_face_polygons(polygons, shape) -> np.ndarray:
+    """Union of projected face quadrilaterals as a boolean mask."""
+    h, w = int(shape[0]), int(shape[1])
+    if h <= 0 or w <= 0:
+        raise ValueError("shape must be positive")
+    mask = np.zeros((h, w), np.uint8)
+    for poly in polygons:
+        arr = np.asarray(poly, float)
+        if arr.shape != (4, 2) or not np.isfinite(arr).all():
+            raise ValueError("each face polygon must be a finite (4, 2)")
+        cv2.fillPoly(mask, [np.round(arr).astype(np.int32)], 1)
+    return mask.astype(bool)
+
+
+def mask_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """Pixel IoU of two boolean masks with the same shape."""
+    ma, mb = np.asarray(a, bool), np.asarray(b, bool)
+    if ma.shape != mb.shape:
+        raise ValueError("masks must have the same shape")
+    union = int(np.count_nonzero(ma | mb))
+    if union == 0:
+        return 0.0
+    return float(np.count_nonzero(ma & mb) / union)
+
+
+def largest_blob(mask: np.ndarray) -> tuple[np.ndarray, int] | None:
+    """Largest 8-connected component and its area, or ``None``."""
+    m = np.asarray(mask, bool)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        m.astype(np.uint8), connectivity=8)
+    if n <= 1:
+        return None
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    k = int(np.argmax(areas)) + 1
+    area = int(areas[k - 1])
+    if area < MIN_TARGET_AREA_PX:
+        return None
+    return labels == k, area
+
+
+def outer_contour(mask: np.ndarray) -> np.ndarray | None:
+    """Largest external contour as ``(N, 2)`` float points, or ``None``."""
+    m = np.asarray(mask, bool).astype(np.uint8)
+    contours, _ = cv2.findContours(
+        m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    if len(contour) < 3:
+        return None
+    return contour.reshape(-1, 2).astype(float)
+
+
+def _signed_area(contour: np.ndarray) -> float:
+    u, v = contour[:, 0], contour[:, 1]
+    return 0.5 * float(np.sum(u * np.roll(v, -1) - np.roll(u, -1) * v))
+
+
+def _ccw_contour(contour: np.ndarray) -> np.ndarray:
+    arr = np.asarray(contour, float)
+    if arr.ndim != 2 or arr.shape[1] != 2 or len(arr) < 3:
+        raise ValueError("contour must be an (N, 2) array")
+    if not np.isfinite(arr).all():
+        raise ValueError("contour must be finite")
+    return arr[::-1].copy() if _signed_area(arr) < 0 else arr
+
+
+def _arc_support_indices(contour: np.ndarray) -> list[int]:
+    u, v = contour[:, 0], contour[:, 1]
+    return [int(np.argmin(u + v)), int(np.argmin(v - u)),
+            int(np.argmax(u + v)), int(np.argmax(v - u))]
+
+
+def _arc_points(contour: np.ndarray, start: int, stop: int) -> np.ndarray:
+    if stop >= start:
+        return contour[start:stop + 1]
+    return np.vstack([contour[start:], contour[:stop + 1]])
+
+
+def contour_arc_distances(observed: np.ndarray,
+                          predicted: np.ndarray) -> np.ndarray | None:
+    """Four symmetric Chamfer distances (pixels) between contour arcs.
+
+    Both contours are oriented CCW, split at their four diagonal support
+    points, and compared arc-by-arc.  ``None`` means degenerate input;
+    the fit must turn that into the pre-registered fixed penalty.
+    """
+    try:
+        obs = _ccw_contour(observed)
+        pred = _ccw_contour(predicted)
+    except ValueError:
+        return None
+    if len(obs) < MIN_CONTOUR_POINTS or len(pred) < MIN_CONTOUR_POINTS:
+        return None
+    obs_support = _arc_support_indices(obs)
+    pred_support = _arc_support_indices(pred)
+    if len(set(obs_support)) < 4 or len(set(pred_support)) < 4:
+        return None
+    obs_support.sort()
+    pred_support.sort()
+    obs_tree, pred_tree = cKDTree(obs), cKDTree(pred)
+    out = []
+    for k in range(4):
+        a0, a1 = obs_support[k], obs_support[(k + 1) % 4]
+        b0, b1 = pred_support[k], pred_support[(k + 1) % 4]
+        arc_obs = _arc_points(obs, a0, a1)
+        arc_pred = _arc_points(pred, b0, b1)
+        if len(arc_obs) < MIN_ARC_POINTS or len(arc_pred) < MIN_ARC_POINTS:
+            return None
+        d_op = float(np.median(pred_tree.query(arc_obs)[0]))
+        d_po = float(np.median(obs_tree.query(arc_pred)[0]))
+        out.append(0.5 * (d_op + d_po))
+    return np.asarray(out, float)
 
 
 def blue_mask(rgb: np.ndarray) -> np.ndarray:
