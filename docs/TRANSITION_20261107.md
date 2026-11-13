@@ -342,7 +342,8 @@ git push origin HEAD
   结论是“需更强迁移信号，不是更多同质数据”。解阻顺序：先完成独立
   物理标定（Stage 1 live 已执行，判 `NOT_IDENTIFIED`；针孔子集把
   `fx` 约束到 ~1%、姿态留出通过，但 `cx/gz` 仍相关，无竖直标靶/
-  跨站点留出；Stage 2 需新 live 授权），再复核真值链，
+  跨站点留出；Stage 2 已执行，判 `NOT_IDENTIFIED/site_holdout`），
+  再复核真值链，
   再定残差协议，再评估多站点留出/域适应，最后才 P4。不训练/评测/
   晋级。见 `T16_P4_ENTRY_ASSESSMENT_20261112.md` 与
   `T16_CALIBRATION_LIVE_RESULT_20261112.md`。
@@ -376,14 +377,20 @@ git push origin HEAD
   （声明 639.08）、`gz=+0.314 m`，姿态留出 0.021–0.034 m；
   ±10% `fx` 剖面翻倍、±20% 3.6–5.0×，脊明显变陡但未达预注册门。
   `cx` 仍 +9/+15 px、无竖直标靶/跨站点留出；R-5 仍 UNKNOWN。
-  Stage 2 未授权、未执行。失败批 `attempt_trnsgg7y`（0 帧）保留。
+  失败批 `attempt_trnsgg7y`（0 帧）保留。
   见 `T16_CALIBRATION_LIVE_RESULT_20261112.md`。
-- 标定 Stage 2 离线准备（**未授权、未执行，2026-11-12**）：预注册草案
-  `T16_CALIBRATION_STAGE2_PREREG_20261112.md` 冻结了 4 站点 × 12 姿态
-  × 4 视角（`front_main`/`front_narrow`/`cal_high`/`cal_roll`）的
-  留一站判据；`cal_high`/`cal_roll` 只进 `CALIBRATION_RING`，生产
-  八相机环不变；采集 `--site`、拟合 `--attempts` 与留一站验证已
-  实现并通过离线测试。未启动 BeamNG。
+- 独立物理标定 Stage 2（**预注册、live，2026-11-12/13**）：4 站
+  （S1/S2/S3/P）× 12 姿态 × 4 视角 × 2 帧 = **384 帧**，四站均
+  `EVIDENCE_READY`、engine 已清理、TOD 12:00 读回匹配；可用 360 个
+  线位样本（每站 90，6 个 `cal_roll` 边缘样本/站按预注册规则丢弃）。
+  按预注册判 **`NOT_IDENTIFIED/site_holdout`**：全数据中位 0.0715 m/
+  最大 2.5778 m；留一站中位 0.0704–0.0720、最大 2.56–2.58；主因是
+  `cal_roll` +2 m 右线样本（四站同姿态漂移 0.7→2.1 m，`fx` 顶到
+  +25% 上界）。事后三视角（排除 `cal_roll`，非预注册）留一站四折
+  通过（中位 0.0151–0.0223、最大 0.0437–0.0950），但留姿态最大
+  0.1039–0.1127、前视角 `fx` 剖面 1.16–1.52×，同判据下仍
+  `NOT_IDENTIFIED`。R-5 仍 UNKNOWN，P4 不进入。见
+  `T16_CALIBRATION_STAGE2_RESULT_20261112.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

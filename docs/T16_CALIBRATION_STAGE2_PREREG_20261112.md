@@ -1,14 +1,14 @@
 # T16 独立物理标定 Stage 2 预注册（2026-11-12）
 
-> 状态：**采集已按本预注册执行（2026-11-12，用户授权 live）；
-> 联合拟合未完成（求解器运行时间问题，已中止，未写盘、无 verdict）**。
-> 模型、判据与样本预算均未改动。Stage 1
+> 状态：**已按本预注册执行（采集 2026-11-12，用户授权 live；联合
+> 拟合 2026-11-13）**。模型、判据与样本预算均未改动；预注册判定为
+> **`NOT_IDENTIFIED`，`reason=site_holdout`**，详见
+> `T16_CALIBRATION_STAGE2_RESULT_20261112.md`。Stage 1
 > （`T16_CALIBRATION_LIVE_RESULT_20261112.md`）按预注册判据为
-> `NOT_IDENTIFIED`。本文定义 Stage 2 的采集、模型、判据与边界；
-> 结果文档待联合拟合完成后补写。本轮只写
-> `logs/m5_seg/calibration_live/` 与 `proving_diagnostics/`，不写池、
-> 不重导出、不改门禁/阈值/模型、不训练/评测/晋级。§6 的采集命令
-> 形式在采集后做过一次 CLI 勘误（见该节），判据未因此改动。
+> `NOT_IDENTIFIED`。本文定义 Stage 2 的采集、模型、判据与边界。
+> 本轮只写 `logs/m5_seg/calibration_live/` 与 `proving_diagnostics/`，
+> 不写池、不重导出、不改门禁/阈值/模型、不训练/评测/晋级。§6 的
+> 采集命令形式在采集后做过一次 CLI 勘误（见该节），判据未因此改动。
 
 ## 1. 为什么需要 Stage 2
 
@@ -196,9 +196,9 @@ Stage 1 的“留一视角预测独立内参”判据作废；这是设计修正
 - 采集：`logs/m5_seg/calibration_live/<attempt>/`（4 站，gitignored）；
 - 拟合：
   `logs/m5_seg/proving_diagnostics/calibration_stage2_fit_20261112.json`
-  （本次未生成：进程在留一视角折中止，未写盘）；
-- 结果：`T16_CALIBRATION_STAGE2_RESULT_20261112.md`（联合拟合完成
-  后写；本次未生成）；
+  （预注册四视角）；事后三视角诊断另写
+  `calibration_stage2_fit_noroll_20261112.json`，不参与判定；
+- 结果：`T16_CALIBRATION_STAGE2_RESULT_20261112.md`；
 - 代码：
   - `beamng_autopilot/vision/ring.py`：`CALIBRATION_RING`、
     `_rolled_mount`（标定专用，不改生产 `CAMERA_RING`）；
