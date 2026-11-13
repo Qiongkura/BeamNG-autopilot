@@ -59,6 +59,22 @@ FIT_TOL = 1e-9
 # below the 1e-4 m sample resolution.
 PROFILE_MAX_NFEV = 200
 PROFILE_TOL = 1e-6
+# Stage 2c measurement gate (pre-registered in
+# docs/T16_CALIBRATION_STAGE2C_PREREG_20261113.md).  It rejects
+# frame-level bimodal paint associations before fitting; it never sees
+# fit residuals.  Default off so historical Stage 1/2/2b replays keep
+# their exact sample set.
+GATE_MIN_NODES = 4
+GATE_CLUSTER_GAP_M = 1.0
+GATE_MIN_MINORITY_SHARE = 0.10
+GATE_NODE_MAD_MAX_M = 0.20
+GATE_NODE_RANGE_MAX_M = 0.75
+GATE_MIN_FRAMES = 2
+GATE_FRAME_AGREEMENT_M = 0.30
+GATE_MIN_ACCEPT_RATE = 0.75
+GATE_MIN_ACCEPTED_POSES = 8
+GATE_MIN_ACCEPTED_SAMPLES = 16
+GATE_MIN_GROUP_SAMPLES = 24
 
 
 def _sha256(path: Path) -> str:
@@ -235,7 +251,77 @@ def measure(sample: dict, params: dict) -> float | None:
     return float(np.median(vals)) if vals else None
 
 
-def load_attempt(attempt: Path, site: str | None = None) -> tuple[list[dict], dict, dict]:
+def _gate_constants() -> dict:
+    return {
+        "min_nodes": GATE_MIN_NODES,
+        "cluster_gap_m": GATE_CLUSTER_GAP_M,
+        "min_minority_share": GATE_MIN_MINORITY_SHARE,
+        "node_mad_max_m": GATE_NODE_MAD_MAX_M,
+        "node_range_max_m": GATE_NODE_RANGE_MAX_M,
+        "min_frames": GATE_MIN_FRAMES,
+        "frame_agreement_m": GATE_FRAME_AGREEMENT_M,
+        "min_accept_rate": GATE_MIN_ACCEPT_RATE,
+        "min_accepted_poses": GATE_MIN_ACCEPTED_POSES,
+        "min_accepted_samples": GATE_MIN_ACCEPTED_SAMPLES,
+        "min_group_samples": GATE_MIN_GROUP_SAMPLES,
+    }
+
+
+def _gate_sample(sample: dict) -> dict:
+    """Stage 2c visibility/unimodality gate for one frame.
+
+    Uses declared intrinsics/extrinsics only (params={}), so the gate is
+    independent of the fitted model.  It returns the line value and the
+    node statistics that produced the decision; rejecting a frame is a
+    measurement-quality decision, not a residual threshold.
+    """
+    world = back_project(sample["rec"], sample["view"], {},
+                         sample["pixels"], sample["z_plane"])
+    node_xy = sample["nodes"][:, :2]
+    lat = (world[:, :2] - node_xy[sample["pixel_node"]]) @ sample["normal"]
+    medians, mads = [], []
+    reason = None
+    for k in np.unique(sample["pixel_node"]):
+        v = lat[(sample["pixel_node"] == k) & np.isfinite(lat)]
+        if len(v) < MIN_PIXELS_PER_NODE:
+            reason = "few_pixels"
+            break
+        med = float(np.median(v))
+        mad = float(np.median(np.abs(v - med)))
+        medians.append(med)
+        mads.append(mad)
+        if mad > GATE_NODE_MAD_MAX_M:
+            reason = "node_mad"
+            break
+        sv = np.sort(v)
+        if len(sv) > 1:
+            gaps = np.diff(sv)
+            gi = int(np.argmax(gaps))
+            minority = min(gi + 1, len(sv) - gi - 1) / len(sv)
+            if (float(gaps[gi]) >= GATE_CLUSTER_GAP_M
+                    and minority >= GATE_MIN_MINORITY_SHARE):
+                reason = "bimodal_node"
+                break
+    node_range = (max(medians) - min(medians)) if medians else None
+    if reason is None and len(medians) < GATE_MIN_NODES:
+        reason = "too_few_nodes"
+    if reason is None and node_range is not None \
+            and node_range > GATE_NODE_RANGE_MAX_M:
+        reason = "node_range"
+    return {
+        "ok": reason is None,
+        "reason": reason or "ok",
+        "value": (float(np.median(medians)) if medians and reason is None
+                  else None),
+        "node_range": node_range,
+        "node_mad_max": (max(mads) if mads else None),
+        "n_nodes": len(medians),
+    }
+
+
+def load_attempt(attempt: Path, site: str | None = None,
+                 measurement_gate: bool = False
+                 ) -> tuple[list[dict], dict, dict]:
     attempt = Path(attempt)
     if site is None:
         manifest = attempt / "attempt_manifest.json"
@@ -269,23 +355,59 @@ def load_attempt(attempt: Path, site: str | None = None) -> tuple[list[dict], di
         by_pose_role.setdefault((pi, rec["role"]), []).append(rec)
 
     samples, errors = [], []
+    gate_samples: list[dict] = []
     for (pi, role), recs in sorted(by_pose_role.items()):
         view = declared_view(recs[0])
         for line_role, line in lines.items():
             per_frame = []
+            frame_gate = []
             for rec in recs:
                 sample = _precompute(rec, line, view)
                 if sample is None:
+                    frame_gate.append({"frame": rec["file"],
+                                       "reason": "no_sample"})
                     continue
-                val = measure(sample, {})
-                if val is not None:
-                    per_frame.append((val, sample))
-            if len(per_frame) < MIN_FRAMES:
-                errors.append({"pose_index": pi, "role": role,
-                               "line_role": line_role,
-                               "error": "insufficient_measurements"})
-                continue
+                if measurement_gate:
+                    gate = _gate_sample(sample)
+                    if not gate["ok"]:
+                        frame_gate.append({
+                            "frame": rec["file"], "reason": gate["reason"],
+                            "node_range": gate["node_range"],
+                            "node_mad_max": gate["node_mad_max"],
+                        })
+                        continue
+                    val = gate["value"]
+                else:
+                    val = measure(sample, {})
+                if val is None:
+                    frame_gate.append({"frame": rec["file"],
+                                       "reason": "no_value"})
+                    continue
+                per_frame.append((val, sample))
+                if measurement_gate:
+                    frame_gate.append({"frame": rec["file"],
+                                       "reason": "ok"})
+            min_frames = GATE_MIN_FRAMES if measurement_gate else MIN_FRAMES
+            reason = None
+            if len(per_frame) < min_frames:
+                reason = ("insufficient_gate_frames" if measurement_gate
+                          else "insufficient_measurements")
             vals = [v for v, _ in per_frame]
+            if reason is None and measurement_gate and vals \
+                    and max(vals) - min(vals) > GATE_FRAME_AGREEMENT_M:
+                reason = "frame_disagreement"
+            if reason is not None:
+                errors.append({"pose_index": pi, "role": role,
+                               "line_role": line_role, "error": reason})
+                if measurement_gate:
+                    gate_samples.append({
+                        "site": site, "pose_index": pi, "role": role,
+                        "line_role": line_role, "accepted": False,
+                        "reason": reason, "n_frames": len(recs),
+                        "n_gate_ok": len(per_frame),
+                        "frame_gate": frame_gate,
+                    })
+                continue
             samples.append({
                 "site": site,
                 "pose_index": pi, "role": role, "line_role": line_role,
@@ -296,8 +418,19 @@ def load_attempt(attempt: Path, site: str | None = None) -> tuple[list[dict], di
                 "pose_lateral_m": recs[0]["pose_lateral_m"],
                 "pose_yaw_deg": recs[0]["pose_yaw_deg"],
             })
-    return samples, cal, {"errors": errors, "n_frames": len(by_pose_role),
-                          "site": site}
+            if measurement_gate:
+                gate_samples.append({
+                    "site": site, "pose_index": pi, "role": role,
+                    "line_role": line_role, "accepted": True,
+                    "reason": "ok", "n_frames": len(recs),
+                    "n_gate_ok": len(per_frame),
+                    "frame_gate": frame_gate,
+                })
+    meta = {"errors": errors, "n_frames": len(by_pose_role), "site": site}
+    if measurement_gate:
+        meta["gate"] = {"enabled": True, "constants": _gate_constants(),
+                        "samples": gate_samples}
+    return samples, cal, meta
 
 
 def _keys(samples: list[dict]) -> list[str]:
@@ -509,6 +642,63 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
         "center": lambda s: (s["pose_lateral_m"] == 0
                              and s["pose_yaw_deg"] == 0),
     }
+    # Stage 2c gate accounting.  The loader drops rejected samples, so
+    # this summary is the only place that shows what the gate removed.
+    gate_meta = load_meta.get("gate") or {}
+    gate_summary = None
+    gate_ok = True
+    if gate_meta.get("enabled"):
+        by_site_role_line: dict = {}
+        reject_reasons: dict[str, int] = {}
+        for row in gate_meta.get("samples") or []:
+            site = str(row.get("site") or "unknown")
+            role = str(row["role"])
+            line = str(row["line_role"])
+            rec = (by_site_role_line.setdefault(site, {})
+                   .setdefault(role, {})
+                   .setdefault(line, {"attempted": 0, "accepted": 0}))
+            rec["attempted"] += 1
+            if row.get("accepted"):
+                rec["accepted"] += 1
+            else:
+                reason = str(row.get("reason") or "unknown")
+                reject_reasons[reason] = reject_reasons.get(reason, 0) + 1
+        by_site_role: dict = {}
+        for site, role_map in by_site_role_line.items():
+            by_site_role[site] = {}
+            for role, line_map in role_map.items():
+                attempted = sum(v["attempted"] for v in line_map.values())
+                accepted = sum(v["accepted"] for v in line_map.values())
+                rate = accepted / attempted if attempted else 0.0
+                by_site_role[site][role] = {
+                    "attempted": attempted, "accepted": accepted,
+                    "rate": rate,
+                }
+                if (accepted < GATE_MIN_ACCEPTED_SAMPLES
+                        or rate < GATE_MIN_ACCEPT_RATE):
+                    gate_ok = False
+                for line, rec in line_map.items():
+                    rec["rate"] = (rec["accepted"] / rec["attempted"]
+                                   if rec["attempted"] else 0.0)
+                    if (rec["accepted"] < GATE_MIN_ACCEPTED_POSES
+                            or rec["rate"] < GATE_MIN_ACCEPT_RATE):
+                        gate_ok = False
+        pose_group_accepted = {
+            name: sum(1 for s in samples if pred(s))
+            for name, pred in groups.items()
+        }
+        if any(n < GATE_MIN_GROUP_SAMPLES
+               for n in pose_group_accepted.values()):
+            gate_ok = False
+        gate_summary = {
+            "enabled": True,
+            "constants": gate_meta.get("constants"),
+            "by_site_role_line": by_site_role_line,
+            "by_site_role": by_site_role,
+            "pose_group_accepted": pose_group_accepted,
+            "reject_reasons": reject_reasons,
+            "pass": gate_ok,
+        }
     pose_holds = {}
     for name, pred in groups.items():
         train = [i for i, s in enumerate(samples) if not pred(s)]
@@ -606,6 +796,9 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
     elif site_holds and not coverage_ok:
         verdict = "UNKNOWN"
         reason = "insufficient_site_poses"
+    elif gate_summary is not None and not gate_ok:
+        verdict = "UNKNOWN"
+        reason = "insufficient_measurement_quality"
     elif site_holds and not site_ok:
         verdict = "NOT_IDENTIFIED"
         reason = "site_holdout"
@@ -681,6 +874,7 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
         } if site_holds else {}),
         "fx_profile": profile,
         "gz_range": gz_range,
+        "measurement_gate": gate_summary,
         "partial_identification": partial,
         "verdict": {"verdict": verdict, "reason": reason},
     }
@@ -688,8 +882,10 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
     return payload
 
 
-def run(attempt: Path, roles_filter: list[str] | None = None) -> dict:
-    samples, cal, load_meta = load_attempt(attempt)
+def run(attempt: Path, roles_filter: list[str] | None = None,
+        measurement_gate: bool = False) -> dict:
+    samples, cal, load_meta = load_attempt(
+        attempt, measurement_gate=measurement_gate)
     return _analyze(samples, cal, load_meta, roles_filter,
                     {"attempt": str(attempt)},
                     "docs/T16_CALIBRATION_LIVE_PREREG_20261112.md")
@@ -730,7 +926,8 @@ def _attempt_ready(attempt: Path) -> dict:
 
 def run_multi(attempts: list[Path],
               roles_filter: list[str] | None = None,
-              prereg: str | None = None) -> dict:
+              prereg: str | None = None,
+              measurement_gate: bool = False) -> dict:
     """Fit one model across several site attempts (Stage 2)."""
     if len(attempts) < 2:
         raise SystemExit("跨站点拟合至少需要两个 attempt")
@@ -744,7 +941,8 @@ def run_multi(attempts: list[Path],
     for attempt in attempts:
         attempt_results.append({"attempt": str(attempt),
                                 **_attempt_ready(attempt)})
-        part, cal, load_meta = load_attempt(attempt)
+        part, cal, load_meta = load_attempt(
+            attempt, measurement_gate=measurement_gate)
         if roles_filter:
             part = [s for s in part if s["role"] in roles_filter]
         if not part:
@@ -785,10 +983,20 @@ def run_multi(attempts: list[Path],
         "sites": sites,
         "attempt_results": attempt_results,
     }
+    if measurement_gate:
+        combined_load["gate"] = {
+            "enabled": True,
+            "constants": _gate_constants(),
+            "samples": [row for m in load_metas
+                        for row in ((m.get("gate") or {}).get("samples") or [])],
+        }
     if prereg is None:
-        prereg = ("docs/T16_CALIBRATION_STAGE2B_PREREG_20261113.md"
-                  if "cal_low" in declared_roles
-                  else "docs/T16_CALIBRATION_STAGE2_PREREG_20261112.md")
+        if measurement_gate:
+            prereg = "docs/T16_CALIBRATION_STAGE2C_PREREG_20261113.md"
+        elif "cal_low" in declared_roles:
+            prereg = "docs/T16_CALIBRATION_STAGE2B_PREREG_20261113.md"
+        else:
+            prereg = "docs/T16_CALIBRATION_STAGE2_PREREG_20261112.md"
     return _analyze(samples, combined_cal, combined_load, roles_filter,
                     {"attempts": [str(p) for p in attempts]}, prereg)
 
@@ -804,10 +1012,14 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--prereg", default=None,
                     help="写入 JSON 的预注册路径（默认按 cal_low 自动选择）")
+    ap.add_argument("--measurement-gate", action="store_true",
+                    help="启用 Stage 2c 可见性/单峰性测量门（拟合前拒样本）")
     args = ap.parse_args()
     out = _check_out_path(args.out)
-    payload = (run(args.attempt, args.roles) if args.attempt
-               else run_multi(args.attempts, args.roles, args.prereg))
+    payload = (run(args.attempt, args.roles, args.measurement_gate)
+               if args.attempt
+               else run_multi(args.attempts, args.roles, args.prereg,
+                              args.measurement_gate))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")
