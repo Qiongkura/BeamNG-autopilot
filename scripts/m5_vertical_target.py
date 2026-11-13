@@ -66,6 +66,25 @@ PANEL_ASSETS: dict[str, dict] = {
         "blue_material": "si_metal_roof-material",
         "blue_normal_z_max": 0.5,
     },
+    # Stage 3f: a uniform blue calibration face built from a shipped
+    # unit cube.  The DAE itself is white; the scene applies the shipped
+    # instance-color path to paint it blue.  The scaled local AABB below
+    # is what panel_pose/panel_corners and the mesh observation use.
+    "uniform_blue_panel_v1": {
+        "shape": "art/shapes/material_preview/cube_1m.dae",
+        "scale": (3.2, 0.4, 2.6),
+        "min": (-1.6, -0.2, 0.0),
+        "max": (1.6, 0.2, 2.6),
+        "mesh_zip": "content/art_shapes.zip",
+        "mesh_path": "art/shapes/material_preview/cube_1m.dae",
+        "mesh_sha256": ("8beb3183a2cdbd8ff83bef45519e2c0cb81c395"
+                        "d71e4427f82c132a8b7e81122"),
+        "mesh_geometries": ("cube_1m_c70_001-mesh",),
+        "blue_material": "BlankWhite-material",
+        "blue_normal_z_max": 1.0,
+        "instance_color": "0 0 1 1",
+        "use_instance_render_data": True,
+    },
 }
 DEFAULT_PANEL_ASSET = "modular_01_blue"
 
@@ -296,12 +315,16 @@ def load_panel_mesh(asset: str = DEFAULT_PANEL_ASSET,
                 materials.append(mat)
     if not triangles:
         raise ValueError(f"no usable triangles for asset: {asset}")
+    scale = np.asarray(spec.get("scale") or (1.0, 1.0, 1.0), float)
+    if scale.shape != (3,) or not np.isfinite(scale).all() or (scale <= 0).any():
+        raise ValueError(f"bad mesh scale for asset: {asset}")
     return {
         "asset": asset,
         "sha256": digest,
-        "triangles": np.asarray(triangles, float),
+        "triangles": np.asarray(triangles, float) * scale[None, None, :],
         "materials": np.asarray(materials),
         "geometries": tuple(sorted(wanted)),
+        "scale": tuple(float(v) for v in scale),
         "blue_material": str(spec["blue_material"]),
         "blue_normal_z_max": float(spec["blue_normal_z_max"]),
     }

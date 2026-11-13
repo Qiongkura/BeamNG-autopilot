@@ -253,6 +253,20 @@ def test_panel_mesh_visible_uses_blue_material_and_side_normal():
     assert not bool(vis["blue"][-1])
 
 
+def test_uniform_blue_panel_asset_matches_scaled_cube():
+    m = _mod()
+    spec = m.PANEL_ASSETS["uniform_blue_panel_v1"]
+    sx, sy, sz = spec["scale"]
+    assert np.allclose(spec["min"], (-sx / 2, -sy / 2, 0.0))
+    assert np.allclose(spec["max"], (sx / 2, sy / 2, sz))
+    corners = m.panel_corners(np.zeros(3), 0.0, "uniform_blue_panel_v1")
+    assert np.allclose(corners.min(axis=0), spec["min"])
+    assert np.allclose(corners.max(axis=0), spec["max"])
+    assert spec["blue_material"] == "BlankWhite-material"
+    assert spec["blue_normal_z_max"] == 1.0
+    assert spec["instance_color"] == "0 0 1 1"
+
+
 def test_load_panel_mesh_checks_sha_and_reads_zip(tmp_path, monkeypatch):
     m = _mod()
     dae = b"""<?xml version='1.0' encoding='utf-8'?>
@@ -282,11 +296,17 @@ stride='3'><param name='X' type='float'/><param name='Y' type='float'/>
         "mesh_geometries": ("Mesh_3424-mesh",),
         "blue_material": "si_metal_roof-material",
         "blue_normal_z_max": 0.5,
+        "scale": (2.0, 0.5, 3.0),
     }
     monkeypatch.setitem(m.PANEL_ASSETS, "synthetic_panel", spec)
     mesh = m.load_panel_mesh("synthetic_panel", beamng_home=home)
     assert mesh["triangles"].shape == (1, 3, 3)
     assert mesh["materials"][0] == "si_metal_roof-material"
+    # The mesh parser applies the declared scene scale, so the returned
+    # triangles match the asset's scaled local AABB.
+    assert np.allclose(mesh["triangles"][0],
+                       [[0, 0, 0], [2, 0, 0], [0, 0.5, 0]])
+    assert mesh["scale"] == (2.0, 0.5, 3.0)
     bad = dict(spec)
     bad["mesh_sha256"] = "0" * 64
     monkeypatch.setitem(m.PANEL_ASSETS, "bad_panel", bad)
