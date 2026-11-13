@@ -391,6 +391,13 @@ git push origin HEAD
   0.1039–0.1127、前视角 `fx` 剖面 1.16–1.52×，同判据下仍
   `NOT_IDENTIFIED`。R-5 仍 UNKNOWN，P4 不进入。见
   `T16_CALIBRATION_STAGE2_RESULT_20261112.md`。
+- 标定 Stage 2b 预注册（**未执行，2026-11-13**）：新增 `cal_low`
+  （z=0.8 m、pitch −6°）提供独立高度基线，排除未修复的 `cal_roll`；
+  4 站 × 12 姿态 × 4 视角 × 3 帧 = **576 帧**，门槛保持
+  0.05/0.10/2×/5%/2 px/0.05 m。`cal_low` 只进
+  `CALIBRATION_RING`，生产八相机环不变；采集/拟合命令与
+  `cal_low` 几何测试已离线准备。未启动 BeamNG。
+  见 `T16_CALIBRATION_STAGE2B_PREREG_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
