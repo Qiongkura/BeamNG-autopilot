@@ -138,20 +138,23 @@ def test_predicted_target_bbox_uses_fitted_intrinsics():
     assert shifted[0] - base[0] == pytest.approx(10.0, abs=1e-6)
 
 
-def _synthetic_sample(role, lat, fx, cx, ground_z=0.0):
+def _synthetic_sample(role, lat, fx, cx, ground_z=0.0, camera_dx=0.0):
     f = _fitmod()
     rec = _rec(role)
     view = f.declared_view(rec)
+    proj_view = dict(view)
+    proj_view["offset"] = np.asarray(view["offset"], float).copy()
+    proj_view["offset"][0] += float(camera_dx)
     nodes = np.array([[x, lat, ground_z]
                       for x in np.linspace(6.0, 24.0, 15)])
     params = {f"fx_{role}": fx, f"cx_{role}": cx}
-    u, v, ok = f.project(rec, view, params, nodes)
+    u, v, ok = f.project(rec, proj_view, params, nodes)
     assert ok.all()
     pixels, owner = [], []
     for k in range(len(nodes) - 1):
         for t in np.linspace(0.0, 1.0, 24):
             p = nodes[k] * (1 - t) + nodes[k + 1] * t
-            pu, pv, pok = f.project(rec, view, params, p[None, :])
+            pu, pv, pok = f.project(rec, proj_view, params, p[None, :])
             if pok[0]:
                 pixels.append([pu[0], pv[0]])
                 owner.append(k)
@@ -995,11 +998,15 @@ def test_analyze_target_pass_runs_fit_with_edge_residuals():
         "verdict": "UNKNOWN", "reason": "target_not_usable"}
 
 
-def _synthetic_target(role, pose_index, station, lateral, fx, cx):
+def _synthetic_target(role, pose_index, station, lateral, fx, cx,
+                      camera_dx=0.0):
     """Target sample whose observed box is the true projection."""
     f = _fitmod()
     rec = _rec(role)
     view = f.declared_view(rec)
+    proj_view = dict(view)
+    proj_view["offset"] = np.asarray(view["offset"], float).copy()
+    proj_view["offset"][0] += float(camera_dx)
     y = -float(lateral)
     corners = np.array([
         [station, y - 1.6, 0.0], [station, y + 1.6, 0.0],
@@ -1008,7 +1015,7 @@ def _synthetic_target(role, pose_index, station, lateral, fx, cx):
         [station + 0.2, y - 1.6, 2.6], [station + 0.2, y + 1.6, 2.6],
     ], float)
     params = {f"fx_{role}": fx, f"cx_{role}": cx}
-    observed = f._predicted_target_bbox(rec, view, params, corners)
+    observed = f._predicted_target_bbox(rec, proj_view, params, corners)
     assert observed is not None
     depth = f.bbox_depth(f.view_axes(rec, view, {})[0], corners)
     return {
@@ -1026,6 +1033,7 @@ def _target_primary_fixture():
     true = {role: (f._role_fx(role) * 0.97, 266.0 + 2 * i)
             for i, role in enumerate(roles)}
     gz = 0.15
+    camera_dx = -0.30
     poses = [(i, station, 0.0) for i, station in enumerate(
         (8.0, 10.0, 14.0, 18.0, 22.0, 26.0))]
     poses += [(6, 18.0, -2.0), (7, 18.0, 2.0)]
@@ -1034,14 +1042,16 @@ def _target_primary_fixture():
         for role in roles:
             fx, cx = true[role]
             targets.append(_synthetic_target(
-                role, pose_index, station, lateral, fx, cx))
+                role, pose_index, station, lateral, fx, cx,
+                camera_dx=camera_dx))
             for line_role, line_lat in (("left", 0.9), ("right", -2.7)):
                 samples.append({
                     "site": "S1", "pose_index": pose_index, "role": role,
                     "line_role": line_role, "value": 0.0,
                     "values": [0.0, 0.0],
                     "sample": _synthetic_sample(
-                        role, line_lat, fx, cx, ground_z=gz),
+                        role, line_lat, fx, cx, ground_z=gz,
+                        camera_dx=camera_dx),
                     "pose_station_m": station,
                     "pose_lateral_m": lateral,
                     "pose_yaw_deg": 0.0,
@@ -1051,22 +1061,24 @@ def _target_primary_fixture():
         "by_site_role": {}, "reject_reasons": {}, "failures": [],
         "constants": f._target_constants(f.TARGET_MEASUREMENT_SIZE),
     }
-    return f, roles, true, gz, samples, targets, summary
+    return f, roles, true, gz, camera_dx, samples, targets, summary
 
 
 def test_target_primary_recovers_fx_cx_gz_and_profile():
-    f, roles, true, gz, samples, targets, summary = \
+    f, roles, true, gz, camera_dx, samples, targets, summary = \
         _target_primary_fixture()
     payload = f._analyze_target_primary(
         samples, {"roles": roles}, {"errors": [], "n_frames": 96},
-        roles, ["S1"], {"attempt": "synthetic"}, "stage3l", targets,
-        summary, f.TARGET_MEASUREMENT_SIZE)
+        roles, ["S1"], {"attempt": "synthetic"}, "stage3m", targets,
+        summary, f.TARGET_MEASUREMENT_SIZE, lateral=True)
     params = payload["full_fit"]["params"]
     for role in roles:
         fx, cx = true[role]
         assert params[f"fx_{role}"] == pytest.approx(fx, rel=0.01)
         assert params[f"cx_{role}"] == pytest.approx(cx, abs=0.05)
     assert params["gz_off"] == pytest.approx(gz, abs=0.01)
+    assert params["cam_dx_off"] == pytest.approx(camera_dx, abs=0.01)
+    assert payload["n_params"] == 10
     assert payload["verdict"] == {
         "verdict": "UNKNOWN", "reason": "single_site_target_feasibility"}
     assert len(payload["pose_folds"]) == 8
@@ -1080,6 +1092,9 @@ def test_target_primary_recovers_fx_cx_gz_and_profile():
         min(starts, key=lambda s: s["cost"])["factor"]
     assert all(v <= 0.05 for v in
                payload["multi_start"]["fx_spread_ratio"].values())
+    assert payload["multi_start"]["cam_dx_spread_m"] <= 0.05
+    assert payload["cam_dx_range"] <= 0.05
+    assert payload["partial_identification"]["cam_dx_range"] <= 0.05
     groups = payload["validation_lines"]["groups"]
     assert groups["fit_center"]["n"] == 36
     assert groups["cal_low_center"]["n"] == 12
@@ -1088,13 +1103,13 @@ def test_target_primary_recovers_fx_cx_gz_and_profile():
 
 
 def test_target_primary_profile_refits_every_factor(monkeypatch):
-    f, roles, true, gz, samples, targets, _summary = \
+    f, roles, true, gz, camera_dx, samples, targets, _summary = \
         _target_primary_fixture()
     role = "front_main"
     full = {"params": {
         **{f"fx_{r}": true[r][0] for r in roles},
         **{f"cx_{r}": true[r][1] for r in roles},
-        "gz_off": gz,
+        "gz_off": gz, "cam_dx_off": camera_dx,
     }}
     calls = []
     original = f.least_squares
@@ -1107,7 +1122,7 @@ def test_target_primary_profile_refits_every_factor(monkeypatch):
     own_targets = [t for t in targets if t["role"] == role]
     profile = f._fx_profile_target_primary(
         samples, [role], full, own_targets,
-        line_keep=f._gz_line_keep(samples))
+        line_keep=f._gz_line_keep(samples), lateral=True)
     assert len(calls) == 10
     rows = profile[role]
     assert [r["factor"] for r in rows] == [
@@ -1131,10 +1146,12 @@ def test_fit_multistart_selects_lowest_cost(monkeypatch):
     monkeypatch.setattr(
         f, "predict", lambda _samples, _params: [0.0] * len(_samples))
     out = f.fit_multistart(
-        [{"pose_index": 0}], ["front_main"], targets=[], line_keep=set())
+        [{"pose_index": 0}], ["front_main"], targets=[], line_keep=set(),
+        lateral=True)
     assert out["selected_factor"] == 0.95
     assert out["starts"][1]["cost"] == min(s["cost"] for s in out["starts"])
     assert out["fx_spread_ratio"]["front_main"] > 0.05
+    assert out["starts"][0]["params"]["cam_dx_off"] == 0.0
 
 
 def test_size_target_residuals_use_three_metre_components():

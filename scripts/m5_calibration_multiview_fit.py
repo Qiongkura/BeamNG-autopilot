@@ -106,6 +106,10 @@ TARGET_MEASUREMENTS = (TARGET_MEASUREMENT_BBOX,
 # cal_low / lateral lines are validation-only.
 TARGET_PRIMARY_GZ_ROLES = ("front_main", "front_narrow", "cal_high")
 TARGET_PRIMARY_START_FACTORS = (1.0, 0.95, 1.05)
+# Stage 3m: shared lateral camera-mount offset.
+CAM_DX_PARAM = "cam_dx_off"
+CAM_DX_BOUND = 1.0
+CAM_DX_RANGE_MAX = 0.05
 
 
 def _sha256(path: Path) -> str:
@@ -156,7 +160,12 @@ def view_axes(rec: dict, view: dict, params: dict) -> tuple:
     fwd_w = np.array([np.cos(h), np.sin(h), 0.0])
     up_w = np.array([0.0, 0.0, 1.0])
     Rv = np.column_stack([right_w, fwd_w, up_w])
-    C = np.asarray(rec["pos"], float) + Rv @ np.asarray(view["offset"], float)
+    offset = np.asarray(view["offset"], float).copy()
+    # Stage 3m: one shared lateral mount offset for every camera.  The
+    # parameter is absent in Stage 1/2/3l models, so their geometry is
+    # unchanged.
+    offset[0] += float(params.get("cam_dx_off", 0.0))
+    C = np.asarray(rec["pos"], float) + Rv @ offset
     f0 = np.asarray(view["fwd"], float)
     u0 = np.asarray(view["up"], float)
     f0 = f0 / np.linalg.norm(f0)
@@ -1105,11 +1114,14 @@ def _keys(samples: list[dict]) -> list[str]:
 
 
 def _param_spec(roles: list[str], *, pitch: bool = False,
-                roll: bool = False) -> tuple[list[str], np.ndarray, np.ndarray, dict]:
+                roll: bool = False, lateral: bool = False
+                ) -> tuple[list[str], np.ndarray, np.ndarray, dict]:
     names, lo, hi, defaults = [], [], [], {}
     for role in roles:
         names += [f"fx_{role}", f"cx_{role}"]
     names.append("gz_off")
+    if lateral:
+        names.append(CAM_DX_PARAM)
     if pitch:
         names += [f"pitch_off_{r}" for r in roles]
     if roll:
@@ -1124,6 +1136,9 @@ def _param_spec(roles: list[str], *, pitch: bool = False,
             defaults[name] = WIDTH / 2.0
         elif name == "gz_off":
             lo.append(-0.5); hi.append(0.5); defaults[name] = 0.0
+        elif name == CAM_DX_PARAM:
+            lo.append(-CAM_DX_BOUND); hi.append(CAM_DX_BOUND)
+            defaults[name] = 0.0
         elif name.startswith("pitch_off_"):
             lo.append(-3.0); hi.append(3.0); defaults[name] = 0.0
         elif name.startswith("roll_off_"):
@@ -1145,13 +1160,14 @@ def predict(samples: list[dict], params: dict) -> list[float | None]:
 
 
 def fit(samples: list[dict], roles: list[str], *, pitch=False,
-        roll=False, train_index=None, init: dict | None = None,
+        roll=False, lateral=False, train_index=None, init: dict | None = None,
         targets: list[dict] | None = None,
         target_measurement: str = TARGET_MEASUREMENT_BBOX,
         line_keep: set[int] | None = None) -> dict:
     if target_measurement not in TARGET_MEASUREMENTS:
         raise ValueError(f"unknown target measurement: {target_measurement}")
-    names, lo, hi, defaults = _param_spec(roles, pitch=pitch, roll=roll)
+    names, lo, hi, defaults = _param_spec(
+        roles, pitch=pitch, roll=roll, lateral=lateral)
     p0 = np.array([defaults[n] for n in names], float)
     if init:
         p0 = np.clip(np.array([float(init.get(n, defaults[n]))
@@ -1239,9 +1255,10 @@ def fit_multistart(samples: list[dict], roles: list[str], *,
                    targets: list[dict],
                    target_measurement: str = TARGET_MEASUREMENT_SIZE,
                    line_keep: set[int] | None = None,
+                   lateral: bool = False,
                    factors=TARGET_PRIMARY_START_FACTORS) -> dict:
     """Fit from declared/0.95x/1.05x fx and keep the lowest-cost start."""
-    names, _lo, _hi, defaults = _param_spec(roles)
+    names, _lo, _hi, defaults = _param_spec(roles, lateral=lateral)
     starts = []
     for factor in factors:
         init = {n: defaults[n] for n in names}
@@ -1249,7 +1266,7 @@ def fit_multistart(samples: list[dict], roles: list[str], *,
             init[f"fx_{role}"] = defaults[f"fx_{role}"] * float(factor)
         rec = fit(samples, roles, init=init, targets=targets,
                   target_measurement=target_measurement,
-                  line_keep=line_keep)
+                  line_keep=line_keep, lateral=lateral)
         starts.append({
             "factor": float(factor),
             "status": rec.get("status"),
@@ -1405,8 +1422,9 @@ def _fx_profile_target_primary(
         samples: list[dict], roles: list[str], full: dict,
         targets: list[dict],
         target_measurement: str = TARGET_MEASUREMENT_SIZE,
-        line_keep: set[int] | None = None) -> dict:
-    """Stage 3l profile: refit cx/gz at every factor, including 1.0.
+        line_keep: set[int] | None = None,
+        lateral: bool = False) -> dict:
+    """Stage 3l/3m profile: refit cx/gz (and dx) at every factor.
 
     The reported statistic is the median of |eligible line residual| plus
     |target size/centre residual|; both components are unweighted metres.
@@ -1415,8 +1433,10 @@ def _fx_profile_target_primary(
     if line_keep is None:
         line_keep = _gz_line_keep(samples)
     out = {}
-    names, lo, hi, _ = _param_spec(roles)
+    names, lo, hi, _ = _param_spec(roles, lateral=lateral)
     keep = [names.index("gz_off")]
+    if lateral:
+        keep.append(names.index(CAM_DX_PARAM))
     for role in roles:
         base_fx = full["params"][f"fx_{role}"]
         keep_role = [names.index(f"cx_{role}")] + keep
@@ -1668,8 +1688,9 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
                             sites: list[str], source: dict, prereg: str,
                             targets: list[dict],
                             target_summary: dict,
-                            target_measurement: str) -> dict:
-    """Stage 3l target-primary fit: size/centre + centre-line gz."""
+                            target_measurement: str,
+                            lateral: bool = False) -> dict:
+    """Stage 3l/3m target-primary fit: size/centre + centre lines."""
     missing_roles = [r for r in (cal.get("roles") or roles)
                      if r not in roles]
     line_keep = _gz_line_keep(samples)
@@ -1683,7 +1704,8 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
             prereg, "target_feasibility_without_center_lines")
     full = fit_multistart(
         samples, roles, targets=targets,
-        target_measurement=target_measurement, line_keep=line_keep)
+        target_measurement=target_measurement, line_keep=line_keep,
+        lateral=lateral)
     if full.get("status") in ("empty", "unknown_missing"):
         raise SystemExit(f"target-primary 全数据拟合失败: {full.get('status')}")
 
@@ -1707,7 +1729,7 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
         rec = fit(samples, roles, train_index=train,
                   init=full["params"], targets=train_targets,
                   target_measurement=target_measurement,
-                  line_keep=line_keep)
+                  line_keep=line_keep, lateral=lateral)
         stats = (_target_component_stats(held_targets, rec["params"])
                  if rec.get("params") else None)
         pose_folds[str(pose)] = {
@@ -1746,11 +1768,17 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
                       for r in roles)
     gz_range = param_ranges.get("gz_off")
     gz_range_ok = gz_range is not None and gz_range <= GZ_RANGE_MAX
-    param_ok = bool(fx_range_ok and cx_range_ok and gz_range_ok)
+    dx_range = param_ranges.get(CAM_DX_PARAM) if lateral else None
+    dx_range_ok = (not lateral
+                   or (dx_range is not None
+                       and dx_range <= CAM_DX_RANGE_MAX))
+    param_ok = bool(fx_range_ok and cx_range_ok and gz_range_ok
+                    and dx_range_ok)
 
     profile = _fx_profile_target_primary(
         samples, roles, full, targets,
-        target_measurement=target_measurement, line_keep=line_keep)
+        target_measurement=target_measurement, line_keep=line_keep,
+        lateral=lateral)
     profile_5 = {}
     fx_ok = True
     for role, rows in profile.items():
@@ -1762,10 +1790,17 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
     spread = full.get("fx_spread_ratio") or {}
     starts = full.get("starts") or []
     valid_starts = sum(1 for s in starts if s.get("params"))
+    dx_starts = [float(s["params"][CAM_DX_PARAM]) for s in starts
+                 if s.get("params") and CAM_DX_PARAM in s["params"]]
+    dx_spread = ((max(dx_starts) - min(dx_starts))
+                 if len(dx_starts) >= 2 else None)
     spread_ok = (valid_starts == len(TARGET_PRIMARY_START_FACTORS)
                  and bool(spread)
                  and all(v is not None and v <= 0.05
-                         for v in spread.values()))
+                         for v in spread.values())
+                 and (not lateral
+                      or (dx_spread is not None
+                          and dx_spread <= CAM_DX_RANGE_MAX)))
     bound_hit = list(full.get("bound_hit") or [])
     for fold in pose_folds.values():
         bound_hit.extend(fold.get("bound_hit") or [])
@@ -1785,9 +1820,10 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
         "components": target_stats,
         "weighted_median_m": weighted_med,
         "weighted_max_m": weighted_max,
-        "note": ("Stage 3l 目标残差：宽/高/中心 u，单位米；判据用未加权值，"
-                 "拟合内部乘权重 0.5。v 中心不进入拟合。"),
+        "note": ("Stage 3l/3m 目标残差：宽/高/中心 u，单位米；判据用"
+                 "未加权值，拟合内部乘权重 0.5。v 中心不进入拟合。"),
     }
+    stage_name = "Stage 3m" if lateral else "Stage 3l"
     partial = {
         "target_feasibility_pass": bool(target_summary.get("pass")),
         "pose_fold_pass": bool(fold_ok),
@@ -1795,10 +1831,12 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
         "param_ranges": param_ranges,
         "fx_relative_ranges": fx_rel,
         "gz_range": gz_range,
+        "cam_dx_range": dx_range,
         "multi_start_pass": bool(spread_ok),
         "multi_start_fx_spread": spread,
+        "multi_start_cam_dx_spread": dx_spread,
         "bound_hit": sorted(set(bound_hit)),
-        "note": ("Stage 3l 只以目标尺寸/中心折与参数稳定性判定；线位"
+        "note": (f"{stage_name} 只以目标尺寸/中心折与参数稳定性判定；线位"
                  "（cal_low、±2 m）只报告，不参与 verdict。"),
     }
     if missing_roles:
@@ -1825,12 +1863,14 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
                    "profile_tol": PROFILE_TOL,
                    "warm_start": "full_fit_params",
                    "target_primary": True,
+                   "lateral_offset_param": CAM_DX_PARAM if lateral else None,
                    "start_factors": list(TARGET_PRIMARY_START_FACTORS),
                    "gz_line_roles": list(TARGET_PRIMARY_GZ_ROLES)},
         "tool_sha256": _sha256(Path(__file__)),
         "probe_calibration": cal,
         "load": load_meta,
         "n_samples": len(samples),
+        "n_params": 10 if lateral else 9,
         "roles": roles,
         "sites": sites,
         "full_fit": full,
@@ -1849,11 +1889,13 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
                 str(s["factor"]): list(s.get("bound_hit") or [])
                 for s in starts},
             "fx_spread_ratio": spread,
+            "cam_dx_spread_m": dx_spread,
             "pass": bool(spread_ok),
         },
         "fx_profile": profile,
         "validation_lines": validation,
         "gz_range": gz_range,
+        "cam_dx_range": dx_range,
         "measurement_gate": None,
         "target": target_summary,
         "target_measurement": target_measurement,
@@ -1869,11 +1911,14 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
              roles_filter: list[str] | None, source: dict,
              prereg: str, targets: list[dict] | None = None,
              target_measurement: str = TARGET_MEASUREMENT_BBOX,
-             target_primary: bool = False) -> dict:
+             target_primary: bool = False,
+             shared_dx: bool = False) -> dict:
     if target_measurement not in TARGET_MEASUREMENTS:
         raise ValueError(f"unknown target measurement: {target_measurement}")
     if target_primary and target_measurement != TARGET_MEASUREMENT_SIZE:
         raise ValueError("target_primary requires mesh_size measurement")
+    if shared_dx and not target_primary:
+        raise ValueError("shared_dx requires target_primary")
     targets = list(targets or [])
     if roles_filter:
         samples = [s for s in samples if s["role"] in roles_filter]
@@ -1909,7 +1954,7 @@ def _analyze(samples: list[dict], cal: dict, load_meta: dict,
             raise SystemExit("target_primary 需要 --target")
         return _analyze_target_primary(
             samples, cal, load_meta, roles, sites, source, prereg, targets,
-            target_summary, target_measurement)
+            target_summary, target_measurement, lateral=shared_dx)
     expected_roles = [r for r in (cal.get("roles") or roles)
                       if not roles_filter or r in roles_filter]
     missing_roles = [r for r in expected_roles if r not in roles]
@@ -2233,14 +2278,19 @@ def run(attempt: Path, roles_filter: list[str] | None = None,
         target_measurement: str = TARGET_MEASUREMENT_BBOX,
         target_asset: str | None = None,
         beamng_home: str | Path | None = None,
-        target_primary: bool = False) -> dict:
+        target_primary: bool = False,
+        shared_dx: bool = False) -> dict:
     samples, cal, load_meta, targets = load_attempt(
         attempt, measurement_gate=measurement_gate, target=target,
         target_measurement=target_measurement, target_asset=target_asset,
         beamng_home=beamng_home)
     if target_primary and target_measurement != TARGET_MEASUREMENT_SIZE:
         raise SystemExit("--target-primary 只接受 --target-measurement mesh_size")
-    if target_measurement == TARGET_MEASUREMENT_SIZE:
+    if shared_dx and not target_primary:
+        raise SystemExit("--target-shared-dx 需要 --target-primary")
+    if shared_dx:
+        prereg = "docs/T16_CALIBRATION_STAGE3M_PREREG_20261113.md"
+    elif target_measurement == TARGET_MEASUREMENT_SIZE:
         prereg = "docs/T16_CALIBRATION_STAGE3L_PREREG_20261113.md"
     elif target_measurement == TARGET_MEASUREMENT_MESH:
         prereg = "docs/T16_CALIBRATION_STAGE3D_PREREG_20261113.md"
@@ -2253,7 +2303,7 @@ def run(attempt: Path, roles_filter: list[str] | None = None,
     return _analyze(samples, cal, load_meta, roles_filter,
                     {"attempt": str(attempt)}, prereg, targets=targets,
                     target_measurement=target_measurement,
-                    target_primary=target_primary)
+                    target_primary=target_primary, shared_dx=shared_dx)
 
 
 def _attempt_ready(attempt: Path) -> dict:
@@ -2297,12 +2347,14 @@ def run_multi(attempts: list[Path],
               target_measurement: str = TARGET_MEASUREMENT_BBOX,
               target_asset: str | None = None,
               beamng_home: str | Path | None = None,
-              target_primary: bool = False) -> dict:
+              target_primary: bool = False,
+              shared_dx: bool = False) -> dict:
     """Fit one model across several site attempts (Stage 2)."""
     if len(attempts) < 2:
         raise SystemExit("跨站点拟合至少需要两个 attempt")
-    if target_primary or target_measurement == TARGET_MEASUREMENT_SIZE:
-        raise SystemExit("mesh_size/target-primary 只按 Stage 3l 单站预注册执行")
+    if target_primary or target_measurement == TARGET_MEASUREMENT_SIZE \
+            or shared_dx:
+        raise SystemExit("mesh_size/target-primary 只按 Stage 3l/3m 单站预注册执行")
     samples: list[dict] = []
     targets: list[dict] = []
     cals: list[dict] = []
@@ -2423,6 +2475,8 @@ def main() -> None:
     ap.add_argument("--target-primary", action="store_true",
                     help=("Stage 3l：目标尺寸/中心 + 中心直线 gz；"
                           "cal_low 与 ±2 m 线位只验证"))
+    ap.add_argument("--target-shared-dx", action="store_true",
+                    help="Stage 3m：在 target-primary 上加共享 cam_dx_off")
     ap.add_argument("--target-asset", default=None,
                     help="目标资产（默认从 attempt_manifest 读取）")
     ap.add_argument("--beamng-home", type=Path, default=None,
@@ -2431,12 +2485,14 @@ def main() -> None:
     out = _check_out_path(args.out)
     payload = (run(args.attempt, args.roles, args.measurement_gate,
                    args.target, args.target_measurement, args.target_asset,
-                   args.beamng_home, args.target_primary)
+                   args.beamng_home, args.target_primary,
+                   args.target_shared_dx)
                if args.attempt
                else run_multi(args.attempts, args.roles, args.prereg,
                               args.measurement_gate, args.target,
                               args.target_measurement, args.target_asset,
-                              args.beamng_home, args.target_primary))
+                              args.beamng_home, args.target_primary,
+                              args.target_shared_dx))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                    encoding="utf-8")
