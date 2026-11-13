@@ -395,3 +395,134 @@ def test_capture_cmd_uses_equals_for_negative_csv():
             Path("probe.json"), roles=("front_main",),
             stations=(10.0,), laterals=(0.0,), yaws=(0.0,),
             frames_per_pose=1, settle_s=0.0, site="no_such_site")
+    target_cmd = cap.capture_cmd(
+        Path("probe.json"), roles=("front_main",), stations=(10.0,),
+        laterals=(0.0,), yaws=(0.0,), frames_per_pose=1, settle_s=0.0,
+        site="S2", target={"id": "cal_target", "station_m": 35.0,
+                           "lateral_m": 0.0, "model": "pickup",
+                           "color": "Blue"})
+    assert "--calibration-target" in target_cmd
+    assert "--calibration-target-station" in target_cmd
+    assert "35" in target_cmd
+    assert "Blue" in target_cmd
+
+
+def _target_frames(blue=True, count=3):
+    """Synthetic frames whose blue body matches the projected target box."""
+    f = _fitmod()
+    rec = _rec("front_main")
+    view = f.declared_view(rec)
+    corners = np.array([
+        [10.0, -1.0, 1.0], [10.0, 1.0, 1.0],
+        [10.0, -1.0, -1.0], [10.0, 1.0, -1.0],
+        [10.0, -1.0, 1.0], [10.0, 1.0, 1.0],
+        [10.0, -1.0, -1.0], [10.0, 1.0, -1.0],
+    ])
+    u, v, ok = f.project(rec, view, {}, corners)
+    assert ok.all()
+    frames = []
+    for i in range(count):
+        img = np.zeros((403, 536, 3), np.uint8)
+        if blue:
+            u0, u1 = int(np.ceil(u.min())), int(np.floor(u.max()))
+            v0, v1 = int(np.ceil(v.min())), int(np.floor(v.max()))
+            img[v0:v1 + 1, u0:u1 + 1] = [0, 0, 255]
+        item = dict(rec)
+        item.update({
+            "file": f"frame_{i}_0.npz", "frame": img,
+            "target_present": True, "target_bbox": corners,
+            "target_depth_m": 8.6, "target_id": "cal_target",
+            "pose_station_m": 10.0, "pose_lateral_m": 0.0,
+            "pose_yaw_deg": 0.0,
+        })
+        frames.append(item)
+    return f, frames, view
+
+
+def test_target_residuals_are_zero_when_bbox_matches(monkeypatch):
+    f = _fitmod()
+    target = {
+        "rec": {}, "view": {"role": "front_main", "fx": 300.0,
+                            "cx": 268.0},
+        "corners": np.zeros((8, 3)), "observed_bbox": (10, 20, 30, 40),
+        "depth_m": 10.0,
+    }
+    monkeypatch.setattr(f, "_predicted_target_bbox",
+                        lambda *a, **k: target["observed_bbox"])
+    out = f.target_residuals([target], {"fx_front_main": 300.0})
+    assert out.shape == (4,)
+    assert np.allclose(out, 0.0)
+
+
+def test_target_sample_accepts_matching_blue_box_and_rejects_empty():
+    f, frames, view = _target_frames()
+    sample, row = f._target_sample(frames, view, "S1", 0)
+    assert row["accepted"] is True
+    assert row["n_ok"] == 3
+    assert row["median_iou"] > 0.9
+    assert sample["observed_bbox"][0] < sample["observed_bbox"][1]
+    out = f.target_residuals([sample], {})
+    assert float(np.abs(out).max()) < 0.1
+
+    f2, blank, view2 = _target_frames(blue=False)
+    sample2, row2 = f2._target_sample(blank, view2, "S1", 0)
+    assert sample2 is None
+    assert row2["accepted"] is False
+    assert row2["reason"] == "insufficient_target_frames"
+    assert {fg["reason"] for fg in row2["frame_gate"]} == {"no_target"}
+
+
+def test_target_feasibility_floor_and_early_unknown():
+    f = _fitmod()
+    roles = ["front_main", "front_narrow"]
+    rows = []
+    for role in roles:
+        for pi in range(6):
+            rows.append({
+                "site": "S1", "pose_index": pi, "role": role,
+                "accepted": True, "reason": "ok", "n_ok": 3,
+                "ious": [0.8, 0.8, 0.8],
+            })
+    meta = {"enabled": True, "constants": f._target_constants(),
+            "samples": rows}
+    summary = f._target_summary(meta, ["S1"], roles)
+    assert summary["pass"] is True
+    assert summary["by_site"]["S1"]["frames_ok"] == 36
+    bad = {"enabled": True, "constants": f._target_constants(),
+           "samples": rows[:-1]}
+    summary = f._target_summary(bad, ["S1"], roles)
+    assert summary["pass"] is False
+    assert any("poses=5" in x for x in summary["failures"])
+
+    payload = f._analyze(
+        [{"site": "S1", "pose_index": 0, "role": "front_main",
+          "line_role": "left", "value": 0.0, "values": [0.0],
+          "sample": None, "pose_station_m": 10.0,
+          "pose_lateral_m": 0.0, "pose_yaw_deg": 0.0}],
+        {"roles": roles}, {"errors": [], "n_frames": 1,
+                           "target": bad},
+        None, {"attempt": "synthetic"}, "test")
+    assert payload["verdict"] == {"verdict": "UNKNOWN",
+                                  "reason": "target_not_usable"}
+    assert payload["full_fit"]["status"] == "not_run_target_gate"
+
+
+def test_target_feasibility_without_lines_is_not_calibration_success():
+    f = _fitmod()
+    roles = ["front_main"]
+    rows = [{
+        "site": "S1", "pose_index": pi, "role": "front_main",
+        "accepted": True, "reason": "ok", "n_ok": 3,
+        "ious": [0.8, 0.8, 0.8],
+    } for pi in range(8)]
+    payload = f._analyze(
+        [], {"roles": roles},
+        {"errors": [], "n_frames": 18,
+         "target": {"enabled": True,
+                    "constants": f._target_constants(),
+                    "samples": rows}},
+        None, {"attempt": "synthetic"}, "test")
+    assert payload["target"]["pass"] is True
+    assert payload["verdict"] == {
+        "verdict": "UNKNOWN",
+        "reason": "target_feasibility_without_lines"}
