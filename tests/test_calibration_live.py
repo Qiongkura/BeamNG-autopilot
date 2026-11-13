@@ -407,10 +407,10 @@ def test_capture_cmd_uses_equals_for_negative_csv():
     assert "Blue" in target_cmd
 
 
-def _target_frames(blue=True, count=3):
+def _target_frames(blue=True, count=3, role="front_main"):
     """Synthetic frames whose blue body matches the projected target box."""
     f = _fitmod()
-    rec = _rec("front_main")
+    rec = _rec(role)
     view = f.declared_view(rec)
     corners = np.array([
         [10.0, -1.0, 1.0], [10.0, 1.0, 1.0],
@@ -565,3 +565,40 @@ def test_load_attempt_reads_target_schema_and_returns_samples(tmp_path):
     assert meta["target"]["samples"][0]["accepted"] is True
     assert meta["target"]["samples"][0]["n_ok"] == 3
     assert targets[0]["role"] == "front_main"
+
+
+def test_analyze_target_pass_runs_fit_with_edge_residuals():
+    f = _fitmod()
+    roles = ["front_main", "front_narrow"]
+    samples, targets, rows = [], [], []
+    for role in roles:
+        _, frames, view = _target_frames(role=role)
+        for pi in range(8):
+            target, row = f._target_sample(frames, view, "S1", pi)
+            assert target is not None
+            targets.append(target)
+            rows.append(row)
+            for line_role, lat in (("left", 0.9), ("right", -2.7)):
+                samples.append({
+                    "site": "S1", "pose_index": pi, "role": role,
+                    "line_role": line_role, "value": 0.0,
+                    "values": [0.0, 0.0],
+                    "sample": _synthetic_sample(
+                        role, lat, view["fx"], view["cx"]),
+                    "pose_station_m": 10.0, "pose_lateral_m": 0.0,
+                    "pose_yaw_deg": 0.0,
+                })
+    payload = f._analyze(
+        samples, {"roles": roles},
+        {"errors": [], "n_frames": 96,
+         "target": {"enabled": True,
+                    "constants": f._target_constants(),
+                    "samples": rows}},
+        None, {"attempt": "synthetic"}, "test", targets=targets)
+    assert payload["target"]["pass"] is True
+    assert payload["full_fit"]["status"] != "not_run_target_gate"
+    assert payload["target_fit"] is not None
+    assert payload["target_fit"]["n_targets"] == 16
+    assert payload["target_fit"]["weighted_median_m"] < 0.1
+    assert payload["verdict"] != {
+        "verdict": "UNKNOWN", "reason": "target_not_usable"}
