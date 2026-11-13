@@ -7,6 +7,17 @@
 >
 > 判据仍保持 0.05/0.10/2×/5%/2 px/0.05 m，不放宽。
 
+## 0. 预注册修订（live 前，2026-11-13）
+
+本文最初把目标写在站点前 **20 m**。复核采集姿态后发现：S1 的 8 个
+姿态包含 22 m 与 26 m，目标若在 20 m 会落在前向相机后方，目标不可见，
+这属于预注册与几何设计不一致，不是测量结果。
+
+因此在**任何 Stage 3 live 之前**修订为：目标停在站点前 **35 m**
+（站点长度 50 m；最远 26 m 姿态仍在目标前 9 m）。目标横向仍为 0，
+蓝色 `pickup`、8 角点、3 帧/姿态、96 帧/站、可行性门与主判据全部不变。
+本修订不读取任何 Stage 3 数据，也不改变 Stage 2c 的结论。
+
 ## 1. 为什么需要竖直目标
 
 Stage 1/2/2b/2c 全部使用地面漆线。它们能约束站点/姿态的横向线位，
@@ -27,7 +38,8 @@ Stage 1/2/2b/2c 全部使用地面漆线。它们能约束站点/姿态的横向
 ### 2.1 目标
 
 - 一辆停放的蓝色 `pickup`（BeamNG 原厂模型，不引入域外资产），
-  停在试车场同一车道中心、站点前 **20 m**、横向 0；
+  停在试车场同一车道中心、站点前 **35 m**（§0 修订；站点长 50 m）、
+  横向 0；
 - 目标车 `engine off`、无驾驶员、静止；落稳 1.5 s 后读取
   `Vehicle.get_bbox()` 的 8 个世界坐标角点；
 - 每帧保存 `target_bbox`（8 点）、目标中心/深度、相机位姿；
@@ -46,7 +58,7 @@ Stage 1/2/2b/2c 全部使用地面漆线。它们能约束站点/姿态的横向
 
 ### 3.1 可行性阶段（先做，1 站）
 
-- 站点 S1；目标在 20 m；`noon_clear`、TOD 12:00；
+- 站点 S1；目标在 35 m（§0 修订）；`noon_clear`、TOD 12:00；
 - 4 视角：`front_main`、`front_narrow`、`cal_high`、`cal_low`；
 - 8 姿态：站点 8/10/14/18/22/26 m × 横向 0 × yaw 0，
   加 18 m × 横向 ±2 m × yaw 0（去重后 8 个）；
@@ -123,19 +135,26 @@ Stage 1/2/2b/2c 全部使用地面漆线。它们能约束站点/姿态的横向
 已实现（纯离线，合成测试通过）：
 
 - `scripts/m5_vertical_target.py`：`blue_mask`、`mask_bbox`、
-  `bbox_iou`、`edge_errors_m`、`evaluate_target`；
+  `bbox_iou`、`edge_errors_m`、`evaluate_target`，以及
+  `bbox_array`/`bbox_center`/`bbox_depth`；
 - `tests/test_vertical_target.py`：蓝块/灰色背景/双块/IoU/
-  米制边残差。
+  米制边残差/bbox 角点顺序；
+- 场景侧 `m5_controlled_scenes.build_scenario(..., cal_target=...)`
+  生成蓝色停放 `pickup`，记录站点/横向/朝向；
+- 采集侧 `m5_pairing_probe`/`m5_calibration_capture` 逐帧读取
+  `Vehicle.get_bbox()` 的 8 角点，写入 npz 的 `target_present`/
+  `target_bbox`/`target_depth_m`/`target_id`；
+- 拟合侧 `m5_calibration_multiview_fit`：`--target` 读取目标帧，
+  2/3 帧 + IoU 0.55 门，目标边残差（权重 0.5）进入全拟合、
+  视角/姿态/站点留出与 `fx` 剖面；可行性门不通过时
+  `UNKNOWN/target_not_usable`，单站通过时
+  `UNKNOWN/single_site_target_feasibility`；
+- `tests/test_calibration_live.py`：目标零残差、蓝框接受/空帧拒绝、
+  可行性门与单站不冒充标定成功。
 
-**尚未实现**（Stage 3 执行前必须补）：
-
-- 场景侧生成蓝色目标车并保存 `get_bbox()` 角点；
-- 采集侧把目标 bbox 写入每帧 npz；
-- 拟合侧把目标残差接入 9 参数最小二乘与留出流程；
-- 目标遮挡/地面线共存的姿态设计。
-
-在上述接线和可行性门完成前，Stage 3 **不执行 live**；不得用
-Stage 2c 数据冒充 Stage 3。
+**尚未执行**：S1 96 帧可行性 live、四站确认、目标遮挡与线位共存
+姿态设计。在上述 live 和验收完成前，Stage 3 **不产生**
+`CALIBRATED_STAGE3`，也不得用 Stage 2c 数据冒充 Stage 3。
 
 ## 7. 边界
 
