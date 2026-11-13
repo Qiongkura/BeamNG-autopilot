@@ -20,6 +20,8 @@ images before any live run.
 
 from __future__ import annotations
 
+import math
+
 import cv2
 import numpy as np
 
@@ -29,6 +31,21 @@ BLUE_HUE_MAX = 135
 BLUE_SAT_MIN = 120
 BLUE_VAL_MIN = 30
 MIN_TARGET_AREA_PX = 300
+
+#: Static, built-in blue targets whose exact local AABB is read from the
+#: shipped COLLADA mesh.  ``modular_01_blue`` is a modular container with
+#: no vehicle wheels/mirrors, so its complete 3D bbox is a solid blue
+#: surface rather than a loose vehicle bbox.  The values are the mesh's
+#: position-source min/max in metres (x=length, y=width, z=height).
+PANEL_ASSETS: dict[str, dict] = {
+    "modular_01_blue": {
+        "shape": ("art/shapes/objects/modular_container/"
+                  "modular_01_blue.dae"),
+        "min": (-1.670008, -1.281938, -0.07112306),
+        "max": (1.670004, 1.282496, 2.650644),
+    },
+}
+DEFAULT_PANEL_ASSET = "modular_01_blue"
 
 #: Fixed order for the eight points returned by BeamNGpy
 #: ``Vehicle.get_bbox()``.  The order is part of the frame schema; never
@@ -63,6 +80,55 @@ def bbox_depth(camera_pos: np.ndarray, points: np.ndarray) -> float:
     if c.shape != (3,):
         raise ValueError("camera_pos must be a 3-vector")
     return float(np.linalg.norm(bbox_center(points) - c))
+
+
+def panel_pose(mid, direction, station_m: float, lateral_m: float,
+               ground_z: float, yaw_offset_deg: float = 0.0,
+               asset: str = DEFAULT_PANEL_ASSET) -> tuple[np.ndarray, float]:
+    """World centre/origin and yaw for a static blue panel target.
+
+    ``mid``/``direction`` are the site centre and unit road direction.
+    The local mesh's z=min is placed on ``ground_z``; its x axis is the
+    road direction.  Scene build and capture call this same helper, so
+    the declared 8 corners and the rendered object share one pose.
+    """
+    if asset not in PANEL_ASSETS:
+        raise KeyError(f"unknown panel asset: {asset}")
+    d = np.asarray(direction, float)[:2]
+    d = d / float(np.linalg.norm(d))
+    left = np.array([-d[1], d[0]])
+    p = np.asarray(mid, float)[:3].copy()
+    p[:2] = p[:2] + d * float(station_m) + left * float(lateral_m)
+    p[2] = float(ground_z) - float(PANEL_ASSETS[asset]["min"][2])
+    yaw = -math.degrees(math.atan2(d[1], d[0])) - 90.0 \
+        + float(yaw_offset_deg)
+    return p, yaw
+
+
+def panel_corners(pos, yaw_deg: float,
+                  asset: str = DEFAULT_PANEL_ASSET) -> np.ndarray:
+    """Eight world-space corners of a static panel, in bbox order.
+
+    The order matches :data:`TARGET_BBOX_ORDER`: front = local +x,
+    rear = local -x, left = local +y, right = local -y.
+    """
+    if asset not in PANEL_ASSETS:
+        raise KeyError(f"unknown panel asset: {asset}")
+    spec = PANEL_ASSETS[asset]
+    lo = np.asarray(spec["min"], float)
+    hi = np.asarray(spec["max"], float)
+    local = np.asarray([
+        [hi[0], hi[1], lo[2]], [hi[0], lo[1], lo[2]],
+        [hi[0], hi[1], hi[2]], [hi[0], lo[1], hi[2]],
+        [lo[0], hi[1], lo[2]], [lo[0], lo[1], lo[2]],
+        [lo[0], hi[1], hi[2]], [lo[0], lo[1], hi[2]],
+    ], float)
+    yaw = math.radians(float(yaw_deg))
+    c, s = math.cos(yaw), math.sin(yaw)
+    out = local.copy()
+    out[:, 0] = local[:, 0] * c - local[:, 1] * s
+    out[:, 1] = local[:, 0] * s + local[:, 1] * c
+    return out + np.asarray(pos, float)[None, :]
 
 
 def blue_mask(rgb: np.ndarray) -> np.ndarray:
