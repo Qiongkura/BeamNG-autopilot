@@ -872,7 +872,8 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                    scene_types: list[str],
                    scene_names: list[str],
                    line_convention: str | None = None,
-                   edge_margin_m: float = 0.6):
+                   edge_margin_m: float = 0.6,
+                   cal_target: dict | None = None):
     """把全部站点生成进**一个** Scenario（一次加载；扩量后站点分布在多条路段）。
 
     ``scene_types`` 是五类规格的键（决定生成什么），``scene_names`` 是每条站点的
@@ -1050,6 +1051,30 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
         (0.0, 0.0, yaw_deg)), cling=True)
     record["vehicles"]["ego"] = {"pos": ego_pos, "yaw_deg": yaw_deg,
                                  "lane_lat_m": round(ego_lat, 3)}
+
+    # Stage 3 标定目标车：停在 ego 前方固定站点/横向，朝道路方向。
+    # bbox 由采集侧逐帧 Vehicle.get_bbox() 读回；这里只负责生成和记录
+    # 声明位置，不用车型尺寸表。
+    if cal_target:
+        station = float(cal_target.get("station_m", 35.0))
+        lateral = float(cal_target.get("lateral_m", 0.0))
+        model = str(cal_target.get("model") or "pickup")
+        color = str(cal_target.get("color") or "Blue")
+        d0 = _unit(site0["dir"])
+        left0 = np.array([-d0[1], d0[0]])
+        tpos = np.asarray(site0["mid"], float) + d0 * station \
+            + np.array([left0[0], left0[1], 0.0]) * lateral
+        tpos[2] = _z_at(site0, station)
+        tyaw = yaw_deg + float(cal_target.get("yaw_deg", 0.0))
+        target = Vehicle("cal_target", model=model, color=color)
+        scen.add_vehicle(target, pos=tuple(float(v) for v in tpos),
+                         rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
+                         cling=True)
+        record["vehicles"]["cal_target"] = {
+            "pos": [float(v) for v in tpos], "yaw_deg": float(tyaw),
+            "station_m": station, "lateral_m": lateral,
+            "model": model, "color": color,
+        }
 
     # 遮挡车：只在第一个 occluded_line 站点前方（真车模型，真实遮挡）
     if occ_site is not None:
