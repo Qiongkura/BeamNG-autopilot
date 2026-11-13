@@ -193,8 +193,13 @@ P1 的“协议未决前不得消费该池”仍然有效。
    IoU 仅 `cal_low` 1/8 姿态、3 帧通过，判
    **`UNKNOWN/target_not_usable`**；诊断显示蓝色涂装只覆盖 AABB
    可见面约 60%，未进入拟合。见
-   `T16_CALIBRATION_STAGE3C_RESULT_20261113.md`。0.55 与
-   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a/3b 帧未复用。
+   `T16_CALIBRATION_STAGE3C_RESULT_20261113.md`。Stage 3d 改用
+   网格/材质蓝色可见面与逐像素深度遮挡，全新 S1
+   （`attempt_mz5n_pcx`，96 帧 `EVIDENCE_READY`、`target_yaw=-90`）
+   仍有 49 帧 IoU 0.044–0.108、47 帧无可用蓝色连通区，每视角
+   0/8，判 **`UNKNOWN/target_not_usable`**；网格预测轮廓与渲染
+   端面重合，失败点是背光端面上的颜色观测。0.55 与
+   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a/3b/3c 帧未复用。
    此步未完成前：
 
    - 右线偏移量级、C 残差、跨度/偏移阈值都只是模型相对量；
@@ -223,6 +228,7 @@ P1 的“协议未决前不得消费该池”仍然有效。
 | 独立物理标定 Stage 3（竖直目标） | 否 | **S1 可行性已执行**（96 帧 `EVIDENCE_READY`；目标 IoU 门失败 `UNKNOWN/target_not_usable`；未扩四站；见结果文档） |
 | 独立物理标定 Stage 3b（静态蓝色靶面） | 否 | **S1 可行性已执行**（96 帧 `EVIDENCE_READY`；目标门 PASS，IoU 0.632–0.638；九参数 `NOT_IDENTIFIED/bound`；未扩四站） |
 | 独立物理标定 Stage 3c（可见面轮廓） | 否 | **S1 可行性已执行**（`attempt_54jon60x`，96 帧 `EVIDENCE_READY`；仅 `cal_low` 1/8、3 帧 IoU 0.5537–0.5543；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
+| 独立物理标定 Stage 3d（网格/材质蓝色可见面） | 否 | **S1 可行性已执行**（`attempt_mz5n_pcx`，96 帧 `EVIDENCE_READY`、`target_yaw=-90`；0/8 姿态、49 帧 IoU 0.044–0.108、47 帧无可用蓝区；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |
