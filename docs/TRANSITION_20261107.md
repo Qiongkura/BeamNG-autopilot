@@ -470,6 +470,23 @@ git push origin HEAD
   四站。预测面积系统性是观测的 1.25–1.42 倍，同靶面朝向/阈值
   微调已到边界。R-5 仍 UNKNOWN，P4 不进入。见
   `T16_CALIBRATION_STAGE3E_RESULT_20261113.md`。
+- 独立物理标定 Stage 3f（**预注册、S1 已执行，2026-11-13**）：
+  换用均匀蓝色立方靶面（`uniform_blue_panel_v1`，自带
+  `cube_1m.dae` + `instanceColor`），全新 S1
+  `attempt__upryfe4` 为 `EVIDENCE_READY`、声明
+  `target_present=96/96`，但 96/96 帧无蓝色像素、渲染帧中看不到
+  目标，判 **`UNKNOWN/target_not_usable`**；未拟合、未扩四站。
+  失败点在场景对象/资产渲染。R-5 仍 UNKNOWN，P4 不进入。见
+  `T16_CALIBRATION_STAGE3F_RESULT_20261113.md`。
+- 独立物理标定 Stage 3g（**预注册、smoke 已执行，2026-11-13**）：
+  换用自带 `art/shapes/common/s_BAT_test_cube.dae`
+  （`uniform_blue_panel_v2`，同尺寸/实例色/朝向），先跑 1 姿态×
+  4 视角×1 帧 = 4 帧 smoke（`attempt_r74j5mj1`）。4/4 帧蓝色
+  像素为 0，预测框内也看不到立方体，smoke 0/4 通过；按预注册
+  判 **`UNKNOWN/target_not_usable`**，不跑 96 帧、不拟合。该批
+  不能区分“非单位缩放”“实例色选项”与“资产朝向/剔除”三者。
+  R-5 仍 UNKNOWN，P4 不进入。见
+  `T16_CALIBRATION_STAGE3G_RESULT_20261113.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

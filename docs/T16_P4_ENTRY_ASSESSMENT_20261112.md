@@ -203,9 +203,14 @@ P1 的“协议未决前不得消费该池”仍然有效。
    `EVIDENCE_READY`），96/96 帧有蓝色连通区，84 帧 IoU 中位
    0.517–0.538，但仅 9 帧/4 姿态过 0.55（`front_main` 3/8、
    `cal_low` 1/8），仍判 **`UNKNOWN/target_not_usable`**；预测
-   面积系统性是观测的 1.25–1.42 倍。0.55 与
-   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a/3b/3c/3d 帧
-   未复用。此步未完成前：
+   面积系统性是观测的 1.25–1.42 倍。Stage 3f 换用均匀蓝色立方
+   靶面（`attempt__upryfe4`，96 帧 `EVIDENCE_READY`）后 96/96 帧
+   无蓝色像素、目标未渲染；Stage 3g 换用自带 `s_BAT_test_cube`
+   并先做 4 帧 smoke，0/4 帧有蓝色连通区（预测框内也看不到
+   立方体），按预注册不跑 96 帧。两者均判
+   **`UNKNOWN/target_not_usable`**，未拟合、未扩四站。0.55 与
+   0.05/0.10/2×/5%/2 px/0.05 m 未放宽，Stage 3a–3f 帧未复用。
+   此步未完成前：
 
    - 右线偏移量级、C 残差、跨度/偏移阈值都只是模型相对量；
    - R-5 仍 UNKNOWN，不能修标签或改门。
@@ -235,6 +240,8 @@ P1 的“协议未决前不得消费该池”仍然有效。
 | 独立物理标定 Stage 3c（可见面轮廓） | 否 | **S1 可行性已执行**（`attempt_54jon60x`，96 帧 `EVIDENCE_READY`；仅 `cal_low` 1/8、3 帧 IoU 0.5537–0.5543；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
 | 独立物理标定 Stage 3d（网格/材质蓝色可见面） | 否 | **S1 可行性已执行**（`attempt_mz5n_pcx`，96 帧 `EVIDENCE_READY`、`target_yaw=-90`；0/8 姿态、49 帧 IoU 0.044–0.108、47 帧无可用蓝区；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
 | 独立物理标定 Stage 3e（受光朝向网格材质） | 否 | **S1 可行性已执行**（`attempt_2vl46zu7`，96 帧 `EVIDENCE_READY`、`target_yaw=0`；9 帧/4 姿态过 0.55，IoU 中位 0.517–0.538；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
+| 独立物理标定 Stage 3f（均匀蓝色立方靶面） | 否 | **S1 可行性已执行**（`attempt__upryfe4`，96 帧 `EVIDENCE_READY`；96/96 帧无蓝色像素、目标未渲染；`UNKNOWN/target_not_usable`；未拟合/未扩四站） |
+| 独立物理标定 Stage 3g（自带 `s_BAT_test_cube` smoke） | 否 | **smoke 已执行**（`attempt_r74j5mj1`，1 姿态×4 视角×1 帧；0/4 帧蓝色连通区，预测框内无立方体；`UNKNOWN/target_not_usable`；按预注册未跑 96 帧） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |

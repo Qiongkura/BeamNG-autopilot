@@ -25,7 +25,7 @@
 | 8 | 训练集预算 | 737/1080，差 **343 帧**；`training_qualified=false` | 同上 §2 |
 | 9 | 迁移门 | 上次 P 折 +2.5pp < +5pp；结论是“需更强迁移信号” | 同上 §1 |
 | 10 | 导出隔离/残差门口径 | 代码+测试已完成（`13f2bd3`），文档已补 | `T16_PROVING_EXPORT_ISOLATION_20261113.md` |
-| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧）；Stage 3d 网格材质在 `yaw=-90` 背光端面下 0/8、IoU 0.044–0.108；Stage 3e 受光朝向下 9 帧/4 姿态、IoU 中位 0.517–0.538 → `UNKNOWN/target_not_usable` | `T16_CALIBRATION_STAGE3E_RESULT_20261113.md` |
+| 11 | 竖直标靶/已知高度 | Stage 3a 目标门失败；Stage 3b 静态靶面 IoU 门通过（0.632–0.638），但单站九参数 `NOT_IDENTIFIED/bound`；Stage 3c 可见面掩码 IoU 失败（`cal_low` 1/8、3 帧）；Stage 3d 网格材质在 `yaw=-90` 背光端面下 0/8、IoU 0.044–0.108；Stage 3e 受光朝向下 9 帧/4 姿态、IoU 中位 0.517–0.538；Stage 3f 均匀立方靶面 96/96 帧无蓝色像素（目标未渲染）；Stage 3g `s_BAT_test_cube` smoke 0/4 帧蓝色 → 均为 `UNKNOWN/target_not_usable` | `T16_CALIBRATION_STAGE3G_RESULT_20261113.md` |
 | 12 | 鱼眼标定 | 未标定；120° 不是针孔 | Stage 1 |
 | 13 | `cal_roll` | 未修复；Stage 2 后排除 | Stage 2 |
 | 14 | P4 训练/评测 | 未进入 | P4 入口评估 |
@@ -107,6 +107,23 @@ Stage 3e 已按此执行（`attempt_2vl46zu7`，`target_yaw=0`，96 帧
 若继续，需要更换**蓝色覆盖完整、表面均匀**的靶面（或独立的
 已知高度几何激励），并另立预注册；不能复用任何既有 attempt 的
 帧调参，也不能降 0.55 与 0.05/0.10/2×/5%/2 px/0.05 m。
+
+Stage 3f 换用均匀蓝色立方靶面（`uniform_blue_panel_v1`，
+`instanceColor="0 0 1 1"`）执行全新 S1（`attempt__upryfe4`，
+96 帧 `EVIDENCE_READY`）：声明 `target_present=96/96`，但 96/96
+帧无蓝色像素、渲染帧中看不到目标，判
+**`UNKNOWN/target_not_usable`**；未拟合、未扩四站。证据表明
+失败点在场景对象/资产渲染，不是投影或门限。见
+`T16_CALIBRATION_STAGE3F_RESULT_20261113.md`。
+
+Stage 3g 改用自带 `art/shapes/common/s_BAT_test_cube.dae`
+（`uniform_blue_panel_v2`，同尺寸/实例色/朝向），先跑 4 帧资产
+smoke：0/4 帧有蓝色连通区，预测框内也看不到立方体，按预注册
+判 **`UNKNOWN/target_not_usable`**，不跑 96 帧、不拟合。该批
+不能区分“非单位缩放”“实例色选项”与“资产朝向/剔除”三者；
+继续需要新预注册，先在 smoke 层逐项隔离，或授权新增本地
+DAE/材质（当前未授权）。见
+`T16_CALIBRATION_STAGE3G_RESULT_20261113.md`。
 
 ## 5. 边界
 
