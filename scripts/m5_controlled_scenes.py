@@ -1052,29 +1052,55 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
     record["vehicles"]["ego"] = {"pos": ego_pos, "yaw_deg": yaw_deg,
                                  "lane_lat_m": round(ego_lat, 3)}
 
-    # Stage 3 标定目标车：停在 ego 前方固定站点/横向，朝道路方向。
-    # bbox 由采集侧逐帧 Vehicle.get_bbox() 读回；这里只负责生成和记录
-    # 声明位置，不用车型尺寸表。
+    # Stage 3 标定目标：车辆目标（Stage 3a）或静态蓝色靶面（Stage 3b）。
+    # 车辆目标由采集侧逐帧 Vehicle.get_bbox() 读回；靶面由内置容器
+    # 网格的已知 AABB 给出完整 3D bbox，不用车型尺寸表。
     if cal_target:
+        from m5_vertical_target import (PANEL_ASSETS, DEFAULT_PANEL_ASSET,
+                                        panel_corners, panel_pose)
         station = float(cal_target.get("station_m", 35.0))
         lateral = float(cal_target.get("lateral_m", 0.0))
-        model = str(cal_target.get("model") or "pickup")
-        color = str(cal_target.get("color") or "Blue")
-        d0 = _unit(site0["dir"])
-        left0 = np.array([-d0[1], d0[0]])
-        tpos = np.asarray(site0["mid"], float) + d0 * station \
-            + np.array([left0[0], left0[1], 0.0]) * lateral
-        tpos[2] = _z_at(site0, station)
-        tyaw = yaw_deg + float(cal_target.get("yaw_deg", 0.0))
-        target = Vehicle("cal_target", model=model, color=color)
-        scen.add_vehicle(target, pos=tuple(float(v) for v in tpos),
-                         rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
-                         cling=True)
-        record["vehicles"]["cal_target"] = {
-            "pos": [float(v) for v in tpos], "yaw_deg": float(tyaw),
-            "station_m": station, "lateral_m": lateral,
-            "model": model, "color": color,
-        }
+        kind = str(cal_target.get("kind") or "vehicle")
+        yaw_off = float(cal_target.get("yaw_deg", 0.0))
+        if kind == "panel":
+            asset_name = str(cal_target.get("asset") or DEFAULT_PANEL_ASSET)
+            if asset_name not in PANEL_ASSETS:
+                raise KeyError(f"unknown panel asset: {asset_name}")
+            tpos, tyaw = panel_pose(
+                site0["mid"], site0["dir"], station, lateral,
+                _z_at(site0, station), yaw_off, asset_name)
+            oid = "cal_target"
+            scen.add_object(ScenarioObject(
+                oid, oid, "TSStatic",
+                pos=tuple(float(v) for v in tpos),
+                scale=(1.0, 1.0, 1.0),
+                rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
+                shapeName=PANEL_ASSETS[asset_name]["shape"]))
+            corners = panel_corners(tpos, tyaw, asset_name)
+            record["vehicles"]["cal_target"] = {
+                "kind": "panel", "pos": [float(v) for v in tpos],
+                "yaw_deg": float(tyaw), "station_m": station,
+                "lateral_m": lateral, "asset": asset_name,
+                "corners": corners.tolist(),
+            }
+        else:
+            model = str(cal_target.get("model") or "pickup")
+            color = str(cal_target.get("color") or "Blue")
+            d0 = _unit(site0["dir"])
+            left0 = np.array([-d0[1], d0[0]])
+            tpos = np.asarray(site0["mid"], float) + d0 * station \
+                + np.array([left0[0], left0[1], 0.0]) * lateral
+            tpos[2] = _z_at(site0, station)
+            tyaw = yaw_deg + yaw_off
+            target = Vehicle("cal_target", model=model, color=color)
+            scen.add_vehicle(target, pos=tuple(float(v) for v in tpos),
+                             rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
+                             cling=True)
+            record["vehicles"]["cal_target"] = {
+                "kind": "vehicle", "pos": [float(v) for v in tpos],
+                "yaw_deg": float(tyaw), "station_m": station,
+                "lateral_m": lateral, "model": model, "color": color,
+            }
 
     # 遮挡车：只在第一个 occluded_line 站点前方（真车模型，真实遮挡）
     if occ_site is not None:
