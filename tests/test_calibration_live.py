@@ -405,6 +405,16 @@ def test_capture_cmd_uses_equals_for_negative_csv():
     assert "--calibration-target-station" in target_cmd
     assert "35" in target_cmd
     assert "Blue" in target_cmd
+    panel_cmd = cap.capture_cmd(
+        Path("probe.json"), roles=("front_main",), stations=(10.0,),
+        laterals=(0.0,), yaws=(0.0,), frames_per_pose=1, settle_s=0.0,
+        site="S2", target={"id": "cal_target", "kind": "panel",
+                           "station_m": 35.0, "lateral_m": 0.0,
+                           "asset": "modular_01_blue"})
+    assert "--calibration-target-kind" in panel_cmd
+    assert "panel" in panel_cmd
+    assert "--calibration-target-asset" in panel_cmd
+    assert "modular_01_blue" in panel_cmd
 
 
 def _target_frames(blue=True, count=3, role="front_main"):

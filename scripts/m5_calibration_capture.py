@@ -81,6 +81,9 @@ def capture_cmd(out: Path, *, roles, stations, laterals, yaws,
     if target:
         cmd += [
             "--calibration-target",
+            "--calibration-target-kind", str(target.get("kind") or "vehicle"),
+            "--calibration-target-asset",
+            str(target.get("asset") or "modular_01_blue"),
             "--calibration-target-station", f"{float(target['station_m']):g}",
             "--calibration-target-lateral", f"{float(target['lateral_m']):g}",
             "--calibration-target-model", str(target.get("model") or "pickup"),
@@ -227,16 +230,23 @@ def main() -> int:
     ap.add_argument("--settle-s", type=float, default=0.6)
     ap.add_argument("--timeout-s", type=float, default=1200.0)
     ap.add_argument("--target", action="store_true",
-                    help="Stage 3：生成蓝色目标车并逐帧记录 bbox")
+                    help="Stage 3：生成标定目标并逐帧记录 bbox")
+    ap.add_argument("--target-kind", default="vehicle",
+                    choices=("vehicle", "panel"),
+                    help="目标类型：车辆或静态蓝色靶面")
+    ap.add_argument("--target-asset", default="modular_01_blue",
+                    help="静态靶面资产名（Stage 3b）")
     ap.add_argument("--target-station", type=float, default=35.0)
     ap.add_argument("--target-lateral", type=float, default=0.0)
     ap.add_argument("--target-model", default="pickup")
     ap.add_argument("--target-color", default="Blue")
     args = ap.parse_args()
     target = ({
-        "id": "cal_target", "station_m": float(args.target_station),
+        "id": "cal_target", "kind": str(args.target_kind),
+        "station_m": float(args.target_station),
         "lateral_m": float(args.target_lateral),
         "model": str(args.target_model), "color": str(args.target_color),
+        "asset": str(args.target_asset),
     } if args.target else None)
     return capture(site=args.site, roles=tuple(args.roles),
                    stations=tuple(args.stations),
