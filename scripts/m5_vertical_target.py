@@ -20,11 +20,21 @@ images before any live run.
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import math
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
 
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
+
+try:  # optional speedup; pure NumPy fallback below
+    from numba import njit
+except Exception:  # noqa: BLE001 - numba is optional
+    njit = None
 
 
 BLUE_HUE_MIN = 95
@@ -44,6 +54,17 @@ PANEL_ASSETS: dict[str, dict] = {
                   "modular_01_blue.dae"),
         "min": (-1.670008, -1.281938, -0.07112306),
         "max": (1.670004, 1.282496, 2.650644),
+        # Stage 3d: actual blue-painted side-wall fragments, not AABB
+        # faces.  The mesh is read from the shipped archive and checked
+        # against this hash before it can define a target observation.
+        "mesh_zip": "content/art_shapes.zip",
+        "mesh_path": ("art/shapes/objects/modular_container/"
+                      "modular_01_blue.dae"),
+        "mesh_sha256": ("62cb911e2209027e4133c85af4a4268e9d105a23"
+                        "a7e056cb0a9730ca04e562ff"),
+        "mesh_geometries": ("Mesh_3424-mesh", "Mesh_3981-mesh"),
+        "blue_material": "si_metal_roof-material",
+        "blue_normal_z_max": 0.5,
     },
 }
 DEFAULT_PANEL_ASSET = "modular_01_blue"
@@ -168,6 +189,293 @@ def panel_yaw_deg(corners: np.ndarray) -> float:
     if float(np.linalg.norm(y_axis[:2])) >= 1e-9:
         return float(math.degrees(math.atan2(-y_axis[0], y_axis[1])))
     raise ValueError("degenerate panel corners: no yaw")
+
+
+_COLLADA_NS = {"c": "http://www.collada.org/2005/11/COLLADASchema"}
+
+
+def _source_by_id(geometry: ET.Element, sid: str) -> np.ndarray:
+    src = geometry.find(f".//c:source[@id='{sid}']", _COLLADA_NS)
+    if src is None:
+        raise ValueError(f"missing COLLADA source: {sid}")
+    arr = src.find("c:float_array", _COLLADA_NS)
+    acc = src.find("c:technique_common/c:accessor", _COLLADA_NS)
+    if arr is None or acc is None:
+        raise ValueError(f"incomplete COLLADA source: {sid}")
+    n = int(acc.get("count") or 0)
+    stride = len(acc.findall("c:param", _COLLADA_NS))
+    values = np.fromstring((arr.text or "").strip(), sep=" ", dtype=float)
+    if n <= 0 or stride <= 0 or values.size != n * stride:
+        raise ValueError(f"bad COLLADA source: {sid}")
+    return values.reshape(n, stride)
+
+
+def load_panel_mesh(asset: str = DEFAULT_PANEL_ASSET,
+                    beamng_home: str | Path | None = None) -> dict:
+    """Read the target's blue-paint mesh from the shipped COLLADA asset.
+
+    The returned arrays are in the asset's local frame.  The archive and
+    DAE SHA-256 are checked before use; a missing/different asset is an
+    ``invalid_mesh`` condition, never a reason to fall back to AABB
+    faces or to silently skip the frame.
+    """
+    if asset not in PANEL_ASSETS:
+        raise KeyError(f"unknown panel asset: {asset}")
+    spec = PANEL_ASSETS[asset]
+    if beamng_home is None:
+        try:
+            from beamng_autopilot import config
+            homes = [config.BEAMNG_HOME, config.BEAMNG_TECH_HOME]
+        except Exception:  # noqa: BLE001 - tests can pass beamng_home
+            homes = []
+    else:
+        homes = [Path(beamng_home)]
+    zip_path = None
+    for home in homes:
+        if home is None:
+            continue
+        cand = Path(home) / str(spec["mesh_zip"])
+        if cand.is_file():
+            zip_path = cand
+            break
+    if zip_path is None:
+        raise FileNotFoundError(
+            f"target mesh archive not found: {spec['mesh_zip']}")
+    with zipfile.ZipFile(zip_path) as zf:
+        try:
+            payload = zf.read(str(spec["mesh_path"]))
+        except KeyError as exc:
+            raise FileNotFoundError(
+                f"target mesh missing in archive: {spec['mesh_path']}"
+            ) from exc
+    digest = hashlib.sha256(payload).hexdigest()
+    if digest != spec["mesh_sha256"]:
+        raise ValueError(f"target mesh SHA mismatch: {digest}")
+    root = ET.fromstring(payload)
+    wanted = set(spec["mesh_geometries"])
+    triangles: list[np.ndarray] = []
+    materials: list[str] = []
+    for geometry in root.findall(".//c:library_geometries/c:geometry",
+                                 _COLLADA_NS):
+        gid = geometry.get("id")
+        if gid not in wanted:
+            continue
+        verts = geometry.find(".//c:vertices", _COLLADA_NS)
+        if verts is None:
+            raise ValueError(f"geometry has no vertices: {gid}")
+        vmap = {i.get("semantic"): i.get("source", "").lstrip("#")
+                for i in verts.findall("c:input", _COLLADA_NS)}
+        pos_id = vmap.get("POSITION")
+        if not pos_id:
+            raise ValueError(f"geometry has no POSITION: {gid}")
+        positions = _source_by_id(geometry, pos_id)
+        for tri in geometry.findall(".//c:triangles", _COLLADA_NS):
+            mat = str(tri.get("material") or "")
+            inputs = tri.findall("c:input", _COLLADA_NS)
+            offsets = {str(i.get("semantic")): int(i.get("offset") or 0)
+                       for i in inputs}
+            if "VERTEX" not in offsets:
+                continue
+            stride = max(offsets.values()) + 1
+            p = tri.find("c:p", _COLLADA_NS)
+            if p is None or not (p.text or "").strip():
+                continue
+            idx = np.fromstring(p.text, sep=" ", dtype=int)
+            if idx.size % stride:
+                raise ValueError(f"bad triangle index count: {gid}")
+            idx = idx.reshape(-1, stride)
+            vv = positions[idx[:, offsets["VERTEX"]]]
+            for k in range(0, len(vv) - 2, 3):
+                pts = vv[k:k + 3]
+                if not np.isfinite(pts).all():
+                    continue
+                if np.linalg.norm(np.cross(pts[1] - pts[0],
+                                           pts[2] - pts[0])) <= 1e-12:
+                    continue
+                triangles.append(pts.astype(float))
+                materials.append(mat)
+    if not triangles:
+        raise ValueError(f"no usable triangles for asset: {asset}")
+    return {
+        "asset": asset,
+        "sha256": digest,
+        "triangles": np.asarray(triangles, float),
+        "materials": np.asarray(materials),
+        "geometries": tuple(sorted(wanted)),
+        "blue_material": str(spec["blue_material"]),
+        "blue_normal_z_max": float(spec["blue_normal_z_max"]),
+    }
+
+
+def panel_mesh_visible(mesh: dict, corners: np.ndarray,
+                       camera_pos: np.ndarray,
+                       yaw_deg: float | None = None,
+                       eps: float = 1e-9) -> dict:
+    """World-space front-facing mesh triangles for one target frame.
+
+    Backface culling depends only on the declared camera centre and the
+    rigid target pose, so it can be cached per frame and reused while
+    ``fx/cx`` are fitted.  Blue flags combine the pre-registered material
+    and the side-wall normal rule.
+    """
+    arr = np.asarray(corners, float)
+    if arr.shape != (8, 3) or not np.isfinite(arr).all():
+        raise ValueError("corners must be a finite (8, 3) array")
+    cam = np.asarray(camera_pos, float)
+    if cam.shape != (3,) or not np.isfinite(cam).all():
+        raise ValueError("camera_pos must be a finite 3-vector")
+    yaw = panel_yaw_deg(arr) if yaw_deg is None else float(yaw_deg)
+    c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+    rot = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+    lo = np.asarray(PANEL_ASSETS[mesh["asset"]]["min"], float)
+    hi = np.asarray(PANEL_ASSETS[mesh["asset"]]["max"], float)
+    local_center = 0.5 * (lo + hi)
+    origin = arr.mean(axis=0) - rot @ local_center
+    local = np.asarray(mesh["triangles"], float)
+    world = local @ rot.T + origin[None, None, :]
+    normals = np.cross(world[:, 1] - world[:, 0],
+                       world[:, 2] - world[:, 0])
+    norm = np.linalg.norm(normals, axis=1)
+    good = norm > 1e-12
+    normals = normals[good] / norm[good, None]
+    world = world[good]
+    mats = np.asarray(mesh["materials"])[good]
+    centroid = world.mean(axis=1)
+    facing = np.einsum("ij,ij->i", normals, cam[None, :] - centroid)
+    keep = facing > float(eps)
+    world = world[keep]
+    normals = normals[keep]
+    mats = mats[keep]
+    blue = ((mats == str(mesh["blue_material"]))
+            & (np.abs(normals[:, 2]) <= float(mesh["blue_normal_z_max"])))
+    return {
+        "yaw_deg": yaw,
+        "triangles": world,
+        "normals": normals,
+        "materials": mats,
+        "blue": blue.astype(bool),
+    }
+
+
+if njit is not None:
+    @njit
+    def _rasterize_mesh_numba(p, z, b, h, w):
+        zbuf = np.full((h, w), 1e30)
+        label = np.zeros((h, w), np.uint8)
+        for i in range(p.shape[0]):
+            bad = False
+            for k in range(3):
+                if (not np.isfinite(p[i, k, 0])
+                        or not np.isfinite(p[i, k, 1])
+                        or not np.isfinite(z[i, k])):
+                    bad = True
+                if z[i, k] <= 0.1:
+                    bad = True
+            if bad:
+                continue
+            x0 = int(np.floor(min(p[i, 0, 0], p[i, 1, 0], p[i, 2, 0])))
+            x1 = int(np.ceil(max(p[i, 0, 0], p[i, 1, 0], p[i, 2, 0])))
+            y0 = int(np.floor(min(p[i, 0, 1], p[i, 1, 1], p[i, 2, 1])))
+            y1 = int(np.ceil(max(p[i, 0, 1], p[i, 1, 1], p[i, 2, 1])))
+            if x0 < 0:
+                x0 = 0
+            if y0 < 0:
+                y0 = 0
+            if x1 > w - 1:
+                x1 = w - 1
+            if y1 > h - 1:
+                y1 = h - 1
+            if x1 < x0 or y1 < y0:
+                continue
+            den = ((p[i, 1, 1] - p[i, 2, 1])
+                   * (p[i, 0, 0] - p[i, 2, 0])
+                   + (p[i, 2, 0] - p[i, 1, 0])
+                   * (p[i, 0, 1] - p[i, 2, 1]))
+            if abs(den) < 1e-12:
+                continue
+            for y in range(y0, y1 + 1):
+                py = y + 0.5
+                for x in range(x0, x1 + 1):
+                    px = x + 0.5
+                    a = ((p[i, 1, 1] - p[i, 2, 1])
+                         * (px - p[i, 2, 0])
+                         + (p[i, 2, 0] - p[i, 1, 0])
+                         * (py - p[i, 2, 1])) / den
+                    bb = ((p[i, 2, 1] - p[i, 0, 1])
+                          * (px - p[i, 2, 0])
+                          + (p[i, 0, 0] - p[i, 2, 0])
+                          * (py - p[i, 2, 1])) / den
+                    g = 1.0 - a - bb
+                    if a < -0.02 or bb < -0.02 or g < -0.02:
+                        continue
+                    zz = a * z[i, 0] + bb * z[i, 1] + g * z[i, 2]
+                    if zz < zbuf[y, x] - 1e-7:
+                        zbuf[y, x] = zz
+                        label[y, x] = 1 if b[i] else 0
+        return label > 0
+
+
+def rasterize_mesh_materials(polys: np.ndarray, depths: np.ndarray,
+                             blue: np.ndarray, shape
+                             ) -> np.ndarray:
+    """Rasterise triangles with a per-pixel nearest-depth material test.
+
+    ``polys``/``depths`` are ``(N, 3, 2)`` and ``(N, 3)``; ``blue`` is a
+    boolean ``(N,)`` marking the pre-registered blue fragments.  A pixel
+    is blue only when its nearest triangle is blue, so a dark frame
+    triangle in front of a blue wall occludes it.  No texture, lighting
+    or colour threshold is used.
+    """
+    p = np.asarray(polys, float)
+    z = np.asarray(depths, float)
+    b = np.asarray(blue, bool)
+    if p.ndim != 3 or p.shape[1:] != (3, 2):
+        raise ValueError("polys must be (N, 3, 2)")
+    if z.shape != (len(p), 3):
+        raise ValueError("depths must be (N, 3)")
+    if b.shape != (len(p),):
+        raise ValueError("blue must be (N,)")
+    h, w = int(shape[0]), int(shape[1])
+    if h <= 0 or w <= 0:
+        raise ValueError("shape must be positive")
+    if njit is not None:
+        return _rasterize_mesh_numba(p, z, b, h, w)
+    zbuf = np.full((h, w), np.inf, float)
+    label = np.zeros((h, w), bool)
+    for i in range(len(p)):
+        if not np.isfinite(p[i]).all() or not np.isfinite(z[i]).all():
+            continue
+        if (z[i] <= 0.1).any():
+            continue
+        x0 = max(int(math.floor(float(p[i, :, 0].min()))), 0)
+        x1 = min(int(math.ceil(float(p[i, :, 0].max()))), w - 1)
+        y0 = max(int(math.floor(float(p[i, :, 1].min()))), 0)
+        y1 = min(int(math.ceil(float(p[i, :, 1].max()))), h - 1)
+        if x1 < x0 or y1 < y0:
+            continue
+        den = ((p[i, 1, 1] - p[i, 2, 1]) * (p[i, 0, 0] - p[i, 2, 0])
+               + (p[i, 2, 0] - p[i, 1, 0]) * (p[i, 0, 1] - p[i, 2, 1]))
+        if abs(float(den)) < 1e-12:
+            continue
+        yy, xx = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+        px = xx.astype(float) + 0.5
+        py = yy.astype(float) + 0.5
+        a = ((p[i, 1, 1] - p[i, 2, 1]) * (px - p[i, 2, 0])
+             + (p[i, 2, 0] - p[i, 1, 0]) * (py - p[i, 2, 1])) / den
+        bb = ((p[i, 2, 1] - p[i, 0, 1]) * (px - p[i, 2, 0])
+              + (p[i, 0, 0] - p[i, 2, 0]) * (py - p[i, 2, 1])) / den
+        g = 1.0 - a - bb
+        inside = (a >= -0.02) & (bb >= -0.02) & (g >= -0.02)
+        if not inside.any():
+            continue
+        zz = a * z[i, 0] + bb * z[i, 1] + g * z[i, 2]
+        sub = zbuf[y0:y1 + 1, x0:x1 + 1]
+        upd = inside & (zz < sub - 1e-7)
+        if not upd.any():
+            continue
+        sub[upd] = zz[upd]
+        label[y0:y1 + 1, x0:x1 + 1][upd] = bool(b[i])
+    return label
 
 
 def visible_panel_faces(corners: np.ndarray, camera_pos: np.ndarray,

@@ -193,3 +193,102 @@ def test_contour_arc_distances_reject_degenerate_inputs():
     assert m.contour_arc_distances(tiny, tiny) is None
     line = np.column_stack([np.arange(30.0), np.zeros(30)])
     assert m.contour_arc_distances(line, line) is None
+
+
+def test_rasterize_mesh_materials_occludes_blue_behind_dark():
+    m = _mod()
+    # Two overlapping screen triangles; the nearer one decides the pixel.
+    polys = np.asarray([
+        [[2.0, 2.0], [12.0, 2.0], [7.0, 12.0]],   # blue at z=5
+        [[2.0, 2.0], [12.0, 2.0], [7.0, 12.0]],   # dark at z=3
+    ])
+    depths = np.asarray([[5.0, 5.0, 5.0], [3.0, 3.0, 3.0]])
+    blue = np.asarray([True, False])
+    mask = m.rasterize_mesh_materials(polys, depths, blue, (20, 20))
+    assert mask.sum() == 0
+    # Reversing depth reveals the blue triangle.
+    mask2 = m.rasterize_mesh_materials(
+        polys, np.asarray([[1.0, 1.0, 1.0], [3.0, 3.0, 3.0]]),
+        blue, (20, 20))
+    assert mask2.sum() > 0
+
+
+def test_panel_mesh_visible_uses_blue_material_and_side_normal():
+    m = _mod()
+    spec = m.PANEL_ASSETS[m.DEFAULT_PANEL_ASSET]
+    lo = np.asarray(spec["min"], float)
+    hi = np.asarray(spec["max"], float)
+    # One blue +x wall and one blue top face.  The top is material-blue
+    # but must be excluded by the side-wall normal rule.
+    wall = np.asarray([
+        [[hi[0], lo[1], lo[2] + 0.2],
+         [hi[0], hi[1], lo[2] + 0.2],
+         [hi[0], hi[1], hi[2] - 0.2]],
+        [[hi[0], lo[1], lo[2] + 0.2],
+         [hi[0], hi[1], hi[2] - 0.2],
+         [hi[0], lo[1], hi[2] - 0.2]],
+    ])
+    roof = np.asarray([
+        [[lo[0], lo[1], hi[2]], [hi[0], lo[1], hi[2]],
+         [hi[0], hi[1], hi[2]]],
+    ])
+    mesh = {
+        "asset": m.DEFAULT_PANEL_ASSET,
+        "triangles": np.concatenate([wall, roof]),
+        "materials": np.asarray([m.PANEL_ASSETS[m.DEFAULT_PANEL_ASSET]
+                                 ["blue_material"]] * 3),
+        "blue_material": m.PANEL_ASSETS[m.DEFAULT_PANEL_ASSET]
+        ["blue_material"],
+        "blue_normal_z_max": 0.5,
+    }
+    corners = m.panel_corners(np.zeros(3), 0.0)
+    vis = m.panel_mesh_visible(mesh, corners, (20.0, 0.0, 20.0),
+                               yaw_deg=0.0)
+    assert len(vis["triangles"]) == 3
+    assert int(vis["blue"].sum()) == 2
+    # The roof triangle is the one whose world normal is +z.
+    nz = np.abs(np.cross(vis["triangles"][:, 1] - vis["triangles"][:, 0],
+                         vis["triangles"][:, 2] - vis["triangles"][:, 0]))
+    assert nz.shape == (3, 3)
+    assert not bool(vis["blue"][-1])
+
+
+def test_load_panel_mesh_checks_sha_and_reads_zip(tmp_path, monkeypatch):
+    m = _mod()
+    dae = b"""<?xml version='1.0' encoding='utf-8'?>
+<COLLADA xmlns='http://www.collada.org/2005/11/COLLADASchema'
+         version='1.4.1'><library_geometries><geometry id='Mesh_3424-mesh'>
+<mesh><source id='pos'><float_array id='a' count='9'>
+0 0 0 1 0 0 0 1 0</float_array><technique_common><accessor count='3'
+stride='3'><param name='X' type='float'/><param name='Y' type='float'/>
+<param name='Z' type='float'/></accessor></technique_common></source>
+<vertices id='v'><input semantic='POSITION' source='#pos'/></vertices>
+<triangles material='si_metal_roof-material' count='1'>
+<input semantic='VERTEX' source='#v' offset='0'/><p>0 1 2</p>
+</triangles></mesh></geometry></library_geometries></COLLADA>"""
+    import hashlib
+    import zipfile
+    home = tmp_path / "BeamNG"
+    (home / "content").mkdir(parents=True)
+    zpath = home / "content" / "art_shapes.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("art/shapes/objects/modular_container/modular_01_blue.dae",
+                    dae)
+    spec = {
+        "shape": "x", "min": (0, 0, 0), "max": (1, 1, 1),
+        "mesh_zip": "content/art_shapes.zip",
+        "mesh_path": "art/shapes/objects/modular_container/modular_01_blue.dae",
+        "mesh_sha256": hashlib.sha256(dae).hexdigest(),
+        "mesh_geometries": ("Mesh_3424-mesh",),
+        "blue_material": "si_metal_roof-material",
+        "blue_normal_z_max": 0.5,
+    }
+    monkeypatch.setitem(m.PANEL_ASSETS, "synthetic_panel", spec)
+    mesh = m.load_panel_mesh("synthetic_panel", beamng_home=home)
+    assert mesh["triangles"].shape == (1, 3, 3)
+    assert mesh["materials"][0] == "si_metal_roof-material"
+    bad = dict(spec)
+    bad["mesh_sha256"] = "0" * 64
+    monkeypatch.setitem(m.PANEL_ASSETS, "bad_panel", bad)
+    with np.testing.assert_raises(ValueError):
+        m.load_panel_mesh("bad_panel", beamng_home=home)
