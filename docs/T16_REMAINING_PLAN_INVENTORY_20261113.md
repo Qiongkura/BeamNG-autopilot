@@ -25,7 +25,7 @@
 | 8 | 训练集预算 | 737/1080，差 **343 帧**；`training_qualified=false` | 同上 §2 |
 | 9 | 迁移门 | 上次 P 折 +2.5pp < +5pp；结论是“需更强迁移信号” | 同上 §1 |
 | 10 | 导出隔离/残差门口径 | 代码+测试已完成（`13f2bd3`），文档已补 | `T16_PROVING_EXPORT_ISOLATION_20261113.md` |
-| 11 | 竖直标靶/已知高度 | **缺失**；Stage 1/2/2b/2c 全是地面线 | 本盘点 |
+| 11 | 竖直标靶/已知高度 | 接线+合成测试完成；S1 96 帧可行性 `UNKNOWN/target_not_usable`（IoU 0.292–0.396 <0.55） | `T16_CALIBRATION_STAGE3_RESULT_20261113.md` |
 | 12 | 鱼眼标定 | 未标定；120° 不是针孔 | Stage 1 |
 | 13 | `cal_roll` | 未修复；Stage 2 后排除 | Stage 2 |
 | 14 | P4 训练/评测 | 未进入 | P4 入口评估 |
@@ -59,8 +59,13 @@
    扩到四站；避免一上来又跑 576 帧。
 4. 判据仍保持 0.05/0.10/2×/5%/2 px/0.05 m，不放宽。
 
-预注册见 `T16_CALIBRATION_STAGE3_PREREG_20261113.md`。本轮只写
-预注册与盘点；未启动 live、未改代码判定。
+预注册见 `T16_CALIBRATION_STAGE3_PREREG_20261113.md`。S1 96 帧
+可行性已执行（`attempt_0ttarst8`，`EVIDENCE_READY`，
+`target_present=96/96`），但目标框 IoU 仅 0.292–0.396，0 个接受
+姿态，按预注册判 **`UNKNOWN/target_not_usable`**；未扩四站、
+未进入拟合。见 `T16_CALIBRATION_STAGE3_RESULT_20261113.md`。
+失败原因是“完整 3D bbox 轮廓 vs 蓝色车身掩码”的测量定义，
+不是采集失败；不放宽 0.55，也不拿本次数据补判。
 
 ## 5. 边界
 

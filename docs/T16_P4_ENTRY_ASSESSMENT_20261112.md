@@ -176,7 +176,13 @@ P1 的“协议未决前不得消费该池”仍然有效。
    （S3 留一站最大 0.1127 m、三组姿态最大 0.1015–0.1712 m、
    `cal_low`/`front_main`/`front_narrow` 的 `fx` 剖面
    1.23–1.51×）。见 `T16_CALIBRATION_STAGE2C_RESULT_20261113.md`。
-   下一步不是放宽判据，而是补独立几何激励（竖直标靶/已知高度），
+   Stage 3（竖直目标）已完成场景/采集/拟合接线与合成测试；
+   S1 96 帧可行性采集 `EVIDENCE_READY`、`target_present=96/96`，
+   但完整 3D bbox 轮廓与蓝色车身掩码的 IoU 只有 0.292–0.396，
+   0 个目标姿态通过预注册门，判
+   **`UNKNOWN/target_not_usable`**；未扩四站、未进入拟合。见
+   `T16_CALIBRATION_STAGE3_RESULT_20261113.md`。下一步不是
+   放宽 0.55，而是另立预注册改进目标观测（例如大面积均匀靶面），
    或另立预注册改线位测量模型；0.05/0.10/2×/5%/2 px/0.05 m
    门槛不变。此步未完成前：
 
@@ -203,6 +209,7 @@ P1 的“协议未决前不得消费该池”仍然有效。
 | 独立物理标定 Stage 2（cal_high/cal_roll/跨站点） | 否 | **已执行**（4 站 × 96 帧；`NOT_IDENTIFIED/site_holdout`；见结果文档） |
 | 独立物理标定 Stage 2b（cal_low/排除 cal_roll） | 否 | **已执行**（4 站 × 576 帧；首采遮挡 `UNKNOWN`，重采 `NOT_IDENTIFIED/site_holdout`；见结果文档） |
 | 独立物理标定 Stage 2c（近场测量门） | 否 | **已执行**（replay + 4 站 × 576 帧新采集；`NOT_IDENTIFIED/site_holdout`；见结果文档） |
+| 独立物理标定 Stage 3（竖直目标） | 否 | **S1 可行性已执行**（96 帧 `EVIDENCE_READY`；目标 IoU 门失败 `UNKNOWN/target_not_usable`；未扩四站；见结果文档） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |

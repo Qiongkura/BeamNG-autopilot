@@ -4,8 +4,14 @@
 > ① 剩余开发条目盘点（`T16_REMAINING_PLAN_INVENTORY_20261113.md`）；
 > ② 竖直目标测量核心 `scripts/m5_vertical_target.py` + 合成测试；
 > ③ 场景/采集/拟合接线（§6），合成测试通过；
-> ④ 本文（含 §0 live 前距离修订）。**尚未启动 Stage 3 live；
-> 未改现有判定、未写池/训练/门禁。**
+> ④ 本文（含 §0 live 前距离修订）。S1 可行性已执行（见下方
+> 执行记录）；四站确认未启动。未改现有判定、未写池/训练/门禁。
+>
+> **执行记录（2026-11-13）**：S1 96 帧 `EVIDENCE_READY`、
+> `target_present=96/96`，但目标 IoU 门失败（0 个接受姿态，
+> 检出帧 IoU 0.292–0.396），判 **`UNKNOWN/target_not_usable`**；
+> 未扩四站、未进入拟合。见
+> `T16_CALIBRATION_STAGE3_RESULT_20261113.md`。判据未放宽。
 >
 > 判据仍保持 0.05/0.10/2×/5%/2 px/0.05 m，不放宽。
 
@@ -154,8 +160,11 @@ Stage 1/2/2b/2c 全部使用地面漆线。它们能约束站点/姿态的横向
 - `tests/test_calibration_live.py`：目标零残差、蓝框接受/空帧拒绝、
   可行性门与单站不冒充标定成功。
 
-**尚未执行**：S1 96 帧可行性 live、四站确认、目标遮挡与线位共存
-姿态设计。在上述 live 和验收完成前，Stage 3 **不产生**
+**执行状态**：S1 96 帧可行性已执行，`attempt_0ttarst8` 为
+`EVIDENCE_READY`、`target_present=96/96`，但目标 IoU 门失败
+（0 个接受姿态；检出帧 IoU 0.292–0.396），判
+`UNKNOWN/target_not_usable`；四站确认、目标遮挡与线位共存姿态
+设计均未执行。在上述变更/新预注册完成前，Stage 3 **不产生**
 `CALIBRATED_STAGE3`，也不得用 Stage 2c 数据冒充 Stage 3。
 
 ## 7. 边界
