@@ -30,6 +30,40 @@ BLUE_SAT_MIN = 120
 BLUE_VAL_MIN = 30
 MIN_TARGET_AREA_PX = 300
 
+#: Fixed order for the eight points returned by BeamNGpy
+#: ``Vehicle.get_bbox()``.  The order is part of the frame schema; never
+#: rely on dict iteration order.
+TARGET_BBOX_ORDER = (
+    "front_bottom_left", "front_bottom_right",
+    "front_top_left", "front_top_right",
+    "rear_bottom_left", "rear_bottom_right",
+    "rear_top_left", "rear_top_right",
+)
+
+
+def bbox_array(bbox: dict) -> np.ndarray:
+    """``get_bbox()`` dict -> ``(8, 3)`` float array in fixed order."""
+    missing = [k for k in TARGET_BBOX_ORDER if k not in bbox]
+    if missing:
+        raise ValueError(f"target bbox missing points: {missing}")
+    return np.asarray([bbox[k] for k in TARGET_BBOX_ORDER], float)
+
+
+def bbox_center(points: np.ndarray) -> np.ndarray:
+    """Centre of an ``(8, 3)`` bbox point array."""
+    arr = np.asarray(points, float)
+    if arr.shape != (8, 3) or not np.isfinite(arr).all():
+        raise ValueError("target bbox must be a finite (8, 3) array")
+    return arr.mean(axis=0)
+
+
+def bbox_depth(camera_pos: np.ndarray, points: np.ndarray) -> float:
+    """Euclidean camera-to-bbox-centre distance in metres."""
+    c = np.asarray(camera_pos, float)
+    if c.shape != (3,):
+        raise ValueError("camera_pos must be a 3-vector")
+    return float(np.linalg.norm(bbox_center(points) - c))
+
 
 def blue_mask(rgb: np.ndarray) -> np.ndarray:
     """Boolean mask for a saturated blue target body.

@@ -22,6 +22,20 @@ def _canvas_with_rect(u0=100, u1=180, v0=150, v1=250):
     return rgb
 
 
+def test_bbox_array_uses_fixed_order_and_center():
+    m = _mod()
+    bbox = {k: [float(i), float(i + 1), float(i + 2)]
+            for i, k in enumerate(m.TARGET_BBOX_ORDER)}
+    arr = m.bbox_array(bbox)
+    assert arr.shape == (8, 3)
+    assert np.allclose(arr[0], [0, 1, 2])
+    assert np.allclose(arr[7], [7, 8, 9])
+    assert np.allclose(m.bbox_center(arr), arr.mean(axis=0))
+    assert m.bbox_depth(np.zeros(3), arr) == np.linalg.norm(arr.mean(axis=0))
+    with np.testing.assert_raises(ValueError):
+        m.bbox_array({"front_bottom_left": [0, 0, 0]})
+
+
 def test_blue_mask_and_bbox_are_single_blob():
     m = _mod()
     rgb = _canvas_with_rect()
