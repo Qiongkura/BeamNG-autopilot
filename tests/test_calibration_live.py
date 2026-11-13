@@ -274,6 +274,81 @@ def test_stage2_site_coverage_and_stability_path():
     assert payload["site_stability"]["gz_range"] < 0.05
 
 
+def test_measurement_gate_accepts_normal_and_rejects_bimodal():
+    f = _fitmod()
+    normal = _synthetic_sample("front_main", 0.9, 316.29, 268.0)
+    rec, view = normal["rec"], normal["view"]
+    gate = f._gate_sample(normal)
+    assert gate["ok"] is True
+    assert abs(gate["value"]) < 0.01
+
+    # Add a second paint cluster ~5 m away from the first one, as the
+    # +2 m Stage 2b samples did.  The gate must reject the frame before
+    # any fit, not rely on a residual.
+    pixels = [normal["pixels"]]
+    owner = [normal["pixel_node"]]
+    for k, node in enumerate(normal["nodes"]):
+        p = np.asarray(node, float).copy()
+        p[1] = 5.9
+        u, v, ok = f.project(rec, view,
+                             {"fx": view["fx"], "cx": view["cx"]},
+                             p[None, :])
+        if not ok[0]:
+            continue
+        pts = np.array([[u[0] + dx, v[0] + dy]
+                        for dx in (-2, 0, 2) for dy in (-2, 0, 2)], float)
+        pixels.append(pts)
+        owner.append(np.full(len(pts), k, np.int32))
+    bimodal = dict(normal)
+    bimodal["pixels"] = np.vstack(pixels)
+    bimodal["pixel_node"] = np.concatenate(owner)
+    bad = f._gate_sample(bimodal)
+    assert bad["ok"] is False
+    assert bad["reason"] in ("bimodal_node", "node_range")
+
+
+def test_measurement_gate_acceptance_floor_forces_unknown():
+    f = _fitmod()
+    roles = ["front_main", "front_narrow"]
+    true = {"front_main": (330.0, 272.0), "front_narrow": (650.0, 272.0)}
+    sites = ("S1", "S2")
+    poses = ((10.0, 0.0, 0.0), (14.0, 0.0, 0.0), (18.0, 0.0, 0.0),
+             (26.0, 0.0, 0.0), (18.0, -2.0, -6.0), (18.0, -2.0, 6.0),
+             (18.0, 2.0, -6.0), (18.0, 2.0, 6.0))
+    samples, gate_rows = [], []
+    for site in sites:
+        for pi, (station, lateral, yaw) in enumerate(poses):
+            for role in roles:
+                fx, cx = true[role]
+                for line_role, lat in (("left", 0.9), ("right", -2.7)):
+                    samples.append({
+                        "site": site, "pose_index": pi, "role": role,
+                        "line_role": line_role, "value": 0.0,
+                        "values": [0.0, 0.0],
+                        "sample": _synthetic_sample(role, lat, fx, cx),
+                        "pose_station_m": station,
+                        "pose_lateral_m": lateral,
+                        "pose_yaw_deg": yaw,
+                    })
+                    accepted = not (site == "S1" and role == "front_main"
+                                    and line_role == "right" and pi < 3)
+                    gate_rows.append({
+                        "site": site, "pose_index": pi, "role": role,
+                        "line_role": line_role, "accepted": accepted,
+                        "reason": "ok" if accepted else "node_range",
+                        "n_frames": 3, "n_gate_ok": 3 if accepted else 0,
+                    })
+    payload = f._analyze(
+        samples, {"roles": roles}, {
+            "errors": [], "n_frames": 32,
+            "gate": {"enabled": True, "constants": f._gate_constants(),
+                     "samples": gate_rows},
+        }, None, {"attempts": list(sites)}, "test")
+    assert payload["measurement_gate"]["pass"] is False
+    assert payload["verdict"]["verdict"] == "UNKNOWN"
+    assert payload["verdict"]["reason"] == "insufficient_measurement_quality"
+
+
 def test_stage2_attempt_gate_requires_clean_evidence(tmp_path):
     f = _fitmod()
     good = {
