@@ -186,11 +186,18 @@ Stage 3n 四站确认已执行：S1/S2/S3/P 各一个全新 attempt、
 站间/折间稳定性、联合 `fx` 剖面和多起点。目标门 4/4 站 PASS
 （IoU 0.6263–0.6873），LOSO 中位 0.0130–0.0158 m、最大
 0.0667–0.1162 m；S3 `cal_low` 14 m 宽度 **0.1162 m > 0.10**，
-判 **`NOT_IDENTIFIED/site_holdout`**。站间/折间参数稳定、
+判 **`NOT_IDENTIFIED/site_holdout`**；站间/折间参数稳定、
 ±5% 剖面 3.986–8.050×、多起点与无贴边通过；失败是单条
-尾部残差，不是参数不稳。不删站/分量、不改 0.10；R-5 仍
+尾部残差，不是参数不稳。Stage 3n 只读诊断（2026-11-14）确认
+失败机制是整数 bbox 跨站舍入噪声底（S3 与其他三站差 2 px =
+0.119 m @18.4 m；0.10 m 门正好压在噪声底上），且 50% 连续
+边缘观测不是 drop-in（会引入 pose-5 四站 −0.12 m 系统失败）；
+据此冻结 Stage 3o 四站同协议复现预注册（判据逐字同 Stage 3n，
+连续边缘只作诊断输出），**尚未 live，待用户授权**；R-5 仍
 UNKNOWN，P4 不进入，未产生 `CALIBRATED_STAGE3`。见
-`T16_CALIBRATION_STAGE3N_RESULT_20261113.md`。
+`T16_CALIBRATION_STAGE3N_RESULT_20261113.md`、
+`T16_CALIBRATION_STAGE3N_DIAGNOSTIC_20261114.md`、
+`T16_CALIBRATION_STAGE3O_PREREG_20261114.md`。
 
 ## 5. 边界
 

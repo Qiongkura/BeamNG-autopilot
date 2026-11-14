@@ -553,6 +553,17 @@ git push origin HEAD
   ±5% 剖面 3.986–8.050×、多起点与无贴边通过。未产生
   `CALIBRATED_STAGE3`，未删站/分量、未改 0.10；R-5 仍 UNKNOWN，
   P4 不进入。见 `T16_CALIBRATION_STAGE3N_RESULT_20261113.md`。
+- 独立物理标定 Stage 3n 诊断 + Stage 3o 预注册（**只读诊断
+  已执行、复现预注册已冻结、未 live，2026-11-14**）：诊断确认
+  Stage 3n 失败机制是整数 bbox 跨站舍入噪声底（S3 与其他三站
+  差 2 px = 0.119 m @18.4 m；0.10 m 门压在噪声底上），几何/
+  参数系统跨站一致；50% 连续边缘观测跨站 ≤0.49 px 但与掩膜边
+  语义不同，非 drop-in（会引入 pose-5 四站 −0.12 m 系统失败）。
+  Stage 3o 冻结四站同协议复现（判据逐字同 3n，全新 4×96 帧；
+  连续边缘只作诊断输出），**待用户授权采集**；复现通过 →
+  `CALIBRATED_STAGE3`，复现再败于同类单格 → Stage 3p 预注册
+  观测重设计。见 `T16_CALIBRATION_STAGE3N_DIAGNOSTIC_20261114.md`
+  与 `T16_CALIBRATION_STAGE3O_PREREG_20261114.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
