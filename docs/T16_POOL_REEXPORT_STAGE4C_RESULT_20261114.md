@@ -71,4 +71,7 @@
 - 驱动/标记：`scripts/m5_pool_mark_qualified.py`；
   重导出日志：`stage4c_reexport_progress.log`；
 - 预注册：`T16_POOL_REEXPORT_STAGE4C_PREREG_20261114.md`；
-- 导出器协议：`ab3d41f`（stage4b 门 + 测试）。
+- 导出器协议：`ab3d41f`（stage4b 门 + 测试）；
+- **更正**：`ab3d41f` 提交的 `_stage4b_gate_cam` 有类体闭包缺陷
+  （运行时崩溃）；重导出实际运行的是工作树修复版（kept 计数
+  有效），修复已补提交 `f50de57`。
