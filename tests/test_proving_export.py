@@ -142,6 +142,23 @@ def test_label_uses_rendered_paint_and_records_right_offset():
     assert g["metrics"]["corridor_ratio"] >= m.CORRIDOR_MIN_RATIO
 
 
+def test_label_delta_reference_shifts_left_gate_reference():
+    """Stage 4b：delta_reference 把左线参照左移 0.1m——渲染左偏 0.1m 的
+    漆线在 delta=+0.1 时残差归零；delta=0 时 med 超门（如实偏差）。"""
+    m = _mod()
+    cam = _camera()
+    img = np.full((H, W, 3), 200, np.uint8)
+    img = _paint_strip(img, cam, 0.9 + 0.1)       # 左线渲染偏 +0.1m（左）
+    img = _paint_strip(img, cam, -2.7)
+    g0 = m.label_and_gate_frame(img, cam, np.array([0.0, 0.0, 0.0]), 0.0,
+                                _geom(-2.7))
+    g1 = m.label_and_gate_frame(img, cam, np.array([0.0, 0.0, 0.0]), 0.0,
+                                _geom(-2.7), delta_reference=0.1)
+    assert g0["metrics"]["left_residual_med_m"] >         g1["metrics"]["left_residual_med_m"]
+    assert abs(g1["metrics"]["left_residual_med_m"]) < 0.05
+    assert g1["ok"], g1["reasons"]
+
+
 def test_gate_rejects_when_component_too_thick():
     """30px 粗橙块（>25px 门）不能入线标签，帧被拒。"""
     m = _mod()

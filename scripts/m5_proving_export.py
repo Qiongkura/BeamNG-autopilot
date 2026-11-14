@@ -76,6 +76,11 @@ CORRIDOR_MIN_RATIO = 0.8        # 近场真值点落入走廊的比例门
 # 原预注册明确规定 1/2px，A1 保留左线像素门；替换成米制门的正式批准
 # 尚未在仓库中找到。两者并不等价，像素值目前只作为诊断记录。
 LEFT_COVERAGE_MIN = 0.80
+#: Stage 4b（T16_RESIDUAL_PROTOCOL_STAGE4B_PREREG_20261114）：标定相机 +
+#: 渲染位置参照的左线门（delta 为渲染偏移常数，左正；右线只记录）。
+STAGE4B_PROTOCOL = "stage4b"
+STAGE4B_DELTA_LEFT_M = 0.1
+STAGE4B_DELTA_RIGHT_M = -0.3
 LEFT_RESIDUAL_MED_MAX_PX = 1.0      # 诊断记录（不判）
 LEFT_RESIDUAL_MAX_PX = 2.0          # 诊断记录（不判）
 LEFT_RESIDUAL_MED_MAX_M = 0.080
@@ -467,8 +472,13 @@ def _assign_paint_components(paint: np.ndarray, cam, pos, heading,
     return {"components": components, "unassigned": unassigned}
 
 
-def label_and_gate_frame(rgb, cam, pos, heading, geom) -> dict:
-    """A1 §2 标签 + §3 门禁。返回 line/road 掩码、reasons 与指标。"""
+def label_and_gate_frame(rgb, cam, pos, heading, geom,
+                         *, delta_reference: float = 0.0) -> dict:
+    """A1 §2 标签 + §3 门禁。返回 line/road 掩码、reasons 与指标。
+
+    ``delta_reference``：Stage 4b 渲染位置参照（米，左正）——左线
+    真值点沿链法线平移该量后计残差/coverage；0 = 声明几何（原口径）。
+    """
     h, w = rgb.shape[:2]
     line = np.zeros((h, w), np.uint8)
     paint = paint_mask(rgb)
@@ -555,6 +565,10 @@ def label_and_gate_frame(rgb, cam, pos, heading, geom) -> dict:
     left_res_world = []
     for pt in left_g["truth_points"]:
         world = np.asarray(pt["world"], float)
+        if delta_reference:
+            world = world + np.concatenate([
+                np.asarray(left_g["normal"][:2], float)
+                * float(delta_reference), [0.0]])
         depth = float(np.linalg.norm(world[:2] - pos2))
         if not (CHECK_MIN_M <= depth <= CHECK_MAX_M):
             continue
@@ -688,8 +702,47 @@ def verify_attempt_frames(frames_dir: Path, attempt_rec: dict | None) -> dict:
             "probe_sha256": _sha256_file(report_path)}
 
 
+def _stage4b_gate_cam(cam, pos, heading, frozen_params):
+    """把池帧的声明相机适配到冻结标定相机的门接口（Stage 4b）。
+
+    池帧的 ``cam`` 是 CameraModel（offset/fwd_local/up_local/fov_deg）；
+    冻结相机投影走标定工程的 ``project(rec, view, params, pts)``
+    （含 gz_off/cam_dx_off 与逐视角 fx/cx）。
+    """
+    import m5_calibration_multiview_fit as _fit
+
+    rec = {"pos": np.asarray(pos, float), "heading": float(heading),
+           "role": "front_main",
+           "mount_offset": np.asarray(cam.offset, float),
+           "mount_fwd": np.asarray(cam.fwd_local, float),
+           "mount_up": np.asarray(cam.up_local, float),
+           "fov_deg": float(cam.fov_deg)}
+    view = _fit.declared_view(rec)
+    width = int(getattr(cam, "width", 0)) or 536
+    height = int(getattr(cam, "height", 0)) or 403
+
+    class _Gate:
+        width = width
+        height = height
+
+        @property
+        def fx(self) -> float:
+            return float(frozen_params["fx_front_main"])
+
+        def project(self, pts, pos_, heading_):
+            return _fit.project(self._rec, self._view, self._params, pts)
+
+    gate = _Gate()
+    gate._rec = rec
+    gate._view = view
+    gate._params = dict(frozen_params)
+    return gate
+
+
 def export_cell(site: str, cell: str, built_path: str, *,
-                target_frames: int = 30, force: bool = False) -> int:
+                target_frames: int = 30, force: bool = False,
+                gate_protocol: str = "declared",
+                frozen_params: dict | None = None) -> int:
     """按 A1 门禁把一个采集格导出入池（pilot 状态）。
 
     几何必须显式给 ``--built``（probe.built.json；noon_rain 等早期格
@@ -753,7 +806,14 @@ def export_cell(site: str, cell: str, built_path: str, *,
                                  "reasons": [f"pose_repeat({d_xy:.2f}m,"
                                              f"{d_h:.3f}rad)"]})
                 continue
-        g = label_and_gate_frame(rgb, cam, pos, heading, geom)
+        if gate_protocol == STAGE4B_PROTOCOL:
+            if not frozen_params:
+                raise SystemExit("stage4b 门需要 --frozen-params")
+            cam_gate = _stage4b_gate_cam(cam, pos, heading, frozen_params)
+            g = label_and_gate_frame(rgb, cam_gate, pos, heading, geom,
+                                     delta_reference=STAGE4B_DELTA_LEFT_M)
+        else:
+            g = label_and_gate_frame(rgb, cam, pos, heading, geom)
         if not g["ok"]:
             rejected.append({"file": fp.name, "reasons": g["reasons"],
                              "metrics": g["metrics"],
@@ -825,6 +885,11 @@ def export_cell(site: str, cell: str, built_path: str, *,
             },
             "left_residual_protocol_status": "pixel_to_metric_approval_unverified",
             "right_line_render_offset_m": -0.85,
+            "gate_protocol": gate_protocol,
+            "stage4b": ({"delta_left_m": STAGE4B_DELTA_LEFT_M,
+                         "delta_right_m": STAGE4B_DELTA_RIGHT_M,
+                         "frozen_params": frozen_params}
+                        if gate_protocol == STAGE4B_PROTOCOL else None),
         },
         "frames": kept, "rejections": rejected,
     }
@@ -846,10 +911,20 @@ def main() -> int:
     ap.add_argument("--target-frames", type=int, default=30)
     ap.add_argument("--force", action="store_true",
                     help="允许重导出：旧 npz/manifest 移入 stale/（quarantine 保留）")
+    ap.add_argument("--gate-protocol", choices=("declared", STAGE4B_PROTOCOL),
+                    default="declared",
+                    help="Stage 4b：stage4b = 冻结标定相机 + 渲染位置参照")
+    ap.add_argument("--frozen-params", default=None,
+                    help="stage4b 门参数 JSON（Stage 3p 判定输出）")
     args = ap.parse_args()
+    frozen = (json.loads(Path(args.frozen_params).read_text(
+        encoding="utf-8"))["full_fit"]["params"]
+        if args.gate_protocol == STAGE4B_PROTOCOL else None)
     return export_cell(args.site, args.cell, args.built,
                        target_frames=int(args.target_frames),
-                       force=bool(args.force))
+                       force=bool(args.force),
+                       gate_protocol=str(args.gate_protocol),
+                       frozen_params=frozen)
 
 
 if __name__ == "__main__":
