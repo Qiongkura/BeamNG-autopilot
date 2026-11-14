@@ -37,7 +37,7 @@
   },
   "beamng_autopilot/config.py": {
    "except_exception": 1,
-   "lines": 191,
+   "lines": 196,
    "max_func_lines": 33,
    "prints": 1,
    "silent_except": 1
@@ -170,8 +170,8 @@
   },
   "beamng_autopilot/drive/scene.py": {
    "except_exception": 0,
-   "lines": 53,
-   "max_func_lines": 24,
+   "lines": 148,
+   "max_func_lines": 20,
    "prints": 0,
    "silent_except": 0
   },
@@ -219,8 +219,8 @@
   },
   "beamng_autopilot/experiments/collection.py": {
    "except_exception": 5,
-   "lines": 501,
-   "max_func_lines": 80,
+   "lines": 502,
+   "max_func_lines": 70,
    "prints": 0,
    "silent_except": 0
   },
@@ -380,8 +380,8 @@
   },
   "beamng_autopilot/fsd_drive.py": {
    "except_exception": 77,
-   "lines": 5963,
-   "max_func_lines": 3433,
+   "lines": 5833,
+   "max_func_lines": 2534,
    "prints": 90,
    "silent_except": 18
   },
@@ -394,8 +394,8 @@
   },
   "beamng_autopilot/fsd_stack.py": {
    "except_exception": 32,
-   "lines": 2619,
-   "max_func_lines": 1378,
+   "lines": 2658,
+   "max_func_lines": 798,
    "prints": 1,
    "silent_except": 8
   },
@@ -562,7 +562,7 @@
   },
   "beamng_autopilot/lane/pairing.py": {
    "except_exception": 0,
-   "lines": 1394,
+   "lines": 1402,
    "max_func_lines": 194,
    "prints": 0,
    "silent_except": 0
@@ -583,8 +583,8 @@
   },
   "beamng_autopilot/lane/reference.py": {
    "except_exception": 10,
-   "lines": 1330,
-   "max_func_lines": 374,
+   "lines": 1425,
+   "max_func_lines": 177,
    "prints": 0,
    "silent_except": 1
   },
@@ -688,8 +688,8 @@
   },
   "beamng_autopilot/planner/core.py": {
    "except_exception": 0,
-   "lines": 2001,
-   "max_func_lines": 646,
+   "lines": 1535,
+   "max_func_lines": 225,
    "prints": 0,
    "silent_except": 0
   },
@@ -700,17 +700,17 @@
    "prints": 0,
    "silent_except": 0
   },
-  "beamng_autopilot/planner/grid_search.py": {
-   "except_exception": 0,
-   "lines": 275,
-   "max_func_lines": 121,
-   "prints": 0,
-   "silent_except": 0
-  },
   "beamng_autopilot/planner/geometry.py": {
    "except_exception": 0,
    "lines": 440,
    "max_func_lines": 50,
+   "prints": 0,
+   "silent_except": 0
+  },
+  "beamng_autopilot/planner/grid_search.py": {
+   "except_exception": 0,
+   "lines": 275,
+   "max_func_lines": 121,
    "prints": 0,
    "silent_except": 0
   },
@@ -1024,8 +1024,8 @@
   },
   "beamng_autopilot/vision/heads/semantic.py": {
    "except_exception": 12,
-   "lines": 442,
-   "max_func_lines": 350,
+   "lines": 484,
+   "max_func_lines": 91,
    "prints": 0,
    "silent_except": 0
   },
@@ -1087,7 +1087,7 @@
   },
   "beamng_autopilot/vision/paint_appearance.py": {
    "except_exception": 0,
-   "lines": 60,
+   "lines": 83,
    "max_func_lines": 21,
    "prints": 0,
    "silent_except": 0
@@ -1101,7 +1101,7 @@
   },
   "beamng_autopilot/vision/ring.py": {
    "except_exception": 0,
-   "lines": 156,
+   "lines": 211,
    "max_func_lines": 14,
    "prints": 0,
    "silent_except": 0
@@ -1115,8 +1115,8 @@
   },
   "beamng_autopilot/vision/seg_losses.py": {
    "except_exception": 0,
-   "lines": 204,
-   "max_func_lines": 52,
+   "lines": 251,
+   "max_func_lines": 48,
    "prints": 0,
    "silent_except": 0
   },
@@ -1136,7 +1136,7 @@
   },
   "beamng_autopilot/vision/segmentation.py": {
    "except_exception": 0,
-   "lines": 1337,
+   "lines": 1505,
    "max_func_lines": 148,
    "prints": 0,
    "silent_except": 0
@@ -1206,7 +1206,7 @@
   },
   "beamng_autopilot_tech/providers.py": {
    "except_exception": 7,
-   "lines": 726,
+   "lines": 739,
    "max_func_lines": 117,
    "prints": 11,
    "silent_except": 0
@@ -1219,7 +1219,7 @@
  ],
  "totals": {
   "except_exception": 331,
-  "max_func_lines": 3433,
+  "max_func_lines": 2534,
   "prints": 169,
   "silent_except": 58
  },
