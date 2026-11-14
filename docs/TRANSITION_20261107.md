@@ -586,10 +586,15 @@ git push origin HEAD
   `attempt_72jskime` 各 96 帧；LOSO 4/4 折 0.0181–0.0207/
   0.0600–0.0839 m；剖面最低 3.319×；无贴边）。**R-5 仍 UNKNOWN**
   （lat_pos 3.64–3.66 m 依旧）、`training_qualified=false`、
-  P4 未进入、参数未写入运行时；下一步另行预注册真值链复核
-  （P4 入口链第 2 步）。见
-  `T16_CALIBRATION_STAGE3P_PREREG_20261114.md` 与
-  `T16_CALIBRATION_STAGE3P_RESULT_20261114.md`。
+  P4 未进入、参数未写入运行时；真值链复核 Stage 4a 已执行（2026-11-14，预注册
+  `T16_TRUTH_CHAIN_STAGE4A_PREREG_20261114.md`，全新无靶板四站
+  384 帧 + 冻结 Stage 3p 相机，`m5_truth_chain_review.py`）：
+  渲染漆线两侧对称外扩（左 +0.1/右 −0.3 m）、跨度比声明宽
+  +0.4 m、四站逐站一致；右线中位 0.30 m 超冻结分类上限 →
+  **R-5 = `unexplained`** → 下一步 DecalRoad 放置审计；C 残差
+  （左 0.21/右 0.49 m）只记录。`training_qualified=false`、
+  P4 未进入、参数未写入运行时。见
+  `T16_TRUTH_CHAIN_STAGE4A_RESULT_20261114.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

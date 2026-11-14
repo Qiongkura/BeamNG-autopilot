@@ -222,9 +222,14 @@ batch 一致 −0.041…−0.076 m/px，λ 为 20–80% 坡道宽度）；
 S1/S2/S3/P 各 96 帧 `EVIDENCE_READY`；LOSO 4/4 折中位
 0.0181–0.0207/最大 0.0600–0.0839 m；±5% 剖面最低 3.319×；
 站间/折间参数稳定；无贴边）。这是 Stage 3 系列首次四站标定
-确认；R-5 仍 UNKNOWN（lat_pos 3.64–3.66 m 依旧）、
-`training_qualified=false`、P4 未进入、参数未写入运行时；
-下一步按 P4 入口链另行预注册真值链复核。见
+确认。Stage 4a 真值链复核已执行（2026-11-14，全新无靶板
+四站 384 帧 + 冻结 Stage 3p 相机）：渲染漆线相对声明两侧
+对称外扩（左 +0.1 m、右 −0.3 m）、跨度比声明宽 +0.4 m、
+四站逐站一致；右线非伪迹中位 0.30 m 超出冻结的
+`constant_placement_offset` 0.20 上限，R-5 归类
+**`unexplained`** → 下一步 DecalRoad 放置审计（只读）；
+残差协议选择与池资格化仍冻结。`training_qualified=false`、
+P4 未进入、参数未写入运行时。见
 `T16_CALIBRATION_STAGE3P_PREREG_20261114.md`、
 `T16_CALIBRATION_STAGE3P_VALIDATION_20261114.md`、
 `T16_CALIBRATION_STAGE3P_RESULT_20261114.md`。见
