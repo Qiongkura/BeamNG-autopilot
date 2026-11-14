@@ -722,21 +722,21 @@ def _stage4b_gate_cam(cam, pos, heading, frozen_params):
     height = int(getattr(cam, "height", 0)) or 403
 
     class _Gate:
-        width = width
-        height = height
+        def __init__(self, rec_, view_, params_, w, h):
+            self._rec = rec_
+            self._view = view_
+            self._params = dict(params_)
+            self.width = w
+            self.height = h
 
         @property
         def fx(self) -> float:
-            return float(frozen_params["fx_front_main"])
+            return float(self._params["fx_front_main"])
 
         def project(self, pts, pos_, heading_):
             return _fit.project(self._rec, self._view, self._params, pts)
 
-    gate = _Gate()
-    gate._rec = rec
-    gate._view = view
-    gate._params = dict(frozen_params)
-    return gate
+    return _Gate(rec, view, frozen_params, width, height)
 
 
 def export_cell(site: str, cell: str, built_path: str, *,
