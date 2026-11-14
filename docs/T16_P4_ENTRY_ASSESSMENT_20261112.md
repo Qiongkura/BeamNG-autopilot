@@ -306,6 +306,7 @@ Stage 3p 冻结 λ 修正观测（50% 边 + 按视角 b）并实现
 | 独立物理标定 Stage 3p 机理诊断 + λ 修正观测 | 是/否 | **已执行并冻结**（宽度位移 `a + b·λ` 跨 batch 斜率一致；`mesh_size_lambda` 已实现+测试；`T16_CALIBRATION_STAGE3P_PREREG_20261114.md`） |
 | 独立物理标定 Stage 3p（四站确认） | 否 | **已执行，`CALIBRATED_STAGE3/four_site_confirmation`**（全新 S1/S2/S3/P 各 96 帧 `EVIDENCE_READY`；LOSO 4/4 折 0.0181–0.0207/0.0600–0.0839 m；剖面最低 3.319×；站间/折间稳定；见 `T16_CALIBRATION_STAGE3P_RESULT_20261114.md`；R-5 仍 UNKNOWN、P4 未进入、参数未写入运行时） |
 | 真值链复核 Stage 4a（线偏移/跨度/C 残差） | 否 | **已执行**（全新无靶板四站 384 帧 + 冻结 Stage 3p 相机；渲染车道两侧对称外扩：左 +0.1/右 −0.3 m、跨度 +0.4 m、四站一致；右线中位 0.30 m 超冻结上限 → R-5 `unexplained` → 下一步 DecalRoad 放置审计；C 残差左 0.21/右 0.49 m 只记录；见 `T16_TRUTH_CHAIN_STAGE4A_RESULT_20261114.md`） |
+| DecalRoad 放置审计 + 残差协议 Stage 4b | 是/否 | **审计已执行**（放置节点=规格精确；双线交互被 P2 否决；偏移是每条线 DecalRoad 渲染自身属性；`T16_DECAL_PLACEMENT_AUDIT_20261114.md`）；**协议 B′（标定相机+渲染参照）已预注册**（阈值不变 0.080/0.160/0.80；`T16_RESIDUAL_PROTOCOL_STAGE4B_PREREG_20261114.md`）；**验证已执行**（384 帧：保留率 56.25% 四站一致，失败集中 ±2 m 横向姿态的 coverage/corridor；标注偏差真实存在 p90 +0.24 m，如实记录未改阈值；`T16_RESIDUAL_PROTOCOL_STAGE4B_VALIDATION_20261114.md`） |
 | 新增 5 站采集 | 否 | live 授权（约 5 小时） |
 | 改残差门/池资格 | 否 | 新预注册 + 用户确认 |
 | 训练/评测/模型晋级 | 部分 | 数据资格化 + 用户确认 |

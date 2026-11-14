@@ -228,8 +228,12 @@ S1/S2/S3/P 各 96 帧 `EVIDENCE_READY`；LOSO 4/4 折中位
 四站逐站一致；右线非伪迹中位 0.30 m 超出冻结的
 `constant_placement_offset` 0.20 上限，R-5 归类
 **`unexplained`** → 下一步 DecalRoad 放置审计（只读）；
-残差协议选择与池资格化仍冻结。`training_qualified=false`、
-P4 未进入、参数未写入运行时。见
+DecalRoad 放置审计确认偏移是每条线 DecalRoad 渲染自身属性
+（放置=规格精确、双线交互被 P2 否决）；残差协议 Stage 4b
+冻结为 **B′（标定相机+渲染参照，阈值不变）**，验证显示标注
+偏差真实存在（保留率 56.25% 四站一致，p90 +0.24 m），处理该
+偏差（修标注管线或按证据调门）需用户确认后进入池资格化预注册。
+`training_qualified=false`、P4 未进入、参数未写入运行时。见
 `T16_CALIBRATION_STAGE3P_PREREG_20261114.md`、
 `T16_CALIBRATION_STAGE3P_VALIDATION_20261114.md`、
 `T16_CALIBRATION_STAGE3P_RESULT_20261114.md`。见

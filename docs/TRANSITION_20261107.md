@@ -595,6 +595,16 @@ git push origin HEAD
   （左 0.21/右 0.49 m）只记录。`training_qualified=false`、
   P4 未进入、参数未写入运行时。见
   `T16_TRUTH_CHAIN_STAGE4A_RESULT_20261114.md`。
+  DecalRoad 放置审计 + 残差协议 Stage 4b（2026-11-14）：审计
+  确认偏移是每条线 DecalRoad 渲染自身属性（放置=规格精确、
+  双线交互被 P2 对象分离否决、A1 主体是相机误差）；协议冻结
+  为 **B′（冻结标定相机 + 渲染位置参照，阈值 0.080/0.160/0.80
+  不变）**，验证（384 帧）保留率 56.25% 四站一致、失败集中
+  ±2 m 横向姿态，标注偏差 p90 +0.24 m 如实记录、未改阈值；
+  池资格化（应用协议）需用户确认后另立预注册。见
+  `T16_DECAL_PLACEMENT_AUDIT_20261114.md`、
+  `T16_RESIDUAL_PROTOCOL_STAGE4B_PREREG_20261114.md`、
+  `T16_RESIDUAL_PROTOCOL_STAGE4B_VALIDATION_20261114.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
