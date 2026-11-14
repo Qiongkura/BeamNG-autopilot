@@ -3,11 +3,11 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **395** 篇：交接 5 / 其它 96 / 协议 4 / 定因 7 / 审计 5 / 报告 13 / 状态 6 / 索引 1 / 结果 125 / 计划 13 / 设计 2 / 证据 3 / 评审 8 / 预注册 107；预注册↔结果已配对 **182** 篇；**37** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **396** 篇：交接 5 / 其它 96 / 协议 4 / 定因 7 / 审计 5 / 报告 13 / 状态 6 / 索引 1 / 结果 125 / 计划 13 / 设计 2 / 证据 3 / 评审 8 / 预注册 108；预注册↔结果已配对 **182** 篇；**38** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（292）
+## T16（293）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
@@ -17,9 +17,10 @@
 | 2026-11-14 | 预注册 | [T16_CALIBRATION_STAGE3P_PREREG_20261114.md](T16_CALIBRATION_STAGE3P_PREREG_20261114.md) | T16 独立物理标定 Stage 3p 预注册：λ 修正蓝色度 50% 边观测（2026-11-14） | ↔ T16_CALIBRATION_STAGE3P_RESULT_20261114 | 3 |
 | 2026-11-14 | 结果 | [T16_CALIBRATION_STAGE3P_RESULT_20261114.md](T16_CALIBRATION_STAGE3P_RESULT_20261114.md) | T16 独立物理标定 Stage 3p 结果：λ 修正观测四站确认（2026-11-14） | ↔ T16_CALIBRATION_STAGE3P_PREREG_20261114 | 2 |
 | 2026-11-14 | 其它 | [T16_CALIBRATION_STAGE3P_VALIDATION_20261114.md](T16_CALIBRATION_STAGE3P_VALIDATION_20261114.md) | T16 独立物理标定 Stage 3p 观测重设计只读验证：三候选全部否决（2026-11-14） |  | 4 |
-| 2026-11-14 | 审计 | [T16_DECAL_PLACEMENT_AUDIT_20261114.md](T16_DECAL_PLACEMENT_AUDIT_20261114.md) | T16 DecalRoad 放置审计：渲染车道偏移的来源定位（2026-11-14，只读） |  | 3 |
+| 2026-11-14 | 审计 | [T16_DECAL_PLACEMENT_AUDIT_20261114.md](T16_DECAL_PLACEMENT_AUDIT_20261114.md) | T16 DecalRoad 放置审计：渲染车道偏移的来源定位（2026-11-14，只读） |  | 4 |
+| 2026-11-14 | 预注册 | [T16_POOL_REEXPORT_STAGE4C_PREREG_20261114.md](T16_POOL_REEXPORT_STAGE4C_PREREG_20261114.md) | T16 池重导出 Stage 4c 预注册：协议 B′ 应用与资格化判定（2026-11-14） |  | 0 |
 | 2026-11-14 | 预注册 | [T16_RESIDUAL_PROTOCOL_STAGE4B_PREREG_20261114.md](T16_RESIDUAL_PROTOCOL_STAGE4B_PREREG_20261114.md) | T16 残差协议 Stage 4b 预注册：标定相机 + 渲染位置参照的米制残差（2026-11-14） |  | 3 |
-| 2026-11-14 | 协议 | [T16_RESIDUAL_PROTOCOL_STAGE4B_VALIDATION_20261114.md](T16_RESIDUAL_PROTOCOL_STAGE4B_VALIDATION_20261114.md) | T16 残差协议 Stage 4b 验证：新口径在 Stage 4a 帧上的可用性检查（2026-11-14） |  | 2 |
+| 2026-11-14 | 协议 | [T16_RESIDUAL_PROTOCOL_STAGE4B_VALIDATION_20261114.md](T16_RESIDUAL_PROTOCOL_STAGE4B_VALIDATION_20261114.md) | T16 残差协议 Stage 4b 验证：新口径在 Stage 4a 帧上的可用性检查（2026-11-14） |  | 3 |
 | 2026-11-14 | 预注册 | [T16_TRUTH_CHAIN_STAGE4A_PREREG_20261114.md](T16_TRUTH_CHAIN_STAGE4A_PREREG_20261114.md) | T16 真值链复核 Stage 4a 预注册：标定相机下的线偏移/跨度/C 残差（2026-11-14） | ↔ T16_TRUTH_CHAIN_STAGE4A_RESULT_20261114 | 2 |
 | 2026-11-14 | 结果 | [T16_TRUTH_CHAIN_STAGE4A_RESULT_20261114.md](T16_TRUTH_CHAIN_STAGE4A_RESULT_20261114.md) | T16 真值链复核 Stage 4a 结果：渲染车道比声明宽 ~0.4 m，R-5 归类 unexplained（2026-11-14） | ↔ T16_TRUTH_CHAIN_STAGE4A_PREREG_20261114 | 2 |
 | 2026-11-13 | 预注册 | [T16_CALIBRATION_STAGE2B_PREREG_20261113.md](T16_CALIBRATION_STAGE2B_PREREG_20261113.md) | T16 独立物理标定 Stage 2b 预注册（2026-11-13） | ↔ T16_CALIBRATION_STAGE2B_RESULT_20261113 | 1 |
@@ -95,7 +96,7 @@
 | 2026-11-11 | 预注册 | [T16_TRAINING_SIDE_LOWLIGHT_PREREG_20261111.md](T16_TRAINING_SIDE_LOWLIGHT_PREREG_20261111.md) | T16 低光训练侧改进预注册（2026-11-11） |  | 2 |
 | 2026-11-10 | 预注册 | [T16_APPEARANCE_GATE_LOWLIGHT_PREREG_20261110.md](T16_APPEARANCE_GATE_LOWLIGHT_PREREG_20261110.md) | 低光外观门失效：光照无关判据的预注册（2026-11-10） |  | 3 |
 | 2026-11-10 | 预注册 | [T16_NIGHT_SOIL_STRIP_PREREG_20261110.md](T16_NIGHT_SOIL_STRIP_PREREG_20261110.md) | 夜间标线被"去土"后处理整段删除：预注册修复与验收（2026-11-10） |  | 1 |
-| 2026-11-08 | 预注册 | [T16_PROVING_CAPTURE_PREREG_V2_20261108.md](T16_PROVING_CAPTURE_PREREG_V2_20261108.md) | 试车场采集扩量预注册修订 v2（2026-11-08） |  | 3 |
+| 2026-11-08 | 预注册 | [T16_PROVING_CAPTURE_PREREG_V2_20261108.md](T16_PROVING_CAPTURE_PREREG_V2_20261108.md) | 试车场采集扩量预注册修订 v2（2026-11-08） |  | 4 |
 | 2026-11-06 | 其它 | [T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md](T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md) | 试车场位姿去重候选协议（提案，未冻结） |  | 0 |
 | 2026-11-06 | 定因 | [T16_PROVING_RIGHTLINE_ATTRIB_20261106.md](T16_PROVING_RIGHTLINE_ATTRIB_20261106.md) | 试车场右线投影残差诊断（2026-11-06，原归因已撤回） |  | 4 |
 | 2026-11-05 | 预注册 | [T16_PROVING_CAPTURE_PREREG_20261105.md](T16_PROVING_CAPTURE_PREREG_20261105.md) | 试车场低照度/雨天采集扩池实验（预注册，2026-11-05） |  | 6 |
@@ -607,7 +608,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 1 |
 
-## 无正文入口（37）
+## 无正文入口（38）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -624,6 +625,7 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
+| 2026-11-14 | 预注册 | [T16_POOL_REEXPORT_STAGE4C_PREREG_20261114.md](T16_POOL_REEXPORT_STAGE4C_PREREG_20261114.md) | T16 池重导出 Stage 4c 预注册：协议 B′ 应用与资格化判定（2026-11-14） |
 | 2026-11-06 | 其它 | [T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md](T16_PROVING_POSE_DEDUP_PROPOSAL_20261106.md) | 试车场位姿去重候选协议（提案，未冻结） |
 | 2026-11-04 | 预注册 | [T16_ENSEMBLE_DRIVE_PREREG_20261104.md](T16_ENSEMBLE_DRIVE_PREREG_20261104.md) | T16 集成接 drive 部署接线 · 预注册（2026-11-04） |
 | 2026-11-04 | 预注册 | [T16_MARKING_REPLAY_PREREG_20261104.md](T16_MARKING_REPLAY_PREREG_20261104.md) | T16 live 帧回放 + mask→marking 诊断 · 预注册（2026-11-04） |
