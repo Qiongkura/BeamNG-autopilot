@@ -205,11 +205,23 @@ vs 其余三站 55/55/55，确定性复现），判
 0.10 m LOSO 最大门（两次独立批次证据）**；下一阶段 Stage 3p
 必须预注册观测重设计（保持掩膜语义的逐行 θ*-matching 亚像素
 边缘或显式模糊相关偏差模型），先在旧帧只读验证再上全新
-batch；不删格、不改 0.10。R-5 仍 UNKNOWN，P4 不进入，未产生
-`CALIBRATED_STAGE3`。见 `T16_CALIBRATION_STAGE3N_RESULT_20261113.md`、
+batch；不删格、不改 0.10。Stage 3p 只读验证已执行（2026-11-14，
+三候选 × 768 帧 + 两个旧 batch 完整重拟合）：**三候选全部
+否决**——θ* 颜色模型（66% 语义一致）在两个 batch 重拟合
+LOSO 0.0997–0.1241 m 失败且 `cam_dx_off` 漂移 −0.32/−0.33；
+掩膜自锚定（768/768 语义一致）继承掩膜边界 ~1.7 px 真实跨站
+闪烁；50% 物理边跨站稳定但与网格预测随距离脱钩（pose-5
+四站 −0.12 m）。机理结论：失败主因是 HSV 阈值边界在抗锯齿
+坡道上的真实跨站移动（~1.7 px），任何固定水平穿越都与几何边
+随距离脱钩。**Stage 3p live 预注册不冻结、不申请采集**；
+下一步修订为机理诊断（量化 50% 边 − 网格预测随深度/模糊宽度
+的变化），机理可模型化且旧帧重拟合全过之后才冻结观测定义。
+R-5 仍 UNKNOWN，P4 不进入，未产生 `CALIBRATED_STAGE3`。见
+`T16_CALIBRATION_STAGE3N_RESULT_20261113.md`、
 `T16_CALIBRATION_STAGE3N_DIAGNOSTIC_20261114.md`、
 `T16_CALIBRATION_STAGE3O_PREREG_20261114.md`、
-`T16_CALIBRATION_STAGE3O_RESULT_20261114.md`。
+`T16_CALIBRATION_STAGE3O_RESULT_20261114.md`、
+`T16_CALIBRATION_STAGE3P_VALIDATION_20261114.md`。
 
 ## 5. 边界
 

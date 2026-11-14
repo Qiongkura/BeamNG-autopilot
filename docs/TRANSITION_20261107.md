@@ -570,6 +570,17 @@ git push origin HEAD
   只读验证再上全新 batch。见 `T16_CALIBRATION_STAGE3N_DIAGNOSTIC_20261114.md`、
   `T16_CALIBRATION_STAGE3O_PREREG_20261114.md` 与
   `T16_CALIBRATION_STAGE3O_RESULT_20261114.md`。
+- 独立物理标定 Stage 3p 观测重设计只读验证（**已执行，2026-11-14，
+  三候选全部否决**）：在 Stage 3n/3o 768 帧上验证三个候选并在两个
+  旧 batch 完整重拟合——θ* 颜色模型（66% 语义一致）重拟合 LOSO
+  0.0997–0.1241 m 失败且 `cam_dx_off` 漂移 −0.32/−0.33；掩膜自锚定
+  （768/768 语义一致）继承掩膜边界 ~1.7 px 真实跨站阈值闪烁
+  （修正 Stage 3n 诊断：失败主因不是舍入而是阈值闪烁）；50% 物理边
+  跨站稳定（≤0.5 px）但与网格预测随距离脱钩（pose-5 四站 −0.12 m）。
+  **Stage 3p live 预注册不冻结、不申请采集**；下一步修订为机理诊断
+  （量化 50% 边 − 网格预测随深度/模糊宽度的变化），机理可模型化且
+  旧帧重拟合全过之后才冻结观测定义。见
+  `T16_CALIBRATION_STAGE3P_VALIDATION_20261114.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见
