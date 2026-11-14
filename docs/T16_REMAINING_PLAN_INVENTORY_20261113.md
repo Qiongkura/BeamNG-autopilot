@@ -11,9 +11,9 @@
 独立物理标定识别 → 真值链复核（R-5/残差协议）→ 数据资格化 → P4 训练/评测
 ```
 
-当前第 1 步四站确认两次独立复现均失败于同一单格
-（`NOT_IDENTIFIED/site_holdout`，S3/cal_low/p2 宽度，整数 bbox
-跨站舍入噪声底），后面全部未开始。
+第 1 步（独立物理标定）已于 Stage 3p 达成
+`CALIBRATED_STAGE3/four_site_confirmation`（λ 修正观测四站
+确认）；第 2 步（真值链复核 R-5）尚未开始。
 
 | # | 条目 | 状态 | 证据 |
 | --- | --- | --- | --- |
@@ -214,9 +214,20 @@ LOSO 0.0997–0.1241 m 失败且 `cam_dx_off` 漂移 −0.32/−0.33；
 四站 −0.12 m）。机理结论：失败主因是 HSV 阈值边界在抗锯齿
 坡道上的真实跨站移动（~1.7 px），任何固定水平穿越都与几何边
 随距离脱钩。**Stage 3p live 预注册不冻结、不申请采集**；
-下一步修订为机理诊断（量化 50% 边 − 网格预测随深度/模糊宽度
-的变化），机理可模型化且旧帧重拟合全过之后才冻结观测定义。
-R-5 仍 UNKNOWN，P4 不进入，未产生 `CALIBRATED_STAGE3`。见
+机理诊断确认宽度位移可用 `a + b·λ` 线性模型解释（斜率跨
+batch 一致 −0.041…−0.076 m/px，λ 为 20–80% 坡道宽度）；
+据此冻结 Stage 3p 观测（50% 边 + 按视角冻结 b 修正）并实现
+`mesh_size_lambda`。**Stage 3p 全新四站 batch 已执行并判
+`CALIBRATED_STAGE3/four_site_confirmation`**（2026-11-14，
+S1/S2/S3/P 各 96 帧 `EVIDENCE_READY`；LOSO 4/4 折中位
+0.0181–0.0207/最大 0.0600–0.0839 m；±5% 剖面最低 3.319×；
+站间/折间参数稳定；无贴边）。这是 Stage 3 系列首次四站标定
+确认；R-5 仍 UNKNOWN（lat_pos 3.64–3.66 m 依旧）、
+`training_qualified=false`、P4 未进入、参数未写入运行时；
+下一步按 P4 入口链另行预注册真值链复核。见
+`T16_CALIBRATION_STAGE3P_PREREG_20261114.md`、
+`T16_CALIBRATION_STAGE3P_VALIDATION_20261114.md`、
+`T16_CALIBRATION_STAGE3P_RESULT_20261114.md`。见
 `T16_CALIBRATION_STAGE3N_RESULT_20261113.md`、
 `T16_CALIBRATION_STAGE3N_DIAGNOSTIC_20261114.md`、
 `T16_CALIBRATION_STAGE3O_PREREG_20261114.md`、
