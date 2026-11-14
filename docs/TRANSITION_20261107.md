@@ -560,10 +560,16 @@ git push origin HEAD
   参数系统跨站一致；50% 连续边缘观测跨站 ≤0.49 px 但与掩膜边
   语义不同，非 drop-in（会引入 pose-5 四站 −0.12 m 系统失败）。
   Stage 3o 冻结四站同协议复现（判据逐字同 3n，全新 4×96 帧；
-  连续边缘只作诊断输出），**待用户授权采集**；复现通过 →
-  `CALIBRATED_STAGE3`，复现再败于同类单格 → Stage 3p 预注册
-  观测重设计。见 `T16_CALIBRATION_STAGE3N_DIAGNOSTIC_20261114.md`
-  与 `T16_CALIBRATION_STAGE3O_PREREG_20261114.md`。
+  连续边缘只作诊断输出），**已执行（2026-11-14）**：失败格与
+  Stage 3n 逐格相同（S3 留出折 `cal_low` p2 宽度 0.1194 m，
+  逐帧整数宽 S3 57/57/57 vs 其余三站 55/55/55，确定性复现），
+  判 `NOT_IDENTIFIED/site_holdout`；其余判据全过。按冻结解释：
+  **整数 bbox 跨站舍入噪声底绑定 0.10 m LOSO 最大门（两次独立
+  批次证据）**；Stage 3p 必须预注册观测重设计（保持掩膜语义的
+  逐行 θ*-matching 亚像素边缘或显式模糊相关偏差模型），先在旧帧
+  只读验证再上全新 batch。见 `T16_CALIBRATION_STAGE3N_DIAGNOSTIC_20261114.md`、
+  `T16_CALIBRATION_STAGE3O_PREREG_20261114.md` 与
+  `T16_CALIBRATION_STAGE3O_RESULT_20261114.md`。
 - 第 6 步：**已执行 2026-11-11**——2 seed × 4 折 + P 折完成；P 折 +2.5pp
   < +5pp 门，判据未过，`training_qualified` 保持 false。12 格矩阵未用
   混练模型重跑（晋级门已失败，不补跑）。见

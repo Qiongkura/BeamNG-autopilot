@@ -11,8 +11,9 @@
 独立物理标定识别 → 真值链复核（R-5/残差协议）→ 数据资格化 → P4 训练/评测
 ```
 
-当前第 1 步四站确认未通过（`NOT_IDENTIFIED/site_holdout`），
-后面全部未开始。
+当前第 1 步四站确认两次独立复现均失败于同一单格
+（`NOT_IDENTIFIED/site_holdout`，S3/cal_low/p2 宽度，整数 bbox
+跨站舍入噪声底），后面全部未开始。
 
 | # | 条目 | 状态 | 证据 |
 | --- | --- | --- | --- |
@@ -193,11 +194,22 @@ Stage 3n 四站确认已执行：S1/S2/S3/P 各一个全新 attempt、
 0.119 m @18.4 m；0.10 m 门正好压在噪声底上），且 50% 连续
 边缘观测不是 drop-in（会引入 pose-5 四站 −0.12 m 系统失败）；
 据此冻结 Stage 3o 四站同协议复现预注册（判据逐字同 Stage 3n，
-连续边缘只作诊断输出），**尚未 live，待用户授权**；R-5 仍
-UNKNOWN，P4 不进入，未产生 `CALIBRATED_STAGE3`。见
-`T16_CALIBRATION_STAGE3N_RESULT_20261113.md`、
+连续边缘只作诊断输出）。Stage 3o 已执行（2026-11-14，全新
+`attempt_rrp0quhy`/`attempt_5w4pbc6f`/`attempt_4xu9cf2p`/
+`attempt_s7tut0ly` 各 96 帧）：**失败格与 Stage 3n 逐格相同**
+（S3 留出折 `cal_low` p2 宽度 0.1194 m，逐帧整数宽 S3 57/57/57
+vs 其余三站 55/55/55，确定性复现），判
+`NOT_IDENTIFIED/site_holdout`；其余判据（目标门、中位、
+±5% 剖面 3.577–7.832×、站间/折间稳定性、多起点、无贴边）
+全部通过。按冻结解释：**整数 bbox 跨站舍入噪声底绑定
+0.10 m LOSO 最大门（两次独立批次证据）**；下一阶段 Stage 3p
+必须预注册观测重设计（保持掩膜语义的逐行 θ*-matching 亚像素
+边缘或显式模糊相关偏差模型），先在旧帧只读验证再上全新
+batch；不删格、不改 0.10。R-5 仍 UNKNOWN，P4 不进入，未产生
+`CALIBRATED_STAGE3`。见 `T16_CALIBRATION_STAGE3N_RESULT_20261113.md`、
 `T16_CALIBRATION_STAGE3N_DIAGNOSTIC_20261114.md`、
-`T16_CALIBRATION_STAGE3O_PREREG_20261114.md`。
+`T16_CALIBRATION_STAGE3O_PREREG_20261114.md`、
+`T16_CALIBRATION_STAGE3O_RESULT_20261114.md`。
 
 ## 5. 边界
 
