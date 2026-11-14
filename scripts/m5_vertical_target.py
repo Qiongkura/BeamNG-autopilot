@@ -915,3 +915,117 @@ def evaluate_target(rgb: np.ndarray,
             "iou": iou, "area_px": area,
             "errors_m": edge_errors_m(observed, predicted_bbox,
                                       depth_m, fx).tolist()}
+
+
+def subpixel_edge_frame(rgb: np.ndarray,
+                        *, margin: int = 10, bg_gap: int = 4,
+                        bg_width: int = 6, contrast_min: float = 0.05
+                        ) -> dict | None:
+    """50% blueness crossings and 20-80% ramp widths for one frame.
+
+    Works on the largest blue component's column/row-mean blueness
+    profile (``(B - max(R, G)) / 255``): the profile is normalised per
+    side with the interior median (plateau) and a side background window
+    placed ``bg_gap``..``bg_gap + bg_width`` pixels outside the integer
+    bbox; crossings are linear interpolations of the normalised profile
+    at 0.2/0.5/0.8.  ``lam_*`` is the mean of the two sides' 20%-80%
+    widths (blur proxy).  Returns ``None`` when a side lacks contrast or
+    the blob touches the image border.
+    """
+    mask = blue_mask(rgb)
+    bbox = mask_bbox(mask)
+    if bbox is None:
+        return None
+    u_min, u_max, v_min, v_max = (int(v) for v in bbox)
+    H, W = mask.shape
+    if u_min - bg_gap - bg_width < 0 or v_min - bg_gap - bg_width < 0 \
+            or u_max + bg_gap + bg_width >= W or v_max + bg_gap + bg_width >= H:
+        return None
+    arr = np.asarray(rgb, float)
+    blue = (arr[:, :, 2] - np.maximum(arr[:, :, 0], arr[:, :, 1])) / 255.0
+    comp_mask = (mask.astype(np.uint8) > 0)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        comp_mask.astype(np.uint8), connectivity=8)
+    if n <= 1:
+        return None
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    k = int(np.argmax(areas)) + 1
+    comp = labels == k
+    out = {}
+    for axis, (lo_s, hi_s) in ((0, (u_min, u_max)), (1, (v_min, v_max))):
+        if axis == 0:
+            band = slice(v_min + 2, v_max - 1)
+            scan = range(max(lo_s - margin, 0), min(hi_s + margin + 1, W))
+        else:
+            band = slice(u_min + 2, u_max - 1)
+            scan = range(max(lo_s - margin, 0), min(hi_s + margin + 1, H))
+        if (band.stop - band.start) < 5:
+            return None
+        prof = ({u: float(np.mean(blue[band, u])) for u in scan}
+                if axis == 0 else
+                {v: float(np.mean(blue[v, band])) for v in scan})
+        interior = [val for kk, val in prof.items()
+                    if lo_s + 3 <= kk <= hi_s - 2]
+        if len(interior) < 3:
+            return None
+        plateau = float(np.median(interior))
+        edges = {}
+        for side in ("LO", "HI"):
+            if axis == 0:
+                bg_px = (rgb[band, max(lo_s - bg_gap - bg_width, 0):
+                             max(lo_s - bg_gap, 1)]
+                         if side == "LO" else
+                         rgb[band, hi_s + bg_gap + 1:
+                             min(hi_s + bg_gap + 1 + bg_width, W)])
+            else:
+                bg_px = (rgb[max(lo_s - bg_gap - bg_width, 0):
+                             max(lo_s - bg_gap, 1), band]
+                         if side == "LO" else
+                         rgb[hi_s + bg_gap + 1:
+                             min(hi_s + bg_gap + 1 + bg_width, H), band])
+            if bg_px.size == 0:
+                edges[side] = None
+                continue
+            bg = float(np.mean((bg_px[:, :, 2].astype(float)
+                                - np.maximum(bg_px[:, :, 0],
+                                             bg_px[:, :, 1])) / 255.0))
+            if plateau - bg < contrast_min:
+                edges[side] = None
+                continue
+            seq = sorted(prof) if side == "LO" else sorted(prof,
+                                                           reverse=True)
+            crs = {"e20": None, "e50": None, "e80": None}
+            prev = None
+            for kk in seq:
+                r = (prof[kk] - bg) / (plateau - bg)
+                if prev is not None:
+                    r0 = (prof[prev] - bg) / (plateau - bg)
+                    for name, lvl in (("e20", 0.2), ("e50", 0.5),
+                                      ("e80", 0.8)):
+                        if crs[name] is None and \
+                                (r0 - lvl) * (r - lvl) <= 0 and r != r0:
+                            t = (lvl - r0) / (r - r0)
+                            crs[name] = prev + t * (kk - prev)
+                prev = kk
+            if crs["e50"] is None:
+                edges[side] = None
+                continue
+            lam = None
+            if crs["e20"] is not None and crs["e80"] is not None:
+                lam = abs(crs["e80"] - crs["e20"])
+            edges[side] = dict(e50=float(crs["e50"]), lam=lam)
+        if any(edges[s] is None or edges[s]["e50"] is None
+               for s in ("LO", "HI")):
+            return None
+        lams = [edges[s]["lam"] for s in ("LO", "HI")]
+        out[axis] = dict(e_lo=float(edges["LO"]["e50"]),
+                         e_hi=float(edges["HI"]["e50"]),
+                         lam=(float(np.mean(lams))
+                              if None not in lams else None))
+    if out[0] is None or out[1] is None:
+        return None
+    if out[0]["lam"] is None or out[1]["lam"] is None:
+        return None
+    return dict(e_lo=out[0]["e_lo"], e_hi=out[0]["e_hi"],
+                e_top=out[1]["e_lo"], e_bot=out[1]["e_hi"],
+                lam_w=out[0]["lam"], lam_h=out[1]["lam"])

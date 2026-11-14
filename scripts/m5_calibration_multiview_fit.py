@@ -38,7 +38,7 @@ from m5_vertical_target import (  # noqa: E402
     contour_arc_distances, edge_errors_m, evaluate_target, largest_blob,
     load_panel_mesh, mask_iou, outer_contour, panel_mesh_visible,
     panel_yaw_deg, rasterize_face_polygons, rasterize_mesh_materials,
-    visible_panel_faces)
+    subpixel_edge_frame, visible_panel_faces)
 
 SCHEMA = "proving_calibration_multiview_fit_v1"
 CAL_DIR = ROOT / "logs" / "m5_seg" / "calibration_live"
@@ -98,10 +98,17 @@ TARGET_MEASUREMENT_MESH = "mesh_material"
 # invariant and constrain fx; only the u centre is constrained, because
 # the model has no per-view cy/pitch.
 TARGET_MEASUREMENT_SIZE = "mesh_size"
+# Stage 3p: 50% blueness edges corrected by the per-role frozen lambda
+# slope (metres per pixel of 20%-80% ramp width); the IoU gate stays on
+# the integer blob bbox.
+TARGET_MEASUREMENT_SIZE_LAMBDA = "mesh_size_lambda"
+LAMBDA_B_ROLE = {"front_main": -0.0423, "front_narrow": -0.0707,
+                 "cal_high": -0.0561, "cal_low": -0.0635}
 TARGET_MEASUREMENTS = (TARGET_MEASUREMENT_BBOX,
                        TARGET_MEASUREMENT_VISIBLE,
                        TARGET_MEASUREMENT_MESH,
-                       TARGET_MEASUREMENT_SIZE)
+                       TARGET_MEASUREMENT_SIZE,
+                       TARGET_MEASUREMENT_SIZE_LAMBDA)
 # Stage 3l target-primary model: gz comes from centre lines only, and
 # cal_low / lateral lines are validation-only.
 TARGET_PRIMARY_GZ_ROLES = ("front_main", "front_narrow", "cal_high")
@@ -548,7 +555,8 @@ def target_residuals(targets: list[dict], params: dict,
         raise ValueError(f"unknown target measurement: {measurement}")
     out: list[float] = []
     for t in targets:
-        if measurement == TARGET_MEASUREMENT_SIZE:
+        if measurement in (TARGET_MEASUREMENT_SIZE,
+                           TARGET_MEASUREMENT_SIZE_LAMBDA):
             comp = _size_residual_components(t, params)
             if comp is None:
                 out.extend([TARGET_INVALID_M] * 3)
@@ -604,7 +612,8 @@ def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX,
                       mesh: dict | None = None) -> dict:
     out = {
         "measurement": measurement,
-        "residuals_per_sample": 3 if measurement == TARGET_MEASUREMENT_SIZE
+        "residuals_per_sample": 3 if measurement in (
+            TARGET_MEASUREMENT_SIZE, TARGET_MEASUREMENT_SIZE_LAMBDA)
         else 4,
         "min_iou": TARGET_MIN_IOU,
         "weight": TARGET_WEIGHT,
@@ -613,9 +622,13 @@ def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX,
         "min_poses": TARGET_MIN_POSES,
         "min_target_frames": TARGET_MIN_SAMPLES,
     }
-    if measurement == TARGET_MEASUREMENT_SIZE:
+    if measurement in (TARGET_MEASUREMENT_SIZE,
+                       TARGET_MEASUREMENT_SIZE_LAMBDA):
         out["components"] = ["width_m", "height_m", "center_u_m"]
         out["v_center_diagnostic_only"] = True
+    if measurement == TARGET_MEASUREMENT_SIZE_LAMBDA:
+        out["lambda_b_role"] = dict(LAMBDA_B_ROLE)
+        out["lambda_iou_gate"] = "integer_blob_bbox"
     if measurement in (TARGET_MEASUREMENT_VISIBLE, TARGET_MEASUREMENT_MESH):
         out["min_contour_points"] = MIN_CONTOUR_POINTS
         out["min_arc_points"] = MIN_ARC_POINTS
@@ -632,6 +645,50 @@ def _target_constants(measurement: str = TARGET_MEASUREMENT_BBOX,
             out["mesh_geometries"] = ["Mesh_3424-mesh", "Mesh_3981-mesh"]
             out["blue_normal_z_max"] = 0.5
     return out
+
+
+def _apply_lambda_observation(recs: list[dict], view: dict,
+                              t_sample: dict, t_row: dict) -> None:
+    """Stage 3p: overwrite the integer bbox with the lambda-corrected
+    50% blueness edges (prereg T16_CALIBRATION_STAGE3P_PREREG_20261114).
+
+    The IoU gate already ran on the integer blob bbox; here the per-frame
+    mask-function subpixel edges are aggregated (median over frames) and
+    the width is corrected by the frozen per-role slope:
+    w_corr = w50 - b_role * lam_w * fx_decl / d.  The height and the
+    centre stay at the 50% edges.  With fewer than two valid frames the
+    integer bbox is kept and recorded as an integer fallback.
+    """
+    edges = []
+    for rec in recs:
+        e = subpixel_edge_frame(rec["frame"])
+        if e is not None:
+            edges.append(e)
+    t_row["lambda_frames"] = len(edges)
+    if len(edges) < TARGET_MIN_FRAMES:
+        t_row["lambda_mode"] = "integer_fallback"
+        return
+    e_lo = float(np.median([e["e_lo"] for e in edges]))
+    e_hi = float(np.median([e["e_hi"] for e in edges]))
+    e_top = float(np.median([e["e_top"] for e in edges]))
+    e_bot = float(np.median([e["e_bot"] for e in edges]))
+    lam_w = float(np.median([e["lam_w"] for e in edges]))
+    b = float(LAMBDA_B_ROLE.get(view["role"], 0.0))
+    fx_decl = float(view["fx"])
+    d = float(t_sample["depth_m"])
+    w50 = e_hi - e_lo - 1.0
+    h50 = e_bot - e_top - 1.0
+    cu = 0.5 * (e_lo + e_hi) - 0.5
+    cv = 0.5 * (e_top + e_bot) - 0.5
+    w_corr = w50 - b * lam_w * fx_decl / d
+    t_sample["observed_bbox"] = (cu - w_corr / 2.0, cu + w_corr / 2.0,
+                                 cv - h50 / 2.0, cv + h50 / 2.0)
+    t_sample["lambda_width_px"] = lam_w
+    t_sample["lambda_correction_px"] = -b * lam_w * fx_decl / d
+    t_sample["obs_mode"] = "lambda50"
+    t_row["lambda_mode"] = "lambda50"
+    t_row["lambda_width_px"] = lam_w
+    t_row["lambda_correction_px"] = -b * lam_w * fx_decl / d
 
 
 def _target_sample(recs: list[dict], view: dict, site: str,
@@ -1020,6 +1077,14 @@ def load_attempt(attempt: Path, site: str | None = None,
                 t_row["measurement"] = TARGET_MEASUREMENT_SIZE
                 if t_sample is not None:
                     t_sample["measurement"] = TARGET_MEASUREMENT_SIZE
+            elif target_measurement == TARGET_MEASUREMENT_SIZE_LAMBDA:
+                # Stage 3p: same IoU gate, then the lambda-corrected 50%
+                # blueness edges replace the integer bbox.
+                t_sample, t_row = _target_sample(recs, view, site, pi)
+                t_row["measurement"] = TARGET_MEASUREMENT_SIZE_LAMBDA
+                if t_sample is not None:
+                    t_sample["measurement"] = TARGET_MEASUREMENT_SIZE_LAMBDA
+                    _apply_lambda_observation(recs, view, t_sample, t_row)
             else:
                 t_sample, t_row = _target_sample(recs, view, site, pi)
             target_rows.append(t_row)
@@ -2035,14 +2100,15 @@ def _analyze_target_primary(samples: list[dict], cal: dict,
 def _analyze_stage3n(samples: list[dict], targets: list[dict],
                      target_rows: list[dict], roles: list[str],
                      sites: list[str], source: dict, prereg: str,
-                     data_gate: dict | None = None) -> dict:
-    """Stage 3n four-site joint fit, LOSO and cross-site stability."""
+                     data_gate: dict | None = None,
+                     target_measurement: str = TARGET_MEASUREMENT_SIZE) -> dict:
+    """Stage 3n/p four-site joint fit, LOSO and cross-site stability."""
     data_gate = dict(data_gate or {})
     counts = _stage3n_target_counts(targets, roles, sites)
     counts_ok = bool(sites) and all(
         counts[site].get(role) == 8 for site in sites for role in roles)
     target_summary = _target_summary(
-        {"constants": _target_constants(TARGET_MEASUREMENT_SIZE),
+        {"constants": _target_constants(target_measurement),
          "samples": target_rows}, sites, roles)
     data_gate["target_counts"] = counts
     data_gate["target_counts_ok"] = counts_ok
@@ -2067,7 +2133,7 @@ def _analyze_stage3n(samples: list[dict], targets: list[dict],
 
     full = fit_multistart(
         samples, roles, targets=targets,
-        target_measurement=TARGET_MEASUREMENT_SIZE,
+        target_measurement=target_measurement,
         line_keep=line_keep, lateral=True)
     if not _fit_converged(full):
         raise SystemExit("Stage 3n 联合拟合未收敛")
@@ -2081,7 +2147,7 @@ def _analyze_stage3n(samples: list[dict], targets: list[dict],
         own_keep = _gz_line_keep(own)
         rec = fit_multistart(
             own, roles, targets=own_t,
-            target_measurement=TARGET_MEASUREMENT_SIZE,
+            target_measurement=target_measurement,
             line_keep=own_keep, lateral=True)
         stats = (_target_component_stats(own_t, rec["params"])
                  if rec.get("params") else None)
@@ -2106,7 +2172,7 @@ def _analyze_stage3n(samples: list[dict], targets: list[dict],
         held_s = [s for s in samples if str(s.get("site")) == held]
         rec = fit_multistart(
             train, roles, targets=train_t,
-            target_measurement=TARGET_MEASUREMENT_SIZE,
+            target_measurement=target_measurement,
             line_keep=_gz_line_keep(train), lateral=True)
         stats = (_target_component_stats(held_t, rec["params"])
                  if rec.get("params") else None)
@@ -2135,7 +2201,7 @@ def _analyze_stage3n(samples: list[dict], targets: list[dict],
 
     profile = _fx_profile_target_primary(
         samples, roles, full, targets,
-        target_measurement=TARGET_MEASUREMENT_SIZE,
+        target_measurement=target_measurement,
         line_keep=line_keep, lateral=True)
     profile_5 = {}
     fx_ok = True
@@ -2214,7 +2280,7 @@ def _analyze_stage3n(samples: list[dict], targets: list[dict],
 
     target_stats = _target_component_stats(targets, full["params"])
     weighted_med, weighted_max = _abs_stats(target_residuals(
-        targets, full["params"], measurement=TARGET_MEASUREMENT_SIZE))
+        targets, full["params"], measurement=target_measurement))
     validation = {}
     for site in sites:
         own = [s for s in samples if str(s.get("site")) == site]
@@ -2240,7 +2306,7 @@ def _analyze_stage3n(samples: list[dict], targets: list[dict],
         "n_params": 10,
         "data_gate": data_gate,
         "target": target_summary,
-        "target_measurement": TARGET_MEASUREMENT_SIZE,
+        "target_measurement": target_measurement,
         "full_fit": full,
         "view_holdout": {},
         "pose_folds": {},
@@ -2262,7 +2328,7 @@ def _analyze_stage3n(samples: list[dict], targets: list[dict],
         "fx_profile_5pct": profile_5,
         "validation_lines": validation,
         "target_fit": {
-            "measurement": TARGET_MEASUREMENT_SIZE,
+            "measurement": target_measurement,
             "n_targets": len(targets),
             "n_residuals": 3 * len(targets),
             "weight": TARGET_WEIGHT,
@@ -2657,12 +2723,15 @@ def run(attempt: Path, roles_filter: list[str] | None = None,
         attempt, measurement_gate=measurement_gate, target=target,
         target_measurement=target_measurement, target_asset=target_asset,
         beamng_home=beamng_home)
-    if target_primary and target_measurement != TARGET_MEASUREMENT_SIZE:
-        raise SystemExit("--target-primary 只接受 --target-measurement mesh_size")
+    if target_primary and target_measurement not in (
+            TARGET_MEASUREMENT_SIZE, TARGET_MEASUREMENT_SIZE_LAMBDA):
+        raise SystemExit("--target-primary 只接受 mesh_size/mesh_size_lambda")
     if shared_dx and not target_primary:
         raise SystemExit("--target-shared-dx 需要 --target-primary")
     if shared_dx:
         prereg = "docs/T16_CALIBRATION_STAGE3M_PREREG_20261113.md"
+    elif target_measurement == TARGET_MEASUREMENT_SIZE_LAMBDA:
+        prereg = "docs/T16_CALIBRATION_STAGE3P_PREREG_20261114.md"
     elif target_measurement == TARGET_MEASUREMENT_SIZE:
         prereg = "docs/T16_CALIBRATION_STAGE3L_PREREG_20261113.md"
     elif target_measurement == TARGET_MEASUREMENT_MESH:
@@ -2738,9 +2807,10 @@ def run_multi(attempts: list[Path],
     """Fit one model across several site attempts (Stage 2)."""
     if len(attempts) < 2:
         raise SystemExit("跨站点拟合至少需要两个 attempt")
-    if target_primary or target_measurement == TARGET_MEASUREMENT_SIZE \
+    if target_primary or target_measurement in (
+            TARGET_MEASUREMENT_SIZE, TARGET_MEASUREMENT_SIZE_LAMBDA) \
             or shared_dx:
-        raise SystemExit("mesh_size/target-primary 只按 Stage 3l/3m 单站预注册执行")
+        raise SystemExit("mesh_size/target-primary 只按 Stage 3l/3m/3p 单站预注册执行")
     samples: list[dict] = []
     targets: list[dict] = []
     cals: list[dict] = []
@@ -2841,7 +2911,8 @@ def run_four_site(attempts: list[Path],
                   roles_filter: list[str] | None = None,
                   target_asset: str | None = None,
                   beamng_home: str | Path | None = None,
-                  prereg: str | None = None) -> dict:
+                  prereg: str | None = None,
+                  target_measurement: str = TARGET_MEASUREMENT_SIZE) -> dict:
     """Stage 3n: load four fresh attempts and run the frozen confirmation."""
     if len(attempts) != len(STAGE3N_SITES):
         raise SystemExit("Stage 3n 需要 S1/S2/S3/P 四个 attempt")
@@ -2885,7 +2956,7 @@ def run_four_site(attempts: list[Path],
     for attempt in attempts:
         part, _cal, meta, part_targets = load_attempt(
             attempt, target=True,
-            target_measurement=TARGET_MEASUREMENT_SIZE,
+            target_measurement=target_measurement,
             target_asset=target_asset, beamng_home=beamng_home)
         if roles_filter:
             part = [s for s in part if s["role"] in roles_filter]
@@ -2923,7 +2994,8 @@ def run_four_site(attempts: list[Path],
         samples, targets, target_rows, roles, sites,
         {"attempts": [str(p) for p in attempts]}, prereg,
         data_gate={"pass": True, "attempts": attempt_results,
-                   "frames_per_site": frames_per_site, "sites": sites})
+                   "frames_per_site": frames_per_site, "sites": sites},
+        target_measurement=target_measurement)
 
 
 def main() -> None:
@@ -2970,13 +3042,16 @@ def main() -> None:
                       args.target_shared_dx)
     elif args.four_site:
         if not (args.target and args.target_primary and args.target_shared_dx
-                and args.target_measurement == TARGET_MEASUREMENT_SIZE):
+                and args.target_measurement in (
+                    TARGET_MEASUREMENT_SIZE,
+                    TARGET_MEASUREMENT_SIZE_LAMBDA)):
             raise SystemExit(
-                "--four-site 需要 --target --target-measurement mesh_size "
-                "--target-primary --target-shared-dx")
+                "--four-site 需要 --target --target-measurement "
+                "mesh_size|mesh_size_lambda --target-primary "
+                "--target-shared-dx")
         payload = run_four_site(
             args.attempts, args.roles, args.target_asset,
-            args.beamng_home, args.prereg)
+            args.beamng_home, args.prereg, args.target_measurement)
     else:
         payload = run_multi(args.attempts, args.roles, args.prereg,
                             args.measurement_gate, args.target,

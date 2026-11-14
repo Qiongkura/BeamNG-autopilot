@@ -1230,6 +1230,122 @@ def test_stage3n_missing_evidence_is_unknown_without_loading(tmp_path):
     assert payload["full_fit"]["status"] == "not_run_data_gate"
 
 
+def test_subpixel_edge_frame_recovers_synthetic_ramp():
+    H, W = 200, 300
+    img = np.full((H, W, 3), 60, np.uint8)
+    u0, u1, v0, v1 = 100.0, 160.0, 80.0, 120.0
+    soft = 2.0
+    yy, xx = np.mgrid[0:H, 0:W]
+
+    def ramp(grid, edge, sign):
+        return np.clip(0.5 - (grid - edge) * sign / (2 * soft), 0, 1)
+
+    alpha = (ramp(xx, u0, -1) * ramp(xx, u1, +1)
+             * ramp(yy, v0, -1) * ramp(yy, v1, +1))
+    paint = np.array([40, 60, 200], float)
+    imgf = img.astype(float) * (1 - alpha[..., None])         + paint * alpha[..., None]
+    f = _fitmod()
+    e = f.subpixel_edge_frame(imgf.astype(np.uint8))
+    assert e is not None
+    assert abs((e["e_hi"] - e["e_lo"]) - (u1 - u0)) < 0.3
+    assert abs((e["e_bot"] - e["e_top"]) - (v1 - v0)) < 0.3
+    # linear ramp: the 20%-80% width is 0.6 * 2 * soft
+    assert abs(e["lam_w"] - 0.6 * 2 * soft) < 0.3
+    assert abs(e["lam_h"] - 0.6 * 2 * soft) < 0.3
+
+
+def test_lambda_correction_direction_and_formula(tmp_path):
+    f, frames, view = _target_frames()
+    assert view["role"] == "front_main"
+    t_sample = dict(depth_m=frames[0]["target_depth_m"],
+                    observed_bbox=frames[0]["target_bbox"])
+    t_row = {}
+    recs = [dict(frame=fr["frame"]) for fr in frames]
+    f._apply_lambda_observation(recs, view, t_sample, t_row)
+    assert t_row["lambda_mode"] == "lambda50"
+    assert t_sample["obs_mode"] == "lambda50"
+    # hard-edge synthetic frames: the step profile spreads the three
+    # level crossings across the single boundary pixel, so lambda is
+    # the interpolation span (0.6 px), not zero.
+    lam_step = 0.6
+    assert t_sample["lambda_width_px"] == pytest.approx(lam_step, abs=0.05)
+    d = float(t_sample["depth_m"])
+    fx_decl = float(view["fx"])
+    b = f.LAMBDA_B_ROLE["front_main"]
+    assert t_sample["lambda_correction_px"] == pytest.approx(
+        -b * lam_step * fx_decl / d, abs=1e-9)
+    obs = np.asarray(t_sample["observed_bbox"], float)
+    assert obs[1] > obs[0] and obs[3] > obs[2]
+    # identical hard-edge frames: the pose-level corrected width equals
+    # the per-frame 50% width minus b * lambda * fx_decl / d.
+    e0 = f.subpixel_edge_frame(frames[0]["frame"])
+    w50 = e0["e_hi"] - e0["e_lo"] - 1.0
+    expected_w = w50 - b * lam_step * fx_decl / d
+    assert (obs[1] - obs[0]) == pytest.approx(expected_w, abs=1e-9)
+    # a positive lambda widens the observation by |b| * lam * fx / d
+    lam = 2.0
+    widened = (obs[1] - obs[0]) - b * lam * fx_decl / d
+    assert widened > (obs[1] - obs[0])
+
+
+def test_load_attempt_lambda_measurement(tmp_path):
+    f, frames, _ = _target_frames()
+    att = tmp_path / "attempt"
+    (att / "probe.frames").mkdir(parents=True)
+    (att / "attempt_manifest.json").write_text(
+        json.dumps({"site": "S1"}), encoding="utf-8")
+    (att / "probe.json").write_text(json.dumps({
+        "calibration": {"roles": ["front_main"], "saved": 3,
+                        "frames_per_pose": 3,
+                        "poses": [{"station_m": 10.0, "lateral_m": 0.0,
+                                   "yaw_deg": 0.0}]},
+    }), encoding="utf-8")
+    lines = [{"role": role, "width_m": 0.12,
+              "nodes": [[x, lat, 0.0] for x in (6.0, 12.0, 18.0, 24.0)],
+              "truth_points": []}
+             for role, lat in (("left", 0.9), ("right", -2.7))]
+    (att / "probe.built.json").write_text(
+        json.dumps({"scene": "s", "lines": lines}), encoding="utf-8")
+    for i, rec in enumerate(frames):
+        np.savez_compressed(
+            att / "probe.frames" / f"frame_000_front_main_{i:02d}.npz",
+            frame=rec["frame"], pos=rec["pos"], heading=rec["heading"],
+            role="front_main", mount_offset=rec["mount_offset"],
+            mount_fwd=rec["mount_fwd"], mount_up=rec["mount_up"],
+            fov_deg=rec["fov_deg"], pose_station_m=10.0,
+            pose_lateral_m=0.0, pose_yaw_deg=0.0,
+            target_present=np.array(rec["target_present"]),
+            target_bbox=rec["target_bbox"],
+            target_depth_m=np.array(rec["target_depth_m"]),
+            target_id=np.array(rec["target_id"]))
+    samples, cal, meta, targets = f.load_attempt(
+        att, target=True,
+        target_measurement=f.TARGET_MEASUREMENT_SIZE_LAMBDA)
+    assert samples == []
+    assert len(targets) == 1
+    assert targets[0]["measurement"] == "mesh_size_lambda"
+    assert targets[0]["obs_mode"] == "lambda50"
+    assert targets[0]["lambda_width_px"] == pytest.approx(0.6, abs=0.05)
+    row = meta["target"]["samples"][0]
+    assert row["accepted"] is True
+    assert row["lambda_mode"] == "lambda50"
+    assert meta["target"]["constants"]["lambda_b_role"] ==         f.LAMBDA_B_ROLE
+
+
+def test_stage3p_four_site_lambda_measurement_passes():
+    f, roles, true, gz, camera_dx, samples, targets, rows =         _stage3n_fixture()
+    sites = list(f.STAGE3N_SITES)
+    payload = f._analyze_stage3n(
+        samples, targets, rows, roles, sites,
+        {"attempts": ["synthetic"] * 4}, "stage3p",
+        data_gate={"pass": True},
+        target_measurement=f.TARGET_MEASUREMENT_SIZE_LAMBDA)
+    assert payload["target_measurement"] == "mesh_size_lambda"
+    assert payload["verdict"] == {
+        "verdict": "CALIBRATED_STAGE3", "reason": "four_site_confirmation"}
+    assert all(payload["criteria"].values())
+
+
 def test_fit_multistart_selects_lowest_cost(monkeypatch):
     f = _fitmod()
     declared = f._role_fx("front_main")
