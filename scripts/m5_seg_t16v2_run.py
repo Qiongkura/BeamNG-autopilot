@@ -77,15 +77,18 @@ def fold_runs(fold: str, groups: dict) -> list[Path]:
     return runs
 
 
-def domain_weights(n_orig: int) -> str:
-    """两域 1:1 的 --run-weights 字符串（配额 ∝ 权重）。
+def domain_weights(n_orig: int, ratio: float = 1.0) -> str:
+    """两域混练的 --run-weights 字符串（配额 ∝ 权重）。
 
-    每个原池 run 权重 1.0（合计 N），proving 池权重 N ⇒ 各占一半。
+    ``ratio`` = proving:原域 的配额比（1.0 = 等量 1:1，v1/v2 冻结口径；
+    Stage 4e 允许 <1.0 的回调修原域回归，见
+    T16_P4_TRAINING_STAGE4E_PREREG_20261114.md）。每个原池 run 权重
+    1.0（合计 N），proving 池权重 N * ratio。
     """
     if n_orig <= 0:
         raise ValueError("原池 run 数为 0")
     pairs = [f"{i}=1.0" for i in range(n_orig)]
-    pairs.append(f"{n_orig}={float(n_orig)}")
+    pairs.append(f"{n_orig}={float(n_orig) * float(ratio)}")
     return ",".join(pairs)
 
 
@@ -161,7 +164,8 @@ def build_cmd(runs: list[Path], proving: Path | None, init: Path, out: Path,
     if extra:
         cmd += list(extra)
     if proving is not None:
-        cmd += ["--run-weights", domain_weights(len(runs))]
+        cmd += ["--run-weights",
+                domain_weights(len(runs), ratio=args.proving_ratio)]
     else:
         cmd += ["--total-steps", str(int(steps))]
     cmd += ["--split", split, "--seed", str(seed), "--run-id", out.name]
@@ -181,6 +185,9 @@ def main() -> int:
     ap.add_argument("--init", default="logs/m5_seg/seg_model_v28_sslA/best.pt")
     ap.add_argument("--out", default=None)
     ap.add_argument("--registry", default=str(REGISTRY))
+    ap.add_argument("--proving-ratio", type=float, default=1.0,
+                    help="proving:原域 配额比（1.0=冻结 1:1；Stage 4e "
+                         "回调修原域回归，<1.0）")
     ap.add_argument("--extra", default="",
                     help="实验臂开关透传（空格分隔），如 '--aug-lowlight'。"
                          "超参不通过它暴露——只有预注册声明的开关走这条路")
@@ -225,7 +232,8 @@ def main() -> int:
         "init": str(init), "init_sha256": _sha256(init),
         "recipe": dict(RECIPE),
         "extra_args": extra,
-        "run_weights": domain_weights(len(runs)),
+        "run_weights": domain_weights(len(runs),
+                                      ratio=args.proving_ratio),
         "split": "per-run",
         "command": cmd,
         "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
