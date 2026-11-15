@@ -1032,6 +1032,51 @@ def _augment(frame, rng: np.random.Generator,
             if qualification is not None else (colour, label))
 
 
+def bn_anchor_orig(model, frames, to_tensor, device, *, max_frames: int = 400,
+                   batch: int = 8) -> dict:
+    """把 BN running stats 精确重估到**原池**帧上（Stage 4f，默认不调用）。
+
+    为什么需要：训练批次是 proving 与原池混采，BN 在 train 模式用批内统计
+    归一化、running stats 因此永远是两域的混合值；评测走 running stats，
+    原域留出就被 proving 的外观推偏。Stage 4f 只读诊断实测：混练臂
+    （ratio 0.5）相对基线的 BN 均值漂移 0.85 sd（最大 2.40 sd），在 foldW
+    训练侧帧上重估后 foldW line IoU 0.3928 → 0.4991、foldC 0.5584 →
+    0.6426，而 P 折仍 0.5189（门 +5 pp）。见
+    ``docs/T16_P4_TRAINING_STAGE4F_PREREG_20261114.md``。
+
+    ``momentum=None`` + ``reset_running_stats()`` 让 PyTorch 用累积平均，
+    结果精确等于全量统计（不是动量近似）。只读前向，不改权重。
+    """
+    import torch as _torch
+
+    mods = [m for m in model.modules()
+            if isinstance(m, _torch.nn.BatchNorm2d)]
+    if not mods:
+        return {"applied": False, "why": "no BatchNorm2d"}
+    saved = [(m.momentum, m.training) for m in mods]
+    for m in mods:
+        m.reset_running_stats()
+        m.momentum = None
+    model.train()
+    n = 0
+    limit = min(len(frames), int(max_frames))
+    try:
+        with _torch.no_grad():
+            for i in range(0, limit, int(batch)):
+                chunk = frames[i:min(i + int(batch), limit)]
+                if not chunk:
+                    break
+                xs = _torch.stack([to_tensor(f, device)[0] for f in chunk])
+                model(xs)
+                n += len(chunk)
+    finally:
+        for m, (mom, was_training) in zip(mods, saved):
+            m.momentum = mom
+            m.train(was_training)
+    return {"applied": True, "frames": int(n),
+            "method": "reset_running_stats+momentum=None"}
+
+
 def refuse_silent_overwrite(out_dir, *, resume: bool,
                             overwrite: bool) -> None:
     """拒绝把新训练写进已有臂产物的目录（防静默覆盖，纯函数，可单测）。
@@ -1162,6 +1207,15 @@ def main() -> None:
                     help="真低光增强（预注册 T16_TRAINING_SIDE_LOWLIGHT）："
                          "天空锚点光照再映射 + 前照灯光锥 + 低光噪声。"
                          "默认关闭，逐位保持既有行为")
+    ap.add_argument("--bn-anchor-orig", action="store_true",
+                    help="训练收尾时用**原池训练帧**精确重估 BN running "
+                         "stats 再落盘（Stage 4f，预注册 "
+                         "T16_P4_TRAINING_STAGE4F_PREREG_20261114）。混练把 "
+                         "BN 统计推离原域，评测走 running stats 时原域留出"
+                         "因此回归；本开关把它复位。默认关闭=逐位保持既有"
+                         "行为")
+    ap.add_argument("--bn-anchor-frames", type=int, default=400,
+                    help="--bn-anchor-orig 的重估帧数上限（默认 400）")
     ap.add_argument("--no-amp", action="store_true",
                     help="disable mixed-precision (AMP) training")
     ap.add_argument("--out", default=str(config.LOGS_DIR / "m5_seg" / "seg_model"))
@@ -2127,6 +2181,11 @@ def main() -> None:
                 "lr": args.lr,
                 "val_frac": args.val_frac,
                 "seed": args.seed,
+                # Stage 4f：BN 锚定**请求**状态（实际应用结果见
+                # train_hist.json 的 bn_anchor_orig 与 out_dir/bn_anchor.json；
+                # 锚定发生在训练结束后，循环内落盘的 checkpoint 还没锚定，
+                # 所以这里只记请求，不谎报已应用）
+                "bn_anchor_orig_requested": bool(args.bn_anchor_orig),
                 "runs": [str(p) for p in args.runs],
                 "split": args.split,
                 "min_line_frac": args.min_line_frac,
@@ -2242,6 +2301,31 @@ def main() -> None:
     # 不给 --total-steps 时也写——legacy 也必须有可读的"实际步数/停止原因"，
     # 只是值描述旧协议（total_steps=0、stopped_by=epochs、sampler_report=None，
     # 因为 legacy 不逐帧记账，用池大小冒充 unique_seen 是明令禁止的）。
+    bn_anchor = {"applied": False, "why": "not requested"}
+    if args.bn_anchor_orig:
+        # 循环内已落盘的 best.pt/checkpoint_last.pt 带的是**未锚定**统计，
+        # 所以这里重估后必须把两份文件的 state_dict 一起改写（其余字段与
+        # 落盘时完全相同），否则评测读到的还是漂移值。
+        bn_anchor = bn_anchor_orig(model, train_frames, to_tensor, device,
+                                   max_frames=int(args.bn_anchor_frames),
+                                   batch=int(args.batch))
+        print(f"[train] --bn-anchor-orig：BN 统计已锚定到原池训练帧 "
+              f"({bn_anchor.get('frames')} 帧)", flush=True)
+        for _name in ("checkpoint_last.pt", "best.pt"):
+            _p = out_dir / _name
+            if not _p.is_file():
+                continue
+            _doc = torch.load(_p, map_location="cpu", weights_only=False)
+            _doc["state_dict"] = model.state_dict()
+            _ta = dict(_doc.get("train_args") or {})
+            _ta["bn_anchor_orig"] = dict(bn_anchor)
+            _doc["train_args"] = _ta
+            torch.save(_doc, _p)
+            print(f"[train]   已回写 {_p.name}（锚定后 state_dict）",
+                  flush=True)
+    (out_dir / "bn_anchor.json").write_text(
+        json.dumps(bn_anchor, ensure_ascii=False, indent=1), encoding="utf-8")
+    hist["bn_anchor_orig"] = dict(bn_anchor)
     hist["steps_done"] = int(steps_done)
     hist["total_steps"] = int(budget)
     hist["stopped_by"] = str(stopped_by)
