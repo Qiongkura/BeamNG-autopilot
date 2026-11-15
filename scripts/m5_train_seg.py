@@ -1844,7 +1844,8 @@ def main() -> None:
                         _parts.append((_prov_i, model(xs[_prov_i])))
                     logits = torch.empty((xs.shape[0], N_CLASSES,
                                           xs.shape[2], xs.shape[3]),
-                                         device=xs.device, dtype=xs.dtype)
+                                         device=_parts[0][1].device,
+                                         dtype=_parts[0][1].dtype)
                     for _ii, _lg in _parts:
                         logits[_ii] = _lg
                     model.set_adapter_scale(1.0)
