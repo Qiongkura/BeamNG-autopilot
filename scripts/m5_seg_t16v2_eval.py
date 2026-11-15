@@ -127,7 +127,7 @@ def main() -> int:
         # Stage 4h：原折按**部署域**（原域）评，旁路关；P 折是 proving 域，
         # 旁路开。这样每个目标都用它自己部署时会用的那条路径。
         _scale = None
-        if args.adapter_scale is not None:
+        if args.adapter_scale:
             _scale = 1.0 if name == "P" else 0.0
         cmd = _eval_cmd(model, runs, target_json, adapter_scale=_scale)
         record["targets"][name] = {"runs": [str(r) for r in runs],
