@@ -140,7 +140,8 @@ def preflight(runs: list[Path], proving: Path | None, init: Path) -> list[str]:
 
 def build_cmd(runs: list[Path], proving: Path | None, init: Path, out: Path,
               seed: int, *, split: str = "per-run",
-              steps: int = 0, extra: list[str] | None = None) -> list[str]:
+              steps: int = 0, extra: list[str] | None = None,
+              ratio: float = 1.0) -> list[str]:
     """构造训练命令。
 
     ``proving=None`` 为**对照臂**（只用原池）；此时用 ``--total-steps``
@@ -165,7 +166,7 @@ def build_cmd(runs: list[Path], proving: Path | None, init: Path, out: Path,
         cmd += list(extra)
     if proving is not None:
         cmd += ["--run-weights",
-                domain_weights(len(runs), ratio=args.proving_ratio)]
+                domain_weights(len(runs), ratio=ratio)]
     else:
         cmd += ["--total-steps", str(int(steps))]
     cmd += ["--split", split, "--seed", str(seed), "--run-id", out.name]
@@ -220,7 +221,7 @@ def main() -> int:
 
     extra = args.extra.split() if args.extra.strip() else []
     cmd = build_cmd(runs, proving, init, out, args.seed, steps=args.steps,
-                    extra=extra)
+                    extra=extra, ratio=args.proving_ratio)
     record = {
         "schema": "t16v2_run_v1",
         "arm": "treatment" if proving is not None else "control",
