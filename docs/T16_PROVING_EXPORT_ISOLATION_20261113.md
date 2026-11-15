@@ -39,7 +39,8 @@
 
 ### 2.3 测试覆盖
 
-`tests/test_proving_export.py` 共 34 项通过，其中：
+`tests/test_proving_export.py` 共 35 项通过（2026-11-15 复核；本文
+初稿写 34 项，其后 `ab3d41f` 的 Stage 4c 门协议新增 1 项），其中：
 
 - `test_export_refuses_overwrite_and_force_preserves_quarantine`：
   无 `--force` 拒绝覆盖；`--force` 后历史 quarantine 字节不变；
