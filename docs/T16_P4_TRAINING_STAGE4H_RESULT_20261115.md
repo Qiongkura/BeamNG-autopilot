@@ -1,9 +1,16 @@
 # T16 P4 训练 Stage 4h 结果：方案 A（proving 旁路）判负，转方案 B（2026-11-15）
 
-> 状态：**方案 A 在冻结筛选（fold B，seed 42）上判负**——净原域效应
-> **−23.4 pp**（0.6069 vs 对照 0.8404），比不加旁路的锚定臂
-> （−3.6 pp）**更差**；P 折也从 0.5957 掉到 0.5287。按预注册 §2
-> 顺序转方案 B（编码器分层学习率）。不晋级。
+> 状态：**方案 A、B、C 全部判负 / 不可行，路线判负，转部署域限定。**
+>
+> - 方案 A（零初始化 proving 旁路）：净原域效应 **−23.4 pp**，
+>   比不加旁路的锚定臂（−3.6 pp）更差；
+> - 方案 B（编码器分层 lr ×0.1）：净 **−7.5 pp**，仍差于锚定臂；
+> - 方案 C（proving 子集筛选）：**不可行**——proving 池 791 帧线宽
+>   4–17 px，原域 27.5 px，分布**零重叠**，无帧可选；
+> - 根本原因：proving 与原域在**标注尺度**上是不同目标，训练侧
+>   隔离无法调和。
+>
+> 不晋级、不改默认模型。
 
 ## 1. 方案 A 结果
 
@@ -31,23 +38,77 @@
 结论：**零初始化旁路 + 按域切换**不足以隔离尺度先验，因为隔离发生
 在前向、而污染发生在反向。
 
-## 3. 下一步（按预注册 §2 顺序）
+## 3. 方案 B 结果（编码器分层 lr ×0.1）
 
-**方案 B：编码器分层学习率**（e1/e2/e3/mid 的 lr × 0.1，解码器与
-head 保持 1e-3）：
+| 臂 | foldB | 净效应 | P 折 | Δ P |
+| --- | ---: | ---: | ---: | ---: |
+| 同折对照臂 | 0.8404 | — | — | — |
+| 锚定臂 | 0.8046 | −3.6 pp | 0.5957 | +24.8 pp |
+| 旁路臂（A） | 0.6069 | −23.4 pp | 0.5287 | +18.1 pp |
+| **分层 lr 臂（B）** | **0.7659** | **−7.5 pp** | **0.5543** | +20.7 pp |
 
-- 机制假设：降低编码器更新幅度，减少 proving 对共享表征的覆写；
-- 与方案 A 的区别：不新增参数、不新增梯度通道，只改更新速率；
-- 判据同 §3（fold B × seed 42：净效应 ≥ −0.5 pp 且 P ≥ 0.3974）；
-- 若 B 也不过 → 方案 C（proving 子集筛选）；C 也不过 → 路线判负，
-  转"部署域限定 + 按地图专家"（`by_map/<map>/best.pt` 已存在）。
+冻结判据：净效应 ≥ −0.5 pp **不通过**；P 门通过 → **方案 B 判负**。
 
-## 4. 产物
+解读：降低编码器更新速率（1e-3 → 1e-4）让净回归从 −23.4 回到
+−7.5 pp，但仍比不加任何处理的锚定臂（−3.6 pp）**更差**——慢速更新
+同时削弱了原域在该折上的适配能力，没有换来隔离收益。
+
+## 4. 方案 C 不可行（数据证据，先于训练）
+
+`stage4h_proving_width_dist.json`（proving 池 791 帧全量）：
+
+| 量 | 值 |
+| --- | ---: |
+| 线宽最小 | 4.0 px |
+| 线宽中位 | 11.0 px |
+| 线宽 p90 / p99 | 15.5 / 16.0 px |
+| **线宽最大** | **17.0 px** |
+| 原域 utah_late 线宽中位 | **27.5 px** |
+
+**proving 池没有任何一帧的线宽 ≥20 px**，与原域（27.5 px）的分布
+**完全不重叠**。方案 C（"只保留线宽接近原域的 proving 帧"）在数据上
+无帧可选，**不执行**。
+
+## 5. 路线判负（预注册 §2 顺序已走完）
+
+三个方案全部判负，且机制一致：
+
+| 方案 | 净效应 | 结论 |
+| --- | ---: | --- |
+| A 旁路（零初始化 + 按域切换） | −23.4 pp | 判负（反向污染主干） |
+| B 编码器分层 lr ×0.1 | −7.5 pp | 判负（削弱原域适配） |
+| C proving 子集筛选 | — | 不可行（线宽分布零重叠） |
+| （参照）仅 BN 锚定 | −3.6 pp | 仍不过 −0.5 pp |
+
+**根本原因**：proving 池与原域在**标注尺度**上是不同的目标
+（线宽 4–17 px vs 27.5 px，零重叠）。这不是训练技巧能调和的
+域差异，而是标注定义差异。
+
+按预注册 §2 末条：**路线判负，转"部署域限定 + 按地图专家"**
+（`by_map/<map>/best.pt` 机制已存在，见
+`beamng_autopilot/vision/segmentation.py::default_model_path`）。
+
+## 6. 下一步（需另立预注册）
+
+1. **部署域限定**：proving 训练的模型只在 proving 域（P 站）部署，
+   原域继续用 v28 基线；由 `by_map/<map>/best.pt` 路由，不改默认模型；
+2. 该路线的判据需明确"原域不退化"如何验证（原域根本不加载 proving
+   模型 → 退化定义需重新表述）；
+3. 若要求单一模型覆盖两域，则需先解决**标注尺度不一致**（统一线宽
+   标注规范），那是数据侧工作，不是训练侧技巧。
+
+## 7. 产物
 
 - 方案 A 臂：`logs/m5_seg/seg_model_t16v2_s4h_adapter_foldB_s42/`；
-- 评测：`stage4h_eval_adapter_foldB_s42_{foldB,P}.json`；
-- 训练日志：`stage4h_train_adapter_foldB_s42.log`；
+- 方案 B 臂：`logs/m5_seg/seg_model_t16v2_s4h_enc10_foldB_s42/`；
+- 评测：`stage4h_eval_adapter_foldB_s42_{foldB,P}.json`、
+  `stage4h_eval_enc10_foldB_s42_{foldB,P}.json`；
+- 线宽分布：`stage4h_proving_width_dist.json`（791 帧全量）；
+- 训练日志：`stage4h_train_adapter_foldB_s42.log`、
+  `stage4h_train_enc10_foldB_s42.log`；
 - 实现：`beamng_autopilot/vision/segmentation.py`（零初始化旁路，
-  默认关闭）、`scripts/m5_train_seg.py`（`--proving-adapters`）、
-  `scripts/m5_eval_seg.py`（`--adapter-scale`）；
+  默认关闭）、`scripts/m5_train_seg.py`（`--proving-adapters`、
+  `--encoder-lr-scale`）、`scripts/m5_eval_seg.py`（`--adapter-scale`）；
+- 单测：`tests/test_vision_seg_adapters.py`（4 项）、
+  `tests/test_train_encoder_lr.py`（4 项）；
 - 预注册：`T16_P4_TRAINING_STAGE4H_PREREG_20261115.md`。
