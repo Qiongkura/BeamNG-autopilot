@@ -1624,7 +1624,21 @@ def main() -> None:
                                weights_only=False)
         init_block = init_provenance(args.init, init_ckpt,
                                      width=float(args.width))
-        model.load_state_dict(init_ckpt["state_dict"])
+        if args.proving_adapters:
+            # Stage 4h：init 是不带旁路的旧 checkpoint，只加载主干；旁路
+            # 保持零初始化（这正是"初始状态等价于原模型"的前提）。
+            _miss = model.load_state_dict(init_ckpt["state_dict"],
+                                          strict=False)
+            _bad = [k for k in _miss.unexpected_keys]
+            _bad += [k for k in _miss.missing_keys
+                     if not k.startswith("ad_e")]
+            if _bad:
+                raise SystemExit(
+                    f"--init 与带旁路的结构不匹配（非旁路键差异）: {_bad[:5]}")
+            print(f"[train] 旁路零初始化（init 无旁路键 "
+                  f"{len(_miss.missing_keys)} 个，全部为 ad_e*）", flush=True)
+        else:
+            model.load_state_dict(init_ckpt["state_dict"])
         print(f"[train] 初始化模型权重: {args.init}（优化器从头开始；"
               f"init_source={init_block['init_source']}, "
               f"provenance_complete={init_block['provenance_complete']}）",
