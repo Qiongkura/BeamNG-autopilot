@@ -165,6 +165,9 @@ def build_cmd(runs: list[Path], proving: Path | None, init: Path, out: Path,
     if extra:
         cmd += list(extra)
     if proving is not None:
+        # 原池 run 数：--bn-anchor-orig 只锚定前 N 个目录（proving 追加在
+        # 末尾），否则锚定会把 proving 帧算进去（Stage 4f 首臂实测缺陷）
+        cmd += ["--orig-runs-count", str(len(runs))]
         cmd += ["--run-weights",
                 domain_weights(len(runs), ratio=ratio)]
     else:

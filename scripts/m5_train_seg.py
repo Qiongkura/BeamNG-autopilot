@@ -1032,6 +1032,26 @@ def _augment(frame, rng: np.random.Generator,
             if qualification is not None else (colour, label))
 
 
+def orig_pool_frames(train_frames: list, train_bounds: list[tuple[int, int]],
+                     per_run: dict, n_orig_runs: int) -> list:
+    """从**混练**训练帧里切出原池那部分（Stage 4f 锚定用）。
+
+    ``--runs`` 里原池目录在前、proving 池由驱动脚本追加在末尾，``per_run``
+    与 ``train_bounds`` 都按同一顺序排列，所以前 ``n_orig_runs`` 段就是原池。
+    直接拿 ``train_frames`` 锚定会把 proving 帧一起算进去——那等于把统计
+    锚到混合域，Stage 4f 首臂实测 foldW 只回到 0.4662（要 ≥0.5530），
+    正是这个缺陷。
+
+    ``n_orig_runs <= 0`` 时返回全部（纯原池训练，没有 proving）。
+    """
+    if n_orig_runs <= 0 or n_orig_runs >= len(train_bounds):
+        return list(train_frames)
+    out: list = []
+    for s, e in train_bounds[:int(n_orig_runs)]:
+        out.extend(train_frames[max(0, s):max(0, e)])
+    return out
+
+
 def bn_anchor_orig(model, frames, to_tensor, device, *, max_frames: int = 400,
                    batch: int = 8) -> dict:
     """把 BN running stats 精确重估到**原池**帧上（Stage 4f，默认不调用）。
@@ -1216,6 +1236,10 @@ def main() -> None:
                          "行为")
     ap.add_argument("--bn-anchor-frames", type=int, default=400,
                     help="--bn-anchor-orig 的重估帧数上限（默认 400）")
+    ap.add_argument("--orig-runs-count", type=int, default=0, metavar="N",
+                    help="--runs 里前 N 个目录属于**原池**（其余是 proving 等"
+                         "追加池）。--bn-anchor-orig 只锚定原池帧；0=全部视作"
+                         "原池")
     ap.add_argument("--no-amp", action="store_true",
                     help="disable mixed-precision (AMP) training")
     ap.add_argument("--out", default=str(config.LOGS_DIR / "m5_seg" / "seg_model"))
@@ -2306,11 +2330,17 @@ def main() -> None:
         # 循环内已落盘的 best.pt/checkpoint_last.pt 带的是**未锚定**统计，
         # 所以这里重估后必须把两份文件的 state_dict 一起改写（其余字段与
         # 落盘时完全相同），否则评测读到的还是漂移值。
-        bn_anchor = bn_anchor_orig(model, train_frames, to_tensor, device,
+        _anchor_frames = orig_pool_frames(
+            train_frames, train_bounds, per_run,
+            int(args.orig_runs_count or 0))
+        bn_anchor = bn_anchor_orig(model, _anchor_frames, to_tensor, device,
                                    max_frames=int(args.bn_anchor_frames),
                                    batch=int(args.batch))
+        bn_anchor["orig_runs_count"] = int(args.orig_runs_count or 0)
+        bn_anchor["candidate_frames"] = len(_anchor_frames)
         print(f"[train] --bn-anchor-orig：BN 统计已锚定到原池训练帧 "
-              f"({bn_anchor.get('frames')} 帧)", flush=True)
+              f"({bn_anchor.get('frames')} / {len(_anchor_frames)} 帧)",
+              flush=True)
         for _name in ("checkpoint_last.pt", "best.pt"):
             _p = out_dir / _name
             if not _p.is_file():

@@ -129,3 +129,21 @@ def test_anchor_respects_max_frames():
     rep = m.bn_anchor_orig(net, _frames(50), _to_tensor, "cpu",
                            max_frames=7, batch=3)
     assert rep["frames"] == 7
+
+
+def test_orig_pool_frames_slices_only_original_runs():
+    """混练池里只切出前 N 段（原池），proving 段必须被排除。"""
+    m = _load_trainer()
+    frames = [f"f{i}" for i in range(10)]
+    bounds = [(0, 3), (3, 6), (6, 10)]      # 两个原池 run + 一个 proving run
+    got = m.orig_pool_frames(frames, bounds, {}, n_orig_runs=2)
+    assert got == ["f0", "f1", "f2", "f3", "f4", "f5"]
+
+
+def test_orig_pool_frames_keeps_all_when_count_not_given():
+    """没给原池 run 数（纯原池训练）时不得丢帧。"""
+    m = _load_trainer()
+    frames = [f"f{i}" for i in range(6)]
+    bounds = [(0, 3), (3, 6)]
+    assert m.orig_pool_frames(frames, bounds, {}, n_orig_runs=0) == frames
+    assert m.orig_pool_frames(frames, bounds, {}, n_orig_runs=9) == frames
