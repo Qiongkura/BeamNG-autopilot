@@ -320,6 +320,34 @@ def constrain_line_to_road(line: np.ndarray, road: np.ndarray,
     return keep_ids[labels]
 
 
+class _Adapter(nn.Module):
+    """零初始化的低秩旁路（Stage 4h，预注册
+    T16_P4_TRAINING_STAGE4H_PREREG_20261115）。
+
+    并联在编码器 block 的**第一个** 3×3 卷积旁：``x + up(down(x)) * scale``。
+    第二层权重零初始化 ⇒ ``scale=0`` 或初始状态下输出**逐位等于**原 block，
+    所以旧 checkpoint 照旧能加载、默认行为不变。
+
+    为什么需要：proving 池线宽中位 12.0 px、utah_late 留出 27.5 px，
+    混练让模型把"画宽"先验外溢到宽线域（B 折 precision −3.0 pp、
+    recall 持平、预测线像素 1.14–1.43× 真值）。把 proving 侧的尺度
+    修正隔离在低秩旁路里，原权重路径保持原域行为。
+    """
+
+    def __init__(self, cin: int, cout: int, rank: int = 4):
+        super().__init__()
+        r = max(1, int(rank))
+        self.down = nn.Conv2d(cin, r, 1, bias=False)
+        self.up = nn.Conv2d(r, cout, 3, padding=1, bias=False)
+        nn.init.zeros_(self.up.weight)
+        self.scale = 1.0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.scale == 0.0:
+            return x
+        return x + self.up(self.down(x)) * float(self.scale)
+
+
 class SegUNet(nn.Module):
     """Lightweight UNet: 3 encoder blocks + skip connections (~1.3M params).
 
@@ -327,13 +355,19 @@ class SegUNet(nn.Module):
     数据因子与训练预算都已测到回报边界，剩下的模型侧变量就是容量/结构）。
     **``width=1.0`` 与原版逐位一致**（同样的层名与通道数），所以已有
     checkpoint 照旧能加载；这就是默认值，不改变任何现有行为。
+
+    ``adapters=True``（Stage 4h，默认关闭）：在编码器 e1/e2/e3 的第一个
+    3×3 卷积后并联零初始化低秩旁路。关闭时**不创建任何新参数**，
+    状态字典与旧 checkpoint 完全一致。
     """
 
     def __init__(self, in_channels: int = 3, n_classes: int = N_CLASSES,
-                 width: float = 1.0, arch: str = "plain"):
+                 width: float = 1.0, arch: str = "plain",
+                 adapters: bool = False, adapter_rank: int = 4):
         super().__init__()
         self.width = float(width)
         self.arch = str(arch or "plain")
+        self.use_adapters = bool(adapters)
         if self.arch not in ("plain", "strip"):
             raise ValueError(f"未知 SegUNet arch: {self.arch!r}")
 
@@ -371,11 +405,30 @@ class SegUNet(nn.Module):
         self.up0 = nn.ConvTranspose2d(_c(32), _c(16), 2, stride=2)
         self.d0 = _blk(_c(16) + _c(32), _c(32))    # up0 + skip e1
         self.head = nn.Conv2d(_c(32), n_classes, 1)
+        # Stage 4h：编码器旁路（零初始化 ⇒ 初始输出逐位等于原模型）。
+        # 输入是 block **输出**（不是原始图像），所以第一层通道数用 cout。
+        if self.use_adapters:
+            self.ad_e1 = _Adapter(_c(32), _c(32), adapter_rank)
+            self.ad_e2 = _Adapter(_c(64), _c(64), adapter_rank)
+            self.ad_e3 = _Adapter(_c(128), _c(128), adapter_rank)
+
+    def set_adapter_scale(self, scale: float) -> None:
+        """按域切换旁路强度（0 = 完全走原权重路径）。"""
+        for name in ("ad_e1", "ad_e2", "ad_e3"):
+            mod = getattr(self, name, None)
+            if mod is not None:
+                mod.scale = float(scale)
 
     def forward(self, x):
         x1 = self.e1(x)
+        if self.use_adapters:
+            x1 = self.ad_e1(x1)
         x2 = self.e2(self.pool(x1))
+        if self.use_adapters:
+            x2 = self.ad_e2(x2)
         x3 = self.e3(self.pool(x2))
+        if self.use_adapters:
+            x3 = self.ad_e3(x3)
         m = self.mid(self.pool(x3))
         # 上采样结果对齐 skip 连接尺寸（输入奇数尺寸时池化会差 1px）
         u2 = F.interpolate(self.up2(m), size=x3.shape[-2:],
@@ -729,9 +782,14 @@ class Segmenter:
         # 架构变体同样从 checkpoint 读（strip 臂的键与 plain 不同，按默认
         # 架构建模型会 size mismatch；缺字段时按 plain 处理，老 checkpoint 不变）。
         self.arch = str(arch_args.get("arch") or "plain")
+        # Stage 4h：旁路开关必须从 checkpoint 读（带旁路的权重缺键装不进
+        # 默认结构；不带旁路的旧 checkpoint 读成 False，逐位不变）
+        self.use_adapters = bool(arch_args.get("adapters") or False)
+        self.adapter_rank = int(arch_args.get("adapter_rank") or 4)
         self.model = SegUNet(
             n_classes=int(ckpt.get("n_classes", N_CLASSES)),
-            width=self.width, arch=self.arch)
+            width=self.width, arch=self.arch,
+            adapters=self.use_adapters, adapter_rank=self.adapter_rank)
         got = self.model.load_state_dict(ckpt["state_dict"])
         if got.missing_keys or got.unexpected_keys:
             raise RuntimeError(
