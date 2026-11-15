@@ -1246,6 +1246,10 @@ def main() -> None:
                          "默认关闭=逐位保持既有行为")
     ap.add_argument("--adapter-rank", type=int, default=4,
                     help="旁路低秩维度（默认 4）")
+    ap.add_argument("--encoder-lr-scale", type=float, default=1.0,
+                    help="Stage 4h 方案 B：编码器（e1/e2/e3/mid）学习率"
+                         "相对 --lr 的倍数（1.0=单组 Adam，历史行为逐位"
+                         "不变；0.1=编码器慢十倍）")
     ap.add_argument("--no-amp", action="store_true",
                     help="disable mixed-precision (AMP) training")
     ap.add_argument("--out", default=str(config.LOGS_DIR / "m5_seg" / "seg_model"))
@@ -1643,7 +1647,24 @@ def main() -> None:
               f"init_source={init_block['init_source']}, "
               f"provenance_complete={init_block['provenance_complete']}）",
               flush=True)
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    # Stage 4h 方案 B：编码器分层学习率。编码器（e1/e2/e3/mid）用
+    # lr × encoder_lr_scale，解码器与 head 保持 args.lr。scale=1.0 时
+    # 等价于单组 Adam(model.parameters())——历史行为逐位不变。
+    _enc_scale = float(args.encoder_lr_scale)
+    if _enc_scale != 1.0:
+        _enc_names = ("e1.", "e2.", "e3.", "mid.")
+        _enc_params, _rest_params = [], []
+        for _name, _p in model.named_parameters():
+            (_enc_params if _name.startswith(_enc_names)
+             else _rest_params).append(_p)
+        opt = torch.optim.Adam(
+            [{"params": _enc_params, "lr": args.lr * _enc_scale},
+             {"params": _rest_params, "lr": args.lr}], lr=args.lr)
+        print(f"[train] 编码器分层 lr：编码器 {len(_enc_params)} 张量 "
+              f"lr={args.lr * _enc_scale:g}，其余 {len(_rest_params)} 张量 "
+              f"lr={args.lr:g}", flush=True)
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     # 预算模式按**步**调度（T_max=N），legacy 仍按 epoch 调度（T_max=epochs）
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, budget if budget_mode else args.epochs)
@@ -2268,6 +2289,8 @@ def main() -> None:
                 "epochs": args.epochs,
                 "batch": args.batch,
                 "lr": args.lr,
+                # Stage 4h 方案 B：编码器分层 lr 倍数（1.0=历史行为）
+                "encoder_lr_scale": float(args.encoder_lr_scale),
                 "val_frac": args.val_frac,
                 "seed": args.seed,
                 # Stage 4f：BN 锚定**请求**状态（实际应用结果见
