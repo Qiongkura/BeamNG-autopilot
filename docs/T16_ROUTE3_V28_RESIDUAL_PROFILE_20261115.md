@@ -96,9 +96,35 @@
 - far 带两域均无真值（`gt_px=0`），不参与任何结论；
 - italy 只有 6 帧，其 0.1887 的置信度低，仅作方向参考。
 
-## 6. 产物
+## 6. 机制归因：漏检发生在模型，不在后处理（本轮实测）
+
+`route3_west_midband_mechanism.json`。把 raw argmax（不走
+`_postprocess`）与完整链的 final 分开统计，中带（0.35–0.60）：
+
+| 域 | raw recall | final recall | raw IoU | final IoU |
+| --- | ---: | ---: | ---: | ---: |
+| west（W 折模型） | **0.1836** | 0.1540 | 0.0956 | 0.1128 |
+| utah_early（A 折模型，对照） | **0.8942** | 0.7489 | 0.3619 | 0.6420 |
+
+判读：
+
+- **west 的 raw recall 只有 0.184**——模型 argmax 本身就没画出中带
+  标线，后处理只是把它从 0.184 压到 0.154（−3 pp）。所以这是
+  **表征缺口，不是后处理过严**；
+- **utah_early 对照 raw recall 0.894**——同一条管线在训练域上画得
+  很全（后处理删掉 14.5 pp，是已知的 precision/recall 权衡），
+  证明管线本身没有结构性缺陷；
+- 因此"调后处理阈值"这条路对 west 中带**无效**（raw 上限 0.184），
+  必须从数据/训练侧解决。
+
+补充：west 中带真值占全帧 7.86%，utah_early 占 4.68%——west 中带
+真值并不稀薄，排除"数据本身没标注"的可能。
+
+## 7. 产物
 
 - `logs/m5_seg/proving_diagnostics/route3_v28_foldA_residual.json`
   （A 折 precision/recall/行带拆解，含最差 10 帧）
 - `logs/m5_seg/proving_diagnostics/route3_v28_CW_by_map.json`
   （C/W 折按地图 + 行带的 IoU/P/R）
+- `logs/m5_seg/proving_diagnostics/route3_west_midband_mechanism.json`
+  （raw vs final 的机制归因）
