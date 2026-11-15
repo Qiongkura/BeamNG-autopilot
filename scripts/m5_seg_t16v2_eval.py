@@ -51,10 +51,14 @@ def hold_runs(fold: str, groups: dict) -> list[Path]:
     return out
 
 
-def _eval_cmd(model: Path, runs: list[Path], out_json: Path) -> list[str]:
+def _eval_cmd(model: Path, runs: list[Path], out_json: Path,
+              adapter_scale: float | None = None) -> list[str]:
     py = str(ROOT / ".venv" / "Scripts" / "python.exe")
-    return [py, "scripts/m5_eval_seg.py", "--model", str(model),
-            "--runs", *[str(p) for p in runs], "--json", str(out_json)]
+    cmd = [py, "scripts/m5_eval_seg.py", "--model", str(model),
+           "--runs", *[str(p) for p in runs], "--json", str(out_json)]
+    if adapter_scale is not None:
+        cmd += ["--adapter-scale", str(adapter_scale)]
+    return cmd
 
 
 def main() -> int:
@@ -68,6 +72,10 @@ def main() -> int:
     ap.add_argument("--p-cells", nargs="+",
                     default=["noon_clear", "dusk_clear", "night_clear"],
                     help="P 折参评格（预注册 §5.3 默认三格，不含 noon_rain）")
+    ap.add_argument("--adapter-scale", action="store_true",
+                    help="Stage 4h：按部署域切换编码器旁路——原折 scale=0"
+                         "（原权重路径）、P 折 scale=1（proving 旁路）。"
+                         "缺省=不切换（旧 checkpoint 无旁路时也无需此开关）")
     ap.add_argument("--out", required=True)
     ap.add_argument("--registry", default=str(R.REGISTRY))
     ap.add_argument("--dry-run", action="store_true")
@@ -116,8 +124,14 @@ def main() -> int:
         if missing:
             raise SystemExit(f"{name} 缺少目录: {missing[:3]}")
         target_json = out.with_name(f"{out.stem}_{name}{out.suffix}")
-        cmd = _eval_cmd(model, runs, target_json)
+        # Stage 4h：原折按**部署域**（原域）评，旁路关；P 折是 proving 域，
+        # 旁路开。这样每个目标都用它自己部署时会用的那条路径。
+        _scale = None
+        if args.adapter_scale is not None:
+            _scale = 1.0 if name == "P" else 0.0
+        cmd = _eval_cmd(model, runs, target_json, adapter_scale=_scale)
         record["targets"][name] = {"runs": [str(r) for r in runs],
+                                   "adapter_scale": _scale,
                                    "command": cmd, "json": str(target_json)}
         if args.dry_run:
             print(name, "CMD:", " ".join(cmd))

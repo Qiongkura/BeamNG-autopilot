@@ -41,6 +41,10 @@ def main() -> None:
     ap.add_argument("--runs", nargs="+", required=True,
                     help="数据目录（可多个）")
     ap.add_argument("--model", required=True, help="模型路径 best.pt")
+    ap.add_argument("--adapter-scale", type=float, default=None,
+                    help="Stage 4h：编码器旁路强度（0=走原权重路径，"
+                         "1=启用旁路）。缺省=模型自带默认；仅在带旁路的"
+                         "checkpoint 上有意义")
     ap.add_argument("--device", default=None,
                     help="推理设备（cuda/cpu），默认自动；训练占用 GPU 时"
                          "建议 --device cpu 避免互抢")
@@ -138,6 +142,14 @@ def main() -> None:
                         appearance_gate_rel=args.appearance_gate_rel,
                         post_light_banding=args.post_light_banding,
                         lowlight_new_comp_rel=args.lowlight_new_comp_rel)
+        if args.adapter_scale is not None:
+            if not getattr(seg.model, "use_adapters", False):
+                raise SystemExit(
+                    "--adapter-scale 给了但该 checkpoint 没有旁路"
+                    f"（arch_args.adapters 缺失）：{args.model}")
+            seg.model.set_adapter_scale(float(args.adapter_scale))
+            print(f"[eval] 旁路强度 adapter_scale={args.adapter_scale}",
+                  flush=True)
         print(f"[eval] 模型加载完成: {args.model} "
               f"(temporal_smooth={args.temporal}, "
               f"line_gate_road={args.line_gate_road}, "

@@ -1240,6 +1240,12 @@ def main() -> None:
                     help="--runs 里前 N 个目录属于**原池**（其余是 proving 等"
                          "追加池）。--bn-anchor-orig 只锚定原池帧；0=全部视作"
                          "原池")
+    ap.add_argument("--proving-adapters", action="store_true",
+                    help="Stage 4h：在编码器 e1/e2/e3 后并联零初始化低秩"
+                         "旁路，且**只在 proving 帧上启用**（原池帧 scale=0）。"
+                         "默认关闭=逐位保持既有行为")
+    ap.add_argument("--adapter-rank", type=int, default=4,
+                    help="旁路低秩维度（默认 4）")
     ap.add_argument("--no-amp", action="store_true",
                     help="disable mixed-precision (AMP) training")
     ap.add_argument("--out", default=str(config.LOGS_DIR / "m5_seg" / "seg_model"))
@@ -1609,7 +1615,9 @@ def main() -> None:
     # --- init v1 谱系（T16 §3.3）：只加载权重（优化器从头）-----------------
     # 没给 --init 时也是显式记录：随机初始化本身就是完整谱系的根。
     init_block = random_init_block()
-    model = SegUNet(width=float(args.width), arch=str(args.arch)).to(device)
+    model = SegUNet(width=float(args.width), arch=str(args.arch),
+                    adapters=bool(args.proving_adapters),
+                    adapter_rank=int(args.adapter_rank)).to(device)
     if args.init:
         # 先做架构/谱系核对再加载：不一致就不该有任何权重被读进来
         init_ckpt = torch.load(args.init, map_location=device,
@@ -1699,13 +1707,29 @@ def main() -> None:
             raise SystemExit(f"--run-weights 解析失败: {_part!r}")
     if run_weights:
         print(f"[train] run 采样权重: {run_weights}"
-              + ("（balance_runs 先按等量采样，权重不再叠加）"
+              + ("（balance_runs 先按等量采样，下游权重不再叠加）"
                  if args.balance_runs else "（总帧数不变）"), flush=True)
+
+    # Stage 4h：原池帧掩码（按 train_bounds 前 N 段）。旁路只在 proving
+    # 帧上启用，原池帧走 scale=0 的原权重路径——这就是"把 proving 的
+    # 线宽尺度先验隔离在旁路里"的实现。
+    _orig_mask = np.zeros(len(train_frames), dtype=bool)
+    if args.proving_adapters:
+        _n_orig = int(args.orig_runs_count or 0)
+        if _n_orig <= 0 or _n_orig >= len(train_bounds):
+            _orig_mask[:] = True
+        else:
+            for _s, _e in train_bounds[:_n_orig]:
+                _orig_mask[max(0, _s):max(0, _e)] = True
+        print(f"[train] --proving-adapters：原池帧 {int(_orig_mask.sum())} / "
+              f"proving 帧 {int((~_orig_mask).sum())}（旁路仅在后者启用）",
+              flush=True)
 
     def run_epoch(fr, train: bool, ep: int = 0, balance_runs: bool = False,
                   run_bounds: list[tuple[int, int]] | None = None, *,
                   sampler: QuotaSampler | None = None, step_base: int = 0,
-                  skip_steps: int = 0, max_steps: int | None = None):
+                  skip_steps: int = 0, max_steps: int | None = None,
+                  domain_mask: np.ndarray | None = None):
         """跑一轮训练或验证；返回 ``(loss, acc, ious, present, steps)``。
 
         ``steps`` = 这一轮**实际**执行的 ``optimizer.step()`` 次数（验证轮 0）
@@ -1780,11 +1804,36 @@ def main() -> None:
             ys = torch.stack([to_tensor(f, device)[1] for f in batch])
             if train:
                 opt.zero_grad()
+            # Stage 4h：批内按域拆开前向（原池 scale=0 / proving scale=1），
+            # 再按样本顺序拼回 logits。批内单域时只有一次前向，与关闭旁路
+            # 时的计算图完全相同。
+            _dom_split = None
+            if args.proving_adapters and domain_mask is not None:
+                _flags = [bool(domain_mask[int(j)]) for j in idx]
+                if any(_flags):
+                    _dom_split = _flags
             # Validation must not build autograd graphs: it halves the
             # peak VRAM and keeps a concurrently running game rendering.
             with torch.set_grad_enabled(train), \
                     torch.autocast("cuda", enabled=use_amp):
-                logits = model(xs)
+                if _dom_split is None:
+                    logits = model(xs)
+                else:
+                    _parts = []
+                    _orig_i = [i for i, f in enumerate(_dom_split) if f]
+                    _prov_i = [i for i, f in enumerate(_dom_split) if not f]
+                    if _orig_i:
+                        model.set_adapter_scale(0.0)
+                        _parts.append((_orig_i, model(xs[_orig_i])))
+                    if _prov_i:
+                        model.set_adapter_scale(1.0)
+                        _parts.append((_prov_i, model(xs[_prov_i])))
+                    logits = torch.empty((xs.shape[0], N_CLASSES,
+                                          xs.shape[2], xs.shape[3]),
+                                         device=xs.device, dtype=xs.dtype)
+                    for _ii, _lg in _parts:
+                        logits[_ii] = _lg
+                    model.set_adapter_scale(1.0)
                 ys_eval, cmask, _qrep = _qualification_mask(batch, ys)
                 if _qrep["frames"]:
                     _QUAL["frames"] += int(_qrep["frames"])
@@ -2048,7 +2097,8 @@ def main() -> None:
             balance_runs=args.balance_runs, run_bounds=train_bounds,
             sampler=sampler, step_base=int(steps_done), skip_steps=_skip,
             max_steps=((int(budget) - int(steps_done))
-                       if budget_mode else None))
+                       if budget_mode else None),
+            domain_mask=(_orig_mask if args.proving_adapters else None))
         steps_done += int(ep_steps)
         if budget_mode:
             # 预算到点后记下"这一轮做到第几步"：恰好做完一整轮就归零，
@@ -2221,7 +2271,14 @@ def main() -> None:
                 # ---- 迭代深度学习的关键超参（复现/解释一轮训练必需）----
                 "arch": type(model).__name__,
                 "arch_args": {"width": float(getattr(model, "width", 1.0)),
-                                  "arch": str(getattr(model, "arch", "plain"))},
+                                  "arch": str(getattr(model, "arch", "plain")),
+                                  # Stage 4h：旁路开关必须进 checkpoint，
+                                  # 否则带旁路的权重装不进评估链
+                                  "adapters": bool(getattr(model,
+                                                           "use_adapters",
+                                                           False)),
+                                  "adapter_rank": int(getattr(
+                                      model, "adapter_rank", 4))},
                 "input_size": [536, 403],
                 "n_params": int(sum(_p.numel() for _p in model.parameters())),
                 "scheduler": {
