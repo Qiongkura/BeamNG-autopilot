@@ -36,7 +36,9 @@
   初始化为零（零初始化 ⇒ 训练开始时**逐位等价**于原模型）；
 - 训练时：原权重与适配器都更新，但适配器**只在 proving 帧上启用**
   （原池帧走 `adapter_scale=0`），推理时按部署域选择；
-- 参数量：约 +0.3%（r=4）；
+- 参数量：实测 **+8960（+1.07%）**——预注册初稿写"约 +0.3%"是
+  估算错误，实现后按实测更正（旁路挂在 e1/e2/e3 的**输出**通道上，
+  e3 的 128 通道使占比高于初估）。
 - 实现：`beamng_autopilot/vision/segmentation.py` 加 `SegUNet(adapters=True)`
   + `set_adapter_scale()`；`m5_train_seg.py` 加 `--proving-adapters`
   （默认关闭）与按域切换。
