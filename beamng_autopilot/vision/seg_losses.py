@@ -125,6 +125,34 @@ def masked_cross_entropy(logits: torch.Tensor, target: torch.Tensor,
                            weight=weight, ignore_index=ignore_index)
 
 
+def band_weight_map(h: int, w: int, *, band: tuple[float, float],
+                    weight: float, device=None,
+                    dtype=torch.float32) -> torch.Tensor:
+    """按**归一化画面高度**生成逐像素损失乘子（Stage 5a W1 臂）。
+
+    预注册 ``docs/T16_STAGE5A_PREREG_20261115.md``。动机：west 中带
+    （画面高 0.35–0.60）的 raw argmax recall 只有 0.184，而近带 0.57
+    ——模型在中带几乎不画线。机制归因确认这不是后处理删的，是模型
+    没学出来；中带真值占全帧 7.86%，样本不缺，缺的是**该深度带的
+    有效梯度**。
+
+    用归一化高度而非绝对行号，所以同一 band 在不同输入分辨率下
+    指向同一物理深度带（训练 536×403、评测原生 144×192 都适用）。
+
+    返回 ``(1, h, w)`` 的乘子图：带内 = ``weight``，带外 = 1.0。
+    ``weight=1.0`` 时返回全 1，调用方应直接跳过（保持逐位不变）。
+    """
+    if not (0.0 <= band[0] < band[1] <= 1.0):
+        raise ValueError(f"band 必须是 0<=lo<hi<=1，得到 {band}")
+    if weight < 1.0:
+        raise ValueError(f"band weight 必须 >=1（只放大不缩小），得到 {weight}")
+    r0, r1 = int(round(h * band[0])), int(round(h * band[1]))
+    m = torch.ones((1, h, w), device=device, dtype=dtype)
+    if r1 > r0:
+        m[:, r0:r1, :] = float(weight)
+    return m
+
+
 def boundary_band(mask: torch.Tensor, k: int = 1) -> torch.Tensor:
     """掩码的外侧边界带：``dilate(mask) - mask``（``mask`` 是 (N,1,H,W)）。
 
@@ -174,7 +202,9 @@ class LineSegLoss(nn.Module):
                  cldice_iters: int = CLDICE_ITERS,
                  tversky_alpha: float = 0.3,
                  tversky_beta: float = 0.7,
-                 w_boundary: float = 0.0) -> None:
+                 w_boundary: float = 0.0,
+                 band_weight: float = 1.0,
+                 band_range: tuple[float, float] = (0.35, 0.60)) -> None:
         super().__init__()
         self.ignore_index = int(ignore_index)
         self.w_tversky = float(w_tversky)
@@ -183,6 +213,9 @@ class LineSegLoss(nn.Module):
         self.tversky_alpha = float(tversky_alpha)
         self.tversky_beta = float(tversky_beta)
         self.w_boundary = float(w_boundary)
+        # Stage 5a W1：中带损失加权（默认 1.0 = 逐位不变，见 band_weight_map）
+        self.band_weight = float(band_weight)
+        self.band_range = (float(band_range[0]), float(band_range[1]))
         self.register_buffer("weight",
                              None if weight is None
                              else torch.as_tensor(weight, dtype=torch.float32),
@@ -225,6 +258,10 @@ class LineSegLoss(nn.Module):
         else:
             ce = F.cross_entropy(logits, target, weight=self.weight,
                                  ignore_index=self.ignore_index)
+        # Stage 5a W1：中带逐像素加权。band_weight==1.0 时**不进入**这个
+        # 分支，所以默认行为与旧版逐位相同（有测试锁定）。
+        if self.band_weight != 1.0:
+            ce = self._band_weighted_ce(logits, target, class_mask)
         if not region_w or (self.w_tversky <= 0.0 and self.w_cldice <= 0.0
                             and self.w_boundary <= 0.0):
             return ce
@@ -236,6 +273,41 @@ class LineSegLoss(nn.Module):
         loss = ce
         loss = self._add_region_terms(loss, prob, tgt, valid)
         return loss
+
+    def _band_weighted_ce(self, logits, target, class_mask):
+        """带逐像素乘子的 CE（Stage 5a W1，``band_weight != 1.0`` 才调用）。
+
+        实现：按 ``reduction="none"`` 算逐像素 CE，乘上带权重图后对
+        **有效像素**求均值。分母用有效像素数（不是全部像素），与
+        ``F.cross_entropy`` 的 ignore 语义一致。
+
+        ``class_mask`` 的屏蔽仍走 ``masked_cross_entropy`` 的同一套
+        语义：被屏蔽的类从 softmax 分母里去掉（置 ``-inf``），不是
+        只把权重置零。
+        """
+        h, w = logits.shape[-2], logits.shape[-1]
+        bw = band_weight_map(h, w, band=self.band_range,
+                             weight=self.band_weight,
+                             device=logits.device, dtype=torch.float32)
+        if class_mask is not None:
+            mask = torch.as_tensor(class_mask, dtype=torch.bool,
+                                   device=logits.device)
+            if mask.dim() == 1:
+                blocked = (~mask).view(1, -1, 1, 1).expand_as(logits)
+            else:
+                blocked = (~mask).view(mask.shape[0], mask.shape[1],
+                                       1, 1).expand_as(logits)
+            lg = logits.masked_fill(blocked, float("-inf"))
+        else:
+            lg = logits
+        per_px = F.cross_entropy(lg, target, weight=self.weight,
+                                 ignore_index=self.ignore_index,
+                                 reduction="none")
+        valid = (target != self.ignore_index).to(per_px.dtype)
+        n_valid = valid.sum()
+        if float(n_valid) == 0.0:
+            return logits.sum() * 0.0
+        return (per_px * bw * valid).sum() / n_valid
 
     def _add_region_terms(self, loss, prob, tgt, valid):
         """三项区域/边界损失按权重累加（权重 0 时逐位跳过）。"""
