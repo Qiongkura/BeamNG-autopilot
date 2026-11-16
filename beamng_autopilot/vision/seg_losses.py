@@ -251,17 +251,7 @@ class LineSegLoss(nn.Module):
             region_w = 1.0 if line_allowed else 0.0
         else:
             region_w = 1.0
-        if class_mask is not None:
-            ce = masked_cross_entropy(logits, target, class_mask,
-                                      weight=self.weight,
-                                      ignore_index=self.ignore_index)
-        else:
-            ce = F.cross_entropy(logits, target, weight=self.weight,
-                                 ignore_index=self.ignore_index)
-        # Stage 5a W1：中带逐像素加权。band_weight==1.0 时**不进入**这个
-        # 分支，所以默认行为与旧版逐位相同（有测试锁定）。
-        if self.band_weight != 1.0:
-            ce = self._band_weighted_ce(logits, target, class_mask)
+        ce = self._cross_entropy(logits, target, class_mask)
         if not region_w or (self.w_tversky <= 0.0 and self.w_cldice <= 0.0
                             and self.w_boundary <= 0.0):
             return ce
@@ -273,6 +263,22 @@ class LineSegLoss(nn.Module):
         loss = ce
         loss = self._add_region_terms(loss, prob, tgt, valid)
         return loss
+
+    def _cross_entropy(self, logits, target, class_mask):
+        """CE 项。``band_weight == 1.0``（默认）走原路径，逐位不变。
+
+        Stage 5a W1：``band_weight != 1.0`` 时改走带逐像素乘子的版本。
+        默认值下**不进入**加权分支，所以既有行为与旧版逐位相同
+        （``test_default_band_weight_is_bit_identical`` 锁定）。
+        """
+        if self.band_weight != 1.0:
+            return self._band_weighted_ce(logits, target, class_mask)
+        if class_mask is not None:
+            return masked_cross_entropy(logits, target, class_mask,
+                                        weight=self.weight,
+                                        ignore_index=self.ignore_index)
+        return F.cross_entropy(logits, target, weight=self.weight,
+                               ignore_index=self.ignore_index)
 
     def _band_weighted_ce(self, logits, target, class_mask):
         """带逐像素乘子的 CE（Stage 5a W1，``band_weight != 1.0`` 才调用）。
