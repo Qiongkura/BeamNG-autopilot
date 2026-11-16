@@ -1194,6 +1194,14 @@ def main() -> None:
     ap.add_argument("--line-boundary-weight", type=float, default=0.0,
                     help="边界带 Dice 权重（预注册 T16_TRAINING_SIDE_LOWLIGHT，"
                          "固定 0.5，不扫参）。默认 0 = 关闭，逐位保持既有行为")
+    ap.add_argument("--band-loss-weight", type=float, default=1.0,
+                    help="行带损失加权乘子（Stage 5a W1，预注册 "
+                         "T16_STAGE5A_PREREG_20261115）。默认 1.0 = 关闭，"
+                         "逐位保持既有行为。作用于带内**全部像素**（空间先验）")
+    ap.add_argument("--band-loss-lo", type=float, default=0.35,
+                    help="加权行带下界（归一化画面高度，默认 0.35）")
+    ap.add_argument("--band-loss-hi", type=float, default=0.60,
+                    help="加权行带上界（归一化画面高度，默认 0.60）")
     ap.add_argument("--line-cldice-weight", type=float, default=1.0,
                     help="line-channel soft-clDice term weight (keeps the "
                          "predicted line connected); 0 disables")
@@ -1676,7 +1684,13 @@ def main() -> None:
                        w_cldice=args.line_cldice_weight,
                        tversky_alpha=args.line_tversky_alpha,
                        tversky_beta=args.line_tversky_beta,
-                       w_boundary=args.line_boundary_weight)
+                       w_boundary=args.line_boundary_weight,
+                       band_weight=args.band_loss_weight,
+                       band_range=(args.band_loss_lo, args.band_loss_hi))
+    if args.band_loss_weight != 1.0:
+        print(f"[train] 行带损失加权: band=({args.band_loss_lo},"
+              f"{args.band_loss_hi}) weight={args.band_loss_weight} "
+              f"（Stage 5a W1；空间先验，带内全部像素）", flush=True)
     if (args.line_tversky_weight > 0 or args.line_cldice_weight > 0
             or args.line_boundary_weight > 0):
         print(f"[train] line region loss: tversky={args.line_tversky_weight} "
@@ -2272,6 +2286,8 @@ def main() -> None:
                 "line_tversky_weight": args.line_tversky_weight,
                 "line_cldice_weight": args.line_cldice_weight,
                 "line_boundary_weight": args.line_boundary_weight,
+                "band_loss_weight": args.band_loss_weight,
+                "band_loss_range": [args.band_loss_lo, args.band_loss_hi],
                 "line_tversky_alpha": args.line_tversky_alpha,
                 "line_tversky_beta": args.line_tversky_beta,
                 "line_morph": args.line_morph,
@@ -2500,7 +2516,10 @@ def main() -> None:
             "train_args": {"line_weight": args.line_weight,
                            "line_tversky_weight": args.line_tversky_weight,
                            "line_cldice_weight": args.line_cldice_weight,
-                "line_boundary_weight": args.line_boundary_weight,
+                           "line_boundary_weight": args.line_boundary_weight,
+                           "band_loss_weight": args.band_loss_weight,
+                           "band_loss_range": [args.band_loss_lo,
+                                               args.band_loss_hi],
                            "line_tversky_alpha": args.line_tversky_alpha,
                            "line_tversky_beta": args.line_tversky_beta,
                            "line_morph": args.line_morph,
