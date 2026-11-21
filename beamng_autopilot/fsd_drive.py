@@ -1695,6 +1695,34 @@ class FSDriveSession:
                     getattr(out, "lane_right", None))
                 _pdbg_pw = out.meta.get("lane_pair_debug") or {}
                 _fdbg_pw = out.meta.get("lane_fusion_debug") or {}
+                # 2026-11-19 诊断：配对为什么零候选。collect_drops/stats
+                # 由 _collect_candidates 已记录（pairing.py:302-321），
+                # 这里只打印，不参与任何控制判定。
+                try:
+                    _mk_meta = list(
+                        (_sem_pw.meta or {}).get("markings") or [])
+                except (TypeError, AttributeError):
+                    _mk_meta = []
+                _drops_pw = dict(_pdbg_pw.get("collect_drops") or {})
+                _drops_top = ",".join(
+                    f"{_k}:{_v}" for _k, _v in
+                    sorted(_drops_pw.items(),
+                           key=lambda _kv: -int(_kv[1]))[:6])
+                _span_by_key: dict = {}
+                for _st in (_pdbg_pw.get("collect_stats") or []):
+                    try:
+                        _k, _sp = str(_st[0]), float(_st[1])
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    _span_by_key[_k] = max(
+                        _span_by_key.get(_k, 0.0), _sp)
+                _span_top = ",".join(
+                    f"{_k}:{_v:.1f}" for _k, _v in
+                    sorted(_span_by_key.items(),
+                           key=lambda _kv: -_kv[1])[:3])
+                # `_reference_meta` flattens `gate_meta` into LaneReference.meta,
+                # so the drivable gate lives directly under `lane_drivable`.
+                _dv_pw = out.meta.get("lane_drivable")
                 print("[fsd-drive] placement diag: "
                       f"src={out.meta.get('lane_src_sel')} "
                       f"paired={getattr(out, 'lane_paired', None)} "
@@ -1706,7 +1734,17 @@ class FSDriveSession:
                       f"lane_dev={out.meta.get('lane_dev_m')} "
                       f"pair_mode={_pdbg_pw.get('mode')} "
                       f"pair_rejects={_pdbg_pw.get('pair_rejects')} "
-                      f"fusion={_fdbg_pw.get('mode')}",
+                      f"fusion={_fdbg_pw.get('mode')} "
+                      f"mk_meta={len(_mk_meta)} "
+                      f"drops=[{_drops_top}] "
+                      f"rej_maxspan=[{_span_top}] "
+                      # Stage 9: the brake-release path needs this number and
+                      # nothing was printing it. `lane_drivable` can revoke a
+                      # perfectly paired sensor lane in lane/reference.py when
+                      # the centre sits off the observed pavement; without
+                      # `frac`/`n` a refusal is indistinguishable from thin
+                      # LiDAR evidence. Diagnostics only -- never a decision.
+                      f"drivable={_dv_pw}",
                       flush=True)
             except Exception as _pde:
                 print(f"[fsd-drive] placement diag failed: {_pde}",
