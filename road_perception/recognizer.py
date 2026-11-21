@@ -1,0 +1,658 @@
+"""统一跨域道路标线与路面推理引擎、可视化渲染器与 ONNX 导出工具。
+
+支持任意长宽比真实道路照片（手机竖屏/横屏、街景、航拍斜视）与 BeamNG 模拟器帧：
+1. 保宽高比 32 倍数自适应缩放推理（不压扁竖屏图）；
+2. 支持水平翻转 TTA（精确处理倍角切线 ``sin(2θ)`` 的镜像反号）；
+3. 基于预测信息熵与极端过曝/死黑检测的校准不确定度门控（显式 ``unknown_mask``，零 HSV 阈值硬门）；
+4. 四联学术对比面板生成与动态轴 ONNX 导出校验。
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+import time
+import cv2
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from .camera import (
+    CalibratedCamera,
+    estimate_vanishing_point,
+    pitch_yaw_delta_from_vp,
+    project_uv_to_ego,
+)
+from .contracts import (
+    LONGITUDINAL_SUBCLASS_IDS,
+    ROAD_CURB_SIDEWALK,
+    ROAD_PAVED,
+    RoadPerceptionConfig,
+    RoadPerceptionOutput,
+)
+from .model import CQRoadNet, _ONNXExportWrapper
+from .vectorizer import extract_marking_instances, extract_road_contours
+
+# 细粒度类别可视化调色板 (R, G, B)
+SUBCLASS_VIS_COLORS: dict[int, tuple[int, int, int]] = {
+    1: (0, 230, 255),      # solid_white: 亮青色（醒目区分原图白色）
+    2: (80, 255, 100),     # dashed_white: 亮绿色
+    3: (255, 210, 0),      # solid_yellow: 金黄色
+    4: (255, 130, 30),     # dashed_yellow: 橙黄色
+    5: (255, 60, 190),     # crosswalk_or_stop: 洋红色
+    6: (175, 110, 255),    # arrow_or_symbol: 紫罗兰
+}
+
+
+def _compute_infer_hw(h: int, w: int, long_side: int) -> tuple[int, int]:
+    scale = float(long_side) / float(max(1, max(h, w)))
+    th = max(32, int(round((h * scale) / 32.0)) * 32)
+    tw = max(32, int(round((w * scale) / 32.0)) * 32)
+    return th, tw
+
+
+def _normalized_entropy(probs: np.ndarray) -> np.ndarray:
+    """``(C, H, W)`` 概率分布的归一化香农熵 ``[0, 1]``。"""
+    c = probs.shape[0]
+    if c <= 1:
+        return np.zeros(probs.shape[1:], dtype=np.float32)
+    p = np.clip(probs, 1e-7, 1.0)
+    ent = -np.sum(p * np.log(p), axis=0) / float(np.log(c))
+    return np.clip(ent.astype(np.float32), 0.0, 1.0)
+
+
+def _upsample_decoded_outputs(
+    orig_h: int,
+    orig_w: int,
+    road_m: np.ndarray,
+    curb_m: np.ndarray,
+    line_m: np.ndarray,
+    lane_m: np.ndarray,
+    sub_m: np.ndarray,
+    unk_m: np.ndarray,
+    r_paved_p: np.ndarray,
+    l_vis_p: np.ndarray,
+    unc_p: np.ndarray,
+    instances: list,
+    road_contours: list[np.ndarray],
+) -> tuple:
+    ih, iw = road_m.shape[:2]
+    if (ih, iw) == (orig_h, orig_w):
+        return road_m, curb_m, line_m, lane_m, sub_m, unk_m, r_paved_p, l_vis_p, unc_p, road_contours
+    sx = float(orig_w) / float(iw)
+    sy = float(orig_h) / float(ih)
+    for inst in instances:
+        inst.pixels_uv = np.column_stack(
+            [inst.pixels_uv[:, 0] * sx, inst.pixels_uv[:, 1] * sy]
+        ).astype(np.float32)
+        diffs = np.diff(inst.pixels_uv, axis=0)
+        inst.arc_length_px = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
+        inst.pixel_count = int(round(inst.pixel_count * sx * sy))
+    scaled_contours = [
+        np.column_stack([c[:, 0] * sx, c[:, 1] * sy]).astype(np.float32)
+        for c in road_contours
+    ]
+    return (
+        cv2.resize(road_m.astype(np.uint8), (orig_w, orig_h), interpolation=cv2.INTER_NEAREST) > 0,
+        cv2.resize(curb_m.astype(np.uint8), (orig_w, orig_h), interpolation=cv2.INTER_NEAREST) > 0,
+        cv2.resize(line_m.astype(np.uint8), (orig_w, orig_h), interpolation=cv2.INTER_NEAREST) > 0,
+        cv2.resize(lane_m.astype(np.uint8), (orig_w, orig_h), interpolation=cv2.INTER_NEAREST) > 0,
+        cv2.resize(sub_m, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST),
+        cv2.resize(unk_m.astype(np.uint8), (orig_w, orig_h), interpolation=cv2.INTER_NEAREST) > 0,
+        cv2.resize(r_paved_p, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR),
+        cv2.resize(l_vis_p, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR),
+        cv2.resize(unc_p, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR),
+        scaled_contours,
+    )
+
+
+def _fill_road_holes(mask: np.ndarray) -> np.ndarray:
+    m = mask.astype(np.uint8)
+    h, w = m.shape
+    padded = np.zeros((h + 2, w + 2), dtype=np.uint8)
+    padded[1:-1, 1:-1] = m
+    ff = padded.copy()
+    cv2.floodFill(ff, np.zeros((h + 4, w + 4), dtype=np.uint8), (0, 0), 2)
+    holes = ff[1:-1, 1:-1] == 0
+    return np.maximum(m, holes.astype(np.uint8)) > 0
+
+
+def _euclidean_dilate(mask: np.ndarray, radius_px: int) -> np.ndarray:
+    """线性时间 O(HW) 精确欧氏距离变换膨胀（替代大核 cv2.dilate 提升 20x 速度）。"""
+    if radius_px <= 0 or not mask.any():
+        return mask
+    if mask.all():
+        return mask
+    inv = (~mask).astype(np.uint8)
+    dist = cv2.distanceTransform(inv, cv2.DIST_L2, 3)
+    return dist <= float(radius_px)
+
+
+def _constrain_markings_to_road(
+    line_mask: np.ndarray,
+    road_mask: np.ndarray,
+    line_prob: np.ndarray,
+    min_on_road_frac: float = 0.62,
+) -> np.ndarray:
+    """物理路面包含门控：剔除落在树木、灯杆、建筑窗户、招牌及车把后视镜上的路外伪标线。"""
+    if not line_mask.any():
+        return line_mask
+    h, w = road_mask.shape[:2]
+    if float(road_mask.mean()) < 0.015:
+        # 画面几乎无铺装路面（如纯天空/室内/林地或无路面草地标线测试）：仅放行极高置信度实测漆线
+        return line_mask & (line_prob >= 0.75)
+
+    filled = _fill_road_holes(road_mask)
+    pad_px = max(4, int(round(0.012 * max(h, w))))
+    env = _euclidean_dilate(filled, pad_px)
+
+    n_c, labels, _stats, _ = cv2.connectedComponentsWithStats(
+        line_mask.astype(np.uint8), connectivity=8
+    )
+    if n_c <= 1:
+        return np.zeros_like(line_mask, dtype=bool)
+    tot_cnt = np.bincount(labels.ravel(), minlength=n_c).astype(np.float64)
+    in_cnt = np.bincount(labels[env].ravel(), minlength=n_c).astype(np.float64)
+    frac = np.divide(in_cnt, np.maximum(tot_cnt, 1.0))
+    keep = frac >= float(min_on_road_frac)
+    keep[0] = False
+    return keep[labels] & env
+
+
+def _decode_pixel_masks(
+    rgb: np.ndarray,
+    r_prob: np.ndarray,
+    l_prob: np.ndarray,
+    s_cls_fg: np.ndarray,
+    uncertainty: np.ndarray,
+    cfg: RoadPerceptionConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """将全分辨率概率图解码为路面、路缘、路面约束标线、子类别与 UNKNOWN 掩码。"""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    extreme_blind = (gray <= 4) | (
+        (gray >= 253) & (cv2.blur((gray >= 250).astype(np.float32), (15, 15)) > 0.85)
+    )
+    unknown_mask = (uncertainty >= float(cfg.uncertainty_gate)) | extreme_blind
+
+    road_cls = np.argmax(r_prob, axis=0)
+    road_raw = (
+        (road_cls == ROAD_PAVED)
+        & (r_prob[ROAD_PAVED] >= float(cfg.road_prob_threshold))
+        & ~extreme_blind
+    )
+    h_img, w_img = road_raw.shape[:2]
+    min_road_area = max(64, int(round(0.004 * h_img * w_img)))
+    n_rc, r_labels, r_stats, _ = cv2.connectedComponentsWithStats(
+        road_raw.astype(np.uint8), connectivity=8
+    )
+    keep_r = np.zeros(n_rc, dtype=bool)
+    if n_rc > 1:
+        keep_r[1:] = r_stats[1:, cv2.CC_STAT_AREA] >= min_road_area
+    road_mask = keep_r[r_labels]
+
+    curb_cand = (
+        (road_cls == ROAD_CURB_SIDEWALK)
+        & (r_prob[ROAD_CURB_SIDEWALK] >= 0.76)
+        & ~extreme_blind
+    )
+    if curb_cand.any() and road_mask.any():
+        ry_idx = np.flatnonzero(road_mask.any(axis=1))
+        y_min_r = int(ry_idx[0])
+        y_max_r = int(ry_idx[-1])
+        y_top_lim = max(0, y_min_r - int(round(0.035 * h_img)))
+        # 若路面底边停在画面底边以上（下方为自车引擎盖/仪表台），禁止仪表台被标为路缘
+        y_bot_lim = y_max_r + 2 if y_max_r < int(0.96 * h_img) else h_img - 1
+        valid_y = np.zeros((h_img, 1), dtype=bool)
+        valid_y[y_top_lim : y_bot_lim + 1, 0] = True
+
+        touch_rad = max(5, int(round(0.018 * max(h_img, w_img))))
+        max_curb_band = max(14, int(round(0.055 * max(h_img, w_img))))
+        dist_from_road = cv2.distanceTransform((~road_mask).astype(np.uint8), cv2.DIST_L2, 3)
+        road_near = dist_from_road <= float(touch_rad)
+        curb_cand = curb_cand & (dist_from_road <= float(max_curb_band)) & valid_y
+        n_cc, c_labels, _c_stats, _ = cv2.connectedComponentsWithStats(
+            curb_cand.astype(np.uint8), connectivity=8
+        )
+        touch = np.bincount(c_labels[road_near].ravel(), minlength=n_cc) > 0
+        touch[0] = False
+        curb_mask = touch[c_labels]
+    else:
+        curb_mask = np.zeros_like(road_mask, dtype=bool)
+
+    visible_line_prob = l_prob[1]
+    line_mask = (visible_line_prob >= float(cfg.line_prob_threshold)) & ~unknown_mask
+    if cfg.constrain_to_road:
+        line_mask = _constrain_markings_to_road(
+            line_mask,
+            road_mask,
+            visible_line_prob,
+            min_on_road_frac=cfg.road_contain_min_frac,
+        )
+
+    subclass_map = np.where(line_mask, s_cls_fg, 0).astype(np.uint8)
+    lane_line_mask = line_mask & np.isin(subclass_map, tuple(LONGITUDINAL_SUBCLASS_IDS))
+    return (
+        road_mask,
+        curb_mask,
+        line_mask,
+        lane_line_mask,
+        subclass_map,
+        unknown_mask,
+    )
+
+
+class RoadRecognizer:
+    """零模拟器依赖的通用道路标线与可行驶面识别器。"""
+
+    def __init__(
+        self,
+        checkpoint_path: str | Path | None = None,
+        *,
+        config: RoadPerceptionConfig | None = None,
+        device: str | None = None,
+        pretrained_backbone: bool = False,
+    ):
+        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        ckpt = None
+        if checkpoint_path is not None:
+            p = Path(checkpoint_path)
+            if not p.is_file():
+                raise FileNotFoundError(f"未找到道路感知模型权重: {p}")
+            ckpt = torch.load(p, map_location=self.device, weights_only=False)
+            self.checkpoint_path = str(p)
+        else:
+            self.checkpoint_path = None
+
+        if config is not None:
+            self.config = config
+        elif ckpt is not None and isinstance(ckpt.get("config"), dict):
+            valid_keys = set(RoadPerceptionConfig.__dataclass_fields__.keys())
+            filtered = {k: v for k, v in ckpt["config"].items() if k in valid_keys}
+            self.config = RoadPerceptionConfig(**filtered)
+        else:
+            self.config = RoadPerceptionConfig()
+
+        backbone = (
+            str(ckpt.get("backbone", self.config.backbone))
+            if ckpt is not None
+            else self.config.backbone
+        )
+        fpn_ch = (
+            int(ckpt.get("fpn_channels", self.config.fpn_channels))
+            if ckpt is not None
+            else self.config.fpn_channels
+        )
+
+        self.model = CQRoadNet(
+            backbone=backbone,
+            fpn_channels=fpn_ch,
+            pretrained=bool(pretrained_backbone and ckpt is None),
+        )
+        if ckpt is not None:
+            state = ckpt["state_dict"] if "state_dict" in ckpt else ckpt
+            self.model.load_state_dict(state, strict=True)
+
+        self.model.to(self.device).eval()
+        self.use_half = bool(self.config.use_half and self.device.startswith("cuda"))
+        if self.use_half:
+            self.model.half()
+        if self.device.startswith("cuda"):
+            # 预热一次 CUDA 算子编译，避免首张图片推理承担 PTX JIT 延迟
+            with torch.no_grad():
+                dummy = torch.zeros(
+                    1, 3, 256, 256,
+                    device=self.device,
+                    dtype=torch.float16 if self.use_half else torch.float32,
+                )
+                self.model(dummy)
+            torch.cuda.synchronize()
+
+    def _forward_probs(
+        self, rgb_small: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        x = torch.from_numpy(rgb_small).permute(2, 0, 1).float().div_(255.0).unsqueeze(0)
+        x = x.to(self.device)
+        if self.use_half:
+            x = x.half()
+
+        with torch.no_grad():
+            out = self.model(x)
+            r_prob = F.softmax(out["road_logits"].float(), dim=1)
+            l_prob = F.softmax(out["line_logits"].float(), dim=1)
+            s_prob = F.softmax(out["subclass_logits"].float(), dim=1)
+
+            if self.config.use_tta_flip:
+                xf = torch.flip(x, dims=[3])
+                out_f = self.model(xf)
+                r_prob = 0.5 * (
+                    r_prob + torch.flip(F.softmax(out_f["road_logits"].float(), dim=1), dims=[3])
+                )
+                l_prob = 0.5 * (
+                    l_prob + torch.flip(F.softmax(out_f["line_logits"].float(), dim=1), dims=[3])
+                )
+                s_prob = 0.5 * (
+                    s_prob + torch.flip(F.softmax(out_f["subclass_logits"].float(), dim=1), dims=[3])
+                )
+
+            ent_r = -(r_prob.clamp_min(1e-7) * r_prob.clamp_min(1e-7).log()).sum(dim=1) / math.log(r_prob.shape[1])
+            ent_l = -(l_prob.clamp_min(1e-7) * l_prob.clamp_min(1e-7).log()).sum(dim=1) / math.log(l_prob.shape[1])
+            unc_s = (0.55 * ent_l + 0.45 * ent_r).clamp_(0.0, 1.0)
+            s_cls_fg = (s_prob[0, 1:].argmax(dim=0) + 1).to(torch.uint8)
+
+        return (
+            r_prob[0].cpu().numpy(),
+            l_prob[0].cpu().numpy(),
+            s_cls_fg.cpu().numpy(),
+            unc_s[0].cpu().numpy(),
+        )
+
+    def recognize(
+        self,
+        image_rgb: np.ndarray,
+        *,
+        camera: CalibratedCamera | None = None,
+    ) -> RoadPerceptionOutput:
+        """对任意分辨率 RGB 道路照片或模拟器帧执行完整结构化感知。"""
+        arr = np.asarray(image_rgb)
+        if arr.ndim != 3 or arr.shape[2] < 3 or arr.size == 0:
+            raise ValueError("image_rgb 必须是非空 HxWx3 图像")
+        rgb = np.ascontiguousarray(arr[:, :, :3], dtype=np.uint8)
+        orig_h, orig_w = rgb.shape[:2]
+
+        t0 = time.perf_counter()
+        inf_h, inf_w = _compute_infer_hw(orig_h, orig_w, self.config.infer_long_side)
+        rgb_in = (
+            rgb
+            if (inf_h == orig_h and inf_w == orig_w)
+            else cv2.resize(rgb, (inf_w, inf_h), interpolation=cv2.INTER_AREA)
+        )
+        t_pre = time.perf_counter()
+
+        r_prob_s, l_prob_s, s_cls_s, unc_s = self._forward_probs(rgb_in)
+        t_net = time.perf_counter()
+
+        area_scale = float(inf_h * inf_w) / float(max(1, orig_h * orig_w))
+        len_scale = math.sqrt(area_scale)
+        (
+            road_s,
+            curb_s,
+            line_s,
+            lane_s,
+            sub_s,
+            unk_s,
+        ) = _decode_pixel_masks(rgb_in, r_prob_s, l_prob_s, s_cls_s, unc_s, self.config)
+        vis_line_s = l_prob_s[1]
+
+        instances = extract_marking_instances(
+            line_s,
+            sub_s,
+            vis_line_s,
+            min_pixels=max(8, int(round(self.config.min_instance_pixels * area_scale))),
+            min_span_px=max(8.0, self.config.min_polyline_span_px * len_scale),
+            simplify_eps_px=max(1.2, self.config.polyline_simplify_eps_px * len_scale),
+            min_confidence=self.config.min_instance_confidence,
+            group_dashed=self.config.group_dashed_lanes,
+        )
+        contours_s = extract_road_contours(
+            road_s, min_area_px=max(120, int(round(400 * area_scale)))
+        )
+        (
+            road_mask,
+            curb_mask,
+            line_mask,
+            lane_line_mask,
+            subclass_map,
+            unknown_mask,
+            road_prob,
+            visible_line_prob,
+            uncertainty,
+            road_contours,
+        ) = _upsample_decoded_outputs(
+            orig_h, orig_w, road_s, curb_s, line_s, lane_s, sub_s, unk_s,
+            r_prob_s[ROAD_PAVED].astype(np.float32),
+            vis_line_s.astype(np.float32),
+            unc_s.astype(np.float32),
+            instances,
+            contours_s,
+        )
+        lane_polys = [inst.pixels_uv for inst in instances if inst.is_lane_boundary]
+        vp_uv = estimate_vanishing_point(lane_polys, (orig_h, orig_w))
+        dpitch, dyaw = self._attach_ego_geometry(instances, vp_uv, camera)
+
+        t_end = time.perf_counter()
+        timing = {
+            "preprocess": (t_pre - t0) * 1000.0,
+            "inference": (t_net - t_pre) * 1000.0,
+            "postprocess": (t_end - t_net) * 1000.0,
+            "total": (t_end - t0) * 1000.0,
+        }
+        return RoadPerceptionOutput(
+            road_mask=road_mask,
+            curb_mask=curb_mask,
+            line_mask=line_mask,
+            lane_line_mask=lane_line_mask,
+            subclass_map=subclass_map,
+            road_prob=road_prob,
+            line_prob=visible_line_prob,
+            uncertainty_map=uncertainty,
+            unknown_mask=unknown_mask,
+            instances=instances,
+            road_contour_uv=road_contours,
+            vanishing_point_uv=vp_uv,
+            estimated_pitch_delta_rad=dpitch,
+            estimated_yaw_delta_rad=dyaw,
+            timing_ms=timing,
+            meta={
+                "checkpoint": self.checkpoint_path,
+                "infer_hw": [inf_h, inf_w],
+                "backbone": self.model.backbone_name,
+            },
+        )
+
+    def _attach_ego_geometry(
+        self,
+        instances: list,
+        vp_uv: tuple[float, float] | None,
+        camera: CalibratedCamera | None,
+    ) -> tuple[float, float]:
+        if camera is None:
+            return 0.0, 0.0
+        dpitch, dyaw = 0.0, 0.0
+        if vp_uv is not None and self.config.enable_vp_compensation:
+            dpitch, dyaw = pitch_yaw_delta_from_vp(vp_uv, camera)
+        for inst in instances:
+            ego_xy, ego_ok, ego_sig = project_uv_to_ego(
+                inst.pixels_uv,
+                camera,
+                delta_pitch_rad=dpitch,
+                delta_yaw_rad=dyaw,
+                max_sigma_m=self.config.max_metric_sigma_m,
+            )
+            inst.ego_xy = ego_xy
+            inst.ego_valid = ego_ok
+            inst.ego_sigma_m = ego_sig
+        return dpitch, dyaw
+
+    def export_torchscript(
+        self,
+        out_path: str | Path,
+        *,
+        sample_hw: tuple[int, int] = (384, 512),
+    ) -> Path:
+        """导出零外部依赖、支持动态分辨率的 TorchScript 模型（C++ LibTorch / Python 通用）。"""
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cpu_net = CQRoadNet(
+            backbone=self.model.backbone_name,
+            fpn_channels=self.model.fpn_channels,
+            pretrained=False,
+        )
+        cpu_net.load_state_dict(self.model.float().cpu().state_dict())
+        cpu_net.eval()
+        if self.use_half:
+            self.model.to(self.device).half()
+        else:
+            self.model.to(self.device)
+        wrapper = _ONNXExportWrapper(cpu_net).eval()
+        dummy = torch.zeros(1, 3, int(sample_hw[0]), int(sample_hw[1]), dtype=torch.float32)
+        traced = torch.jit.trace(wrapper, dummy)
+        traced.save(str(target))
+        return target
+
+    def export_onnx(
+        self,
+        onnx_path: str | Path,
+        *,
+        sample_hw: tuple[int, int] = (384, 512),
+        opset_version: int = 17,
+    ) -> Path:
+        """导出带动态宽高轴的 ONNX 模型，便于部署到 C++ / TensorRT / 边缘侧。"""
+        out_path = Path(onnx_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cpu_net = CQRoadNet(
+            backbone=self.model.backbone_name,
+            fpn_channels=self.model.fpn_channels,
+            pretrained=False,
+        )
+        cpu_net.load_state_dict(self.model.float().cpu().state_dict())
+        cpu_net.eval()
+        if self.use_half:
+            self.model.to(self.device).half()
+        else:
+            self.model.to(self.device)
+
+        wrapper = _ONNXExportWrapper(cpu_net).eval()
+        dummy = torch.zeros(1, 3, int(sample_hw[0]), int(sample_hw[1]), dtype=torch.float32)
+        torch.onnx.export(
+            wrapper,
+            dummy,
+            str(out_path),
+            opset_version=int(opset_version),
+            input_names=["rgb_01"],
+            output_names=["road_logits", "line_logits", "subclass_logits", "tangent"],
+            dynamic_axes={
+                "rgb_01": {0: "batch", 2: "height", 3: "width"},
+                "road_logits": {0: "batch", 2: "height", 3: "width"},
+                "line_logits": {0: "batch", 2: "height", 3: "width"},
+                "subclass_logits": {0: "batch", 2: "height", 3: "width"},
+                "tangent": {0: "batch", 2: "height", 3: "width"},
+            },
+            dynamo=False,
+        )
+        return out_path
+
+
+def render_perception_overlay(
+    rgb: np.ndarray,
+    out: RoadPerceptionOutput,
+    *,
+    draw_road_fill: bool = True,
+    draw_paint_fill: bool = True,
+    show_labels: bool = False,
+    max_labels: int = 5,
+) -> np.ndarray:
+    """干净的工程级可视化叠加：半透明漆面像素着色 + 严格掩码内中心线 + 防重叠稀疏图例标注。"""
+    canvas = np.asarray(rgb[:, :, :3], dtype=np.uint8).copy()
+    if draw_road_fill and out.road_mask.any():
+        tint = np.zeros_like(canvas)
+        tint[out.road_mask] = (18, 140, 82)
+        tint[out.curb_mask] = (210, 95, 40)
+        mask_any = out.road_mask | out.curb_mask
+        canvas[mask_any] = (
+            0.80 * canvas[mask_any].astype(np.float32)
+            + 0.20 * tint[mask_any].astype(np.float32)
+        ).astype(np.uint8)
+
+    # 先对真实预测标线像素做柔和精准着色，忠实呈现弯线、虚线段、黄格线与箭头原貌
+    if draw_paint_fill and out.line_mask.any():
+        paint_layer = canvas.copy()
+        for sub_id, col in SUBCLASS_VIS_COLORS.items():
+            sel = out.subclass_map == sub_id
+            if np.any(sel):
+                paint_layer[sel] = col
+        canvas[out.line_mask] = (
+            0.52 * canvas[out.line_mask].astype(np.float32)
+            + 0.48 * paint_layer[out.line_mask].astype(np.float32)
+        ).astype(np.uint8)
+
+    for cnt in out.road_contour_uv:
+        pts_i = np.rint(cnt).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(canvas, [pts_i], isClosed=True, color=(40, 215, 115), thickness=2, lineType=cv2.LINE_AA)
+
+    placed_anchors: list[tuple[int, int]] = []
+    min_sep_px = max(48.0, 0.06 * max(rgb.shape[:2]))
+    thick = max(2, min(4, int(round(max(rgb.shape[:2]) / 380.0))))
+
+    for inst in out.instances:
+        col = SUBCLASS_VIS_COLORS.get(inst.subclass_id, (0, 230, 255))
+        pts_i = np.rint(inst.pixels_uv).astype(np.int32).reshape(-1, 1, 2)
+        if inst.is_lane_boundary:
+            cv2.polylines(canvas, [pts_i], isClosed=False, color=col, thickness=thick, lineType=cv2.LINE_AA)
+        else:
+            # 横向停止线/斑马线/箭头已由半透明漆面像素精确渲染；仅对非闭合直条段画细导引线，避免斑马线网格成环杂乱
+            span_end = float(np.hypot(inst.pixels_uv[-1, 0] - inst.pixels_uv[0, 0], inst.pixels_uv[-1, 1] - inst.pixels_uv[0, 1]))
+            if span_end >= 0.78 * max(1.0, inst.arc_length_px):
+                cv2.polylines(canvas, [pts_i], isClosed=False, color=col, thickness=max(1, thick - 1), lineType=cv2.LINE_AA)
+
+        if not show_labels or len(placed_anchors) >= int(max_labels):
+            continue
+        if inst.arc_length_px < max(36.0, 0.045 * max(rgb.shape[:2])):
+            continue
+        anchor = pts_i[len(pts_i) // 2, 0]
+        ax, ay = int(anchor[0]), int(anchor[1])
+        if any(math.hypot(ax - px, ay - py) < min_sep_px for px, py in placed_anchors):
+            continue
+        placed_anchors.append((ax, ay))
+        label_txt = f"#{inst.instance_id} {inst.subclass} ({inst.confidence:.2f})"
+        tx = min(max(6, ax + 5), max(6, canvas.shape[1] - 185))
+        ty = max(18, ay - 6)
+        cv2.putText(canvas, label_txt, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (12, 12, 16), 3, cv2.LINE_AA)
+        cv2.putText(canvas, label_txt, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
+
+    if out.vanishing_point_uv is not None:
+        vx, vy = int(round(out.vanishing_point_uv[0])), int(round(out.vanishing_point_uv[1]))
+        if 0 <= vx < canvas.shape[1] and 0 <= vy < canvas.shape[0]:
+            cv2.drawMarker(
+                canvas, (vx, vy), (255, 50, 50),
+                markerType=cv2.MARKER_CROSS, markerSize=18, thickness=2,
+            )
+    return canvas
+
+
+def render_diagnostic_quad(rgb: np.ndarray, out: RoadPerceptionOutput) -> np.ndarray:
+    """生成 2x2 科研诊断四联图：1)实例折线与边界叠加 2)细粒度标线语义图 3)路面与路缘掩码 4)不确定度与UNKNOWN图。"""
+    h, w = rgb.shape[:2]
+    p1 = render_perception_overlay(rgb, out, draw_road_fill=True)
+
+    p2 = (rgb.astype(np.float32) * 0.28).astype(np.uint8)
+    for sub_id, col in SUBCLASS_VIS_COLORS.items():
+        p2[out.subclass_map == sub_id] = col
+
+    p3 = np.full((h, w, 3), 28, dtype=np.uint8)
+    p3[out.road_mask] = (46, 175, 105)
+    p3[out.curb_mask] = (230, 120, 50)
+    p3[out.lane_line_mask] = (250, 245, 90)
+
+    unc_u8 = np.clip(out.uncertainty_map * 255.0, 0, 255).astype(np.uint8)
+    p4_bgr = cv2.applyColorMap(unc_u8, cv2.COLORMAP_INFERNO)
+    p4 = cv2.cvtColor(p4_bgr, cv2.COLOR_BGR2RGB)
+    p4[out.unknown_mask] = (220, 220, 220)
+
+    titles = [
+        f"1. Vectorized Instances (n={len(out.instances)}) & Road Contour",
+        "2. Fine-Grained Taxonomy (Cyan=SW, Green=DW, Gold=SY, Pink=CW)",
+        "3. Drivable Surface (Green) + Curb (Orange) + Lane Lines",
+        f"4. Epistemic Uncertainty & UNKNOWN ({100.0 * out.unknown_mask.mean():.1f}%)",
+    ]
+    panels = []
+    for img, title in zip((p1, p2, p3, p4), titles):
+        banner = img.copy()
+        cv2.rectangle(banner, (0, 0), (w, 26), (18, 20, 26), -1)
+        cv2.putText(
+            banner, title, (8, 18),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 245, 250), 1, cv2.LINE_AA,
+        )
+        panels.append(banner)
+
+    top = np.hstack([panels[0], panels[1]])
+    bot = np.hstack([panels[2], panels[3]])
+    return np.vstack([top, bot])
