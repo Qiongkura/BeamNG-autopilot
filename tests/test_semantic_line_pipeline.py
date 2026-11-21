@@ -475,6 +475,71 @@ class TestLineCandidateGate:
             [empty], np.zeros((10, 10), dtype=bool), None)
         assert kept == [] and dropped.get("no_pixels") == 1
 
+    def _mk_world(self, pixels, world, **kw):
+        from beamng_autopilot.vision.lanes import LaneMarking
+        import numpy as np
+        return LaneMarking(world=np.asarray(world, dtype=float),
+                           pixels=np.asarray(pixels, dtype=float),
+                           color=kw.get("color", "white"),
+                           kind=kw.get("kind", "thin"),
+                           confidence=1.0)
+
+    def test_a_diagonal_thin_stroke_is_kept_by_the_rotation_invariant_rule(self):
+        """斜向细线：bbox 近似正方形（aspect≈1），但点云是直线、世界 6 m。
+
+        预注册 T16_REALROAD_FARFIELD_GATE_PREREG 的主用例：
+        2026-11-19 真实道路实测有 25–34 m 真线就因为这个被删。
+        """
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((80, 80), dtype=bool)
+        road = np.ones((80, 80), dtype=bool)
+        diag = self._mk_world(
+            [[10 + i, 10 + i] for i in range(30)],
+            [[float(i) * 0.2, 0.0] for i in range(31)])
+        kept, dropped, _ = gate_line_candidates([diag], line, road)
+        assert kept == [diag], "diagonal stroke must survive the blob gate"
+        assert kept[0].meta["aspect"] < 2.5
+        assert kept[0].meta["pca_ratio"] > 8.0
+        assert kept[0].meta["polyline_m"] >= 3.0
+
+    def test_a_short_high_pca_fragment_is_still_dropped(self):
+        """高 PCA 但世界长度只有 1.2 m 的碎段必须仍被拒。"""
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((80, 80), dtype=bool)
+        road = np.ones((80, 80), dtype=bool)
+        frag = self._mk_world(
+            [[10 + i, 10 + i] for i in range(20)],
+            [[float(i) * 0.06, 0.0] for i in range(21)])
+        kept, dropped, _ = gate_line_candidates([frag], line, road)
+        assert kept == [] and dropped.get("blob") == 1
+
+    def test_a_low_pca_unsupported_blob_is_still_dropped(self):
+        """方形纹理块：bbox aspect≈1、PCA≈1，即使世界折线够长也拒。"""
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((80, 80), dtype=bool)
+        road = np.ones((80, 80), dtype=bool)
+        blob = self._mk_world(
+            [[20 + (i % 6), 20 + (i // 6)] for i in range(36)],
+            [[float(i) * 0.3, 0.0] for i in range(36)])
+        kept, dropped, _ = gate_line_candidates([blob], line, road)
+        assert kept == [] and dropped.get("blob") == 1
+
+    def test_legacy_mode_restores_the_bbox_only_rule(self, monkeypatch):
+        """BEAMNG_LINE_CAND_GATE=legacy：同一条斜线恢复被删（消融臂）。"""
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        monkeypatch.setenv("BEAMNG_LINE_CAND_GATE", "legacy")
+        line = np.zeros((80, 80), dtype=bool)
+        road = np.ones((80, 80), dtype=bool)
+        diag = self._mk_world(
+            [[10 + i, 10 + i] for i in range(30)],
+            [[float(i) * 0.2, 0.0] for i in range(31)])
+        kept, dropped, _ = gate_line_candidates([diag], line, road)
+        assert kept == [] and dropped.get("blob") == 1
+
 
 class TestLineMaskRefine:
     """T11: the polarity-agnostic outlier test, and its measured limits.

@@ -34,6 +34,15 @@ _INFER_W, _INFER_H = 536, 403  # 训练分辨率
 # 在 536x403 上至少 ~150 px；远距离细线也能到几十 px，但形态细长，
 # 由 max(cw, ch) >= 24 分支保留）。
 _LINE_MIN_AREA_PX = 150
+
+# 2026-11-19 预注册 T16_REALROAD_FARFIELD_GATE_PREREG：无 learned 支撑
+# 候选的旋转不变形状判据（斜向细线用 bbox 长宽比会被误判 blob）。
+_LINE_PCA_RATIO_MIN = 8.0
+_LINE_POLYLINE_MIN_M = 3.0
+#: 补洞路面口径下 on_road 的保留阈值（预注册 T16_REALROAD_ONROAD_PREREG）：
+#: 实测真远场线 0.387–0.531，真·路外线恒 0.000；旧口径仍用 0.5。
+_LINE_CAND_ONROAD_ALIGNED_MIN = 0.35
+
 #: 同侧候选合并的最大横向间距（米）。**实测选定 1.0**（6 个 arm 全表，2026-09-30，
 #: T16 §20）：1.0 m 下 **6/6 arm 过 0.70 角色门**（0.790…0.886），代价是身份率
 #: 比关闭时低 0.011…0.034（而身份率在两种设置下都远低于 0.60 门，见 §18.5 的
@@ -625,6 +634,33 @@ def scope_lateral_candidates(markings, *, pos=None, heading=None,
     return out, info
 
 
+def _cand_pca_ratio(pixels) -> float:
+    """像素点云的旋转不变长细比 ``sqrt(λ1/λ2)``。
+
+    2026-11-19 预注册 T16_REALROAD_FARFIELD_GATE_PREREG：轴对齐 bbox
+    长宽比对斜向细线（真实车道线常见）近似为 1，会把 25–34 m 的真线
+    误判成 blob。点云 <3 个时返回 1.0（按不合格处理）。
+    """
+    p = np.asarray(pixels, dtype=float)
+    if p.ndim != 2 or p.shape[1] < 2 or len(p) < 3:
+        return 1.0
+    q = p[:, :2] - p[:, :2].mean(axis=0)
+    cov = q.T @ q / max(1, len(q) - 1)
+    ev = np.maximum(np.linalg.eigvalsh(cov), 1e-9)
+    return float(np.sqrt(float(ev[-1]) / float(ev[0])))
+
+
+def _cand_polyline_len(world) -> float:
+    """世界折线长度（米）；坏数据返回 0.0（按不合格处理）。"""
+    w = np.asarray(world, dtype=float)
+    if w.ndim != 2 or w.shape[1] < 2 or len(w) < 2:
+        return 0.0
+    w = w[:, :2]
+    if not np.isfinite(w).all():
+        return 0.0
+    return float(np.linalg.norm(np.diff(w, axis=0), axis=1).sum())
+
+
 def gate_line_candidates(markings, line_mask, road_mask,
                          *, gate_on: bool | None = None,
                          surface_gate: bool | None = None):
@@ -636,16 +672,33 @@ def gate_line_candidates(markings, line_mask, road_mask,
     ENGINE's own annotation (20 real frames): 40-85% of the union
     candidates lay off the pavement and none of them on labelled paint.
 
-    A candidate the LEARNED mask supports is kept as is - the mask is the
-    trusted arm, and applying the elongation rule to everything deleted
-    all 100 mask-backed candidates on an urban junction (the paint there
-    is a zebra crossing: wide blocks, aspect < 2.5).  The gate therefore
-    applies to the candidates with NO learned-mask support: those must be
-    elongated AND lie on the published pavement.  Returns
-    ``(kept, dropped_by_reason, gate_on)``.
+       A candidate the LEARNED mask supports is kept as is - the mask is the
+       trusted arm, and applying the elongation rule to everything deleted
+       all 100 mask-backed candidates on an urban junction (the paint there
+       is a zebra crossing: wide blocks, aspect < 2.5).  The gate therefore
+       applies to the candidates with NO learned-mask support: those must be
+       elongated AND lie on the published pavement.
+
+       2026-11-19（预注册 T16_REALROAD_FARFIELD_GATE_PREREG）：无支撑候选
+       的"细长"判据默认改为旋转不变——PCA 长细比 ≥8 且世界折线 ≥3 m；
+       bbox 长宽比 ≥2.5 仍然接受（向后兼容）。``BEAMNG_LINE_CAND_GATE=0``
+       关闭整门，``=legacy`` 只保留旧的 bbox 判据（消融用）。
+
+       同日预注册 T16_REALROAD_ONROAD_PREREG：``on_road`` 默认在
+       ``fill_interior_holes + dilate(7)`` 的补洞路面上计算（与
+       ``constrain_line_to_road`` 同口径）；``BEAMNG_LINE_CAND_ONROAD=raw``
+       恢复原始掩码口径（消融用）。
+
+       Returns ``(kept, dropped_by_reason, gate_on)``.
     """
     if gate_on is None:
-        gate_on = os.environ.get("BEAMNG_LINE_CAND_GATE", "1") != "0"
+        _gate_mode = os.environ.get("BEAMNG_LINE_CAND_GATE", "1").lower()
+        gate_on = _gate_mode not in ("0", "off")
+        # 旧判据消融（预注册 T16_REALROAD_FARFIELD_GATE_PREREG §2）：
+        # legacy = 只用轴对齐 bbox 长宽比，恢复 2026-11-19 之前的行为。
+        legacy_shape = _gate_mode == "legacy"
+    else:
+        legacy_shape = False
     #: 可选收紧（**默认关闭**）：连 learned-backed 候选也要求落在**模型自己的
     #: 路面掩码**上（`road_mask`）。为什么不是"路面 ∪ 线掩码"：本函数里的
     #: ``line`` 就是模型自己的线掩码，而 ``learned`` 正是"像素在 line 里的占比"，
@@ -659,6 +712,26 @@ def gate_line_candidates(markings, line_mask, road_mask,
         surface_gate = os.environ.get("BEAMNG_LINE_CAND_SURFACE_GATE", "0") != "0"
     line = np.asarray(line_mask, dtype=bool)
     road = None if road_mask is None else np.asarray(road_mask, dtype=bool)
+    # 2026-11-19 预注册 T16_REALROAD_ONROAD_PREREG：on_road 默认在
+    # "补洞 + 膨胀"的路面掩码上计算，与 constrain_line_to_road 同一口径——
+    # 模型把白漆判为非路面，标线自己的像素就是路面掩码里的洞；用原始掩码
+    # 会把真实远场车道线判成 off_pavement（实测 raw=0.000，补洞后 0.387–0.531）。
+    # ``BEAMNG_LINE_CAND_ONROAD=raw`` 恢复旧口径（消融）。
+    _onroad_mode = os.environ.get("BEAMNG_LINE_CAND_ONROAD", "aligned").lower()
+    road_judge = road
+    if road is not None and _onroad_mode != "raw":
+        try:
+            _rf = fill_interior_holes(road).astype(np.uint8)
+            _rf = cv2.dilate(_rf, cv2.getStructuringElement(
+                cv2.MORPH_RECT, (7, 7))).astype(bool)
+            # 补洞后仍几乎没有路面证据时不判（未知≠不合格），与原
+            # constrain_line_to_road 的"无路面证据→不约束"一致。
+            if float(_rf.mean()) >= LINE_ROAD_MIN_MASK_FRAC:
+                road_judge = _rf
+        except (TypeError, ValueError, cv2.error):
+            road_judge = road
+    _onroad_min = (0.5 if road_judge is road
+                   else _LINE_CAND_ONROAD_ALIGNED_MIN)
     kept: list = []
     dropped: dict = {}
     for mk in markings or ():
@@ -669,8 +742,8 @@ def gate_line_candidates(markings, line_mask, road_mask,
         ui = np.clip(pix[:, 0].astype(int), 0, line.shape[1] - 1)
         vi = np.clip(pix[:, 1].astype(int), 0, line.shape[0] - 1)
         learned = float(np.count_nonzero(line[vi, ui])) / len(pix)
-        on_road = (None if road is None else
-                   float(np.count_nonzero(road[vi, ui])) / len(pix))
+        on_road = (None if road_judge is None else
+                   float(np.count_nonzero(road_judge[vi, ui])) / len(pix))
         # 铺装面 = 路面 ∪ 线掩码；road 缺失时保持 None（未知≠不合格）
         surface = (None if road is None else
                    float(np.count_nonzero(line[vi, ui] | road[vi, ui]))
@@ -694,10 +767,25 @@ def gate_line_candidates(markings, line_mask, road_mask,
                 continue
             kept.append(mk)
             continue
-        if aspect < 2.5:
+        # 无 learned 支撑的候选必须像"细长笔画"而不是路面纹理块。
+        # 2026-11-19（预注册 T16_REALROAD_FARFIELD_GATE_PREREG）：bbox 长宽比
+        # 是**轴对齐**量，斜向细线（真实车道线常见）bbox 近似正方形，
+        # 实测把 25–34 m 的真线判成 blob（bbox 1.11–2.04，PCA 23–33）。
+        # 默认改用旋转不变判据：PCA 长细比 ≥8 且世界折线 ≥3 m。
+        # ``BEAMNG_LINE_CAND_GATE=legacy`` 恢复旧的 bbox-only 判据做消融。
+        shape_ok = aspect >= 2.5
+        if not shape_ok and not legacy_shape:
+            _pca = _cand_pca_ratio(pix)
+            _plen = _cand_polyline_len(getattr(mk, "world", None))
+            shape_ok = (_pca >= _LINE_PCA_RATIO_MIN
+                        and _plen >= _LINE_POLYLINE_MIN_M)
+            if getattr(mk, "meta", None) is not None:
+                mk.meta.update({"pca_ratio": round(_pca, 3),
+                                "polyline_m": round(_plen, 3)})
+        if not shape_ok:
             dropped["blob"] = dropped.get("blob", 0) + 1
             continue
-        if on_road is not None and on_road < 0.5:
+        if on_road is not None and on_road < _onroad_min:
             dropped["off_pavement"] = dropped.get("off_pavement", 0) + 1
             continue
         kept.append(mk)
