@@ -475,6 +475,55 @@ class RoadRecognizer:
         r_prob_s, l_prob_s, s_cls_s, unc_s, lane_prob_s, sym_prob_s = self._forward_probs(rgb_in)
         t_net = time.perf_counter()
 
+        return self._finalize_from_probs(
+            rgb_in=rgb_in,
+            orig_hw=(orig_h, orig_w),
+            infer_hw=(inf_h, inf_w),
+            r_prob_s=r_prob_s,
+            l_prob_s=l_prob_s,
+            s_cls_s=s_cls_s,
+            unc_s=unc_s,
+            lane_prob_s=lane_prob_s,
+            sym_prob_s=sym_prob_s,
+            camera=camera,
+            t0=t0,
+            t_pre=t_pre,
+            t_net=t_net,
+        )
+
+    def _finalize_from_probs(
+        self,
+        *,
+        rgb_in: np.ndarray,
+        orig_hw: tuple[int, int],
+        infer_hw: tuple[int, int],
+        r_prob_s: np.ndarray,
+        l_prob_s: np.ndarray,
+        s_cls_s: np.ndarray,
+        unc_s: np.ndarray,
+        lane_prob_s: np.ndarray | None,
+        sym_prob_s: np.ndarray | None,
+        camera: "CalibratedCamera | None",
+        t0: float,
+        t_pre: float,
+        t_net: float,
+        extra_meta: dict | None = None,
+    ) -> RoadPerceptionOutput:
+        """从概率图生成完整的 ``RoadPerceptionOutput``。
+
+        这是 ``recognize()`` 推理之后的全部步骤，抽出来只为一件事：
+        ``TemporalRoadTracker`` 需要在**概率层**做时序平滑，然后复用同一条
+        后处理链，而不是复制一份。任何一处复制都会让"平滑"与"不平滑"两条
+        路径随时间漂移。
+
+        ``timing_ms`` 仍按 ``t0``/``t_pre``/``t_net`` 三段计算，与抽取前一致。
+
+        ``extra_meta`` 会被合并进 ``meta``，供时序跟踪器写入
+        ``temporal_*`` 字段；为 ``None`` 时输出与抽取前逐位一致。
+        """
+        orig_h, orig_w = orig_hw
+        inf_h, inf_w = infer_hw
+
         # C5-Rev：符号融合 + 域外饱和熔断。阈值与判定都在这里，因为只有这里
         # 能同时拿到 config、概率图与 meta。
         fused_symbol, symbol_frac, symbol_saturated = self._fuse_symbol_head(
@@ -499,7 +548,6 @@ class RoadRecognizer:
             unk_s,
         ) = _decode_pixel_masks(rgb_in, r_prob_s, l_prob_s, s_cls_s, unc_s, self.config)
         vis_line_s = l_prob_s[1]
-
         instances = extract_marking_instances(
             line_s,
             sub_s,
@@ -583,6 +631,7 @@ class RoadRecognizer:
                 "symbol_frac": round(symbol_frac, 5),
                 "symbol_saturated": bool(symbol_saturated),
                 "symbol_saturation_frac": float(self.config.symbol_saturation_frac),
+                **(extra_meta or {}),
             },
         )
 

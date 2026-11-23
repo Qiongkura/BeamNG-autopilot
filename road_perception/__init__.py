@@ -43,6 +43,7 @@ from .recognizer import (
     render_diagnostic_quad,
     render_perception_overlay,
 )
+from .temporal import TemporalRoadTracker
 from .vectorizer import (
     extract_marking_instances,
     extract_road_contours,
@@ -66,6 +67,7 @@ __all__ = [
     "RoadPerceptionOutput",
     "RoadPerceptionSegmenterAdapter",
     "RoadRecognizer",
+    "TemporalRoadTracker",
     "STATUS_MEASURED",
     "STATUS_UNKNOWN",
     "SUBCLASS_NAMES",
