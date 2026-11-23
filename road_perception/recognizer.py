@@ -691,8 +691,28 @@ class RoadRecognizer:
         *,
         sample_hw: tuple[int, int] = (384, 512),
         opset_version: int = 17,
+        include_symbol: bool = False,
     ) -> Path:
-        """导出带动态宽高轴的 ONNX 模型，便于部署到 C++ / TensorRT / 边缘侧。"""
+        """导出带动态宽高轴的 ONNX 模型，便于部署到 C++ / TensorRT / 边缘侧。
+
+        ``include_symbol=False``（默认）导出既有的四输出契约，输出名/顺序/shape
+        与历史发布完全一致。``include_symbol=True`` 额外导出 ``symbol_logits``
+        （插在 ``line_logits`` 之后），供带符号头的实时学生臂部署；部署端必须
+        按 ``_ONNXExportWrapper.output_names(True)`` 的顺序取用。
+
+        **``include_symbol=True`` 要求权重真的训练过符号头。** 旧四输出权重
+        （Stage 4–8、``cq_fast_*``）没有 ``symbol_head`` 参数，构造出来的头是
+        随机初始化——导出会照样成功，但 ``symbol_logits`` 是噪声。这类"导出
+        成功但输出无意义"的故障在部署端极难定位，所以这里直接拒绝，而不是
+        静默产出一个坏模型。
+        """
+        if include_symbol and not self._has_symbol_head:
+            raise ValueError(
+                f"{self.checkpoint_path or '<未加载权重>'} 没有 symbol_head"
+                "（旧四输出权重），无法导出 symbol_logits。"
+                "请用 include_symbol=False 导出既有四输出契约，"
+                "或换用 V3c/V4 这类带符号头的权重。"
+            )
         out_path = Path(onnx_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         cpu_net = CQRoadNet(
@@ -707,21 +727,19 @@ class RoadRecognizer:
         else:
             self.model.to(self.device)
 
-        wrapper = _ONNXExportWrapper(cpu_net).eval()
+        wrapper = _ONNXExportWrapper(cpu_net, include_symbol=include_symbol).eval()
         dummy = torch.zeros(1, 3, int(sample_hw[0]), int(sample_hw[1]), dtype=torch.float32)
+        names = _ONNXExportWrapper.output_names(include_symbol)
         torch.onnx.export(
             wrapper,
             dummy,
             str(out_path),
             opset_version=int(opset_version),
             input_names=["rgb_01"],
-            output_names=["road_logits", "line_logits", "subclass_logits", "tangent"],
+            output_names=names,
             dynamic_axes={
                 "rgb_01": {0: "batch", 2: "height", 3: "width"},
-                "road_logits": {0: "batch", 2: "height", 3: "width"},
-                "line_logits": {0: "batch", 2: "height", 3: "width"},
-                "subclass_logits": {0: "batch", 2: "height", 3: "width"},
-                "tangent": {0: "batch", 2: "height", 3: "width"},
+                **{n: {0: "batch", 2: "height", 3: "width"} for n in names},
             },
             dynamo=False,
         )

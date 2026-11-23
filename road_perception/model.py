@@ -335,25 +335,56 @@ class CQRoadNet(nn.Module):
 
 
 class _ONNXExportWrapper(nn.Module):
-    """用于 ONNX 导出的扁平张量输出包装器（ONNX 标准固定顺序四元组）。
+    """用于 ONNX 导出的扁平张量输出包装器。
 
-    ``symbol_logits`` 刻意**不**进入导出元组：该包装器是既有 C++/ONNX 消费端的
-    冻结输出契约（四个输出名 + 顺序 + shape），加一路会改变所有已发布模型的
-    ONNX 输出绑定。符号通道的融合发生在 ``RoadRecognizer`` 的 Python 后处理里
-    （``max(line_fg, symbol_fg)``），不需要进导出图。
+    ## 为什么默认仍是四元组
+
+    四输出（``road_logits / line_logits / subclass_logits / tangent``）是既有
+    C++/ONNX 消费端的**冻结输出契约**：输出名、顺序、shape 一旦变化，所有已发布
+    模型的 ONNX 输出绑定都会失效。所以默认 ``include_symbol=False`` 的四路行为
+    一字未改，包括导出的 output_names 与 dynamic_axes。
+
+    ## 为什么需要 ``include_symbol``
+
+    Phase 3-B 的实时学生臂带 ``symbol_head``，而符号通道的融合
+    （``max(line_fg, symbol_fg)``）在 Python 后处理里做。导出时若不带上符号路，
+    部署端就只能拿 line 通道替代，箭头/斑马线的召回会直接掉回 V3c 之前的水平。
+    因此提供**显式选择**：``include_symbol=True`` 时输出五元组，符号路插在
+    ``line_logits`` 之后（与 ``CQRoadNet.forward`` 的字典顺序一致）。
+
+    这条路是新增的，不影响任何既有导出。
     """
 
-    def __init__(self, net: CQRoadNet):
+    def __init__(self, net: CQRoadNet, *, include_symbol: bool = False):
         super().__init__()
         self.net = net
+        self.include_symbol = bool(include_symbol)
 
-    def forward(
-        self, x: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, ...]:
         out = self.net(x)
+        if self.include_symbol:
+            return (
+                out["road_logits"],
+                out["line_logits"],
+                out["symbol_logits"],
+                out["subclass_logits"],
+                out["tangent"],
+            )
         return (
             out["road_logits"],
             out["line_logits"],
             out["subclass_logits"],
             out["tangent"],
         )
+
+    @staticmethod
+    def output_names(include_symbol: bool = False) -> list[str]:
+        """导出用的输出名，与 ``forward`` 的顺序严格对应。
+
+        放在这里而不是散在 ``export_onnx`` 里，是为了让"加一路输出"这件事
+        只有一个改动点——名字和顺序分处两地是这类 bug 的高发区。
+        """
+        if include_symbol:
+            return ["road_logits", "line_logits", "symbol_logits",
+                    "subclass_logits", "tangent"]
+        return ["road_logits", "line_logits", "subclass_logits", "tangent"]

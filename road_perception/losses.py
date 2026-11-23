@@ -298,7 +298,22 @@ class DistillationRoadLoss(nn.Module):
 
     核心优势：在 RLMD（未标路面）与 BDD100K（未标路面油漆）的缺失监督通道上，
     冻结的 SegFormer-B2 教师网络为轻量实时学生网络提供连续致密的跨模态软概率指导。
+
+    ## 符号头蒸馏（``kd_symbol``，Phase 3-B）
+
+    双头教师（C5-Rev 之后的所有臂，含 V4）额外输出 ``symbol_logits``。学生如果
+    只从真值学符号，那么 CeyMo 的 1847 张训练样本要同时撑起"斑马线/停止线"与
+    "导向箭头"两个子语义；教师的软概率里带着它对整幅图的先验，是更密的监督。
+
+    **兼容旧单头教师**：``teacher_out`` 没有 ``symbol_logits`` 或学生没有时，
+    ``kd_symbol`` 恒为 0 且**权重一并去除**（不是乘 0 后再归一化），这样旧单头
+    蒸馏臂的 kd_total 与历史逐位一致——否则加一路 0 权重也会通过重新分配
+    剩余权重悄悄改变历史臂的损失尺度。
     """
+
+    #: 各路的默认权重。符号路只在师生都有 symbol_logits 时启用。
+    _BASE_WEIGHTS = {"road": 0.30, "line": 0.40, "sub": 0.22, "tan": 0.08}
+    _SYMBOL_WEIGHT = 0.10
 
     def __init__(
         self,
@@ -330,7 +345,29 @@ class DistillationRoadLoss(nn.Module):
                 * teacher_out["tangent"].detach().float()
             ).sum(dim=1)
         ).mean()
-        kd_total = 0.30 * kd_road + 0.40 * kd_line + 0.22 * kd_sub + 0.08 * kd_tan
+
+        parts = {
+            "road": (kd_road, self._BASE_WEIGHTS["road"]),
+            "line": (kd_line, self._BASE_WEIGHTS["line"]),
+            "sub": (kd_sub, self._BASE_WEIGHTS["sub"]),
+            "tan": (kd_tan, self._BASE_WEIGHTS["tan"]),
+        }
+        # 符号路：师生都必须有 symbol_logits 才启用。权重不参与归一化时，
+        # 旧单头臂的四路权重和仍是 1.00，与历史逐位一致。
+        kd_symbol_zero = student_out["line_logits"].sum() * 0.0
+        if "symbol_logits" in student_out and "symbol_logits" in teacher_out:
+            kd_symbol = _kl_spatial(
+                student_out["symbol_logits"], teacher_out["symbol_logits"], t)
+            parts["symbol"] = (kd_symbol, self._SYMBOL_WEIGHT)
+            wsum = sum(w for _, w in parts.values())
+            # 保持 kd_total 的量纲：把五路权重归一化回 1，避免"多一路"变成
+            # "整体放大 1.10 倍"，那会让学生臂的 kd 项相对真值项变重。
+            kd_total = sum(v * (w / wsum) for v, w in parts.values())
+            metrics["kd_symbol"] = float(kd_symbol.detach())
+        else:
+            kd_symbol = kd_symbol_zero
+            kd_total = sum(v * w for v, w in parts.values())
+            metrics["kd_symbol"] = 0.0
         total = (1.0 - self.alpha_kd) * gt_loss + self.alpha_kd * kd_total
         metrics["kd"] = float(kd_total.detach())
         metrics["total"] = float(total.detach())
