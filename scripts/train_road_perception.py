@@ -12,8 +12,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 import random
 import sys
@@ -27,7 +29,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from road_perception.augmentations import CrossDomainAugmentor
-from road_perception.contracts import IGNORE_INDEX, N_SUBCLASSES, RoadPerceptionConfig
+from road_perception.contracts import (
+    IGNORE_INDEX, N_SUBCLASSES, RoadPerceptionConfig,
+    SampleQualification, STATUS_MEASURED, STATUS_UNKNOWN,
+)
 from road_perception.datasets import (
     BDD100KSegDataset,
     BeamNGSegDataset,
@@ -149,6 +154,19 @@ def _load_beamng_fold_runs(folds_json: Path, fold: str) -> list[Path]:
     return out
 
 
+def _write_history_atomic(path: Path, payload: dict) -> None:
+    """原子写 ``train_history.json``（契约 C9）。
+
+    面板每 10s 轮询这个文件；直接 ``write_text`` 会让轮询读到半截 JSON，
+    于是这一轮曲线凭空消失一次。``.tmp`` + ``os.replace`` 保证读者要么看到
+    旧的全量内容、要么看到新的全量内容。**绝不**用 ``metrics.jsonl``
+    （C9 已取消它，单一事实源就是这个文件）。
+    """
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 @torch.no_grad()
 def _evaluate_internal_val(
     model: CQRoadNet,
@@ -160,6 +178,7 @@ def _evaluate_internal_val(
     model.eval()
     road_inter, road_union = 0, 0
     line_inter, line_union, line_fp = 0, 0, 0
+    sym_inter, sym_union = 0, 0
     sub_inter = np.zeros(N_SUBCLASSES, dtype=np.int64)
     sub_union = np.zeros(N_SUBCLASSES, dtype=np.int64)
     # Empty-frame accounting for the Stage 8 collapse guard. "Empty" means the
@@ -177,12 +196,23 @@ def _evaluate_internal_val(
                 out = model(imgs)
             pred_road = out["road_logits"].argmax(dim=1).cpu().numpy()
             pred_line = (torch.softmax(out["line_logits"].float(), dim=1)[:, 1] >= 0.54).cpu().numpy()
+            # 契约 C2：双通道解耦后，斑马线/停止线/箭头这些子类像素落在
+            # symbol_head 上而不是 line_head 上。若仍用 pred_line 兜住子类，
+            # 这些像素会被一律清零，其 IoU 恒为 0——subclass_macro_iou 带着
+            # 0.16 的选模权重，会静默改变 is_best 的判定。故取并集。
+            pred_symbol: np.ndarray | None = None
+            if "symbol_logits" in out:
+                pred_symbol = (
+                    torch.softmax(out["symbol_logits"].float(), dim=1)[:, 1] >= 0.54
+                ).cpu().numpy()
+            pred_fg = pred_line if pred_symbol is None else (pred_line | pred_symbol)
             pred_sub_fg = (out["subclass_logits"][:, 1:].argmax(dim=1) + 1).cpu().numpy()
-            pred_sub = np.where(pred_line, pred_sub_fg, 0)
+            pred_sub = np.where(pred_fg, pred_sub_fg, 0)
 
             gt_road = batch["road"].numpy()
             gt_line = batch["line"].numpy()
             gt_sub = batch["subclass"].numpy()
+            gt_symbol = batch["symbol"].numpy() if "symbol" in batch else None
 
             for b in range(len(imgs)):
                 if bool(q[b, 0]):
@@ -202,7 +232,17 @@ def _evaluate_internal_val(
                         frames_with_gt_line += 1
                         if not pl.any():
                             empty_pred += 1
-                if bool(q[b, 2]):
+                if bool(q[b, 2]) and pred_symbol is not None and gt_symbol is not None:
+                    # 契约 C2：4 宽掩码下索引 2 是 symbol 门，子类门移到了索引 3。
+                    # 旧代码在此读 q[b, 2]，一旦掩码变 4 宽，comma10k（symbol=
+                    # UNKNOWN）会让整个子类统计被跳过，subclass_macro_iou 归零
+                    # 却看不出异常。符号通道本身**只报告不打分**（裁决 #3）。
+                    valid = (gt_symbol[b] != IGNORE_INDEX) & (gt_line[b] != IGNORE_INDEX)
+                    ps = pred_symbol[b] & valid
+                    gs = (gt_symbol[b] == 1) & valid
+                    sym_inter += int(np.logical_and(ps, gs).sum())
+                    sym_union += int(np.logical_or(ps, gs).sum())
+                if bool(q[b, 3] if q.shape[1] >= 4 else q[b, 2]):
                     valid = (gt_sub[b] != IGNORE_INDEX) & (gt_line[b] != IGNORE_INDEX)
                     for cid in range(1, N_SUBCLASSES):
                         ps = (pred_sub[b] == cid) & valid
@@ -213,6 +253,7 @@ def _evaluate_internal_val(
     road_iou = float(road_inter / road_union) if road_union > 0 else 0.0
     line_iou = float(line_inter / line_union) if line_union > 0 else 0.0
     line_prec = float(line_inter / (line_inter + line_fp)) if (line_inter + line_fp) > 0 else 0.0
+    sym_iou = float(sym_inter / sym_union) if sym_union > 0 else 0.0
     present_subs = [
         float(sub_inter[c] / sub_union[c])
         for c in range(1, N_SUBCLASSES)
@@ -243,10 +284,221 @@ def _evaluate_internal_val(
         "line_iou": round(line_iou, 4),
         "line_precision": round(line_prec, 4),
         "subclass_macro_iou": round(sub_macro, 4),
+        # 符号通道：**只报告，不进 score**（预注册裁决 #3，无历史基线）。
+        # Stage 8 的 score 公式因此逐字不变，跨轮可比。
+        "symbol_iou": round(sym_iou, 4),
         "empty_line_rate": round(empty_rate, 4),
         "frames_with_gt_line": frames_with_gt_line,
         "selection_score": round(score, 4),
     }
+
+
+def _build_fast_cache_datasets(
+    cache_root: Path,
+    mode: str,
+    train_h: int,
+    train_w: int,
+    seed: int,
+    aug: CrossDomainAugmentor,
+    group_split: bool,
+    compliant_only: bool,
+    val_workers: int,
+    max_samples: int = 0,
+    domain_quotas: dict[str, float] | None = None,
+    comma_symbol_negatives: bool = False,
+) -> tuple[MultiDomainDataset, list[tuple[str, DataLoader]], dict[str, float]]:
+    """用 ``scripts/prepare_fast_cache.py`` 产出的 npz 构建训练池。
+
+    与在线路径的差别只在"读"：不再解码 jpg/png，直接读 npz。切分逻辑、
+    域配额、资格凭证都必须与在线路径**逐字一致**，否则缓存臂与在线臂不可比。
+
+    资格凭证这里刻意抄成字面量而不是从在线数据集里取：在线数据集的 qual
+    是 ``__getitem__`` 里构造的，拿不到；写死在同一处并附上对应的行号，
+    任何一边改动都会在对照测试里立刻暴露。
+    """
+    from road_perception.datasets import FastCacheDataset
+
+    # 每个域的可信通道，与在线数据集逐项对齐：
+    #   rlmd     datasets.py:435  road=UNKNOWN  line/sub/symbol=MEASURED
+    #   bdd100k  datasets.py:528  全 MEASURED（symbol 作为路面外硬负样本，裁决 #5）
+    #   comma10k datasets.py:606  sub/symbol=UNKNOWN（裁决 #4）
+    #   ceymo    V4：只有符号标注——road/lane 全 255，故两者 UNKNOWN；
+    #            symbol/sub 是全帧标注，MEASURED。
+    QUAL = {
+        "rlmd": SampleQualification(
+            road=STATUS_UNKNOWN, line=STATUS_MEASURED,
+            subclass=STATUS_MEASURED, symbol=STATUS_MEASURED,
+            domain="real_rlmd"),
+        "bdd100k_seg": SampleQualification(
+            road=STATUS_MEASURED, line=STATUS_MEASURED,
+            subclass=STATUS_MEASURED, symbol=STATUS_MEASURED,
+            domain="real_bdd100k"),
+        "comma10k": SampleQualification(
+            road=STATUS_MEASURED, line=STATUS_MEASURED,
+            subclass=STATUS_UNKNOWN, symbol=STATUS_UNKNOWN,
+            domain="real_comma10k"),
+        # 关键：line=UNKNOWN 而不是 MEASURED。CeyMo 未标纵向线，若声明
+        # MEASURED，路面上未标注的纵向线会被当成"确定没有标线"的负例，
+        # 直接打压 line_head——而那是这一轮唯一还在涨的头。
+        "ceymo": SampleQualification(
+            road=STATUS_UNKNOWN, line=STATUS_UNKNOWN,
+            subclass=STATUS_MEASURED, symbol=STATUS_MEASURED,
+            domain="real_ceymo"),
+    }
+    DOMAIN_TAG = {
+        "rlmd": "real_rlmd", "bdd100k_seg": "real_bdd",
+        "comma10k": "real_comma", "ceymo": "real_ceymo",
+    }
+    SPLITTER = {"comma10k": comma_split, "bdd100k_seg": bdd_split}
+
+    def _val_loader(ds) -> DataLoader:
+        return DataLoader(
+            ds, batch_size=8, shuffle=False,
+            num_workers=val_workers, pin_memory=False,
+            persistent_workers=False,
+        )
+
+    def _split(ds_all, ds_val, domain: str, samples):
+        """与在线路径同一个切分：group_split 用组约束，否则取末尾 12%。
+
+        ``samples`` 必须由调用方传进来：``--fast-cache-max`` 会把 ``ds_all``
+        包成 ``torch.utils.data.Subset``，而 Subset 上没有 ``samples`` 属性，
+        在里面 ``getattr(..., [])`` 恒为空——于是每个域都被判成"样本不足"
+        而跳过，最后抛 ``没有任何可用域``。这条自检路径曾经 100% 走不通。
+        """
+        n = len(samples)
+        if n < 16:
+            return None
+        if group_split and domain in SPLITTER:
+            stems = [s[0] for s in samples]
+            tr, va = SPLITTER[domain](stems, val_frac=0.12, seed=seed)
+            idx = {s: i for i, s in enumerate(stems)}
+            return (torch.utils.data.Subset(ds_all, [idx[s] for s in tr]),
+                    torch.utils.data.Subset(ds_val, [idx[s] for s in va]))
+        n_v = max(8, int(round(0.12 * n)))
+        return (torch.utils.data.Subset(ds_all, list(range(0, n - n_v))),
+                torch.utils.data.Subset(ds_val, list(range(n - n_v, n))))
+
+    train_parts: list[tuple[str, torch.utils.data.Dataset]] = []
+    val_loaders: list[tuple[str, DataLoader]] = []
+    quotas: dict[str, float] = {}
+
+    domains: list[str] = []
+    if mode in ("real_only", "joint_cq"):
+        if compliant_only:
+            print("[cache] compliant-only: RLMD not instantiated", flush=True)
+        else:
+            domains.append("rlmd")
+        domains += ["comma10k", "bdd100k_seg"]
+        # V4：CeyMo 只在缓存里存在时才加入。它是可选域——没有它也能训，
+        # 但有了它才有箭头/斑马线监督，判据 7/8 才可能达成。
+        # 判据是"缓存目录确实有 npz"，不是"目录存在"：空目录会让下面的
+        # 缺域检查抛出 FileNotFoundError，把一次可选缺失变成硬失败。
+        ceymo_root = cache_root / "ceymo"
+        if ceymo_root.is_dir() and any(ceymo_root.glob("*/")):
+            domains.append("ceymo")
+        else:
+            print("[cache] ceymo: 缓存里没有该域，跳过（symbol 监督将缺席）",
+                  flush=True)
+
+    for domain in domains:
+        split_root = cache_root / domain
+        if not any(split_root.glob("*/")) and not any(split_root.glob("*.npz")):
+            # 缺域直接报错而不是静默跳过：少一个域会悄悄改变域配额比例，
+            # 结果不可与在线臂相比。
+            raise FileNotFoundError(
+                f"快速缓存缺少域 {domain!r}: {split_root} 下没有 npz")
+        qual = QUAL[domain]
+        # V3c：只对 comma10k 域开启确定性符号负样本；其它域保持原资格。
+        # 传的是 bool 而不是掩码，真正的构造在 FastCacheDataset.__getitem__ 里，
+        # 因为那里才有增强后的 (road, line)，在原始分辨率上算会与增强后的几何错位。
+        domain_symbol_negs = bool(comma_symbol_negatives and domain == "comma10k")
+        try:
+            ds_all = FastCacheDataset(split_root, "train", qual=qual,
+                                      augmentor=aug, out_h=train_h, out_w=train_w,
+                                      seed=seed,
+                                      comma_symbol_negatives=domain_symbol_negs)
+            ds_val = FastCacheDataset(split_root, "train", qual=qual,
+                                      augmentor=None, out_h=train_h, out_w=train_w,
+                                      seed=seed,
+                                      comma_symbol_negatives=domain_symbol_negs)
+        except FileNotFoundError:
+            if mode == "joint_cq" and domain == "rlmd":
+                print(f"[cache] {domain}: no train split, skipped", flush=True)
+                continue
+            raise
+        samples = list(getattr(ds_all, "samples", []))
+        if max_samples:
+            keep = min(int(max_samples), len(ds_all))
+            ds_all = torch.utils.data.Subset(ds_all, list(range(keep)))
+            ds_val = torch.utils.data.Subset(ds_val, list(range(keep)))
+            samples = samples[:keep]
+        pair = _split(ds_all, ds_val, domain, samples)
+        if pair is None:
+            print(f"[cache] {domain}: only {len(samples)} samples, skipped "
+                  f"(need >= 16 to split train/val)", flush=True)
+            continue
+        tr, va = pair
+        tag = DOMAIN_TAG[domain]
+        train_parts.append((tag, tr))
+        val_loaders.append((f"val_{tag}_in", _val_loader(va)))
+        print(f"[cache] {domain}: train={len(tr)} val={len(va)}", flush=True)
+
+    if not train_parts:
+        raise RuntimeError(f"快速缓存里没有任何可用域: {cache_root}")
+
+    quotas = _resolve_domain_quotas(
+        mode, compliant_only, domain_quotas, {tag for tag, _ds in train_parts},
+        known_tags=set(DOMAIN_TAG.values()))
+    print(f"[cache] quotas={quotas}", flush=True)
+    return MultiDomainDataset(train_parts), val_loaders, quotas
+
+
+def _resolve_domain_quotas(
+    mode: str,
+    compliant_only: bool,
+    domain_quotas: dict[str, float] | None,
+    present: set[str],
+    known_tags: set[str] | None = None,
+) -> dict[str, float]:
+    """按 mode 取默认配额，再用显式覆盖，最后裁剪到实际存在的域并归一化。
+
+    抽成纯函数只为一件事：让"这轮到底用了什么配额"可被直接断言。
+    在它是内联代码的时候，唯一能验证它的方式是跑完整条训练启动路径。
+    """
+    known = known_tags if known_tags is not None else {
+        "real_rlmd", "real_comma", "real_bdd", "real_ceymo"}
+    quotas: dict[str, float] = {}
+    if mode == "joint_cq":
+        quotas.update({"real_rlmd": 0.38, "real_comma": 0.24, "real_bdd": 0.16})
+    elif mode == "real_only":
+        quotas.update({"real_rlmd": 0.48, "real_comma": 0.30, "real_bdd": 0.22})
+    if compliant_only:
+        # 阶段 8 的 compliant 配额。必须放在覆盖**之前**：compliant_only 的语义
+        # 只是"不许用 RLMD"，它不该顺手把另外两域的比例也钉死；否则显式覆盖
+        # 给了 0.5/0.5 也会被这里悄悄改回 0.65/0.35。
+        quotas.update({"real_comma": 0.65, "real_bdd": 0.35, "real_rlmd": 0.0})
+    if domain_quotas:
+        # 显式配额覆盖上面按 mode 写死的默认值（CN-Road-V2 用 0.45/0.35/0.20）。
+        unknown = {k for k in domain_quotas if k not in known}
+        if unknown:
+            raise ValueError(
+                f"--domain-quotas 里有未知域 {sorted(unknown)}；"
+                f"可用域: {sorted(known)}")
+        quotas.update({k: float(v) for k, v in domain_quotas.items()})
+    if compliant_only:
+        # 许可硬约束放在最后，无论覆盖写了什么都不能把 RLMD 加回来。
+        if float(quotas.get("real_rlmd", 0.0)) > 0.0:
+            raise ValueError(
+                "compliant_only 与 real_rlmd > 0 同时给出：RLMD 没有权利人许可，"
+                "可发布模型不得使用它")
+        quotas["real_rlmd"] = 0.0
+    # 只保留实际存在的域，并归一化，避免缺失域把配额算错。
+    quotas = {k: v for k, v in quotas.items() if k in present}
+    total = sum(quotas.values())
+    if total <= 0:
+        raise RuntimeError(f"域配额为空: present={present}")
+    return {k: v / total for k, v in quotas.items()}
 
 
 def build_datasets_for_mode(
@@ -262,6 +514,13 @@ def build_datasets_for_mode(
     compliant_only: bool = False,
     cache_in_ram: bool = True,
     num_workers: int = 0,
+    fast_cache: Path | None = None,
+    fast_cache_max: int = 0,
+    colored_pavement_p: float = 0.0,
+    portrait_p: float = 0.0,
+    yellow_paint_p: float = 0.0,
+    domain_quotas: dict[str, float] | None = None,
+    comma_symbol_negatives: bool = False,
 ) -> tuple[MultiDomainDataset, list[tuple[str, DataLoader]], dict[str, float]]:
     """Build the training pool and internal validation loaders.
 
@@ -283,11 +542,27 @@ def build_datasets_for_mode(
     workers then pay the decode cost in parallel instead of the main process
     paying it serially.
     """
-    aug = CrossDomainAugmentor(out_h=train_h, out_w=train_w, whiten_p=whiten_p)
+    aug = CrossDomainAugmentor(
+        out_h=train_h, out_w=train_w, whiten_p=whiten_p,
+        # CN-Road-V1 中国场景增强：彩色铺装（翠绿/砖红/浅蓝）与 9:16 竖屏裁窗。
+        # 两者默认 0.0，历史臂逐位不变；只有显式传参才生效。
+        colored_pavement_p=colored_pavement_p,
+        portrait_9x16_p=portrait_p,
+        # CN-Road-V4 夜间黄线干预：白漆 -> 国标暖黄漆。默认 0.0，历史臂不变。
+        yellow_p_paint=yellow_paint_p,
+    )
     train_parts: list[tuple[str, torch.utils.data.Dataset]] = []
     val_loaders: list[tuple[str, DataLoader]] = []
     quotas: dict[str, float] = {}
     val_workers = min(4, num_workers)
+
+    if fast_cache is not None:
+        return _build_fast_cache_datasets(
+            fast_cache, mode, train_h, train_w, seed, aug, group_split,
+            compliant_only, val_workers, max_samples=fast_cache_max,
+            domain_quotas=domain_quotas,
+            comma_symbol_negatives=comma_symbol_negatives,
+        )
 
     def _val_loader(ds) -> DataLoader:
         """Internal-validation loader.
@@ -436,9 +711,30 @@ def main() -> int:
                     help="骨干从零训练（预训练对照臂；默认保持 Cityscapes 预训练）")
     ap.add_argument("--stage6-source", choices=("scratch", "imagenet", "cityscapes"), default=None)
     ap.add_argument("--stage6-weight", default=None, help="阶段6固定来源本地 PyTorch 权重文件")
+    ap.add_argument(
+        "--init-imagenet-weight", default=None,
+        help="从 ImageNet MiT-B2 权重初始化编码器，但**不**走 Stage 6/8 白名单"
+             "（预注册 D1-b）。与 --stage6-source 互斥。")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--whiten-p", type=float, default=0.0,
                     help="阶段7颜色干预：以该概率把黄漆渲染为白漆（0=关闭，默认）")
+    ap.add_argument("--colored-pavement-p", type=float, default=0.0,
+                    help="CN-Road-V1：以该概率把铺装路面染成中国本土彩色铺装"
+                         "（翠绿/砖红/浅蓝），标线像素不动。0=关闭（默认）")
+    ap.add_argument("--portrait-p", type=float, default=0.0,
+                    help="CN-Road-V1：以该概率把横图裁成 9:16 竖屏构图。"
+                         "竖图本身是恒等变换；0=关闭（默认）")
+    ap.add_argument("--yellow-paint-p", type=float, default=0.0,
+                    help="CN-Road-V4：以该概率把白漆染成国标暖黄漆（R232/G178/B56），"
+                         "并同步把 sub 的白实->黄实、白虚->黄虚。只处理 line==1 的"
+                         "核心及其 3px 抗锯齿过渡带，IGNORE_INDEX=255 绝不污染。"
+                         "0=关闭（默认），V4 拟用 0.25")
+    ap.add_argument("--comma-symbol-negatives", action="store_true",
+                    help="V3c/V4：给 comma10k 的 symbol_head 补确定性负样本。"
+                         "V4 起掩码收窄为**仅 road==0**（背景/树/建筑/天空/灯杆/"
+                         "车辆/自车车头）；road==1 全部保持 IGNORE_INDEX（含纵向"
+                         "标线——V3c 把 line==1 也算负样本，实测打掉了 RLMD 的 "
+                         "arrow_or_symbol 0.1598->0.0803）。默认关闭")
     ap.add_argument("--group-split", action="store_true",
                     help="阶段8：真实域内部验证改用组约束分层切分（同一 clip / "
                          "同一 BDD 前缀绝不跨训练/验证）。默认关闭，保持历史臂不变")
@@ -453,15 +749,48 @@ def main() -> int:
     ap.add_argument("--no-ram-cache", action="store_true",
                     help="阶段8 I/O：不在各进程内驻留样本缓存。Windows spawn 下 "
                          "N 个 worker 各持一份缓存，6 worker × 数 GB 会直接 OOM")
+    ap.add_argument("--fast-cache", default=None,
+                    help="用 scripts/prepare_fast_cache.py 产出的 npz 缓存训练"
+                         "（跳过图像解码）。切分/配额/资格凭证与在线路径一致")
+    ap.add_argument("--fast-cache-max", type=int, default=0,
+                    help="每个域只取前 N 个样本（0=全量）。仅用于接线自检")
+    ap.add_argument("--domain-quotas", default=None,
+                    help="覆盖快速缓存的域配额，格式 real_comma=0.45,real_bdd=0.35,"
+                         "real_rlmd=0.20（不传则用按 mode 写死的默认值）。只对 "
+                         "--fast-cache 生效；compliant_only 下 real_rlmd>0 会被拒绝")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
     if args.num_workers < 0:
         ap.error("--num-workers must be >= 0")
 
+    domain_quotas: dict[str, float] | None = None
+    if args.domain_quotas:
+        if not args.fast_cache:
+            ap.error("--domain-quotas 只对 --fast-cache 生效")
+        domain_quotas = {}
+        for chunk in args.domain_quotas.split(","):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if "=" not in chunk:
+                ap.error(f"--domain-quotas 项格式应为 name=value, 收到 {chunk!r}")
+            name, _, raw = chunk.partition("=")
+            try:
+                domain_quotas[name.strip()] = float(raw)
+            except ValueError:
+                ap.error(f"--domain-quotas 数值无法解析: {chunk!r}")
+        if any(v < 0 for v in domain_quotas.values()):
+            ap.error("--domain-quotas 不能为负数")
+        if sum(domain_quotas.values()) <= 0:
+            ap.error("--domain-quotas 之和必须 > 0")
+
     stage6 = args.stage6_source is not None
     if args.stage6_weight and not stage6:
         ap.error("--stage6-weight requires --stage6-source")
+    if args.init_imagenet_weight and stage6:
+        # 两条初始化路径互斥：同时给出等于让调用者以为两者叠加，实际只会生效一个。
+        ap.error("--init-imagenet-weight 与 --stage6-source 互斥")
     if stage6:
         # Two distinct preregistered configurations may use a pinned init:
         #   * Stage 6 (frozen): sim_only, Fold C, 20x50 -- the historical 15 arms.
@@ -508,6 +837,13 @@ def main() -> int:
         compliant_only=args.compliant_only,
         cache_in_ram=not args.no_ram_cache,
         num_workers=args.num_workers,
+        fast_cache=Path(args.fast_cache) if args.fast_cache else None,
+        fast_cache_max=args.fast_cache_max,
+        colored_pavement_p=args.colored_pavement_p,
+        portrait_p=args.portrait_p,
+        yellow_paint_p=args.yellow_paint_p,
+        domain_quotas=domain_quotas,
+        comma_symbol_negatives=args.comma_symbol_negatives,
     )
     sampler = DomainQuotaBatchSampler(
         multi_ds,
@@ -532,22 +868,29 @@ def main() -> int:
         print(f"[io] num_workers={args.num_workers} "
               f"ram_cache={not args.no_ram_cache} prefetch=2", flush=True)
 
+    # 预注册 D1-b：--init-imagenet-weight 复用 Stage 6 的"冻结配置 + 严格加载"
+    # 路径，但**不**设 stage6=True，所以 Stage 6/8 的参数白名单不受影响。
+    imagenet_init = args.init_imagenet_weight is not None
+    pinned_init = stage6 or imagenet_init
     model = CQRoadNet(
         backbone=args.backbone,
         fpn_channels=args.fpn_channels,
-        pretrained=False if stage6 else not args.no_pretrained,
-        segformer_config=_stage6_config() if stage6 else None,
+        pretrained=False if pinned_init else not args.no_pretrained,
+        segformer_config=_stage6_config() if pinned_init else None,
     )
     provenance = None
-    if stage6:
+    if pinned_init:
         import transformers
         non_mit = {k: v for k, v in model.state_dict().items() if not k.startswith("encoder.mit.")}
         init_hash = _tensor_hash(non_mit)
+        init_source = "imagenet" if imagenet_init else args.stage6_source
+        init_weight = (Path(args.init_imagenet_weight) if imagenet_init
+                       else (Path(args.stage6_weight) if args.stage6_weight else None))
         try:
-            load_report = _stage6_load(model, args.stage6_source, Path(args.stage6_weight) if args.stage6_weight else None)
+            load_report = _stage6_load(model, init_source, init_weight)
         except Exception as exc:
             with (out_dir / "stage6_load_failure.json").open("x", encoding="utf-8") as f:
-                json.dump({"source": args.stage6_source, "arguments": vars(args),
+                json.dump({"source": init_source, "arguments": vars(args),
                            "error": str(exc)}, f, ensure_ascii=False, indent=2)
             raise
         train_ds = multi_ds.entries[0][1]
@@ -607,7 +950,15 @@ def main() -> int:
             "source": load_report, "segformer_config": model.encoder.mit.config.to_dict(),
             "non_mit_initial_sha256": init_hash, "mit_initial_sha256": _tensor_hash(model.encoder.mit.state_dict()),
             "split": split, "arguments": vars(args), "command": sys.argv,
-            "folds_sha256": _sha256_file(Path(args.folds_json)),
+            # ``real_only`` 从不读这个文件（只有 sim_only/joint_cq 会在
+            # build_datasets_for_mode 里解析它），而默认值指向的
+            # tmp_stage3p/ 已被删除。无条件下调用 _sha256_file 会让
+            # real_only + imagenet 初始化在写 provenance 时崩掉——那不是
+            # 任何真实的严格性要求，只是把一个"用不到的输入"记进哈希。
+            # 仍然只在文件确实缺失时记 None：文件在就照旧哈希，sim 模式
+            # 因为更早就会因缺文件失败，走不到这里。
+            "folds_sha256": (_sha256_file(Path(args.folds_json))
+                             if Path(args.folds_json).is_file() else None),
             "code_sha256": {str(p.relative_to(ROOT)): _sha256_file(p) for p in
                             (Path(__file__).resolve(), ROOT / "road_perception" / "model.py",
                              ROOT / "road_perception" / "datasets.py", ROOT / "road_perception" / "augmentations.py",
@@ -671,113 +1022,143 @@ def main() -> int:
     history: list[dict] = []
     best_score = -1.0
     t_start = time.time()
+    history_path = out_dir / "train_history.json"
+
+    def _history_payload(status: str, current_epoch: int) -> dict:
+        """契约 C9：旧字段原样保留，只**追加** status/current_epoch/updated_at/dual_head。
+
+        13 个历史 ``train_history.json`` 都是 ``{mode, seed, epochs:int,
+        history:[{..., val:{...}}]}``，没有 status。面板把缺 status 的文件读成
+        ``done``，所以追加这四个键不会让历史文件变味。
+        """
+        return {
+            "mode": args.mode,
+            "backbone": args.backbone,
+            "seed": args.seed,
+            "pretrained": (args.stage6_source != "scratch" if stage6
+                           else (True if imagenet_init else not args.no_pretrained)),
+            "stage6_provenance": provenance,
+            "epochs": args.epochs,
+            "steps_per_epoch": args.steps_per_epoch,
+            "total_elapsed_s": round(time.time() - t_start, 2),
+            "best_selection_score": best_score,
+            "history": history,
+            "status": status,
+            "current_epoch": current_epoch,
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "dual_head": True,
+        }
+
     print(
         f"[train] mode={args.mode} backbone={args.backbone} kd={bool(teacher_model)} "
         f"samples={len(multi_ds)} quotas={quotas} epochs={args.epochs}x{args.steps_per_epoch} "
         f"device={device} bf16={use_bf16}",
         flush=True,
     )
+    # 先把 running 落盘，面板第一次轮询就能看到"正在训练"，而不是等一整轮。
+    _write_history_atomic(history_path, _history_payload("running", 0))
 
-    for epoch in range(1, args.epochs + 1):
-        ep_t0 = time.time()
-        multi_ds.set_epoch(epoch)
-        sampler.set_epoch(epoch)
-        model.train()
-        loss_sums: dict[str, float] = {}
-        n_batches = 0
+    try:
+        for epoch in range(1, args.epochs + 1):
+            ep_t0 = time.time()
+            multi_ds.set_epoch(epoch)
+            sampler.set_epoch(epoch)
+            model.train()
+            loss_sums: dict[str, float] = {}
+            n_batches = 0
 
-        for batch in train_loader:
-            imgs = batch["image"].to(device, non_blocking=True)
-            targets = {
-                "road": batch["road"].to(device, non_blocking=True),
-                "line": batch["line"].to(device, non_blocking=True),
-                "subclass": batch["subclass"].to(device, non_blocking=True),
-                "qual_mask": batch["qual_mask"].to(device, non_blocking=True),
-            }
-            optimizer.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                preds = model(imgs)
-                if teacher_model is not None and kd_criterion is not None:
-                    with torch.no_grad():
-                        t_preds = teacher_model(imgs)
-                    loss, parts = kd_criterion(preds, t_preds, targets)
+            for batch in train_loader:
+                imgs = batch["image"].to(device, non_blocking=True)
+                targets = {
+                    "road": batch["road"].to(device, non_blocking=True),
+                    "line": batch["line"].to(device, non_blocking=True),
+                    "subclass": batch["subclass"].to(device, non_blocking=True),
+                    "qual_mask": batch["qual_mask"].to(device, non_blocking=True),
+                }
+                # 契约 C7：4 宽掩码下 losses.forward 会读 targets["symbol"]；缺键会直接
+                # KeyError 在第一个 batch。只有数据集真的产出了 symbol 才传，3 宽旧
+                # 路径保持键集合不变。
+                if "symbol" in batch:
+                    targets["symbol"] = batch["symbol"].to(device, non_blocking=True)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    preds = model(imgs)
+                    if teacher_model is not None and kd_criterion is not None:
+                        with torch.no_grad():
+                            t_preds = teacher_model(imgs)
+                        loss, parts = kd_criterion(preds, t_preds, targets)
+                    else:
+                        loss, parts = base_criterion(preds, targets)
+                if scaler.is_enabled():
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=3.0)
+                    prev_scale = scaler.get_scale()
+                    scaler.step(optimizer)
+                    scaler.update()
+                    if scaler.get_scale() >= prev_scale:
+                        scheduler.step()
                 else:
-                    loss, parts = base_criterion(preds, targets)
-            if scaler.is_enabled():
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=3.0)
-                prev_scale = scaler.get_scale()
-                scaler.step(optimizer)
-                scaler.update()
-                if scaler.get_scale() >= prev_scale:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=3.0)
+                    optimizer.step()
                     scheduler.step()
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=3.0)
-                optimizer.step()
-                scheduler.step()
 
-            for k, v in parts.items():
-                loss_sums[k] = loss_sums.get(k, 0.0) + v
-            n_batches += 1
+                for k, v in parts.items():
+                    loss_sums[k] = loss_sums.get(k, 0.0) + v
+                n_batches += 1
 
-        avg_losses = {k: round(v / max(1, n_batches), 4) for k, v in loss_sums.items()}
-        val_metrics = _evaluate_internal_val(model, val_loaders, device, use_amp,
-                                             collapse_guard_enabled=args.collapse_guard)
-        ep_sec = round(time.time() - ep_t0, 2)
-        rec = {
-            "epoch": epoch,
-            "sec": ep_sec,
-            "lr_head": round(float(optimizer.param_groups[1]["lr"]), 6),
-            "train_loss": avg_losses,
-            "val": val_metrics,
-        }
-        history.append(rec)
+            avg_losses = {k: round(v / max(1, n_batches), 4) for k, v in loss_sums.items()}
+            val_metrics = _evaluate_internal_val(model, val_loaders, device, use_amp,
+                                                 collapse_guard_enabled=args.collapse_guard)
+            ep_sec = round(time.time() - ep_t0, 2)
+            rec = {
+                "epoch": epoch,
+                "sec": ep_sec,
+                "lr_head": round(float(optimizer.param_groups[1]["lr"]), 6),
+                "train_loss": avg_losses,
+                "val": val_metrics,
+            }
+            history.append(rec)
 
-        ckpt_payload = {
-            "backbone": args.backbone,
-            "fpn_channels": args.fpn_channels,
-            "mode": args.mode,
-            "seed": args.seed,
-            "pretrained": args.stage6_source != "scratch" if stage6 else not args.no_pretrained,
-            "stage6_provenance": provenance,
-            "epoch": epoch,
-            "config": cfg.to_dict(),
-            "val_metrics": val_metrics,
-            "state_dict": model.state_dict(),
-        }
-        torch.save(ckpt_payload, out_dir / "last.pt")
-        is_best = val_metrics["selection_score"] >= best_score
-        if is_best:
-            best_score = val_metrics["selection_score"]
-            torch.save(ckpt_payload, out_dir / "best.pt")
+            ckpt_payload = {
+                "backbone": args.backbone,
+                "fpn_channels": args.fpn_channels,
+                "mode": args.mode,
+                "seed": args.seed,
+                "pretrained": (args.stage6_source != "scratch" if stage6
+                               else (True if imagenet_init else not args.no_pretrained)),
+                "stage6_provenance": provenance,
+                "epoch": epoch,
+                "config": cfg.to_dict(),
+                "val_metrics": val_metrics,
+                "state_dict": model.state_dict(),
+            }
+            torch.save(ckpt_payload, out_dir / "last.pt")
+            is_best = val_metrics["selection_score"] >= best_score
+            if is_best:
+                best_score = val_metrics["selection_score"]
+                torch.save(ckpt_payload, out_dir / "best.pt")
+            # 每轮结束就落一次盘，面板才能看到逐轮增长的曲线而不是训练完才出现。
+            _write_history_atomic(history_path, _history_payload("running", epoch))
 
-        if epoch == 1 or epoch % 3 == 0 or epoch == args.epochs or is_best:
-            star = " *BEST*" if is_best else ""
-            print(
-                f"[ep {epoch:02d}/{args.epochs}] loss={avg_losses['total']:.4f} "
-                f"val(line={val_metrics['line_iou']:.4f}, prec={val_metrics['line_precision']:.4f}, "
-                f"road={val_metrics['road_iou']:.4f}, sub={val_metrics['subclass_macro_iou']:.4f}, "
-                f"score={val_metrics['selection_score']:.4f}) {ep_sec:.1f}s{star}",
-                flush=True,
-            )
+            if epoch == 1 or epoch % 3 == 0 or epoch == args.epochs or is_best:
+                star = " *BEST*" if is_best else ""
+                print(
+                    f"[ep {epoch:02d}/{args.epochs}] loss={avg_losses['total']:.4f} "
+                    f"val(line={val_metrics['line_iou']:.4f}, prec={val_metrics['line_precision']:.4f}, "
+                    f"road={val_metrics['road_iou']:.4f}, sub={val_metrics['subclass_macro_iou']:.4f}, "
+                    f"score={val_metrics['selection_score']:.4f}) {ep_sec:.1f}s{star}",
+                    flush=True,
+                )
+    except BaseException:
+        # 失败也要留痕：否则面板会一直显示 running（看似在训练、实际已死）。
+        # 失败证据按红线保留，绝不删除。
+        _write_history_atomic(history_path, _history_payload("failed", len(history)))
+        raise
 
-    summary = {
-        "mode": args.mode,
-        "backbone": args.backbone,
-        "seed": args.seed,
-        "pretrained": args.stage6_source != "scratch" if stage6 else not args.no_pretrained,
-        "stage6_provenance": provenance,
-        "epochs": args.epochs,
-        "steps_per_epoch": args.steps_per_epoch,
-        "total_elapsed_s": round(time.time() - t_start, 2),
-        "best_selection_score": best_score,
-        "history": history,
-    }
-    (out_dir / "train_history.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    summary = _history_payload("done", args.epochs)
+    _write_history_atomic(history_path, summary)
     if stage6:
         checkpoint_hashes = {name: _sha256_file(out_dir / name) for name in ("best.pt", "last.pt")}
         with (out_dir / "stage6_checkpoint_sha256.json").open("x", encoding="utf-8") as f:

@@ -65,11 +65,17 @@ class _LegacyRunner:
 
 
 class _CQRunner:
-    def __init__(self, ckpt_path: Path, use_tta: bool = False, infer_long_side: int = 768):
+    def __init__(self, ckpt_path: Path, use_tta: bool = False, infer_long_side: int = 768,
+                 symbol_saturation_frac: float | None = None):
+        cfg_kw: dict = {}
+        if symbol_saturation_frac is not None:
+            # 复测用：把熔断线从默认值覆盖掉，其余配置一字不动。
+            cfg_kw["symbol_saturation_frac"] = float(symbol_saturation_frac)
         cfg = RoadPerceptionConfig(
             infer_long_side=infer_long_side,
             use_tta_flip=use_tta,
             use_half=True,
+            **cfg_kw,
         )
         self.rec = RoadRecognizer(checkpoint_path=ckpt_path, config=cfg)
 
@@ -160,11 +166,19 @@ def eval_bdd100k_suite(runner, bdd_root: Path) -> dict:
 
     r_tp = r_fp = r_fn = 0
     c_inter = c_union = 0
+    # 尺寸不符的配对隔离而不是崩掉：BDD100K 里有极少数竖图配横标注
+    # （2026-11-21 在 stage8_realfull/val 上量到 2/760）。以前这里直接
+    # 广播失败、整个套件抛异常，等于一条坏样本让全部评测无法落盘。
+    # 跳过并记录，让"测了多少帧"可核对。
+    quarantined: list[str] = []
     for stem in stems:
         rgb = cv2.cvtColor(cv2.imread(str(imgs[stem])), cv2.COLOR_BGR2RGB)
         tid = cv2.imread(str(labs[stem]), cv2.IMREAD_UNCHANGED)
         if tid.ndim == 3:
             tid = tid[:, :, 0]
+        if tid.shape != rgb.shape[:2]:
+            quarantined.append(stem)
+            continue
         gt = decode_bdd100k_train_id(tid)
         valid = gt != IGNORE_INDEX
 
@@ -182,7 +196,10 @@ def eval_bdd100k_suite(runner, bdd_root: Path) -> dict:
 
     res = _prf_iou(r_tp, r_fp, r_fn)
     res["curb_iou"] = round(float(c_inter / c_union), 4) if c_union > 0 else 0.0
-    res["n_frames"] = len(stems)
+    res["n_frames"] = len(stems) - len(quarantined)
+    res["n_pairs_found"] = len(stems)
+    res["n_quarantined_shape_mismatch"] = len(quarantined)
+    res["quarantined_stems"] = quarantined[:50]
     return res
 
 
@@ -201,6 +218,10 @@ def eval_comma10k_suite(runner, comma_root: Path) -> dict:
     offroad_bg_px = 0
     offroad_fp_px = 0
     n_night = 0
+    # 空线率（预注册 §2 门禁）：只看**真值确实有标线**的帧——真值本身空白的帧
+    # 预测为空是正确行为，算进去会把门禁稀释成"有多少帧没标线"。
+    n_gt_line_frames = 0
+    n_empty_line_frames = 0
 
     for stem in stems:
         rgb = cv2.cvtColor(cv2.imread(str(img_dir / f"{stem}.png")), cv2.COLOR_BGR2RGB)
@@ -236,6 +257,12 @@ def eval_comma10k_suite(runner, comma_root: Path) -> dict:
         l_fp += lfp
         l_fn += lfn
 
+        # 空线率：真值有标线的帧里，预测一个标线像素都没有的占比。
+        if int(gl.sum()) > 0:
+            n_gt_line_frames += 1
+            if int(pl.sum()) == 0:
+                n_empty_line_frames += 1
+
         # 统计路外背景（树木/建筑/灯杆/车头遮挡 gt_road==0）上的标线假阳性率
         offroad_bg = (gt_road == 0) & v_r & v_l
         offroad_bg_px += int(offroad_bg.sum())
@@ -257,6 +284,12 @@ def eval_comma10k_suite(runner, comma_root: Path) -> dict:
         "night_road": _prf_iou(nr_tp, nr_fp, nr_fn),
         "night_line": _prf_iou(nl_tp, nl_fp, nl_fn),
         "offroad_line_fp_rate": round(float(offroad_fp_px / max(1, offroad_bg_px)), 6),
+        "n_gt_line_frames": n_gt_line_frames,
+        "n_empty_line_frames": n_empty_line_frames,
+        "empty_line_rate": (
+            round(float(n_empty_line_frames / n_gt_line_frames), 6)
+            if n_gt_line_frames > 0 else None
+        ),
     }
 
 

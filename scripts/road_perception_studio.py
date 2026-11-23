@@ -13,13 +13,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 import sys
 import cv2
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 import numpy as np
+from pydantic import BaseModel
 import uvicorn
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,9 +40,73 @@ from road_perception import (
 DEFAULT_STAGE8_CKPT = (
     ROOT / "data" / "road_perception_models" / "stage8_realfull_s43" / "best.pt"
 )
+# V3c（预注册 §10.11）：五门 5/5，line 0.4868 / night 0.4926，首个在两道标线
+# 门上都超过 Stage 8 的臂；comma 域外 symbol_frac 中位数 0.9406 -> 0.0。
+# **它不是合规旗舰**：训练配额里含 real_rlmd=0.20，而 RLMD 没有权利人授权文书，
+# 所以只作内部研究/演示，不做部署、不再分发权重。默认旗舰仍是 Stage 8。
+DEFAULT_V3C_CKPT = (
+    ROOT / "data" / "road_perception_models" / "cn_road_v3c_s43" / "best.pt"
+)
+# V4（预注册 §11.5/§11.7）：五门 5/5 + comma symbol_frac p50 0.0，且 RLMD 符号
+# 子类大幅回升（arrow 0.0803 -> 0.2062、crosswalk 0.4343 -> 0.4885）。
+# **但这两项都没达到 §11.5 冻结的 0.25 / 0.50，所以 V4 未通过验收。**
+# 它挂在工作台上只为能逐张对比"符号监督进来之后到底改善了多少"，
+# 下拉标签里必须写明未过验收，否则会被误当成新旗舰。
+# 训练池同样含 real_rlmd -> 内部研究口径，不部署、不分发权重。
+DEFAULT_V4_CKPT = (
+    ROOT / "data" / "road_perception_models" / "cn_road_v4_s43" / "best.pt"
+)
 DEFAULT_CQ_CKPT = ROOT / "data" / "road_perception_models" / "cq_joint" / "best.pt"
 DEFAULT_FAST_CKPT = ROOT / "data" / "road_perception_models" / "cq_fast_s42" / "best.pt"
 DEFAULT_LEGACY_CKPT = ROOT / "logs" / "m5_seg" / "seg_model_v28_sslC" / "best.pt"
+DEFAULT_MODELS_DIR = ROOT / "data" / "road_perception_models"
+DEFAULT_VIZ_DIR = ROOT / "data" / "training_viz"
+
+_CURVES_MODULE = None
+
+
+def _curves():
+    """延迟导入 ``plot_training_curves``（它依赖 Matplotlib，不必进识别热路径）。"""
+    global _CURVES_MODULE
+    if _CURVES_MODULE is None:
+        from scripts import plot_training_curves as mod
+        _CURVES_MODULE = mod
+    return _CURVES_MODULE
+
+
+def _iso_mtime(ts: float) -> str:
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def _safe_run_name(raw: object) -> str:
+    """校验 run 名称；防路径穿越（``..`` / 分隔符 / 盘符）。"""
+    return _curves().validate_run_name(str(raw or ""))
+
+
+class ExportPlotRequest(BaseModel):
+    """``POST /api/training/export_plot`` 的请求体。"""
+
+    runs: list[str] = []
+    format: str = "png"
+
+
+class LoadCustomRequest(BaseModel):
+    """``POST /api/model/load_custom`` 的请求体。"""
+
+    run_name: str = ""
+
+
+def _load_recognizer_tolerant(ckpt: Path) -> RoadRecognizer:
+    """加载任意 run 的 ``best.pt``。
+
+    历史：这是预注册 C4 的**临时桥接**。Worker B 落地 ``symbol_head`` 之后、
+    ``recognizer.py`` 支持 C4 之前，Stage 4–8 的旧权重（没有 symbol_head）在这里
+    会 raise，工作台起不来，所以本函数自带了一份"只缺 ``symbol_head.*`` 就降级"
+    的兜底。**现在 ``recognizer.py:298-331`` 已实现 C4，那份兜底永远不会被触发**
+    （``strict=True`` 成功，或由 recognizer 内部处理），留着只会变成第二份会
+    漂移的实现。因此收敛为直通，加载语义只有一处定义。
+    """
+    return RoadRecognizer(checkpoint_path=ckpt)
 
 
 def default_flagship_ckpt() -> Path:
@@ -113,39 +180,204 @@ _HTML_PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>CQ-RoadNet | 虚实跨域道路标线识别工作台</title>
 <style>
+  /* 2026-11-21 全站统一：与既有训练监控 m5_seg_dashboard 同一套浅色卡片主题。
+     识别页与训练页共用这些变量，避免两个标签页看起来像两代产品。 */
   :root {
-    --bg: #0b0f17; --card: #131a27; --border: #233047;
-    --text: #e6edf7; --muted: #8ea0be; --accent: #22d3ee; --accent2: #818cf8;
+    --bg: #f5f6f8; --card: #ffffff; --border: #e3e6ec;
+    --text: #1f2430; --muted: #6b7280; --accent: #2f6df6; --accent2: #7c3aed;
+    --ok: #2e9e6b; --warn: #c2410c; --bad: #b91c1c;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif; background: var(--bg); color: var(--text); }
-  header { padding: 18px 28px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; background: rgba(19,26,39,0.85); backdrop-filter: blur(8px); }
-  header h1 { margin: 0; font-size: 20px; letter-spacing: 0.4px; }
-  .badge { background: rgba(34,211,238,0.14); color: var(--accent); border: 1px solid rgba(34,211,238,0.35); padding: 4px 10px; border-radius: 999px; font-size: 12px; }
-  main { max-width: 1480px; margin: 0 auto; padding: 20px 24px 48px; display: grid; grid-template-columns: 340px 1fr; gap: 20px; }
-  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
-  h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.6px; }
-  .dropzone { border: 2px dashed #334669; border-radius: 10px; padding: 22px 14px; text-align: center; cursor: pointer; transition: 0.2s; margin-bottom: 14px; }
-  .dropzone:hover { border-color: var(--accent); background: rgba(34,211,238,0.05); }
-  label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  body { margin: 0; font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.5; }
+  header { position: sticky; top: 0; z-index: 8; padding: 10px 16px;
+    border-bottom: 1px solid var(--border); display: flex; justify-content: space-between;
+    align-items: center; background: var(--card); }
+  header h1 { margin: 0; font-size: 16px; letter-spacing: 0.2px; }
+  .badge { background: #eef4ff; color: #1d4ed8; border: 1px solid #c7d9fb;
+    padding: 2px 9px; border-radius: 999px; font-size: 12px; }
+  /* 数据铺满：去掉 1480px 上限，只留左右 16px 呼吸；左栏固定 320px，
+     右侧 viewer / 图表吃掉全部剩余宽度（minmax(0,1fr) 防止 canvas 撑破网格）。 */
+  main { width: 100%; max-width: none; margin: 0; padding: 12px 16px 20px;
+    display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 12px; align-items: start; }
+  .panel { background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 12px; min-width: 0; }
+  h2 { margin: 0 0 8px; font-size: 13.5px; color: var(--text); font-weight: 600; letter-spacing: 0.2px; }
+  .dropzone { border: 2px dashed #cbd5e1; border-radius: 8px; padding: 18px 12px;
+    text-align: center; cursor: pointer; transition: 0.2s; margin-bottom: 10px;
+    color: var(--muted); background: #fafbfd; }
+  .dropzone:hover { border-color: var(--accent); background: #f2f6ff; color: var(--accent); }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 3px; }
   select, input[type="range"] { width: 100%; accent-color: var(--accent); }
-  select { background: #0d1320; color: var(--text); border: 1px solid var(--border); padding: 8px 10px; border-radius: 8px; }
-  button { width: 100%; margin-top: 14px; padding: 10px 14px; border: none; border-radius: 8px; background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #081018; font-weight: 700; cursor: pointer; font-size: 14px; }
+  select { background: #fff; color: var(--text); border: 1px solid var(--border);
+    padding: 6px 8px; border-radius: 6px; font-size: 12.5px; }
+  button { width: 100%; margin-top: 10px; padding: 9px 12px; border: none;
+    border-radius: 6px; background: var(--accent); color: #fff; font-weight: 600;
+    cursor: pointer; font-size: 13px; }
+  button:hover:not(:disabled) { background: #2560e0; }
   button:disabled { opacity: 0.5; cursor: wait; }
-  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
-  .tab { padding: 7px 14px; border-radius: 8px; background: #0d1320; border: 1px solid var(--border); color: var(--muted); cursor: pointer; font-size: 13px; width: auto; margin: 0; font-weight: 600; }
-  .tab.active { background: rgba(34,211,238,0.16); color: var(--accent); border-color: var(--accent); }
-  .viewer img { width: 100%; border-radius: 10px; border: 1px solid var(--border); display: block; }
-  .compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-  .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 14px 0; }
-  .metric-box { background: #0d1320; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
-  .metric-box .val { font-size: 20px; font-weight: 700; color: var(--text); }
-  .metric-box .lbl { font-size: 12px; color: var(--muted); }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-  th, td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
-  th { color: var(--muted); font-weight: 600; }
-  .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 12px; color: var(--muted); margin-top: 10px; }
-  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+  .tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .tab { padding: 5px 12px; border-radius: 6px; background: #fff;
+    border: 1px solid var(--border); color: #4b5563; cursor: pointer;
+    font-size: 12.5px; width: auto; margin: 0; font-weight: 600; }
+  .tab.active { background: #eef4ff; color: #1d4ed8; border-color: #9dbdf7; }
+  .viewer { min-width: 0; }
+  .viewer img { width: 100%; border-radius: 8px; border: 1px solid var(--border);
+    display: block; background: #f8fafc; }
+  .compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px; margin: 10px 0; }
+  .metric-box { background: #fafbfd; border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; }
+  .metric-box .val { font-size: 17px; font-weight: 700; color: var(--text);
+    font-variant-numeric: tabular-nums; }
+  .metric-box .lbl { font-size: 11.5px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-size: 12.4px; margin-top: 6px; }
+  th, td { padding: 5px 6px; border-bottom: 1px solid var(--border);
+    text-align: left; vertical-align: middle; }
+  th { background: #fafbfd; color: #4b5563; font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; font-size: 11.5px;
+    color: var(--muted); margin-top: 8px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px;
+    margin-right: 4px; vertical-align: middle; }
+
+  /* ---------- 顶部双标签 ---------- */
+  .topnav { display: flex; gap: 6px; margin-top: 7px; }
+  .navtab { width: auto; margin: 0; padding: 5px 14px; border-radius: 6px;
+    background: #fff; border: 1px solid var(--border); color: #4b5563;
+    cursor: pointer; font-size: 12.5px; font-weight: 600; }
+  .navtab.active { background: #eef4ff; color: #1d4ed8; border-color: #9dbdf7; }
+
+  /* ---------- 训练总览页（2026-11-21：与既有训练监控 m5_seg_dashboard 同风格） ----------
+     既有的训练监控是浅色卡片式（白卡 / 细边 / Segoe UI 13px / 灰蓝 muted /
+     pill 状态徽章 / sticky header）。这里沿用同一套 CSS 变量与排版，让两个
+     面板看起来是同一套工具，而不是两代产品。变量只作用在训练页容器内，
+     识别页的深色主题一字未动。 */
+  main.training-main {
+    --bg: #f5f6f8; --card: #ffffff; --ink: #1f2430; --muted-t: #6b7280;
+    --line: #e3e6ec; --accent-t: #2f6df6; --ok-t: #2e9e6b; --warn-t: #c2410c; --bad-t: #b91c1c;
+    /* 铺满：不再限制 1780px；训练页自己铺满视口，与识别页保持同一宽度语义。 */
+    display: block; width: 100%; max-width: none; margin: 0; padding: 12px 16px 20px;
+    background: var(--bg); color: var(--ink);
+    font: 13px/1.5 "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    border-radius: 10px;
+  }
+  main.training-main h2 { font-size: 14px; font-weight: 600; margin: 0 0 6px; color: var(--ink); }
+  main.training-main .panel {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 12px 10px; color: var(--ink);
+  }
+  .tr-statusbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 8px 12px; margin-bottom: 12px; }
+  .tr-statusbar .tr-status-left { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 600; }
+  .tr-statusbar .tr-status-right { display: flex; align-items: center; gap: 8px; }
+  .pulse-dot { width: 10px; height: 10px; border-radius: 50%; background: #c3c9d6; box-shadow: none; flex: 0 0 auto; }
+  .pulse-dot.running { background: #2e9e6b; animation: trPulse 1.6s infinite; }
+  .pulse-dot.idle { background: #9aa3b2; }
+  .pulse-dot.failed { background: #b91c1c; }
+  @keyframes trPulse {
+    0%   { box-shadow: 0 0 0 0 rgba(46,158,107,0.55); }
+    70%  { box-shadow: 0 0 0 10px rgba(46,158,107,0.0); }
+    100% { box-shadow: 0 0 0 0 rgba(46,158,107,0.0); }
+  }
+  main.training-main .mini-btn {
+    width: auto; margin: 0; padding: 4px 11px; border-radius: 6px;
+    font-size: 12px; font-weight: 600; background: #fff; color: #374151;
+    border: 1px solid var(--line); cursor: pointer;
+  }
+  main.training-main .mini-btn:hover { border-color: var(--accent-t); color: var(--accent-t); background: #f7f9ff; }
+  main.training-main .mini-btn.active { background: #eef4ff; color: #1d4ed8; border-color: #9dbdf7; }
+  .tr-hint { font-size: 12px; color: var(--muted-t); }
+  .tr-count { font-size: 12px; font-weight: 400; color: var(--muted-t); margin-left: 8px; }
+  /* 2026-11-21 改版：台账与图表改成**上下两层**，不再左右分栏。
+     台账在上一行（可折叠），图表在下一行铺满整页宽度。
+     历史教训保留在这里：这个网格里**绝不能**用 max-content —— 1680px 视口下
+     曾量到 gridTemplateColumns = "666692px 0px"、table 撑到 666667px、
+     图表列压成 25px、文档横向溢出 665303px（table-layout:fixed 的
+     max-content 贡献会顶到 CSS 上限）。 */
+  .tr-grid { display: flex; flex-direction: column; gap: 12px; align-items: stretch; }
+  .tr-ledger { display: flex; flex-direction: column; width: 100%; min-width: 0; }
+  /* 折叠：只隐藏表格本体，标题栏与"已选 N / 正在训练"摘要始终可见，
+     否则收起后连状态都看不到。 */
+  /* 折叠实现：用 max-height 而不是 grid-template-rows 的 0fr。
+     实测 0fr 在这里**不生效** —— 父容器高度是 auto 时，grid 的 0fr 轨道会
+     退回内容高度（量到 gridTemplateRows 仍是 "641.26px"，元素高度一动不动）。
+     max-height 需要一个具体上限才能过渡，取 70vh 对 18 行台账足够，
+     超出时表格本就该滚动。 */
+  /* flex 子项默认 flex-shrink:1，父容器 auto 高度时 max-height 会被 flex
+     尺寸算法压过去（实测 computedMaxHeight 恒为 70vh=504px，收起不动）。
+     flex: 0 0 auto 让 max-height 重新说了算。 */
+  .tr-collapsible { flex: 0 0 auto; max-height: 70vh; transition: max-height 0.2s ease; overflow: hidden; }
+  .tr-collapsible.collapsed { max-height: 0; }
+  .tr-ledger-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .tr-collapse-btn { width: auto; margin: 0; padding: 2px 9px; font-size: 11.5px;
+    font-weight: 600; background: #fff; color: #374151; border: 1px solid var(--line);
+    border-radius: 6px; cursor: pointer; }
+  .tr-collapse-btn:hover { border-color: var(--accent-t); color: var(--accent-t); }
+  .tr-table-wrap { overflow: visible; flex: 1 1 auto; }
+  .tr-ledger table { font-size: 12.4px; width: 100%; max-width: 100%; border-collapse: collapse; table-layout: fixed; }
+  .tr-ledger th, .tr-ledger td {
+    padding: 5px 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle;
+  }
+  /* run 名是这一列的主键，宁可换行也不省略——被截成 stage8_realfull_s… 时
+     两个 seed 就分不清了。 */
+  .tr-ledger td.run-cell { max-width: 210px; white-space: normal !important; word-break: break-all; line-height: 1.35; }
+  .tr-ledger th { background: #fafbfd; color: #4b5563; font-weight: 600; position: sticky; top: 0; z-index: 2; }
+  .tr-ledger td.num, .tr-ledger th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .tr-ledger tbody tr:hover { background: #f7f9ff; }
+  .tr-ledger tbody tr.sel { background: #eef4ff; }
+  /* 指标列给足宽度（0.6366 不能截成 0.63…）；「加载」按钮列固定 42px 且
+     不参与压缩，否则表格右缘会把它裁成半个字。 */
+  /* 14 列（6 个指标 + 状态/进度/3 个数值 + 按钮）：固定列合计
+     22+50+40+6×50+3×38+40 = 616px，run 名列仍能分到 ~150px。
+     c-iou 不要加宽：0.6366 是 4 位小数，50px 刚好放得下。 */
+  .tr-ledger col.c-sel { width: 22px; }
+  .tr-ledger col.c-status { width: 50px; }
+  .tr-ledger col.c-prog { width: 40px; }
+  .tr-ledger col.c-iou { width: 50px; }
+  .tr-ledger col.c-num { width: 38px; }
+  .tr-ledger col.c-act { width: 40px; }
+  .tr-ledger td:last-child, .tr-ledger th:last-child { overflow: visible; padding-right: 8px; }
+  .run-name { font-family: Consolas, "Cascadia Mono", monospace; font-size: 11.6px; color: var(--ink); }
+  .pill { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11px; border: 1px solid var(--line); background: #fafbfd; color: #4b5563; }
+  .pill.running { color: #1d4ed8; background: #e6f0ff; border-color: #c7d9fb; }
+  .pill.done { color: #1d7a4d; background: #e7f7ee; border-color: #cfe6c6; }
+  .pill.failed { color: #b91c1c; background: #fdeaea; border-color: #f0b4b4; }
+  .pill.none { color: #8a6d1f; background: #f4efe3; border-color: #e6dcc4; }
+  .cell-btn { width: auto; margin: 0; padding: 2px 6px; font-size: 11px; border-radius: 5px;
+    font-weight: 600; background: #fff; color: #374151; border: 1px solid var(--line); cursor: pointer; }
+  .cell-btn:hover:not(:disabled) { border-color: var(--accent-t); color: var(--accent-t); }
+  .cell-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  .tr-charts { min-height: 560px; }
+  /* 12+ 张子图：固定两列会拉出很长的纵向滚动。改成按宽度自适应——
+     宽屏 3 列、<1500px 2 列、<1000px 1 列。 */
+  /* 图表现在是独立一层且铺满整页：1680px 下 auto-fit 自然落到 4 列，
+     1280px 下 3 列，再窄 2/1 列。minmax 下限提到 360px 保证坐标轴不被挤歪。 */
+  .chart-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 10px; width: 100%; }
+  .chart-card { position: relative; background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 7px 7px 3px; }
+  .chart-card .chart-title { font-size: 12.2px; font-weight: 600; color: #374151; padding: 0 3px 4px; }
+  .chart-card canvas { width: 100%; height: 268px; display: block; cursor: crosshair; }
+  .chart-tip { position: absolute; pointer-events: none; display: none; background: rgba(255,255,255,0.98);
+    border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 9px; font-size: 11.5px;
+    color: var(--ink); z-index: 20; white-space: nowrap; box-shadow: 0 6px 18px rgba(15,23,42,0.14); }
+  .chart-tip .tip-row { display: flex; align-items: center; gap: 6px; }
+  .chart-empty { color: var(--muted-t); font-size: 12px; padding: 24px 8px; text-align: center; }
+  .tr-export { margin-top: 12px; }
+  .tr-export .export-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .tr-export .mini-btn { padding: 6px 14px; font-size: 12.5px; }
+  .export-meta { font-size: 12px; color: var(--muted-t); }
+  #exportPreviewWrap { margin-top: 12px; display: none; }
+  #exportPreviewWrap img { max-width: 100%; border-radius: 8px; border: 1px solid var(--line); background: #fff; }
+  .export-actions { display: flex; gap: 8px; margin-top: 8px; }
+  a.mini-btn { display: inline-block; text-decoration: none; }
+  @media (max-width: 1280px) {
+    .tr-grid { grid-template-columns: 1fr; }
+    .chart-card canvas { height: 210px; }
+  }
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -153,10 +385,14 @@ _HTML_PAGE = """<!DOCTYPE html>
   <div>
     <h1>CQ-RoadNet 虚实跨域道路标线与可行驶面识别工作台</h1>
     <div style="font-size:12px;color:var(--muted);margin-top:3px;">适配任意角度真实道路照片 &amp; BeamNG 模拟器 | 通道资格屏蔽多任务学习</div>
+    <div class="topnav">
+      <button class="navtab active" id="navRecog" onclick="switchPage('recog')">标线识别工作台</button>
+      <button class="navtab" id="navTraining" onclick="switchPage('training')">训练总览与实时监控</button>
+    </div>
   </div>
   <span class="badge" id="modelStatus">Model Ready</span>
 </header>
-<main>
+<main id="pageRecog">
   <section class="panel">
     <h2>1. 图像输入源</h2>
     <div class="dropzone" onclick="document.getElementById('fileIn').click()">
@@ -174,8 +410,11 @@ _HTML_PAGE = """<!DOCTYPE html>
     <label>选择模型档位：</label>
     <select id="modelVariant" onchange="runInference()">
       <option value="stage8">Stage8-RealFull (合规旗舰 s43)</option>
+      <option value="v3c">CN-Road-V3c (内部研究, 最高外测标线)</option>
+      <option value="v4">CN-Road-V4 (符号监督, 未过验收 6/8)</option>
       <option value="joint">CQ-Joint (旧参考)</option>
       <option value="fast">CQ-Fast (64 FPS 实时)</option>
+      <option value="custom" id="customVariantOpt" disabled>自定义训练 run（从训练总览加载）</option>
     </select>
     <label>可见标线概率阈值：<span id="thVal">0.54</span></label>
     <input type="range" id="lineThresh" min="0.25" max="0.85" step="0.02" value="0.54" oninput="document.getElementById('thVal').innerText=this.value" />
@@ -212,7 +451,7 @@ _HTML_PAGE = """<!DOCTYPE html>
       <button class="tab" onclick="switchView('compare', this)">新旧模型并排对比 (Legacy vs CQ-RoadNet)</button>
     </div>
 
-    <div id="view_overlay"><img id="imgOverlay" alt="等待运行识别..." style="min-height:360px;background:#0d1320;" /></div>
+    <div id="view_overlay"><img id="imgOverlay" alt="等待运行识别..." style="min-height:420px;background:#f8fafc;" /></div>
     <div id="view_quad" style="display:none"><img id="imgQuad" alt="四联诊断图" /></div>
     <div id="view_compare" style="display:none" class="compare-grid">
       <div><div style="font-size:13px;color:var(--muted);margin-bottom:6px;">旧版 Legacy SegUNet (214帧合成训练 + HSV门)</div><img id="imgLegacy" /></div>
@@ -232,6 +471,98 @@ _HTML_PAGE = """<!DOCTYPE html>
       <tbody id="instBody"><tr><td colspan="7" style="color:var(--muted);">选择左侧样例或上传道路照片后点击「执行跨域标线识别」</td></tr></tbody>
     </table>
   </section>
+</main>
+
+<main class="training-main" id="pageTraining" style="display:none">
+  <section class="panel tr-statusbar">
+    <div class="tr-status-left">
+      <span class="pulse-dot idle" id="trainPulse"></span>
+      <span id="trainStatusText">正在读取训练记录...</span>
+    </div>
+    <div class="tr-status-right">
+      <span class="tr-hint" id="trainPollHint">每 10 秒自动轮询</span>
+      <button class="mini-btn" id="pollToggleBtn" onclick="togglePolling()">暂停轮询</button>
+      <button class="mini-btn" onclick="refreshRuns(true)">手动刷新</button>
+    </div>
+  </section>
+
+  <div class="tr-grid">
+    <section class="panel tr-ledger">
+      <div class="tr-ledger-head">
+        <h2 style="margin:0;">实验台账
+          <span class="tr-count" id="runCountBadge"></span>
+        </h2>
+        <button class="tr-collapse-btn" id="ledgerCollapseBtn"
+                onclick="toggleLedger()" aria-expanded="true"
+                title="收起 / 展开实验台账（收起后图表占满整屏）">收起台账</button>
+        <span class="tr-hint" id="ledgerSummary"></span>
+      </div>
+      <div class="tr-collapsible" id="ledgerBody">
+        <div class="tr-collapsible-inner">
+      <div class="tr-hint" style="margin:8px 0;">
+        勾选 2 个以上 run 可在下方叠加曲线；「加载到识别页」把该 run 的 best.pt 设为识别模型。
+      </div>
+      <div class="tr-table-wrap">
+        <table>
+          <colgroup>
+            <col class="c-sel" /><col /><col class="c-status" /><col class="c-prog" />
+            <col class="c-iou" /><col class="c-iou" /><col class="c-iou" />
+            <col class="c-iou" /><col class="c-iou" /><col class="c-iou" />
+            <col class="c-num" /><col class="c-num" /><col class="c-num" />
+            <col class="c-act" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>
+                <input type="checkbox" id="selectAllRuns" title="全选 / 全不选（只作用于有训练记录的 run）"
+                       onchange="toggleSelectAll(this.checked)" />
+              </th>
+              <th>Run</th>
+              <th>状态</th>
+              <th>进度</th>
+              <th>Line</th>
+              <th>Road</th>
+              <th>Sym</th>
+              <th title="子类宏 IoU 最大值（0.16 选模权重）">Sub</th>
+              <th title="标线精确率最大值（0.14 选模权重）">Prec</th>
+              <th title="按 selection_score 取最大">选模</th>
+              <th title="最佳 epoch（按 selection_score）">最佳</th>
+              <th title="最后一轮单 epoch 耗时（秒）">秒/轮</th>
+              <th title="累计训练时长（分钟）">分钟</th>
+              <th>加载</th>
+            </tr>
+          </thead>
+          <tbody id="runTableBody">
+            <tr><td colspan="14" style="color:var(--muted);">正在加载训练记录...</td></tr>
+          </tbody>
+        </table>
+      </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel tr-charts">
+      <h2>实时多子图曲线</h2>
+      <div class="tr-hint" style="margin-bottom:10px;" id="chartHint">
+        默认展示最近一次训练；勾选上方台账里的 run 可叠加。指标来自 train_history.json 内部验证集。
+      </div>
+      <div class="chart-grid" id="chartGrid"></div>
+      <div class="tr-export panel" style="margin-top:12px;">
+        <h2 style="font-size:13px;">导出高清 Matplotlib 论文图</h2>
+        <div class="export-row">
+          <button class="mini-btn" id="exportPngBtn" onclick="exportPlot('png')">导出 PNG 位图</button>
+          <button class="mini-btn" id="exportSvgBtn" onclick="exportPlot('svg')">导出 SVG 矢量</button>
+          <span class="export-meta" id="exportMeta"></span>
+        </div>
+        <div id="exportPreviewWrap">
+          <img id="exportPreviewImg" alt="导出预览" />
+          <div class="export-actions">
+            <a class="mini-btn" id="exportDownloadLink" download>下载导出文件</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
 </main>
 <script>
 let currentMode = 'sample';
@@ -297,6 +628,7 @@ async function runInference() {
     document.getElementById('imgQuad').src = d.quad_b64;
     document.getElementById('imgLegacy').src = d.legacy_b64;
     document.getElementById('imgCQCompare').src = d.overlay_b64;
+    if (d.model_info) document.getElementById('modelStatus').innerText = d.model_info;
     const p = d.perception;
     document.getElementById('mInst').innerText = `${p.n_instances} (${p.n_lane_instances})`;
     document.getElementById('mRoad').innerText = (p.road_frac * 100).toFixed(1) + '%';
@@ -312,7 +644,609 @@ async function runInference() {
     btn.disabled = false; btn.innerText = '执行跨域标线识别';
   }
 }
+/* ===================== 页面切换 / hash 路由 ===================== */
+function switchPage(name, opts) {
+  const isTraining = name === 'training';
+  document.getElementById('pageRecog').style.display = isTraining ? 'none' : 'grid';
+  document.getElementById('pageTraining').style.display = isTraining ? 'block' : 'none';
+  document.getElementById('navRecog').classList.toggle('active', !isTraining);
+  document.getElementById('navTraining').classList.toggle('active', isTraining);
+  const wantHash = isTraining ? '#training' : '#recognize';
+  if (!opts || !opts.silent) {
+    if (isTraining) {
+      if (location.hash !== '#training') location.hash = 'training';
+    } else if (location.hash === '#training') {
+      history.replaceState(null, '', location.pathname + location.search);
+    }
+  }
+  if (isTraining) ensureTrainingStarted();
+  else if (window.__trPollTimer) { /* 识别页继续轮询，只是不渲染 */ }
+}
+function applyHashRoute() {
+  switchPage(location.hash === '#training' ? 'training' : 'recog', { silent: true });
+}
+window.addEventListener('hashchange', applyHashRoute);
+
+/* ===================== 训练总览与实时监控 ===================== */
+const TR_POLL_MS = 10000;
+/* 每个 epoch 的 train_history.json 里有 16 个量（train_loss 8 个 + val 8 个），
+   原来只画了 4 个，selection_score 这个真正决定 best.pt 的指标反而没画。
+   2026-11-21 补全：16 个量全部可画，按"该组 run 实际有数据"过滤，
+   没有数据的卡片直接不出现（而不是画一堆空白图）。 */
+const TR_CHART_SPECS = [
+  { key: 'loss', title: '训练总损失 Total Loss', ylabel: 'Loss', section: 'train_loss', field: 'total', maximize: false, digits: 4 },
+  { key: 'selection_score', title: '选模分 (val.selection_score)', ylabel: 'Score', section: 'val', field: 'selection_score', maximize: true, digits: 4 },
+  { key: 'road_iou', title: '路面 IoU (val.road_iou)', ylabel: 'IoU', section: 'val', field: 'road_iou', maximize: true, digits: 4 },
+  { key: 'line_iou', title: '标线 IoU (val.line_iou)', ylabel: 'IoU', section: 'val', field: 'line_iou', maximize: true, digits: 4 },
+  { key: 'line_precision', title: '标线精确率 (val.line_precision)', ylabel: 'Prec', section: 'val', field: 'line_precision', maximize: true, digits: 4 },
+  { key: 'subclass_macro_iou', title: '子类宏 IoU (val.subclass_macro_iou)', ylabel: 'IoU', section: 'val', field: 'subclass_macro_iou', maximize: true, digits: 4 },
+  { key: 'symbol_iou', title: '符号 IoU (val.symbol_iou)', ylabel: 'IoU', section: 'val', field: 'symbol_iou', maximize: true, digits: 4 },
+  { key: 'empty_line_rate', title: '空帧率 (val.empty_line_rate)', ylabel: 'Ratio', section: 'val', field: 'empty_line_rate', maximize: false, digits: 4 },
+  { key: 'loss_road', title: '路面损失 (train.road)', ylabel: 'Loss', section: 'train_loss', field: 'road', maximize: false, digits: 4 },
+  { key: 'loss_line_ce', title: '标线 CE (train.line_ce)', ylabel: 'Loss', section: 'train_loss', field: 'line_ce', maximize: false, digits: 4 },
+  { key: 'loss_line_tversky', title: '标线 Tversky (train.line_tversky)', ylabel: 'Loss', section: 'train_loss', field: 'line_tversky', maximize: false, digits: 4 },
+  { key: 'loss_line_cldice', title: '标线 clDice (train.line_cldice)', ylabel: 'Loss', section: 'train_loss', field: 'line_cldice', maximize: false, digits: 4 },
+  { key: 'loss_subclass', title: '子类损失 (train.subclass)', ylabel: 'Loss', section: 'train_loss', field: 'subclass', maximize: false, digits: 4 },
+  { key: 'loss_tangent', title: '方向场损失 (train.tangent)', ylabel: 'Loss', section: 'train_loss', field: 'tangent', maximize: false, digits: 4 },
+  { key: 'loss_symbol', title: '符号损失 (train.symbol)', ylabel: 'Loss', section: 'train_loss', field: 'symbol', maximize: false, digits: 4 },
+  { key: 'loss_kd', title: '蒸馏损失 (train.kd)', ylabel: 'Loss', section: 'train_loss', field: 'kd', maximize: false, digits: 4 }
+];
+const TR_COLORS = ['#2563eb', '#d97706', '#7c3aed', '#059669', '#db2777', '#0891b2', '#dc2626', '#65a30d'];
+
+let trRuns = [];
+let trSelected = [];
+let trHistoryCache = {};
+let trPollTimer = null;
+let trPollPaused = false;
+let trStarted = false;
+let trRenderSeq = 0;
+
+function ensureTrainingStarted() {
+  if (trStarted) { refreshRuns(false); return; }
+  trStarted = true;
+  restoreLedgerState();
+  refreshRuns(false);
+  startPolling();
+}
+
+function startPolling() {
+  stopPolling();
+  trPollTimer = setInterval(() => refreshRuns(false), TR_POLL_MS);
+  trPollPaused = false;
+  document.getElementById('pollToggleBtn').innerText = '暂停轮询';
+  document.getElementById('pollToggleBtn').classList.remove('active');
+  document.getElementById('trainPollHint').innerText = '每 10 秒自动轮询';
+}
+function stopPolling() {
+  if (trPollTimer) { clearInterval(trPollTimer); trPollTimer = null; }
+}
+function togglePolling() {
+  if (trPollPaused) { startPolling(); return; }
+  stopPolling();
+  trPollPaused = true;
+  document.getElementById('pollToggleBtn').innerText = '继续轮询';
+  document.getElementById('pollToggleBtn').classList.add('active');
+  document.getElementById('trainPollHint').innerText = '已暂停轮询（可手动刷新）';
+}
+
+function fmtNum(v, digits) {
+  if (v === null || v === undefined || Number.isNaN(v)) return '-';
+  return Number(v).toFixed(digits === undefined ? 4 : digits);
+}
+function fmtTime(iso) {
+  if (!iso) return '-';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function refreshRuns(manual) {
+  try {
+    const r = await fetch('/api/training/runs');
+    if (!r.ok) throw new Error('训练记录读取失败 (HTTP ' + r.status + ')');
+    const d = await r.json();
+    trRuns = Array.isArray(d) ? d : (Array.isArray(d.runs) ? d.runs : []);
+    reconcileSelection();
+    renderStatusBar();
+    renderRunTable();
+    await renderCharts();
+    if (manual) flashHint('已手动刷新 ' + new Date().toLocaleTimeString());
+  } catch (e) {
+    document.getElementById('trainStatusText').innerText = '训练记录读取失败：' + e.message;
+    document.getElementById('trainPulse').className = 'pulse-dot failed';
+  }
+}
+function flashHint(msg) {
+  const el = document.getElementById('chartHint');
+  el.innerText = msg;
+  setTimeout(() => { if (el.innerText === msg) el.innerText = '指标来自 train_history.json 内部验证集；勾选左侧 run 可叠加。'; }, 4000);
+}
+
+function reconcileSelection() {
+  const names = new Set(trRuns.filter(r => r.has_history !== false).map(r => r.run_name));
+  trSelected = trSelected.filter(n => names.has(n));
+  if (trSelected.length === 0 && trRuns.length > 0) {
+    const newest = trRuns.find(r => r.has_history !== false);
+    if (newest) trSelected = [newest.run_name];
+  }
+}
+
+function renderStatusBar() {
+  const running = trRuns.filter(r => r.status === 'running');
+  const pulse = document.getElementById('trainPulse');
+  const text = document.getElementById('trainStatusText');
+  if (running.length > 0) {
+    pulse.className = 'pulse-dot running';
+    const lead = running[0];
+    const prog = lead.current_epoch + '/' + (lead.target_epochs || '?');
+    text.innerHTML = `正在训练：<b>${escapeHtml(lead.run_name)}</b>（epoch ${escapeHtml(prog)}`
+      + (running.length > 1 ? `，另有 ${running.length - 1} 个任务在跑` : '') + '）';
+  } else {
+    const failed = trRuns.filter(r => r.status === 'failed').length;
+    pulse.className = 'pulse-dot ' + (failed > 0 ? 'failed' : 'idle');
+    text.innerText = `当前没有正在训练的任务 · 共 ${trRuns.length} 条记录`
+      + (failed > 0 ? `（${failed} 条失败）` : '');
+  }
+}
+
+function renderRunTable() {
+  const tb = document.getElementById('runTableBody');
+  if (!trRuns.length) {
+    tb.innerHTML = '<tr><td colspan="14" style="color:var(--muted);">data/road_perception_models 下没有找到训练记录（无 train_history.json）</td></tr>';
+    syncSelectAllBox();
+    renderCountBadge();
+    return;
+  }
+  tb.innerHTML = trRuns.map(r => {
+    const sel = trSelected.includes(r.run_name);
+    const noHist = r.has_history === false;
+    const statusCls = noHist ? 'none' : (r.status || 'done');
+    const statusTxt = noHist ? '无记录' : ({ running: '训练中', done: '已完成', failed: '失败' }[r.status] || r.status);
+    const prog = r.target_epochs ? `${r.current_epoch || 0}/${r.target_epochs}` : (r.current_epoch || 0);
+    const dual = r.dual_head ? ' <span class="pill done" title="双通道 (line + symbol)">dual</span>' : '';
+    const canLoad = !!r.has_best_pt;
+    const loadTip = canLoad ? '加载该 run 的 best.pt 到识别页' : '该 run 目录下没有 best.pt';
+    const bestEp = (r.best_epoch === null || r.best_epoch === undefined || noHist)
+      ? '-' : String(r.best_epoch);
+    const secEp = (r.last_epoch_sec === null || r.last_epoch_sec === undefined || noHist)
+      ? '-' : Number(r.last_epoch_sec).toFixed(1);
+    const minTot = (r.total_elapsed_s === null || r.total_elapsed_s === undefined || noHist)
+      ? '-' : (Number(r.total_elapsed_s) / 60).toFixed(1);
+    const runTitle = [r.run_name, r.mode ? `mode=${r.mode}` : null,
+                      (r.seed === null || r.seed === undefined) ? null : `seed=${r.seed}`,
+                      r.backbone ? `backbone=${r.backbone}` : null,
+                      (r.n_epochs === null || r.n_epochs === undefined) ? null : `n_epochs=${r.n_epochs}`]
+                     .filter(Boolean).join(' · ');
+    return `<tr class="${sel ? 'sel' : ''}">
+      <td><input type="checkbox" ${sel ? 'checked' : ''} ${noHist ? 'disabled' : ''}
+           onchange="toggleRun('${escapeHtml(r.run_name)}', this.checked)" /></td>
+      <td class="run-cell" title="${escapeHtml(runTitle)}">
+        <span class="run-name">${escapeHtml(r.run_name)}</span>${dual}</td>
+      <td><span class="pill ${statusCls}">${escapeHtml(statusTxt)}</span></td>
+      <td>${escapeHtml(String(prog))}</td>
+      <td>${fmtNum(r.best_line_iou)}</td>
+      <td>${fmtNum(r.best_road_iou)}</td>
+      <td>${r.best_symbol_iou === null || r.best_symbol_iou === undefined ? '-' : fmtNum(r.best_symbol_iou)}</td>
+      <td>${r.best_subclass_iou === null || r.best_subclass_iou === undefined ? '-' : fmtNum(r.best_subclass_iou)}</td>
+      <td>${r.best_line_precision === null || r.best_line_precision === undefined ? '-' : fmtNum(r.best_line_precision)}</td>
+      <td>${r.best_selection_score === null || r.best_selection_score === undefined ? '-' : fmtNum(r.best_selection_score)}</td>
+      <td class="num">${bestEp}</td>
+      <td class="num">${secEp}</td>
+      <td class="num">${minTot}</td>
+      <td><button class="cell-btn" title="${loadTip}" ${canLoad ? '' : 'disabled'}
+           onclick="loadCustomModel('${escapeHtml(r.run_name)}')">加载</button></td>
+    </tr>`;
+  }).join('');
+  syncSelectAllBox();
+  renderCountBadge();
+}
+
+/* 全选 / 全不选：只作用于有训练记录的 run（无 record 的行本来就是 disabled，
+   把它们算进"全选"会让框勾上却勾不动，属于自相矛盾的 UI）。 */
+function selectableRunNames() {
+  return trRuns.filter(r => r.has_history !== false).map(r => r.run_name);
+}
+function toggleSelectAll(checked) {
+  if (checked) {
+    trSelected = selectableRunNames();
+  } else {
+    trSelected = [];
+  }
+  renderRunTable();
+  renderCharts();
+}
+function syncSelectAllBox() {
+  const box = document.getElementById('selectAllRuns');
+  if (!box) return;
+  const names = selectableRunNames();
+  const selCount = names.filter(n => trSelected.includes(n)).length;
+  box.checked = names.length > 0 && selCount === names.length;
+  box.indeterminate = selCount > 0 && selCount < names.length;
+  box.disabled = names.length === 0;
+}
+function renderCountBadge() {
+  const el = document.getElementById('runCountBadge');
+  if (!el) return;
+  const withHist = trRuns.filter(r => r.has_history !== false).length;
+  const sel = trSelected.length;
+  el.innerText = `共 ${trRuns.length} 条 · 有记录 ${withHist} · 已选 ${sel}`;
+  renderLedgerSummary();
+}
+
+/* 收起台账后表格看不见了，这行摘要是唯一还能看到的状态来源：
+   正在训练哪个 run / 到第几轮 / 已选几条。 */
+function renderLedgerSummary() {
+  const el = document.getElementById('ledgerSummary');
+  if (!el) return;
+  const running = trRuns.filter(r => r.status === 'running');
+  const parts = [];
+  if (running.length) {
+    parts.push('训练中：' + running.map(r => {
+      const prog = r.target_epochs ? ` ${r.current_epoch || 0}/${r.target_epochs}` : '';
+      return r.run_name + prog;
+    }).join('、'));
+  } else {
+    parts.push('当前没有正在训练的任务');
+  }
+  if (trSelected.length) parts.push(`已选 ${trSelected.length} 条`);
+  el.innerText = parts.join(' · ');
+}
+
+/* 折叠状态存 localStorage：刷新页面时保持用户的选择。 */
+function toggleLedger(force) {
+  const body = document.getElementById('ledgerBody');
+  const btn = document.getElementById('ledgerCollapseBtn');
+  if (!body || !btn) return;
+  const collapsed = (force === undefined)
+    ? !body.classList.contains('collapsed')
+    : !!force;
+  body.classList.toggle('collapsed', collapsed);
+  btn.innerText = collapsed ? '展开台账' : '收起台账';
+  btn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+  try { localStorage.setItem('trLedgerCollapsed', collapsed ? '1' : '0'); } catch (e) { /* 隐私模式忽略 */ }
+  // 收起/展开能改变图表区高度，画布需要重算尺寸
+  renderCharts();
+}
+
+function restoreLedgerState() {
+  let collapsed = false;
+  try { collapsed = localStorage.getItem('trLedgerCollapsed') === '1'; } catch (e) { /* ignore */ }
+  if (collapsed) toggleLedger(true);
+}
+
+function toggleRun(name, checked) {
+  if (checked) {
+    if (!trSelected.includes(name)) trSelected.push(name);
+  } else {
+    trSelected = trSelected.filter(n => n !== name);
+  }
+  renderRunTable();
+  renderCharts();
+}async function fetchHistory(name) {
+  if (trHistoryCache[name]) return trHistoryCache[name];
+  const r = await fetch('/api/training/history?run=' + encodeURIComponent(name));
+  if (!r.ok) {
+    let detail = 'HTTP ' + r.status;
+    try { const d = await r.json(); if (d.detail) detail = d.detail; } catch (err) { /* 非 JSON 错误体 */ }
+    throw new Error(detail);
+  }
+  const d = await r.json();
+  trHistoryCache[name] = d;
+  return d;
+}
+
+function seriesOf(hist, spec) {
+  const xs = [], ys = [];
+  const eps = (hist && hist.epochs) || [];
+  for (const rec of eps) {
+    const bucket = spec.section === 'train_loss' ? rec.train_loss : rec.val;
+    if (bucket && bucket[spec.field] !== null && bucket[spec.field] !== undefined) {
+      xs.push(rec.epoch);
+      ys.push(Number(bucket[spec.field]));
+    }
+  }
+  return { xs, ys };
+}
+
+/* 只保留"该组 run 里至少有一条真有这个量"的卡片。
+   历史臂没有 symbol / empty_line_rate / kd，若不过滤就会渲染出一排
+   "该组 run 无此指标数据"的废卡，把真正有数据的图挤下去。 */
+function specsWithData(histories) {
+  return TR_CHART_SPECS.filter(spec =>
+    histories.some(h => seriesOf(h, spec).xs.length > 0));
+}
+
+async function renderCharts() {
+  const grid = document.getElementById('chartGrid');
+  const seq = ++trRenderSeq;
+  if (!trSelected.length) {
+    grid.innerHTML = '<div class="chart-empty">还没有选中 run。左侧勾选至少一条有训练记录的 run。</div>';
+    return;
+  }
+  const loaded = [];
+  const errors = [];
+  for (const name of trSelected) {
+    try { loaded.push({ name, hist: await fetchHistory(name) }); }
+    catch (e) { errors.push(name + '：' + e.message); }
+  }
+  if (seq !== trRenderSeq) return;  // 期间又有新的渲染请求，丢弃本次
+  if (!loaded.length) {
+    grid.innerHTML = `<div class="chart-empty">曲线加载失败：${escapeHtml(errors.join('；'))}</div>`;
+    return;
+  }
+  const specs = specsWithData(loaded.map(e => e.hist));
+  grid.innerHTML = specs.map(spec =>
+    `<div class="chart-card" id="card_${spec.key}">
+       <div class="chart-title">${escapeHtml(spec.title)}</div>
+       <canvas id="cv_${spec.key}" height="218"></canvas>
+       <div class="chart-tip" id="tip_${spec.key}"></div>
+     </div>`).join('');
+  specs.forEach(spec => drawChart(spec, loaded));
+  if (errors.length) flashHint('部分 run 加载失败：' + errors.join('；'));
+}
+
+function niceRange(lo, hi) {
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
+  if (hi - lo < 1e-9) { hi = lo + Math.max(Math.abs(lo) * 0.08, 0.02); lo = lo - Math.max(Math.abs(lo) * 0.08, 0.02); }
+  const pad = (hi - lo) * 0.1;
+  return [lo - pad, hi + pad];
+}
+
+function drawChart(spec, loaded) {
+  const canvas = document.getElementById('cv_' + spec.key);
+  const card = document.getElementById('card_' + spec.key);
+  const tip = document.getElementById('tip_' + spec.key);
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 520;
+  const cssH = 218;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const padL = 52, padR = 12, padT = 12, padB = 30;
+  const plotW = Math.max(10, cssW - padL - padR);
+  const plotH = Math.max(10, cssH - padT - padB);
+
+  const series = loaded.map((entry, i) => ({
+    name: entry.name,
+    color: TR_COLORS[i % TR_COLORS.length],
+    ...seriesOf(entry.hist, spec)
+  })).filter(s => s.xs.length > 0);
+
+  if (!series.length) {
+    ctx.fillStyle = '#6b7280';
+    ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('该组 run 无此指标数据', cssW / 2, cssH / 2);
+    return;
+  }
+
+  let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
+  series.forEach(s => {
+    s.xs.forEach(x => { if (x < xMin) xMin = x; if (x > xMax) xMax = x; });
+    s.ys.forEach(y => { if (y < yMin) yMin = y; if (y > yMax) yMax = y; });
+  });
+  if (xMin === xMax) { xMin -= 1; xMax += 1; }
+  const [yLo, yHi] = (spec.section === 'val' && spec.field.endsWith('_iou'))
+    ? [Math.max(-0.02, yMin - (yMax - yMin) * 0.12 - 0.01), Math.min(1.04, yMax + (yMax - yMin) * 0.12 + 0.01)]
+    : niceRange(yMin, yMax);
+  const xOf = x => padL + (x - xMin) / (xMax - xMin) * plotW;
+  const yOf = y => padT + (1 - (y - yLo) / (yHi - yLo)) * plotH;
+
+  // 网格 + 坐标轴
+  ctx.strokeStyle = 'rgba(227,230,236,1)';
+  ctx.lineWidth = 1;
+  ctx.font = '10.5px Consolas, "Segoe UI", sans-serif';
+  ctx.fillStyle = '#6b7280';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  const yTicks = 5;
+  for (let i = 0; i <= yTicks; i++) {
+    const v = yLo + (yHi - yLo) * i / yTicks;
+    const y = Math.round(yOf(v)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); ctx.stroke();
+    ctx.fillText(spec.field.endsWith('_iou') ? v.toFixed(2) : v.toFixed(3), padL - 7, y);
+  }
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  const xTicks = Math.min(8, Math.max(2, Math.floor(plotW / 70)));
+  for (let i = 0; i <= xTicks; i++) {
+    const v = xMin + (xMax - xMin) * i / xTicks;
+    const x = Math.round(xOf(v)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, padT + plotH); ctx.stroke();
+    ctx.fillText(String(Math.round(v)), x, padT + plotH + 7);
+  }
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.strokeRect(padL + 0.5, padT + 0.5, plotW, plotH);
+
+  // 每个 run 的选模最佳 epoch 竖虚线
+  series.forEach(s => {
+    const hist = loaded.find(e => e.name === s.name).hist;
+    const sel = seriesOf(hist, { section: 'val', field: 'selection_score' });
+    let bestEp = null;
+    if (sel.xs.length) {
+      let bi = 0;
+      for (let i = 1; i < sel.ys.length; i++) if (sel.ys[i] > sel.ys[bi]) bi = i;
+      bestEp = sel.xs[bi];
+    } else {
+      let bi = 0;
+      for (let i = 1; i < s.ys.length; i++) if (s.ys[i] > s.ys[bi]) bi = i;
+      bestEp = s.xs[bi];
+    }
+    ctx.save();
+    ctx.setLineDash([2, 4]);
+    ctx.strokeStyle = s.color + '66';
+    ctx.beginPath();
+    ctx.moveTo(xOf(bestEp), padT);
+    ctx.lineTo(xOf(bestEp), padT + plotH);
+    ctx.stroke();
+    ctx.restore();
+  });
+
+  // 折线 + 数据点
+  series.forEach(s => {
+    ctx.strokeStyle = s.color;
+    ctx.fillStyle = s.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    s.xs.forEach((x, i) => {
+      const px = xOf(x), py = yOf(s.ys[i]);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    s.xs.forEach((x, i) => {
+      ctx.beginPath();
+      ctx.arc(xOf(x), yOf(s.ys[i]), 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  });
+
+  // 图内图例（2026-11-21：全选后最多 13 条 run，单列纵向会溢出画布并压住曲线。
+  // 改成按可用宽度分栏的网格，并在文字后画一层半透明白底；超过 3 行时只画
+  // 与画布等高的行数，其余用 "+N" 收尾——图例是辅助信息，不该盖住数据。）
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.font = '11px "Segoe UI", "Microsoft YaHei", sans-serif';
+  const LEG_ROW_H = 14;
+  const LEG_COL_W = 128;
+  const legAvailW = Math.max(120, plotW - 16);
+  const legCols = Math.max(1, Math.floor(legAvailW / LEG_COL_W));
+  const legMaxRows = Math.max(1, Math.floor((plotH - 12) / LEG_ROW_H));
+  const legSlots = legCols * legMaxRows;
+  const legShown = series.length <= legSlots ? series : series.slice(0, Math.max(0, legSlots - 1));
+  const legRows = Math.ceil((legShown.length + (legShown.length < series.length ? 1 : 0)) / legCols);
+  const legW = Math.min(legAvailW, legCols * LEG_COL_W);
+  if (legShown.length) {
+    ctx.fillStyle = 'rgba(255,255,255,0.86)';
+    ctx.fillRect(padL + 4, padT + 3, legW + 10, legRows * LEG_ROW_H + 4);
+  }
+  legShown.forEach((s, i) => {
+    const col = i % legCols;
+    const row = Math.floor(i / legCols);
+    const lx = padL + 8 + col * LEG_COL_W;
+    const ly = padT + 5 + row * LEG_ROW_H;
+    ctx.fillStyle = s.color;
+    ctx.fillRect(lx, ly + 3, 9, 3);
+    ctx.fillStyle = '#334155';
+    let label = s.name;
+    if (label.length > 18) label = label.slice(0, 17) + '…';
+    ctx.fillText(label, lx + 13, ly);
+  });
+  if (legShown.length < series.length) {
+    const i = legShown.length;
+    const col = i % legCols;
+    const row = Math.floor(i / legCols);
+    ctx.fillStyle = '#6b7280';
+    ctx.fillText(`+${series.length - legShown.length} 条`, padL + 8 + col * LEG_COL_W, padT + 5 + row * LEG_ROW_H);
+  }
+
+  // 悬停读数：找最近 epoch，再按像素距离取最近的点
+  canvas.onmousemove = ev => {
+    const rect = canvas.getBoundingClientRect();
+    const mx = ev.clientX - rect.left;
+    const my = ev.clientY - rect.top;
+    if (mx < padL - 4 || mx > padL + plotW + 4 || my < padT - 4 || my > padT + plotH + 4) {
+      tip.style.display = 'none';
+      return;
+    }
+    const epochF = xMin + (mx - padL) / plotW * (xMax - xMin);
+    let best = null;
+    series.forEach(s => {
+      s.xs.forEach((x, i) => {
+        const dist = Math.abs(xOf(x) - mx) + Math.abs(yOf(s.ys[i]) - my) * 0.35;
+        if (!best || dist < best.dist) best = { dist, s, x, y: s.ys[i] };
+      });
+    });
+    if (!best) { tip.style.display = 'none'; return; }
+    const rows = [`<div style="color:#94a3b8;margin-bottom:3px;">Epoch ${best.x} · ${escapeHtml(spec.title)}</div>`];
+    series.forEach(s => {
+      const idx = s.xs.indexOf(best.x);
+      if (idx >= 0) {
+        rows.push(`<div class="tip-row"><span style="display:inline-block;width:9px;height:3px;background:${s.color};"></span>`
+          + `<span>${escapeHtml(s.name)}</span><b style="margin-left:6px;">${s.ys[idx].toFixed(spec.digits)}</b></div>`);
+      }
+    });
+    tip.innerHTML = rows.join('');
+    tip.style.display = 'block';
+    const tipW = tip.offsetWidth;
+    let tx = mx + 14;
+    if (tx + tipW > cssW - 6) tx = Math.max(4, mx - tipW - 14);
+    tip.style.left = tx + 'px';
+    tip.style.top = Math.max(4, my - 12) + 'px';
+  };
+  canvas.onmouseleave = () => { tip.style.display = 'none'; };
+}
+
+async function loadCustomModel(runName) {
+  try {
+    const r = await fetch('/api/model/load_custom', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_name: runName })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    // 关键：选中 custom，否则下一次识别会静默回落到 flagship
+    const opt = document.getElementById('customVariantOpt');
+    opt.disabled = false;
+    opt.innerText = `自定义：${d.run_name} (${d.backbone || '?'})`;
+    opt.value = 'custom';
+    document.getElementById('modelVariant').value = 'custom';
+    document.getElementById('modelStatus').innerText = d.model_info || ('Custom [' + d.run_name + ']');
+    switchPage('recog');
+    alert(`已加载 run「${d.run_name}」到识别页\nbackbone: ${d.backbone || '?'}\n权重: ${d.path}`);
+  } catch (e) {
+    alert('加载失败：' + e.message);
+  }
+}
+
+async function exportPlot(format) {
+  const btnPng = document.getElementById('exportPngBtn');
+  const btnSvg = document.getElementById('exportSvgBtn');
+  const meta = document.getElementById('exportMeta');
+  if (!trSelected.length) { alert('请先勾选至少一个 run'); return; }
+  btnPng.disabled = true; btnSvg.disabled = true;
+  meta.innerText = '正在调用 Matplotlib 渲染...';
+  try {
+    const r = await fetch('/api/training/export_plot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runs: trSelected, format: format })
+    });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    const wrap = document.getElementById('exportPreviewWrap');
+    const img = document.getElementById('exportPreviewImg');
+    if (format === 'png') {
+      img.src = d.data_uri;
+      img.style.display = 'block';
+    } else {
+      // SVG：浏览器可直接把 data URI 当图片渲染，矢量在页面内仍清晰
+      img.src = d.data_uri;
+      img.style.display = 'block';
+    }
+    wrap.style.display = 'block';
+    const link = document.getElementById('exportDownloadLink');
+    link.href = d.data_uri;
+    link.download = d.filename || ('training_' + format + '.' + format);
+    link.innerText = '下载 ' + (d.filename || ('training.' + format));
+    meta.innerText = `已生成 ${d.format.toUpperCase()}（${(d.size_bytes / 1024).toFixed(1)} KB）· ${d.rel_path}`;
+  } catch (e) {
+    meta.innerText = '导出失败：' + e.message;
+  } finally {
+    btnPng.disabled = false; btnSvg.disabled = false;
+  }
+}
+
 initSamples();
+applyHashRoute();
 </script>
 </body>
 </html>
@@ -322,29 +1256,61 @@ initSamples();
 def create_studio_app(
     cq_ckpt: Path | None = None,
     legacy_ckpt: Path = DEFAULT_LEGACY_CKPT,
+    models_dir: Path | None = None,
+    viz_dir: Path | None = None,
+    v3c_ckpt: Path | None = None,
+    v4_ckpt: Path | None = None,
 ) -> FastAPI:
     app = FastAPI(title="CQ-RoadNet Studio")
+    run_root = Path(models_dir) if models_dir is not None else DEFAULT_MODELS_DIR
+    viz_root = Path(viz_dir) if viz_dir is not None else DEFAULT_VIZ_DIR
     samples = _discover_builtin_samples()
     sample_map = {s["id"]: s for s in samples}
     flagship_ckpt = Path(cq_ckpt) if cq_ckpt is not None else default_flagship_ckpt()
+    # 可注入（与 cq_ckpt 同构），这样测试不必依赖本机是否存在那 103 MB 权重。
+    cn_v3c_ckpt = Path(v3c_ckpt) if v3c_ckpt is not None else DEFAULT_V3C_CKPT
+    cn_v4_ckpt = Path(v4_ckpt) if v4_ckpt is not None else DEFAULT_V4_CKPT
 
     state: dict[str, object] = {
         "flagship": None, "flagship_mtime": 0.0,
+        "v3c": None, "v3c_mtime": 0.0,
+        "v4": None, "v4_mtime": 0.0,
         "joint": None, "joint_mtime": 0.0,
         "fast": None, "fast_mtime": 0.0,
+        "custom": None, "custom_mtime": 0.0, "custom_path": None,
         "legacy": None,
     }
 
     def _ckpt_for(variant: str) -> tuple[str, Path]:
         """Resolve a dropdown value to (cache key, checkpoint path).
 
-        `stage8`/`flagship` are both the compliant Stage 8 model; `joint` is the
-        older RLMD-trained reference kept for side-by-side demos; `fast` is the
-        distilled runtime model. Each non-flagship arm falls back to the flagship
-        path when its file is absent, and shares the flagship cache slot in that
-        case -- the resolved weights are identical, so a separate entry would
-        just load the same file twice.
+        `stage8`/`flagship` are both the compliant Stage 8 model; `v3c` is the
+        CN-Road-V3c arm (best external line/night IoU of the round, but trained
+        with RLMD in the pool, so internal-research only -- it never becomes the
+        flagship); `v4` is the CN-Road-V4 arm, which added CeyMo symbol
+        supervision: it recovered arrows/crosswalks substantially (0.0803 ->
+        0.2062 and 0.4343 -> 0.4885) but still *missed* the frozen 0.25 / 0.50
+        acceptance thresholds, so it is kept for side-by-side inspection only and
+        is explicitly not accepted; `joint` is the older RLMD-trained reference
+        kept for side-by-side demos; `fast` is the distilled runtime model;
+        `custom` is whatever run the training dashboard last loaded (see
+        ``/api/model/load_custom``). Each non-flagship arm falls back to the
+        flagship path when its file is absent, and shares the flagship cache
+        slot in that case -- the resolved weights are identical, so a separate
+        entry would just load the same file twice.
         """
+        if variant == "custom":
+            custom_path = state.get("custom_path")
+            if custom_path:
+                resolved = Path(str(custom_path))
+                if resolved.is_file():
+                    return "custom", resolved
+            # custom 未加载或文件被删：显式回落，避免静默拿到别的模型名
+            return "flagship", flagship_ckpt
+        if variant == "v3c" and cn_v3c_ckpt.is_file():
+            return "v3c", cn_v3c_ckpt
+        if variant == "v4" and cn_v4_ckpt.is_file():
+            return "v4", cn_v4_ckpt
         if variant == "fast" and DEFAULT_FAST_CKPT.is_file():
             return "fast", DEFAULT_FAST_CKPT
         if variant == "joint" and DEFAULT_CQ_CKPT.is_file():
@@ -356,7 +1322,8 @@ def create_studio_app(
         cur_mtime = target_p.stat().st_mtime if target_p.is_file() else -1.0
         if state[key] is None or cur_mtime != state[f"{key}_mtime"]:
             if target_p.is_file():
-                state[key] = RoadRecognizer(checkpoint_path=target_p)
+                # C4 桥接：既有权重没有 symbol_head 时也要能载入（见函数 docstring）。
+                state[key] = _load_recognizer_tolerant(target_p)
             else:
                 state[key] = RoadRecognizer(
                     config=RoadPerceptionConfig(backbone="resnet18", fpn_channels=64, use_half=False),
@@ -386,6 +1353,241 @@ def create_studio_app(
         tag = (f"CQ-RoadNet [{arm}] ({rec.model.backbone_name}, "
                f"{rec.device.upper()})")
         return {"model_info": tag, "samples": [{"id": s["id"], "label": s["label"]} for s in cur_samples]}
+
+    # ------------------------------------------------------------------
+    # 训练总览与实时监控 API
+    # ------------------------------------------------------------------
+
+    def _scan_runs() -> list[dict]:
+        """扫描 ``<models_dir>/*/``（仅一层，绝不递归），按 mtime 倒序。
+
+        有 ``train_history.json`` 的目录解析出完整指标；没有历史的目录（实验
+        容器或中断的 run）也列出，但标 ``has_history=False`` 由前端显示"无记录"，
+        这样一条坏记录不会让其它 run 消失。
+        """
+        curves = _curves()
+        found: list[tuple[float, Path]] = []
+        if run_root.is_dir():
+            for entry_path in run_root.iterdir():
+                if not entry_path.is_dir():
+                    continue
+                hist_path = entry_path / "train_history.json"
+                stamp = hist_path.stat().st_mtime if hist_path.is_file() else entry_path.stat().st_mtime
+                found.append((stamp, entry_path))
+        found.sort(key=lambda item: item[0], reverse=True)
+
+        runs: list[dict] = []
+        for mtime, run_dir in found:
+            run_name = run_dir.name
+            hist_path = run_dir / "train_history.json"
+            best_pt = run_dir / "best.pt"
+            has_history = hist_path.is_file()
+            entry: dict = {
+                "run_name": run_name,
+                "status": "done",
+                "backbone": None,
+                "dual_head": False,
+                "current_epoch": 0,
+                "target_epochs": None,
+                "best_line_iou": None,
+                "best_road_iou": None,
+                "best_symbol_iou": None,
+                # 2026-11-21 台账扩容：归一化层早就算出了这些量，只是没透传。
+                # 全部来自 train_history.json 的既有字段，不引入新测量口径，
+                # 因此不与 Stage 6/7/8 的历史数字冲突。
+                "n_epochs": None,
+                "best_epoch": None,
+                "best_epoch_metric": None,
+                "best_selection_score": None,
+                "best_subclass_iou": None,
+                "best_line_precision": None,
+                "mean_empty_line_rate": None,
+                "last_epoch_sec": None,
+                "total_elapsed_s": None,
+                "metrics": None,
+                "mode": None,
+                "seed": None,
+                "has_best_pt": best_pt.is_file(),
+                "has_history": has_history,
+                "updated_at": _iso_mtime(hist_path.stat().st_mtime if has_history else mtime),
+            }
+            if not has_history:
+                # 无训练记录：状态字段保持三值契约里的 done，靠 has_history 区分，
+                # 不伪造指标（best_* 一律 None）。
+                runs.append(entry)
+                continue
+            parsed: dict | None = None
+            try:
+                parsed = curves.load_run(run_root, run_name)
+            except (OSError, ValueError) as exc:
+                # 坏文件不隐藏：标成 failed 并给出原因（不吞异常）。
+                entry["status"] = "failed"
+                entry["error"] = f"{type(exc).__name__}: {exc}"
+            if parsed is not None:
+                entry.update({
+                    "status": parsed["status"],
+                    "backbone": parsed["backbone"],
+                    "dual_head": parsed["dual_head"],
+                    "current_epoch": parsed["current_epoch"],
+                    "target_epochs": parsed["target_epochs"],
+                    "updated_at": parsed["updated_at"] or entry["updated_at"],
+                })
+                for metric_key, field in (
+                    ("line_iou", "best_line_iou"),
+                    ("road_iou", "best_road_iou"),
+                    ("symbol_iou", "best_symbol_iou"),
+                    ("subclass_macro_iou", "best_subclass_iou"),
+                    ("line_precision", "best_line_precision"),
+                ):
+                    _, values = curves.extract_pairs(parsed, "val", metric_key)
+                    entry[field] = max(values) if values else None
+                entry["n_epochs"] = parsed["n_epochs"]
+                entry["best_selection_score"] = parsed["best_selection_score"]
+                entry["metrics"] = parsed["metrics"]
+                best_ep, best_key = curves.best_epoch_of(parsed)
+                entry["best_epoch"] = best_ep
+                entry["best_epoch_metric"] = best_key
+                # 每 epoch 耗时取最后一条有记录的 sec（前期含 CUDA 预热，不具代表性）。
+                secs = [rec["sec"] for rec in parsed["records"]
+                        if rec.get("sec") is not None]
+                entry["last_epoch_sec"] = round(secs[-1], 1) if secs else None
+                entry["total_elapsed_s"] = (
+                    round(sum(secs), 1) if secs else None)
+                _, empty_vals = curves.extract_pairs(
+                    parsed, "val", "empty_line_rate")
+                entry["mean_empty_line_rate"] = (
+                    round(sum(empty_vals) / len(empty_vals), 4)
+                    if empty_vals else None)
+                entry["mode"] = parsed.get("mode")
+                entry["seed"] = parsed.get("seed")
+            runs.append(entry)
+        return runs
+
+    @app.get("/api/training/runs")
+    def api_training_runs() -> list[dict]:
+        return _scan_runs()
+
+    @app.get("/api/training/history")
+    def api_training_history(run: str = ""):
+        try:
+            run_name = _safe_run_name(run)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        curves = _curves()
+        try:
+            parsed = curves.load_run(run_root, run_name)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "run_name": parsed["run_name"],
+            "status": parsed["status"],
+            "backbone": parsed["backbone"],
+            "dual_head": parsed["dual_head"],
+            "current_epoch": parsed["current_epoch"],
+            "target_epochs": parsed["target_epochs"],
+            "best_selection_score": parsed["best_selection_score"],
+            "updated_at": parsed["updated_at"] or _iso_mtime(parsed["mtime"]),
+            "source_key": parsed["source_key"],
+            "metrics": parsed["metrics"],
+            "has_symbol_iou": parsed["has_symbol_iou"],
+            "epochs": parsed["records"],
+        }
+
+    @app.post("/api/training/export_plot")
+    def api_training_export_plot(req: ExportPlotRequest):
+        fmt = (req.format or "png").strip().lower()
+        if fmt not in ("png", "svg"):
+            raise HTTPException(status_code=400, detail="format 只支持 png 或 svg")
+        if not req.runs:
+            raise HTTPException(status_code=400, detail="runs 不能为空")
+        curves = _curves()
+        names: list[str] = []
+        for raw in req.runs:
+            try:
+                names.append(_safe_run_name(raw))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        entries: list[tuple[str, dict]] = []
+        for name in names:
+            try:
+                parsed = curves.load_run(run_root, name)
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            entries.append((parsed["run_name"], parsed))
+
+        joined = "_".join(names)
+        if len(joined) <= 80:
+            stem = joined
+        else:
+            # 确定性短名：PYTHONHASHSEED 随机化后内置 hash() 每次进程都不同，
+            # 会让同名导出产生无法复现的文件名，所以用 sha1。
+            digest = hashlib.sha1("|".join(names).encode("utf-8")).hexdigest()[:10]
+            stem = f"{joined[:50]}_{digest}"
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"training_{stem}_{stamp}.{fmt}"
+        out_path = viz_root / filename
+        try:
+            fig = curves.build_comparison_figure(entries, single_run=len(entries) == 1)
+            curves.save_figure(fig, out_path, fmt=fmt, dpi=210)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=500, detail=f"绘图失败: {exc}") from exc
+
+        payload = out_path.read_bytes()
+        mime = "image/png" if fmt == "png" else "image/svg+xml"
+        data_uri = f"data:{mime};base64," + base64.b64encode(payload).decode("ascii")
+        try:
+            rel_path = out_path.relative_to(ROOT).as_posix()
+        except ValueError:
+            rel_path = str(out_path)
+        return {
+            "format": fmt,
+            "filename": filename,
+            "rel_path": rel_path,
+            "abs_path": str(out_path),
+            "size_bytes": len(payload),
+            "runs": names,
+            "data_uri": data_uri,
+        }
+
+    @app.post("/api/model/load_custom")
+    def api_model_load_custom(req: LoadCustomRequest):
+        try:
+            run_name = _safe_run_name(req.run_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        ckpt = run_root / run_name / "best.pt"
+        if not ckpt.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"run {run_name!r} 没有 best.pt: {ckpt}",
+            )
+        # 先在不改 state 的前提下加载成功，再写入 —— 坏权重不会把面板弄挂。
+        try:
+            recognizer = _load_recognizer_tolerant(ckpt)
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"加载 {ckpt.name} 失败: {type(exc).__name__}: {exc}",
+            ) from exc
+        state["custom"] = recognizer
+        state["custom_path"] = str(ckpt)
+        state["custom_mtime"] = ckpt.stat().st_mtime
+        return {
+            "run_name": run_name,
+            "variant": "custom",
+            "backbone": recognizer.model.backbone_name,
+            "fpn_channels": recognizer.model.fpn_channels,
+            "param_count": int(sum(p.numel() for p in recognizer.model.parameters())),
+            "size_bytes": ckpt.stat().st_size,
+            "path": str(ckpt),
+            "device": recognizer.device,
+            "model_info": f"CQ-RoadNet [{run_name}] ({recognizer.model.backbone_name}, {recognizer.device.upper()})",
+        }
 
     @app.post("/api/recognize")
     async def api_recognize(
@@ -425,6 +1627,13 @@ def create_studio_app(
             rgb = cv2.resize(rgb, (int(round(rgb.shape[1] * sc)), int(round(rgb.shape[0] * sc))), interpolation=cv2.INTER_AREA)
 
         rec = _ensure_cq_loaded(model_variant)
+        # 回报**实际服务这次推理**的权重目录。之前 modelStatus 只在页面初始化时
+        # 写一次旗舰名，切到别的档位后仍然显示 Stage-8，等于把结果挂到错的臂上。
+        served_key, served_ckpt = _ckpt_for(model_variant)
+        served_arm = (served_ckpt.parent.name if served_ckpt.is_file()
+                      else "no-checkpoint")
+        model_info = (f"CQ-RoadNet [{served_arm}] "
+                      f"({rec.model.backbone_name}, {rec.device.upper()})")
         eff_long_side = 512 if (model_variant == "fast" and int(long_side) == 768) else int(long_side)
         rec.config = RoadPerceptionConfig(
             backbone=rec.model.backbone_name,
@@ -456,6 +1665,9 @@ def create_studio_app(
             "quad_b64": _encode_png_b64(qd),
             "legacy_b64": _encode_png_b64(leg_vis),
             "perception": out.digest(),
+            "model_info": model_info,
+            "model_arm": served_arm,
+            "model_variant": served_key,
         }
 
     return app
