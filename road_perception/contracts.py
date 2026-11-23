@@ -51,6 +51,9 @@ LONGITUDINAL_SUBCLASS_IDS = frozenset((
     SUB_DASHED_YELLOW,
 ))
 
+#: 面状/符号标线子类（斑马线·停止线·导向箭头·地面文字），与纵向车道边界线解耦监督。
+SYMBOL_SUBCLASS_IDS = frozenset((SUB_CROSSWALK_STOP, SUB_ARROW_SYMBOL))
+
 IGNORE_INDEX = 255
 
 STATUS_MEASURED = "measured"
@@ -73,11 +76,16 @@ def subclass_color_and_style(sub_id: int) -> tuple[str, str, bool]:
 
 @dataclass(frozen=True)
 class SampleQualification:
-    """单样本各监督通道的可信资格凭证。"""
+    """单样本各监督通道的可信资格凭证。
+
+    字段顺序是契约的一部分：``symbol`` 放在 ``subclass`` **之后**并带默认值，
+    保证所有旧的位置参数/关键字参数调用保持有效。
+    """
 
     road: str = STATUS_UNKNOWN
     line: str = STATUS_UNKNOWN
     subclass: str = STATUS_UNKNOWN
+    symbol: str = STATUS_UNKNOWN
     domain: str = "unknown"
     source_id: str = ""
 
@@ -90,11 +98,20 @@ class SampleQualification:
         return self.line == STATUS_MEASURED
 
     @property
+    def has_symbol(self) -> bool:
+        return self.symbol == STATUS_MEASURED
+
+    @property
     def has_subclass(self) -> bool:
         return self.subclass == STATUS_MEASURED
 
     def mask_tuple(self) -> tuple[bool, bool, bool]:
+        """旧 3 通道资格掩码 ``(road, line, subclass)``，语义与顺序保持不变。"""
         return (self.has_road, self.has_line, self.has_subclass)
+
+    def mask_tuple4(self) -> tuple[bool, bool, bool, bool]:
+        """4 通道资格掩码 ``(road, line, symbol, subclass)``（symbol 固定在索引 2）。"""
+        return (self.has_road, self.has_line, self.has_symbol, self.has_subclass)
 
 
 @dataclass(frozen=True)
@@ -118,6 +135,33 @@ class RoadPerceptionConfig:
     group_dashed_lanes: bool = True
     max_metric_sigma_m: float = 0.65
     enable_vp_compensation: bool = True
+    # 符号头域外饱和熔断（C5-Rev，2026-11-22 裁决）。符号头只在 RLMD/BDD 上
+    # 拿到过真值；comma10k 的 symbol 通道是 IGNORE_INDEX（裁决 #4），所以它在
+    # 没见过的路面上会把 77%~80% 的像素判成斑马线/箭头（实测 comma 封存集
+    # 200 帧：V1 0.8035 / V2 0.7698，同域 line 头只有 0.005）。单帧符号前景
+    # 占比超过该阈值即判定出分布：不把符号叠加进 line 通道，整帧标高不确定。
+    #
+    # 2026-11-22 第二版裁决：0.35 → 0.05。0.35 会漏掉 3/200 帧，而这三帧
+    # 合计贡献约 22 万假阳性像素（00013_f 单帧 9.8 万、TP=0），V2 的 comma
+    # line IoU 因此只有 0.2558；收到 0.05 后升到 0.4791，五门全过。
+    # symbol_frac 分布（同批复测）：comma 中位数 0.9406，BDD 中位数 0.0
+    # p95 0.0022，RLMD p95 0.0451——域内代价可忽略（RLMD crosswalk 0.4490
+    # → 0.4481）。注意 V1 在 BDD 有 20/200 帧过 0.05（V2 只有 1/200），
+    # 所以这个默认值是按 V2/V3 谱系调的，换臂必须重测。
+    symbol_saturation_frac: float = 0.05
+
+    # 悬空路面碎片过滤（V4-post，2026-11-23）。
+    # 只做绝对面积过滤（0.4% * H * W）时，夜间/立交场景会把远处天空暗区、
+    # 仪表台、广告牌等孤立块保留成"路面"，在实拍图上留下明显的绿色孤岛。
+    # 这里再加一道**相对主路面**的约束：面积小于
+    # 「最大连通域面积 × road_fragment_min_rel_area」的分量丢弃。
+    #
+    # 取值 0.05 的来由（`scripts/diag_road_fragments.py` 在 4 张实拍图上实测）：
+    # 真实近处路面被车道线切断后会剩下主路面的 9.83%（夜景大箭头那张），
+    # 因此阈值**必须低于 0.098**，否则会砍掉真实路面。0.05 只清 <5% 的孤岛。
+    # 设得过高的代价比留一点孤岛更严重——这条已在单测里钉住。
+    # 设为 0.0 即完全关闭，逐位保持旧行为。
+    road_fragment_min_rel_area: float = 0.05
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -182,6 +226,12 @@ class RoadPerceptionOutput:
     estimated_yaw_delta_rad: float = 0.0
     timing_ms: dict[str, float] = field(default_factory=dict)
     meta: dict = field(default_factory=dict)
+    #: ``line_head`` 前景概率（训练目标仍是 lane ∪ symbol 并集，故不是纯纵向线）。
+    #: 纯旧权重或无符号头时为 ``None``。
+    lane_prob: np.ndarray | None = None
+    #: ``symbol_head`` 的**符号**前景概率（斑马线·停止线·箭头）；无符号头时为 ``None``。
+    #: 注意 ``line_prob`` 是二者融合后的并集（``max``），与这两个解耦通道不同。
+    symbol_prob: np.ndarray | None = None
 
     @property
     def lane_instances(self) -> list[MarkingInstance]:

@@ -81,6 +81,8 @@ class ChannelQualifiedRoadLoss(nn.Module):
         w_line_cldice: float = 0.4,
         w_subclass: float = 0.85,
         w_tangent: float = 0.25,
+        w_symbol_ce: float = 1.0,
+        w_symbol_tversky: float = 0.8,
         line_pos_weight: float = 1.35,
         tversky_alpha: float = 0.55,
         tversky_beta: float = 0.45,
@@ -93,6 +95,8 @@ class ChannelQualifiedRoadLoss(nn.Module):
         self.w_line_cldice = float(w_line_cldice)
         self.w_subclass = float(w_subclass)
         self.w_tangent = float(w_tangent)
+        self.w_symbol_ce = float(w_symbol_ce)
+        self.w_symbol_tversky = float(w_symbol_tversky)
         self.tversky_alpha = float(tversky_alpha)
         self.tversky_beta = float(tversky_beta)
         self.ohem_keep_frac = float(ohem_keep_frac)
@@ -126,7 +130,11 @@ class ChannelQualifiedRoadLoss(nn.Module):
         return F.cross_entropy(lg, tg, weight=w, ignore_index=IGNORE_INDEX)
 
     def _line_terms(
-        self, logits: torch.Tensor, target: torch.Tensor, qual: torch.Tensor
+        self,
+        logits: torch.Tensor,
+        target: torch.Tensor,
+        qual: torch.Tensor,
+        compute_cldice: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         zero = logits.sum() * 0.0
         if not bool(qual.any()):
@@ -158,10 +166,12 @@ class ChannelQualifiedRoadLoss(nn.Module):
         if float(t.sum().detach()) < _EPS:
             # 纯背景/无标线样本：直接压制假阳性激活概率
             tversky = fp / val_f.sum().clamp_min(1.0)
-            cldice = zero
-            return ce, tversky, cldice
+            return ce, tversky, zero
 
         tversky = 1.0 - tp / (tp + self.tversky_alpha * fp + self.tversky_beta * fn + _EPS)
+        if not compute_cldice:
+            # 面状符号（斑马线/停止线/箭头）没有拓扑骨架语义，跳过 soft-skeleton 省算力
+            return ce, tversky, zero
         skel_p = soft_skeleton(p, iters=3)
         skel_t = soft_skeleton(t, iters=3)
         sp, st = skel_p.sum(), skel_t.sum()
@@ -210,7 +220,24 @@ class ChannelQualifiedRoadLoss(nn.Module):
         targets: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, dict[str, float]]:
         q = targets["qual_mask"].to(dtype=torch.bool, device=outputs["line_logits"].device)
-        q_road, q_line, q_sub = q[:, 0], q[:, 1], q[:, 2]
+        # C1：3 宽为旧契约 (road, line, subclass)；4 宽为 (road, line, symbol, subclass)。
+        # symbol 插在索引 2，若把 4 宽错当 3 宽解包，subclass 损失会在 symbol 门上
+        # 计算且 loss 照样下降——必须显式断言，绝不静默。
+        assert q.shape[1] in (3, 4), (
+            f"qual_mask 必须是 3 或 4 通道 (road,line[,symbol],subclass)，实得 {tuple(q.shape)}"
+        )
+        if q.shape[1] not in (3, 4):
+            # ``python -O`` / ``PYTHONOPTIMIZE`` 会剥离上面的 assert；这条兜底
+            # 保证 C1 描述的静默错位解包在任何运行模式下都不会发生。
+            raise ValueError(
+                "qual_mask 必须是 3 或 4 通道 (road,line[,symbol],subclass)，"
+                f"实得 {tuple(q.shape)}"
+            )
+        if q.shape[1] == 3:
+            q_road, q_line, q_sub = q[:, 0], q[:, 1], q[:, 2]
+            q_sym = None
+        else:
+            q_road, q_line, q_sym, q_sub = q[:, 0], q[:, 1], q[:, 2], q[:, 3]
 
         l_road = self._road_term(outputs["road_logits"], targets["road"], q_road)
         l_lce, l_tv, l_cld = self._line_terms(outputs["line_logits"], targets["line"], q_line)
@@ -219,6 +246,23 @@ class ChannelQualifiedRoadLoss(nn.Module):
         )
         l_tan = self._tangent_term(outputs["tangent"], targets["line"], q_line)
 
+        symbol_zero = outputs["line_logits"].sum() * 0.0
+        symbol_supervised = q_sym is not None and "symbol" in targets
+        if symbol_supervised and "symbol_logits" not in outputs:
+            # 4 宽掩码 + symbol 真值却拿不到符号头：宁可 KeyError，也不能静默
+            # 跳过符号监督（否则 loss 照样下降，符号头永远不训练）。
+            raise KeyError(
+                "targets 含 symbol 且 qual_mask 为 4 宽，但模型输出缺少 "
+                "'symbol_logits'：符号头未接入或 outputs 来自旧模型。"
+            )
+        if symbol_supervised:
+            l_sce, l_stv, _ = self._line_terms(
+                outputs["symbol_logits"], targets["symbol"], q_sym, compute_cldice=False
+            )
+            l_sym = self.w_symbol_ce * l_sce + self.w_symbol_tversky * l_stv
+        else:
+            l_sym = symbol_zero
+
         total = (
             self.w_road * l_road
             + self.w_line_ce * l_lce
@@ -226,6 +270,7 @@ class ChannelQualifiedRoadLoss(nn.Module):
             + self.w_line_cldice * l_cld
             + self.w_subclass * l_sub
             + self.w_tangent * l_tan
+            + l_sym
         )
         metrics = {
             "total": float(total.detach()),
@@ -235,6 +280,8 @@ class ChannelQualifiedRoadLoss(nn.Module):
             "line_cldice": float(l_cld.detach()),
             "subclass": float(l_sub.detach()),
             "tangent": float(l_tan.detach()),
+            # ``+ 0.0`` 把 ``-0.0`` 归一成 ``0.0``，避免 metrics JSON 里出现负零。
+            "symbol": float(l_sym.detach()) + 0.0,
         }
         return total, metrics
 

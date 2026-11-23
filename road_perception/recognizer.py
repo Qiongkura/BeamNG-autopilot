@@ -105,6 +105,18 @@ def _upsample_decoded_outputs(
     )
 
 
+def _upsample_prob(
+    prob: np.ndarray | None, orig_h: int, orig_w: int
+) -> np.ndarray | None:
+    """把单通道概率图上采样到原图尺寸（``None`` 原样返回）。"""
+    if prob is None:
+        return None
+    p = np.asarray(prob, dtype=np.float32)
+    if p.shape[:2] == (orig_h, orig_w):
+        return p
+    return cv2.resize(p, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+
+
 def _fill_road_holes(mask: np.ndarray) -> np.ndarray:
     m = mask.astype(np.uint8)
     h, w = m.shape
@@ -187,6 +199,17 @@ def _decode_pixel_masks(
     keep_r = np.zeros(n_rc, dtype=bool)
     if n_rc > 1:
         keep_r[1:] = r_stats[1:, cv2.CC_STAT_AREA] >= min_road_area
+        # 悬空碎片过滤（V4-post）：绝对面积门槛挡不住夜间场景里大块的天空
+        # 暗区/仪表台，它们在推理尺度上可以远超 0.4%。再加一道相对约束——
+        # 面积不到最大连通域 road_fragment_min_rel_area 倍的分量丢弃。
+        # 真实近处路面即使被车道线截断通常也占主路面 10% 以上（实测 50.2%、
+        # 9.8%），所以 0.12 能砍孤岛而不碰真实条带。
+        rel_min = float(getattr(cfg, "road_fragment_min_rel_area", 0.0) or 0.0)
+        if rel_min > 0.0:
+            areas = r_stats[1:, cv2.CC_STAT_AREA]
+            if areas.size:
+                main_area = int(areas.max())
+                keep_r[1:] &= areas >= int(round(rel_min * main_area))
     road_mask = keep_r[r_labels]
 
     curb_cand = (
@@ -287,9 +310,36 @@ class RoadRecognizer:
             fpn_channels=fpn_ch,
             pretrained=bool(pretrained_backbone and ckpt is None),
         )
-        if ckpt is not None:
+        # C4：默认严格加载。只有当 RuntimeError 的缺失键**全部**以
+        # ``symbol_head.`` 开头、且没有 unexpected key 时，才降级为
+        # strict=False 并标记为旧权重（无符号头）。其它任何情况原样 re-raise，
+        # 绝不吞掉真正的键名/结构错误。
+        if ckpt is None:
+            # 新建模型本身就带 symbol_head，不做旧权重降级。
+            self._has_symbol_head = True
+        else:
             state = ckpt["state_dict"] if "state_dict" in ckpt else ckpt
-            self.model.load_state_dict(state, strict=True)
+            try:
+                self.model.load_state_dict(state, strict=True)
+            except RuntimeError:
+                # ``load_state_dict`` 抛出的 RuntimeError 不带 missing/unexpected
+                # 属性，只能按键集合自行比对；shape 不匹配时 missing 为空，
+                # 因此下面这条判定自然不会放行。
+                model_keys = set(self.model.state_dict().keys())
+                state_keys = set(state.keys())
+                missing = sorted(model_keys - state_keys)
+                unexpected = sorted(state_keys - model_keys)
+                legacy_symbol_only = (
+                    bool(missing)
+                    and not unexpected
+                    and all(k.startswith("symbol_head.") for k in missing)
+                )
+                if not legacy_symbol_only:
+                    raise
+                self.model.load_state_dict(state, strict=False)
+                self._has_symbol_head = False
+            else:
+                self._has_symbol_head = True
 
         self.model.to(self.device).eval()
         self.use_half = bool(self.config.use_half and self.device.startswith("cuda"))
@@ -308,7 +358,18 @@ class RoadRecognizer:
 
     def _forward_probs(
         self, rgb_small: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        """返回 ``(road, line, subclass, uncertainty, lane, symbol)`` 六路概率。
+
+        ``line`` 始终是 2 通道 ``(2, H, W)``，``ent_l`` 与下游 ``l_prob[1]`` 都依赖
+        这个形状，**绝不**压成单通道。
+
+        C5-Rev（2026-11-22 裁决）：``line`` 恢复为**纯 line 头**输出，不再与
+        ``symbol`` 做 ``max`` 融合。符号头在域外（comma10k 的 symbol 通道是
+        IGNORE_INDEX，裁决 #4）会饱和到画面的大部分像素，融合后把纵向标线
+        通道整体淹没。融合改由 ``recognize()`` 在熔断检查之后按帧决定。
+        ``lane``/``symbol`` 仍是解耦的独立二通道概率，纯旧权重下为 ``None``。
+        """
         x = torch.from_numpy(rgb_small).permute(2, 0, 1).float().div_(255.0).unsqueeze(0)
         x = x.to(self.device)
         if self.use_half:
@@ -319,6 +380,11 @@ class RoadRecognizer:
             r_prob = F.softmax(out["road_logits"].float(), dim=1)
             l_prob = F.softmax(out["line_logits"].float(), dim=1)
             s_prob = F.softmax(out["subclass_logits"].float(), dim=1)
+            lane_prob: torch.Tensor | None = None
+            sym_prob: torch.Tensor | None = None
+            if self._has_symbol_head:
+                lane_prob = l_prob
+                sym_prob = F.softmax(out["symbol_logits"].float(), dim=1)
 
             if self.config.use_tta_flip:
                 xf = torch.flip(x, dims=[3])
@@ -332,7 +398,16 @@ class RoadRecognizer:
                 s_prob = 0.5 * (
                     s_prob + torch.flip(F.softmax(out_f["subclass_logits"].float(), dim=1), dims=[3])
                 )
+                if lane_prob is not None and sym_prob is not None:
+                    lane_prob = l_prob
+                    sym_prob = 0.5 * (
+                        sym_prob
+                        + torch.flip(F.softmax(out_f["symbol_logits"].float(), dim=1), dims=[3])
+                    )
 
+            # C5-Rev：不做融合。l_prob 就是纯 line 头分布，ent_l 也按它算。
+            # 融合 + 熔断在 recognize() 里做，那里才能拿到 config 阈值并把
+            # 判定结果写进 meta（_forward_probs 只返回概率）。
             ent_r = -(r_prob.clamp_min(1e-7) * r_prob.clamp_min(1e-7).log()).sum(dim=1) / math.log(r_prob.shape[1])
             ent_l = -(l_prob.clamp_min(1e-7) * l_prob.clamp_min(1e-7).log()).sum(dim=1) / math.log(l_prob.shape[1])
             unc_s = (0.55 * ent_l + 0.45 * ent_r).clamp_(0.0, 1.0)
@@ -343,7 +418,37 @@ class RoadRecognizer:
             l_prob[0].cpu().numpy(),
             s_cls_fg.cpu().numpy(),
             unc_s[0].cpu().numpy(),
+            lane_prob[0].cpu().numpy() if lane_prob is not None else None,
+            sym_prob[0].cpu().numpy() if sym_prob is not None else None,
         )
+
+    def _fuse_symbol_head(
+        self,
+        l_prob_s: np.ndarray,
+        sym_prob_s: np.ndarray | None,
+    ) -> tuple[bool, float, bool]:
+        """判定是否把符号头并入 line 通道，并给出熔断标志。
+
+        返回 ``(should_fuse, symbol_frac, saturated)``：
+
+        * 无符号头（旧权重）→ ``(False, 0.0, False)``，逐位保持旧行为。
+        * ``symbol_frac > symbol_saturation_frac`` → ``(False, frac, True)``：
+          符号头在画面大部分区域"看到"了斑马线，只可能是域外饱和。此时
+          **不融合**，让纯 line 头的结果透出来，并把该帧标高不确定。
+        * 其余 → ``(True, frac, False)``：符号头在可信范围内，照常并入，
+          斑马线/停止线/箭头才不会从 line 通道消失。
+        """
+        if sym_prob_s is None:
+            return False, 0.0, False
+        # 用与 _decode_pixel_masks 相同的阈值统计，保证"占比"与下游看到的一致。
+        thr = float(self.config.line_prob_threshold)
+        frac = float(np.count_nonzero(sym_prob_s[1] >= thr)) / float(
+            max(1, sym_prob_s[1].size)
+        )
+        limit = float(self.config.symbol_saturation_frac)
+        if frac > limit:
+            return False, frac, True
+        return True, frac, False
 
     def recognize(
         self,
@@ -367,8 +472,21 @@ class RoadRecognizer:
         )
         t_pre = time.perf_counter()
 
-        r_prob_s, l_prob_s, s_cls_s, unc_s = self._forward_probs(rgb_in)
+        r_prob_s, l_prob_s, s_cls_s, unc_s, lane_prob_s, sym_prob_s = self._forward_probs(rgb_in)
         t_net = time.perf_counter()
+
+        # C5-Rev：符号融合 + 域外饱和熔断。阈值与判定都在这里，因为只有这里
+        # 能同时拿到 config、概率图与 meta。
+        fused_symbol, symbol_frac, symbol_saturated = self._fuse_symbol_head(
+            l_prob_s, sym_prob_s
+        )
+        if fused_symbol:
+            # 融合后仍是 2 通道分布；_decode_pixel_masks 只读 [1]，形状不变。
+            fg = np.maximum(l_prob_s[1], sym_prob_s[1])
+            l_prob_s = np.stack([1.0 - fg, fg], axis=0).astype(np.float32)
+        # 熔断（symbol_saturated）时不改动 unc_s：解码仍按原不确定性做。
+        # 理由见 _fuse_symbol_head 的注释——unknown_mask 由 unc_s 生成，
+        # 整帧抬高会让 line 归零。熔断只改"输出的 uncertainty_map"与 meta。
 
         area_scale = float(inf_h * inf_w) / float(max(1, orig_h * orig_w))
         len_scale = math.sqrt(area_scale)
@@ -425,6 +543,13 @@ class RoadRecognizer:
             "postprocess": (t_end - t_net) * 1000.0,
             "total": (t_end - t0) * 1000.0,
         }
+        if symbol_saturated:
+            # 熔断帧：把**上报的**不确定度抬到门限以上，让调用方/可视化能一眼
+            # 看出"这帧的符号通道不可信"。解码用的是另一份 unc_s，所以
+            # unknown_mask 与 line_mask 保持可用（见上面的注释）。
+            uncertainty = np.maximum(
+                uncertainty, np.float32(self.config.uncertainty_gate)
+            ).astype(np.float32)
         return RoadPerceptionOutput(
             road_mask=road_mask,
             curb_mask=curb_mask,
@@ -441,10 +566,23 @@ class RoadRecognizer:
             estimated_pitch_delta_rad=dpitch,
             estimated_yaw_delta_rad=dyaw,
             timing_ms=timing,
+            lane_prob=_upsample_prob(
+                lane_prob_s[1] if lane_prob_s is not None else None, orig_h, orig_w
+            ),
+            symbol_prob=_upsample_prob(
+                sym_prob_s[1] if sym_prob_s is not None else None, orig_h, orig_w
+            ),
             meta={
                 "checkpoint": self.checkpoint_path,
                 "infer_hw": [inf_h, inf_w],
                 "backbone": self.model.backbone_name,
+                "dual_head": self._has_symbol_head,
+                # C5-Rev 熔断证据：下游/评测必须能看到"这一帧的 line 通道是否
+                # 并入了符号头"，否则同一份 line_iou 在不同帧上含义不同。
+                "symbol_fused": bool(fused_symbol),
+                "symbol_frac": round(symbol_frac, 5),
+                "symbol_saturated": bool(symbol_saturated),
+                "symbol_saturation_frac": float(self.config.symbol_saturation_frac),
             },
         )
 

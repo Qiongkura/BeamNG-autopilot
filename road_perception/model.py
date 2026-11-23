@@ -5,9 +5,11 @@
 2. FPN 跨尺度金字塔（1/32 → 1/4）联合 1/2 分辨率浅层边缘细节跳连（Detail Skip），
    兼顾任意视角照片的大感受野上下文与 1–2px 远场细标线的锐利边界定位；
 3. 模型内部注册 ImageNet 均值/方差缓冲，输入统一为 ``[0, 1]`` RGB 张量，保证 PyTorch 与 ONNX 逐位一致；
-4. 同步输出四路张量（字典返回，杜绝元组顺序混淆）：
+4. 同步输出五路张量（字典返回，杜绝元组顺序混淆）：
    * ``road_logits``: ``(B, 3, H, W)`` 铺装路面 / 路缘人行道 / 背景
-   * ``line_logits``: ``(B, 2, H, W)`` 可见标线二值存在性
+   * ``line_logits``: ``(B, 2, H, W)`` 可见标线二值存在性（训练目标仍是 lane ∪ symbol）
+   * ``symbol_logits``: ``(B, 2, H, W)`` 面状/符号标线（斑马线·停止线·箭头）二值存在性，
+     与 ``line_head`` 并行直挂 ``detail`` 特征，不进入 ``subclass_head`` 的输入拼接
    * ``subclass_logits``: ``(B, 7, H, W)`` 7 类细粒度标线语义（黄白/虚实/斑马线停止线/箭头符号）
    * ``tangent``: ``(B, 2, H, W)`` 单位化的 ``(cos 2θ, sin 2θ)`` 无向切线方向场
 """
@@ -245,6 +247,14 @@ class CQRoadNet(nn.Module):
             _ConvBNAct(detail_c, detail_c, 3),
             nn.Conv2d(detail_c, self.n_line_classes, 1),
         )
+        # 面状/符号标线（斑马线·停止线·箭头）与纵向车道线解耦：独立二值头，
+        # 与 line_head 并列直吃 detail。严禁拼接 symbol_h 进 subclass_head 的输入，
+        # 否则 subclass_head.0.block.0.weight 的 in_channels 变化，Stage 4–8
+        # checkpoint 会全部加载失败（契约 C6）。
+        self.symbol_head = nn.Sequential(
+            _ConvBNAct(detail_c, detail_c, 3),
+            nn.Conv2d(detail_c, self.n_line_classes, 1),
+        )
         self.subclass_head = nn.Sequential(
             _ConvBNAct(detail_c + self.n_line_classes, detail_c, 3),
             nn.Conv2d(detail_c, self.n_subclasses, 1),
@@ -255,7 +265,7 @@ class CQRoadNet(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
-        """输入 ``(B, 3, H, W)`` float ``[0, 1]``，返回与原图同尺寸的四路预测字典。"""
+        """输入 ``(B, 3, H, W)`` float ``[0, 1]``，返回与原图同尺寸的五路预测字典。"""
         in_h, in_w = x.shape[-2], x.shape[-1]
         mean = self.img_mean.to(dtype=x.dtype, device=x.device)
         std = self.img_std.to(dtype=x.dtype, device=x.device)
@@ -297,11 +307,15 @@ class CQRoadNet(nn.Module):
         detail = self.refine_half(torch.cat([up_half, self.detail_proj(c1)], dim=1))
 
         line_h = self.line_head(detail)
+        symbol_h = self.symbol_head(detail)
         sub_h = self.subclass_head(torch.cat([detail, line_h], dim=1))
         tan_h = self.tangent_head(detail)
 
         line_logits = F.interpolate(
             line_h, size=(in_h, in_w), mode="bilinear", align_corners=False
+        )
+        symbol_logits = F.interpolate(
+            symbol_h, size=(in_h, in_w), mode="bilinear", align_corners=False
         )
         subclass_logits = F.interpolate(
             sub_h, size=(in_h, in_w), mode="bilinear", align_corners=False
@@ -314,13 +328,20 @@ class CQRoadNet(nn.Module):
         return {
             "road_logits": road_logits,
             "line_logits": line_logits,
+            "symbol_logits": symbol_logits,
             "subclass_logits": subclass_logits,
             "tangent": tangent,
         }
 
 
 class _ONNXExportWrapper(nn.Module):
-    """用于 ONNX 导出的扁平张量输出包装器（ONNX 标准固定顺序四元组）。"""
+    """用于 ONNX 导出的扁平张量输出包装器（ONNX 标准固定顺序四元组）。
+
+    ``symbol_logits`` 刻意**不**进入导出元组：该包装器是既有 C++/ONNX 消费端的
+    冻结输出契约（四个输出名 + 顺序 + shape），加一路会改变所有已发布模型的
+    ONNX 输出绑定。符号通道的融合发生在 ``RoadRecognizer`` 的 Python 后处理里
+    （``max(line_fg, symbol_fg)``），不需要进导出图。
+    """
 
     def __init__(self, net: CQRoadNet):
         super().__init__()
