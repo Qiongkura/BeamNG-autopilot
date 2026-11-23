@@ -15,12 +15,18 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 from datetime import datetime
 from pathlib import Path
+import re
+import secrets
+import subprocess
 import sys
+import threading
+import time
 import cv2
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse
 import numpy as np
 from pydantic import BaseModel
 import uvicorn
@@ -378,6 +384,39 @@ _HTML_PAGE = """<!DOCTYPE html>
   @media (max-width: 900px) {
     main { grid-template-columns: 1fr; }
   }
+
+  /* ---------- 视频流识别页（Phase 3-A） ----------
+     与识别页共用同一套卡片/变量，避免第三个标签看起来又换了一代产品。 */
+  main.video-main {
+    width: 100%; max-width: none; margin: 0; padding: 12px 16px 20px;
+    display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 12px; align-items: start;
+  }
+  .vprog-wrap { margin-bottom: 10px; }
+  .vprog-outer { height: 10px; border-radius: 999px; background: #eef1f6;
+    border: 1px solid var(--border); overflow: hidden; }
+  .vprog-inner { height: 100%; width: 0%; border-radius: 999px;
+    background: linear-gradient(90deg, #2f6df6, #7c3aed); transition: width 0.25s linear; }
+  .vprog-inner.failed { background: #b91c1c; }
+  .vprog-inner.done { background: #2e9e6b; }
+  .vprog-meta { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 6px;
+    font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .vnotice { margin: 8px 0 10px; padding: 8px 10px; border-radius: 8px;
+    font-size: 12.2px; border: 1px solid; }
+  .vnotice.warn { color: #8a4b0d; background: #fdf6e7; border-color: #eed9ac; }
+  .vnotice.bad { color: #b91c1c; background: #fdeaea; border-color: #f0b4b4; }
+  .vnotice.ok { color: #1d7a4d; background: #e7f7ee; border-color: #cfe6c6; }
+  .vplaceholder { color: var(--muted); font-size: 12.5px; padding: 44px 12px;
+    text-align: center; border: 1px dashed var(--border); border-radius: 8px;
+    background: #fafbfd; }
+  .v-hint { font-size: 12px; color: var(--muted); align-self: center; }
+  a.video-dl { display: inline-block; width: auto; margin: 0; padding: 6px 12px;
+    border-radius: 6px; text-decoration: none;
+    background: #fff; color: #374151; border: 1px solid var(--border);
+    font-size: 12.5px; font-weight: 600; }
+  a.video-dl:hover { border-color: var(--accent); color: var(--accent); }
+  @media (max-width: 900px) {
+    main.video-main { grid-template-columns: 1fr; }
+  }
 </style>
 </head>
 <body>
@@ -387,6 +426,7 @@ _HTML_PAGE = """<!DOCTYPE html>
     <div style="font-size:12px;color:var(--muted);margin-top:3px;">适配任意角度真实道路照片 &amp; BeamNG 模拟器 | 通道资格屏蔽多任务学习</div>
     <div class="topnav">
       <button class="navtab active" id="navRecog" onclick="switchPage('recog')">标线识别工作台</button>
+      <button class="navtab" id="navVideo" onclick="switchPage('video')">视频流识别（MP4）</button>
       <button class="navtab" id="navTraining" onclick="switchPage('training')">训练总览与实时监控</button>
     </div>
   </div>
@@ -564,6 +604,90 @@ _HTML_PAGE = """<!DOCTYPE html>
     </section>
   </div>
 </main>
+
+<main class="video-main" id="pageVideo" style="display:none">
+  <section class="panel">
+    <h2>1. 视频输入</h2>
+    <div class="dropzone" id="videoDrop" onclick="document.getElementById('videoIn').click()">
+      <input type="file" id="videoIn" accept="video/mp4,video/quicktime,video/x-msvideo,video/x-matroska,.mp4,.mov,.avi,.mkv"
+             style="display:none" onchange="onVideoPicked()" />
+      <div style="font-weight:600;margin-bottom:4px;">点击或拖拽行车视频</div>
+      <div style="font-size:12px;color:var(--muted);">支持 MP4 / MOV / AVI / MKV，单文件上限 200 MB</div>
+      <div id="videoPickedName" style="font-size:12px;color:var(--accent);margin-top:6px;"></div>
+    </div>
+
+    <h2 style="margin-top:16px;">2. 推理参数</h2>
+    <label>选择模型档位：</label>
+    <select id="videoModelVariant">
+      <option value="v4" selected>CN-Road-V4 (符号监督, 未过验收 6/8)</option>
+      <option value="v3c">CN-Road-V3c (内部研究, 最高外测标线)</option>
+      <option value="stage8">Stage8-RealFull (合规旗舰 s43)</option>
+      <option value="joint">CQ-Joint (旧参考)</option>
+      <option value="fast">CQ-Fast (64 FPS 实时)</option>
+    </select>
+    <label>可见标线概率阈值：<span id="vThVal">0.54</span></label>
+    <input type="range" id="videoLineThresh" min="0.25" max="0.85" step="0.01" value="0.54"
+           oninput="document.getElementById('vThVal').innerText=this.value" />
+    <label>推理长边分辨率：<span id="vResVal">768</span> px</label>
+    <input type="range" id="videoLongSide" min="448" max="1024" step="64" value="768"
+           oninput="document.getElementById('vResVal').innerText=this.value" />
+    <label>抽帧步长（1 = 每帧都算）：</label>
+    <select id="videoStride">
+      <option value="1" selected>1（最细，最慢）</option>
+      <option value="2">2（跳过一半帧）</option>
+      <option value="3">3（每三帧取一帧）</option>
+    </select>
+    <label>最多处理帧数：</label>
+    <select id="videoMaxFrames">
+      <option value="150">150 帧（约 5 秒 @30fps）</option>
+      <option value="300">300 帧（约 10 秒）</option>
+      <option value="600" selected>600 帧（约 20 秒）</option>
+      <option value="1200">1200 帧（约 40 秒）</option>
+    </select>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer;">
+      <input type="checkbox" id="videoTemporalChk" checked
+             onchange="document.getElementById('vAlphaWrap').style.opacity=this.checked?1:0.4" />
+      启用时序平滑（跨帧概率 EMA，抑制闪烁）
+    </label>
+    <div id="vAlphaWrap">
+      <label>EMA 当前帧权重 α：<span id="vAlphaVal">0.55</span>
+        <span style="color:var(--muted);">（越小越平滑，1.0 = 关闭）</span></label>
+      <input type="range" id="videoEmaAlpha" min="0.1" max="1.0" step="0.05" value="0.55"
+             oninput="document.getElementById('vAlphaVal').innerText=this.value" />
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer;">
+      <input type="checkbox" id="videoPaintChk" checked /> 显示半透明像素级油漆底色
+    </label>
+    <button id="videoStartBtn" onclick="startVideoJob()" disabled>开始视频识别</button>
+    <button id="videoCancelBtn" onclick="cancelVideoJob()" disabled
+            style="background:#b91c1c;">取消当前作业</button>
+  </section>
+
+  <section class="panel viewer">
+    <h2>识别结果预览</h2>
+    <div class="vprog-wrap">
+      <div class="vprog-outer"><div class="vprog-inner" id="videoProgBar"></div></div>
+      <div class="vprog-meta">
+        <span id="videoStatusText">尚未开始</span>
+        <span id="videoFrameText"></span>
+        <span id="videoMsText"></span>
+      </div>
+    </div>
+    <div id="videoNotice" class="vnotice" style="display:none"></div>
+    <div id="videoResultWrap" style="display:none">
+      <video id="videoPlayer" controls playsinline preload="metadata"
+             style="width:100%;border-radius:8px;border:1px solid var(--border);background:#000;"></video>
+      <div style="display:flex;gap:8px;margin-top:8px;">
+        <a class="video-dl" id="videoDownloadLink" download>下载识别视频 (MP4)</a>
+        <span class="v-hint" id="videoEncoderText"></span>
+      </div>
+    </div>
+    <div id="videoPlaceholder" class="vplaceholder">
+      上传一段行车视频后点击「开始视频识别」；结果会在这里自动加载并可下载 MP4。
+    </div>
+  </section>
+</main>
+
 <script>
 let currentMode = 'sample';
 async function initSamples() {
@@ -645,27 +769,232 @@ async function runInference() {
   }
 }
 /* ===================== 页面切换 / hash 路由 ===================== */
+const PAGES = {
+  recog:    { main: 'pageRecog',    nav: 'navRecog',    hash: '#recognize', display: 'grid'  },
+  video:    { main: 'pageVideo',    nav: 'navVideo',    hash: '#video',     display: 'grid'  },
+  training: { main: 'pageTraining', nav: 'navTraining', hash: '#training',  display: 'block' }
+};
 function switchPage(name, opts) {
-  const isTraining = name === 'training';
-  document.getElementById('pageRecog').style.display = isTraining ? 'none' : 'grid';
-  document.getElementById('pageTraining').style.display = isTraining ? 'block' : 'none';
-  document.getElementById('navRecog').classList.toggle('active', !isTraining);
-  document.getElementById('navTraining').classList.toggle('active', isTraining);
-  const wantHash = isTraining ? '#training' : '#recognize';
+  const key = PAGES[name] ? name : 'recog';
+  Object.keys(PAGES).forEach(k => {
+    const spec = PAGES[k];
+    const on = k === key;
+    document.getElementById(spec.main).style.display = on ? spec.display : 'none';
+    document.getElementById(spec.nav).classList.toggle('active', on);
+  });
   if (!opts || !opts.silent) {
-    if (isTraining) {
-      if (location.hash !== '#training') location.hash = 'training';
-    } else if (location.hash === '#training') {
-      history.replaceState(null, '', location.pathname + location.search);
+    if (key === 'recog') {
+      if (location.hash === '#training' || location.hash === '#video') {
+        history.replaceState(null, '', location.pathname + location.search);
+      }
+    } else if (location.hash !== PAGES[key].hash) {
+      location.hash = PAGES[key].hash.slice(1);
     }
   }
-  if (isTraining) ensureTrainingStarted();
-  else if (window.__trPollTimer) { /* 识别页继续轮询，只是不渲染 */ }
+  if (key === 'training') ensureTrainingStarted();
+  if (key === 'video') ensureVideoStarted();
+}
+function pageFromHash() {
+  if (location.hash === '#training') return 'training';
+  if (location.hash === '#video' || location.hash === '#video-recog') return 'video';
+  return 'recog';
 }
 function applyHashRoute() {
-  switchPage(location.hash === '#training' ? 'training' : 'recog', { silent: true });
+  switchPage(pageFromHash(), { silent: true });
 }
 window.addEventListener('hashchange', applyHashRoute);
+
+/* ===================== 视频流识别（Phase 3-A） ===================== */
+const VIDEO_POLL_MS = 1200;
+let videoStarted = false;
+let videoJobId = null;
+let videoPollTimer = null;
+let videoFile = null;
+
+function ensureVideoStarted() {
+  if (videoStarted) return;
+  videoStarted = true;
+  const drop = document.getElementById('videoDrop');
+  if (drop) {
+    // 拖拽上传：默认行为不阻止的话浏览器会直接打开视频文件、离开页面。
+    ['dragenter', 'dragover'].forEach(ev => drop.addEventListener(ev, e => {
+      e.preventDefault(); drop.style.borderColor = '#2f6df6'; drop.style.background = '#f2f6ff';
+    }));
+    ['dragleave', 'drop'].forEach(ev => drop.addEventListener(ev, e => {
+      e.preventDefault(); drop.style.borderColor = ''; drop.style.background = '';
+    }));
+    drop.addEventListener('drop', e => {
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) setVideoFile(f);
+    });
+  }
+}
+
+function setVideoFile(f) {
+  const ext = (f.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
+  const ok = ['.mp4', '.mov', '.avi', '.mkv'].includes(ext);
+  const nameEl = document.getElementById('videoPickedName');
+  if (!ok) {
+    videoFile = null;
+    nameEl.style.color = '#b91c1c';
+    nameEl.innerText = '不支持的格式：' + (ext || '(无扩展名)') + '，仅支持 MP4 / MOV / AVI / MKV';
+    document.getElementById('videoStartBtn').disabled = true;
+    return;
+  }
+  if (f.size > 200 * 1024 * 1024) {
+    videoFile = null;
+    nameEl.style.color = '#b91c1c';
+    nameEl.innerText = '文件 ' + (f.size / 1048576).toFixed(1) + ' MB，超过 200 MB 上限';
+    document.getElementById('videoStartBtn').disabled = true;
+    return;
+  }
+  videoFile = f;
+  nameEl.style.color = '#2f6df6';
+  nameEl.innerText = f.name + ' · ' + (f.size / 1048576).toFixed(1) + ' MB';
+  document.getElementById('videoStartBtn').disabled = false;
+}
+
+function onVideoPicked() {
+  const f = document.getElementById('videoIn').files[0];
+  if (f) setVideoFile(f);
+}
+
+function setVideoNotice(kind, text) {
+  const el = document.getElementById('videoNotice');
+  if (!el) return;
+  if (!text) { el.style.display = 'none'; el.innerText = ''; return; }
+  el.className = 'vnotice ' + kind;
+  el.style.display = 'block';
+  el.innerText = text;
+}
+
+function setVideoProgress(pct, cls) {
+  const bar = document.getElementById('videoProgBar');
+  if (!bar) return;
+  bar.style.width = Math.max(0, Math.min(100, pct)).toFixed(1) + '%';
+  bar.className = 'vprog-inner' + (cls ? ' ' + cls : '');
+}
+
+async function startVideoJob() {
+  if (!videoFile) return;
+  const btn = document.getElementById('videoStartBtn');
+  const cancelBtn = document.getElementById('videoCancelBtn');
+  btn.disabled = true;
+  setVideoNotice('', '');
+  document.getElementById('videoResultWrap').style.display = 'none';
+  document.getElementById('videoPlaceholder').style.display = 'block';
+  setVideoProgress(0, '');
+  document.getElementById('videoStatusText').innerText = '正在上传并排队...';
+  document.getElementById('videoFrameText').innerText = '';
+  document.getElementById('videoMsText').innerText = '';
+
+  const fd = new FormData();
+  fd.append('file', videoFile);
+  fd.append('model_variant', document.getElementById('videoModelVariant').value);
+  fd.append('line_thresh', document.getElementById('videoLineThresh').value);
+  fd.append('long_side', document.getElementById('videoLongSide').value);
+  fd.append('frame_stride', document.getElementById('videoStride').value);
+  fd.append('max_frames', document.getElementById('videoMaxFrames').value);
+  fd.append('temporal_ema', document.getElementById('videoTemporalChk').checked ? '1' : '0');
+  fd.append('ema_alpha', document.getElementById('videoEmaAlpha').value);
+  fd.append('show_paint', document.getElementById('videoPaintChk').checked ? '1' : '0');
+
+  try {
+    const r = await fetch('/api/video/start', { method: 'POST', body: fd });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    videoJobId = d.job_id;
+    cancelBtn.disabled = false;
+    document.getElementById('videoStatusText').innerText =
+      '作业 ' + d.job_id + ' 已排队 · ' + d.model_arm;
+    pollVideoJob();
+    videoPollTimer = setInterval(pollVideoJob, VIDEO_POLL_MS);
+  } catch (e) {
+    setVideoNotice('bad', '启动作业失败：' + e.message);
+    document.getElementById('videoStatusText').innerText = '启动失败';
+    btn.disabled = false;
+  }
+}
+
+async function pollVideoJob() {
+  if (!videoJobId) return;
+  try {
+    const r = await fetch('/api/video/status/' + videoJobId);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    const total = d.total_frames || 0;
+    const cur = d.current_frame || 0;
+    const pct = total > 0 ? (100.0 * cur / total) : (d.status === 'done' ? 100 : 0);
+    const cls = d.status === 'failed' ? 'failed' : (d.status === 'done' ? 'done' : '');
+    setVideoProgress(pct, cls);
+    const statusTxt = ({
+      queued: '排队中', running: '推理中', cancelling: '正在取消',
+      cancelled: '已取消', done: '已完成', failed: '失败'
+    }[d.status] || d.status);
+    document.getElementById('videoStatusText').innerText = statusTxt + ' · 作业 ' + d.job_id;
+    document.getElementById('videoFrameText').innerText =
+      total > 0 ? ('帧 ' + cur + ' / ' + total) : ('已产出 ' + (d.frames_written || 0) + ' 帧');
+    document.getElementById('videoMsText').innerText =
+      d.avg_infer_ms != null ? ('平均 ' + d.avg_infer_ms + ' ms/帧') : '';
+
+    if (d.status === 'failed') {
+      stopVideoPolling();
+      setVideoNotice('bad', '识别失败：' + (d.error || '未知原因'));
+    } else if (d.status === 'cancelled') {
+      stopVideoPolling();
+      setVideoNotice('warn', '作业已取消，未保留半成品文件。');
+    } else if (d.has_file) {
+      stopVideoPolling();
+      showVideoResult(d);
+    }
+  } catch (e) {
+    stopVideoPolling();
+    setVideoNotice('bad', '查询状态失败：' + e.message);
+  }
+}
+
+function showVideoResult(d) {
+  const wrap = document.getElementById('videoResultWrap');
+  const player = document.getElementById('videoPlayer');
+  const link = document.getElementById('videoDownloadLink');
+  const url = '/api/video/file/' + d.job_id + '?t=' + Date.now();
+  player.src = url;
+  link.href = '/api/video/file/' + d.job_id + '?download=1';
+  wrap.style.display = 'block';
+  document.getElementById('videoPlaceholder').style.display = 'none';
+  document.getElementById('videoEncoderText').innerText =
+    (d.encoder || '') + (d.frames_written ? (' · ' + d.frames_written + ' 帧') : '');
+  document.getElementById('videoStartBtn').disabled = false;
+  document.getElementById('videoCancelBtn').disabled = true;
+  if (d.status === 'done') {
+    // mp4v 退回时浏览器放不出来，必须明说，不能让用户对着黑屏猜。
+    if (d.browser_playable === false) {
+      setVideoNotice('warn',
+        '本次用的是 ' + (d.encoder || 'mp4v') + ' 编码，浏览器 <video> 可能无法播放（黑屏）。' +
+        '请点下方「下载识别视频」用本地播放器观看。');
+    } else {
+      setVideoNotice('ok', '识别完成，可直接在下方播放，或下载 MP4。');
+    }
+  }
+}
+
+function stopVideoPolling() {
+  if (videoPollTimer) { clearInterval(videoPollTimer); videoPollTimer = null; }
+  document.getElementById('videoStartBtn').disabled = !videoFile;
+  document.getElementById('videoCancelBtn').disabled = true;
+}
+
+async function cancelVideoJob() {
+  if (!videoJobId) return;
+  document.getElementById('videoCancelBtn').disabled = true;
+  try {
+    const r = await fetch('/api/video/cancel/' + videoJobId, { method: 'POST' });
+    const d = await r.json();
+    document.getElementById('videoStatusText').innerText = '正在取消 · ' + (d.status || '');
+  } catch (e) {
+    setVideoNotice('bad', '取消失败：' + e.message);
+  }
+}
 
 /* ===================== 训练总览与实时监控 ===================== */
 const TR_POLL_MS = 10000;
@@ -1253,6 +1582,253 @@ applyHashRoute();
 """
 
 
+# ---------------------------------------------------------------------------
+# 视频流识别（Phase 3-A）
+# ---------------------------------------------------------------------------
+# 设计要点：
+#
+# 1. **GPU 线程安全**：uvicorn 单进程下，视频后台线程与单图页会同时碰同一个
+#    RoadRecognizer。``_ensure_cq_loaded`` 会改写 ``rec.config``（frozen
+#    dataclass，整体替换），两个线程交错时可能拿到对方刚设的阈值。这里用一把
+#    模块级锁，按**帧**加锁——每帧几十毫秒就释放，单图页最多等一帧，不会卡死。
+# 2. **浏览器可播**：OpenCV 的 ``mp4v`` 写出的是 MPEG-4 Part 2，Chrome/Edge
+#    的 ``<video>`` **播不了（黑屏）**。优先用 imageio_ffmpeg 的二进制转
+#    H.264 + yuv420p + faststart；两者都不可用时退回 mp4v，并在前端明确提示
+#    只能下载后本地播放，绝不静默黑屏。
+
+_GPU_LOCK = threading.Lock()
+
+_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv"}
+_VIDEO_MAX_BYTES = 200 * 1024 * 1024
+_JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+
+
+def _ffmpeg_exe() -> str | None:
+    """返回可用的 libx264 ffmpeg 路径，没有则 None。"""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        return exe if exe and Path(exe).is_file() else None
+    except Exception:
+        return None
+
+
+def _video_jobs_root(viz_root: Path) -> tuple[Path, Path]:
+    return (viz_root / "video_inputs", viz_root / "video_outputs")
+
+
+def _encode_video(
+    produce,
+    fps: float,
+    out_path: Path,
+    ffmpeg_exe: str | None,
+) -> tuple[bool, str, int]:
+    """把逐帧画面写成浏览器可播的 MP4。
+
+    ``produce(emit)`` 由调用方驱动推理循环，每产出一帧调用一次 ``emit(rgb)``。
+    编码器**在第一帧到达时才确定输出尺寸**——否则调用方得先白跑一帧探尺寸。
+
+    返回 ``(playable_in_browser, note, n_frames)``。
+    """
+    captured: dict = {"n": 0, "size": None}
+
+    if ffmpeg_exe:
+        proc_box: dict = {"p": None}
+
+        def emit(rgb: np.ndarray) -> None:
+            rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+            if proc_box["p"] is None:
+                h, w = rgb.shape[:2]
+                captured["size"] = (w, h)
+                cmd = [
+                    ffmpeg_exe, "-y", "-loglevel", "error",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "-s", f"{w}x{h}", "-r", f"{fps:.6f}", "-i", "-",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart", str(out_path),
+                ]
+                proc_box["p"] = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            proc = proc_box["p"]
+            assert proc.stdin is not None
+            proc.stdin.write(rgb.tobytes())
+            captured["n"] += 1
+
+        try:
+            produce(emit)
+            proc = proc_box["p"]
+            if proc is None:
+                return False, "没有任何帧产出", 0
+            if proc.stdin is not None:
+                proc.stdin.close()
+            err = (proc.stderr.read().decode("utf-8", errors="replace")
+                   if proc.stderr else "")
+            rc = proc.wait(timeout=300)
+            ok_file = out_path.is_file() and out_path.stat().st_size > 0
+            if rc != 0 or not ok_file:
+                return False, f"ffmpeg 失败 rc={rc}: {err.strip()[:200]}", captured["n"]
+            return True, "H.264 (libx264, yuv420p, faststart)", captured["n"]
+        except Exception as exc:  # noqa: BLE001 - 失败必须有可读说明
+            if proc_box["p"] is not None:
+                proc_box["p"].kill()
+            return False, f"ffmpeg 编码异常: {exc}", captured["n"]
+
+    # 次选 avc1，最后 mp4v。两者都要预先知道尺寸，所以第一帧到了才建 writer。
+    for fourcc_name in ("avc1", "mp4v"):
+        holder: dict = {"w": None}
+
+        def emit(rgb: np.ndarray, _h=holder, _f=fourcc_name) -> None:
+            rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+            if _h["w"] is None:
+                h, w = rgb.shape[:2]
+                vw = cv2.VideoWriter(str(out_path),
+                                     cv2.VideoWriter_fourcc(*_f), fps, (w, h))
+                if not vw.isOpened():
+                    _h["w"] = False
+                    return
+                _h["w"] = vw
+                captured["size"] = (w, h)
+            vw = _h["w"]
+            if vw is False:
+                return
+            vw.write(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            captured["n"] += 1
+
+        try:
+            produce(emit)
+        finally:
+            if holder["w"] not in (None, False):
+                holder["w"].release()
+        if holder["w"] is False:
+            captured["n"] = 0
+            continue
+        if out_path.is_file() and out_path.stat().st_size > 0:
+            if fourcc_name == "avc1":
+                return True, "H.264 (avc1)", captured["n"]
+            return False, ("MPEG-4 Part 2 (mp4v) — 浏览器可能无法播放，"
+                           "请下载后用本地播放器观看"), captured["n"]
+        captured["n"] = 0
+    return False, "没有可用的视频编码器", 0
+
+
+def _run_video_job(
+    *,
+    job_id: str,
+    src_path: Path,
+    out_path: Path,
+    recognizer: "RoadRecognizer",
+    line_thresh: float,
+    long_side: int,
+    frame_stride: int,
+    max_frames: int,
+    temporal_ema: bool,
+    ema_alpha: float,
+    show_paint: bool,
+    state: dict,
+) -> None:
+    """后台线程主体：逐帧推理、渲染、编码。任何异常都落到 status=failed。"""
+    state["status"] = "running"
+    cap = None
+    try:
+        if state.get("cancelled"):
+            state["status"] = "cancelled"
+            state["error"] = "用户取消"
+            return
+        cap = cv2.VideoCapture(str(src_path))
+        if not cap.isOpened():
+            raise RuntimeError(f"无法打开视频: {src_path.name}")
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        fps_src = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not (fps_src > 0.0) or not math.isfinite(fps_src) or fps_src > 240.0:
+            fps_src = 25.0
+        stride = max(1, int(frame_stride))
+        budget = max(1, int(max_frames))
+        estimate = min(budget, max(1, total // stride)) if total > 0 else budget
+        state["total_frames"] = int(estimate)
+        # 输出帧率按抽帧步长折算，保证播放速度与原始视频一致。
+        fps_out = max(1.0, fps_src / float(stride))
+
+        tracker = None
+        if temporal_ema:
+            from road_perception import TemporalRoadTracker
+            tracker = TemporalRoadTracker(recognizer, ema_alpha=float(ema_alpha))
+
+        infer_ms: list[float] = []
+        counters = {"in": 0, "out": 0}
+
+        # 本 job 的推理配置。frozen dataclass，整体替换。
+        # 注意：不能只在开跑前设一次——单图页每次请求都会整体覆盖 rec.config，
+        # 视频跑到一半被覆盖后就会用上别人的阈值/分辨率。所以每帧都在锁内
+        # 重新写一遍（重建一个 frozen dataclass 的代价可以忽略）。
+        video_cfg = RoadPerceptionConfig(
+            backbone=recognizer.model.backbone_name,
+            fpn_channels=recognizer.model.fpn_channels,
+            infer_long_side=int(long_side),
+            line_prob_threshold=float(line_thresh),
+            use_half=recognizer.use_half,
+        )
+
+        def produce(emit) -> None:
+            while counters["out"] < budget:
+                if state.get("cancelled"):
+                    break
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                take = (counters["in"] % stride) == 0
+                counters["in"] += 1
+                if not take:
+                    continue
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                t0 = time.perf_counter()
+                # 按帧加锁：视频线程与单图页共用同一个 recognizer 实例。
+                with _GPU_LOCK:
+                    recognizer.config = video_cfg
+                    if tracker is not None:
+                        out = tracker.process_frame(rgb)
+                    else:
+                        out = recognizer.recognize(rgb)
+                infer_ms.append((time.perf_counter() - t0) * 1000.0)
+                overlay = render_perception_overlay(
+                    rgb, out, draw_road_fill=True,
+                    draw_paint_fill=show_paint, show_labels=False)
+                counters["out"] += 1
+                state["current_frame"] = int(counters["out"])
+                state["avg_infer_ms"] = round(float(np.mean(infer_ms)), 1)
+                emit(overlay)
+
+        playable, note, n_written = _encode_video(
+            produce, fps_out, out_path, _ffmpeg_exe())
+
+        state["browser_playable"] = bool(playable)
+        state["encoder"] = note
+        state["frames_written"] = int(n_written)
+        state["model_arm"] = Path(str(getattr(recognizer, "checkpoint_path", "")
+                                      or "no-checkpoint")).parent.name or "no-checkpoint"
+        if state.get("cancelled"):
+            state["status"] = "cancelled"
+            state["error"] = "用户取消"
+        elif n_written <= 0:
+            state["status"] = "failed"
+            state["error"] = f"没有产出任何帧（{note}）"
+        else:
+            state["status"] = "done"
+            state["output_path"] = str(out_path)
+    except Exception as exc:  # noqa: BLE001 - 后台线程不能让异常静默丢失
+        state["status"] = "failed"
+        state["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        if cap is not None:
+            cap.release()
+        # 取消时清理未完成的输出，避免留下半截文件被当成成品。
+        if state.get("status") == "cancelled" and out_path.is_file():
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
+
+
 def create_studio_app(
     cq_ckpt: Path | None = None,
     legacy_ckpt: Path = DEFAULT_LEGACY_CKPT,
@@ -1635,16 +2211,19 @@ def create_studio_app(
         model_info = (f"CQ-RoadNet [{served_arm}] "
                       f"({rec.model.backbone_name}, {rec.device.upper()})")
         eff_long_side = 512 if (model_variant == "fast" and int(long_side) == 768) else int(long_side)
-        rec.config = RoadPerceptionConfig(
-            backbone=rec.model.backbone_name,
-            fpn_channels=rec.model.fpn_channels,
-            infer_long_side=eff_long_side,
-            line_prob_threshold=float(line_thresh),
-            use_tta_flip=(tta == "1"),
-            group_dashed_lanes=(group_dashed == "1"),
-            use_half=rec.use_half,
-        )
-        out = rec.recognize(rgb)
+        # 与视频后台线程共用同一个 recognizer：配置改写 + 推理必须整段互斥。
+        # 视频线程也是按帧加锁，所以单图页最多等一帧（几十毫秒），不会卡死。
+        with _GPU_LOCK:
+            rec.config = RoadPerceptionConfig(
+                backbone=rec.model.backbone_name,
+                fpn_channels=rec.model.fpn_channels,
+                infer_long_side=eff_long_side,
+                line_prob_threshold=float(line_thresh),
+                use_tta_flip=(tta == "1"),
+                group_dashed_lanes=(group_dashed == "1"),
+                use_half=rec.use_half,
+            )
+            out = rec.recognize(rgb)
         ov = render_perception_overlay(
             rgb,
             out,
@@ -1669,6 +2248,168 @@ def create_studio_app(
             "model_arm": served_arm,
             "model_variant": served_key,
         }
+
+    # ------------------------------------------------------------------
+    # 视频流识别 API（Phase 3-A）
+    # ------------------------------------------------------------------
+    video_in_root, video_out_root = _video_jobs_root(viz_root)
+    video_jobs: dict[str, dict] = {}
+
+    def _require_job(job_id: str) -> dict:
+        """路径参数校验 + 作业查找。
+
+        ``job_id`` 会拼进文件路径，因此必须**先**匹配 ``^[a-f0-9]{12}$``，
+        绝不把原始字符串交给 ``Path``——否则 ``../`` 之类能逃出输出目录。
+        """
+        if not _JOB_ID_RE.match(job_id or ""):
+            raise HTTPException(status_code=400, detail="非法 job_id")
+        job = video_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"未知作业 {job_id}")
+        return job
+
+    @app.post("/api/video/start")
+    async def api_video_start(
+        file: UploadFile = File(...),
+        model_variant: str = Form(default="v4"),
+        line_thresh: float = Form(default=0.54),
+        long_side: int = Form(default=768),
+        frame_stride: int = Form(default=1),
+        max_frames: int = Form(default=600),
+        temporal_ema: str = Form(default="1"),
+        ema_alpha: float = Form(default=0.55),
+        show_paint: str = Form(default="1"),
+    ):
+        name = file.filename or ""
+        ext = Path(name).suffix.lower()
+        if ext not in _VIDEO_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的视频格式 {ext or '(无扩展名)'}；"
+                       f"仅支持 {', '.join(sorted(_VIDEO_EXTENSIONS))}")
+        if int(frame_stride) not in (1, 2, 3):
+            raise HTTPException(status_code=400, detail="frame_stride 仅支持 1 / 2 / 3")
+        if not (0.0 < float(ema_alpha) <= 1.0):
+            raise HTTPException(status_code=400, detail="ema_alpha 必须在 (0, 1] 内")
+        long_side = max(256, min(1536, int(long_side)))
+        max_frames = max(1, min(3600, int(max_frames)))
+        if model_variant not in ("stage8", "flagship", "v3c", "v4",
+                                 "joint", "fast", "custom"):
+            raise HTTPException(status_code=400, detail=f"未知模型档位 {model_variant}")
+
+        job_id = secrets.token_hex(6)   # 12 位十六进制，正好匹配 _JOB_ID_RE
+        video_in_root.mkdir(parents=True, exist_ok=True)
+        video_out_root.mkdir(parents=True, exist_ok=True)
+        src_path = video_in_root / f"{job_id}{ext}"
+        out_path = video_out_root / f"{job_id}.mp4"
+
+        # 分块落盘并当场计字节：200 MB 一次性读进内存没有必要，而且
+        # 超限时必须尽早失败、顺手删掉半截文件。
+        written = 0
+        try:
+            with src_path.open("wb") as fh:
+                while True:
+                    chunk = await file.read(1 << 20)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > _VIDEO_MAX_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"视频超过 {_VIDEO_MAX_BYTES // (1024 * 1024)} MB 上限")
+                    fh.write(chunk)
+        except HTTPException:
+            src_path.unlink(missing_ok=True)
+            raise
+        except OSError as exc:
+            src_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=500,
+                                detail=f"保存上传视频失败: {exc}") from exc
+        if written == 0:
+            src_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="上传的视频为空")
+
+        recognizer = _ensure_cq_loaded(model_variant)
+        _, served_ckpt = _ckpt_for(model_variant)
+        served_arm = (served_ckpt.parent.name if served_ckpt.is_file()
+                      else "no-checkpoint")
+        state_job: dict = {
+            "status": "queued",
+            "job_id": job_id,
+            "source_name": name,
+            "model_variant": model_variant,
+            "model_arm": served_arm,
+            "frames_written": 0,
+            "current_frame": 0,
+            "total_frames": 0,
+            "avg_infer_ms": None,
+            "browser_playable": None,
+            "encoder": None,
+            "error": None,
+            "cancelled": False,
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        video_jobs[job_id] = state_job
+
+        def _worker() -> None:
+            try:
+                _run_video_job(
+                    job_id=job_id,
+                    src_path=src_path,
+                    out_path=out_path,
+                    recognizer=recognizer,
+                    line_thresh=float(line_thresh),
+                    long_side=int(long_side),
+                    frame_stride=int(frame_stride),
+                    max_frames=int(max_frames),
+                    temporal_ema=(temporal_ema == "1"),
+                    ema_alpha=float(ema_alpha),
+                    show_paint=(show_paint == "1"),
+                    state=state_job,
+                )
+            finally:
+                # 输入视频只是中间产物：无论成败都删掉，避免每次上传都在盘上
+                # 留一个 200 MB 的副本。输出 mp4 保留给前端取。
+                try:
+                    src_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        threading.Thread(target=_worker, name=f"video-{job_id}",
+                         daemon=True).start()
+        return {"job_id": job_id, "status": "queued",
+                "model_arm": served_arm, "model_variant": model_variant}
+
+    @app.get("/api/video/status/{job_id}")
+    def api_video_status(job_id: str):
+        job = _require_job(job_id)
+        payload = {k: v for k, v in job.items() if k != "cancelled"}
+        payload["has_file"] = (video_out_root / f"{job_id}.mp4").is_file()
+        return payload
+
+    @app.post("/api/video/cancel/{job_id}")
+    def api_video_cancel(job_id: str):
+        job = _require_job(job_id)
+        # 只置标志位：真正停下的是推理循环里的检查点，接口本身不能阻塞——
+        # 否则一帧推理没跑完时前端会一直转圈。
+        if job["status"] in ("queued", "running"):
+            job["cancelled"] = True
+            job["status"] = "cancelling"
+        return {"job_id": job_id, "status": job["status"]}
+
+    @app.get("/api/video/file/{job_id}")
+    def api_video_file(job_id: str, download: str = "0"):
+        _require_job(job_id)
+        path = video_out_root / f"{job_id}.mp4"
+        if not path.is_file() or path.stat().st_size <= 0:
+            raise HTTPException(status_code=404, detail="视频尚未生成")
+        # 默认 inline：<video src> 直接播放。只有点了下载才带 attachment，
+        # 免得某些浏览器把 Content-Disposition 当成"不要内联播放"。
+        headers = {"Cache-Control": "no-store"}
+        if download == "1":
+            headers["Content-Disposition"] = f'attachment; filename="{job_id}.mp4"'
+        # FileResponse 自带 Range 支持，<video> 拖动进度条才能工作。
+        return FileResponse(path, media_type="video/mp4", headers=headers)
 
     return app
 
