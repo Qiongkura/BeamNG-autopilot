@@ -41,16 +41,24 @@ from road_perception import (  # noqa: E402
     render_perception_overlay,
 )
 
-# 三个臂。stage8 是合规旗舰，v3c 是外测最好的锁定臂，v4 是未过验收的试验臂。
+# 各臂。stage8 是合规旗舰，v3c 是外测最好的锁定臂，v4 是未过验收的试验臂，
+# v4_fast 是 Phase 3-B 由 V4 蒸馏出的实时学生臂（同为内部研究口径：训练池含 RLMD）。
 ARMS = {
     "Stage-8": ROOT / "data" / "road_perception_models" / "stage8_realfull_s43" / "best.pt",
     "V3c": ROOT / "data" / "road_perception_models" / "cn_road_v3c_s43" / "best.pt",
     "V4": ROOT / "data" / "road_perception_models" / "cn_road_v4_s43" / "best.pt",
+    "V4-fast": ROOT / "data" / "road_perception_models" / "cn_road_v4_fast_s43" / "best.pt",
 }
 
-# 用户提供的三张实拍照片（会话图像缓存）。文件名写死是刻意的：
+# 实拍照片（会话图像缓存）。文件名写死是刻意的：
 # 换图必须改这里，避免"复测的到底是哪张"变成口头约定。
+#
+# **S0 不是实拍原图。** 它在 A1 那轮被当作"第 4 张"引入，事后核对发现是
+# 我们自己的 ``render_diagnostic_quad`` 四联合成截图（2560x1450，上面已经
+# 烧进了 Stage-8 的标注），把它当作原始照片喂回去是循环论证。保留此项只为
+# 让 A1 轮的产物可复现，**不计入实拍验收**——真正的实拍样本是 S1/S2/S3 三张。
 SCENES = {
+    "S0_night_interchange": r"C:\Users\Administrator\.zcode\cli\image-cache\sess_c2d7f1fc-3b18-4af6-90a2-7a114cafc62b\image-420c4011fa15750e74b7fe5cf33da080.png",
     "S1_night_big_arrow": r"C:\Users\Administrator\.zcode\cli\image-cache\sess_c2d7f1fc-3b18-4af6-90a2-7a114cafc62b\image-9be80f0e5e96851651a1567f20106861.png",
     "S2_under_overpass": r"C:\Users\Administrator\.zcode\cli\image-cache\sess_c2d7f1fc-3b18-4af6-90a2-7a114cafc62b\image-83765a81c4afc1856188dc51e41dd763.png",
     "S3_night_rural_green": r"C:\Users\Administrator\.zcode\cli\image-cache\sess_c2d7f1fc-3b18-4af6-90a2-7a114cafc62b\image-e11a0e682ac46b80c763567b399af4b1.png",

@@ -496,6 +496,14 @@ def main() -> int:
         default=str(ROOT / "logs" / "m5_seg" / "proving_conditions_recheck_final_20261112"),
     )
     ap.add_argument("--out-dir", default=str(ROOT / "data" / "road_perception_eval"))
+    ap.add_argument(
+        "--extra-arm", action="append", default=[], metavar="NAME=SUBDIR",
+        help="追加一个评测臂：NAME 是报告里的臂名，SUBDIR 是 --models-root 下的"
+             "权重目录（读 <SUBDIR>/best.pt）。可重复。典型用法："
+             "--extra-arm CN_Road_V4=cn_road_v4_s43 "
+             "--extra-arm CN_Road_V4_Fast=cn_road_v4_fast_s43。"
+             "既有历史臂（CQ_SimOnly / CQ_RealOnly / CQ_Joint / CQ_Joint_TTA）"
+             "的定义与顺序一字不动，追加臂一律排在它们之后，避免打乱历史对照表。")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -521,6 +529,23 @@ def main() -> int:
     joint_ck = mroot / "cq_joint" / "best.pt"
     if joint_ck.is_file():
         arms.append(("CQ_Joint_TTA", _CQRunner(joint_ck, use_tta=True)))
+
+    # 追加臂排在历史臂之后：交叉对比表的前几行保持与既有报告逐行对齐。
+    for spec in args.extra_arm:
+        if "=" not in spec:
+            ap.error(f"--extra-arm 需要 NAME=SUBDIR 形式，收到 {spec!r}")
+        arm_name, _, sub = spec.partition("=")
+        arm_name, sub = arm_name.strip(), sub.strip()
+        if not arm_name or not sub:
+            ap.error(f"--extra-arm 名称与目录都不能为空，收到 {spec!r}")
+        if arm_name in {a for a, _ in arms}:
+            ap.error(f"--extra-arm 臂名 {arm_name!r} 与既有臂重复")
+        ck = mroot / sub / "best.pt"
+        if not ck.is_file():
+            # 显式报错而不是静默跳过：一个拼错的目录名会让报告里
+            # "没有这一臂"看起来像是评测通过。
+            ap.error(f"--extra-arm {arm_name}: 找不到权重 {ck}")
+        arms.append((arm_name, _CQRunner(ck, use_tta=False)))
 
     report: dict[str, dict] = {"created_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "arms": {}}
     for arm_name, runner in arms:

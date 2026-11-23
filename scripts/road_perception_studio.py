@@ -64,6 +64,15 @@ DEFAULT_V4_CKPT = (
 )
 DEFAULT_CQ_CKPT = ROOT / "data" / "road_perception_models" / "cq_joint" / "best.pt"
 DEFAULT_FAST_CKPT = ROOT / "data" / "road_perception_models" / "cq_fast_s42" / "best.pt"
+# V4-fast（Phase 3-B）：以 cn_road_v4_s43 为冻结教师蒸馏出的 resnet18/96 实时学生臂。
+# 它把 V4 的**全标线**能力（含符号头）压进一个实时架构：网络前向 5.5 ms，
+# 端到端 @768 约 36 ms，而 V4 是 15 ms / 49 ms。
+# **合规口径同 V4**：训练池含 real_rlmd=0.17，RLMD 没有权利人授权文书，所以
+# 该权重只作内部研究/本地工作台演示，不部署、不商用、不再分发。
+# 合规旗舰仍是 Stage 8，本档位不得取代它。
+DEFAULT_V4_FAST_CKPT = (
+    ROOT / "data" / "road_perception_models" / "cn_road_v4_fast_s43" / "best.pt"
+)
 DEFAULT_LEGACY_CKPT = ROOT / "logs" / "m5_seg" / "seg_model_v28_sslC" / "best.pt"
 DEFAULT_MODELS_DIR = ROOT / "data" / "road_perception_models"
 DEFAULT_VIZ_DIR = ROOT / "data" / "training_viz"
@@ -452,6 +461,7 @@ _HTML_PAGE = """<!DOCTYPE html>
       <option value="stage8">Stage8-RealFull (合规旗舰 s43)</option>
       <option value="v3c">CN-Road-V3c (内部研究, 最高外测标线)</option>
       <option value="v4">CN-Road-V4 (符号监督, 未过验收 6/8)</option>
+      <option value="v4fast">CN-Road-V4-Fast (V4 蒸馏实时, 内部研究不可商用)</option>
       <option value="joint">CQ-Joint (旧参考)</option>
       <option value="fast">CQ-Fast (64 FPS 实时)</option>
       <option value="custom" id="customVariantOpt" disabled>自定义训练 run（从训练总览加载）</option>
@@ -620,6 +630,7 @@ _HTML_PAGE = """<!DOCTYPE html>
     <label>选择模型档位：</label>
     <select id="videoModelVariant">
       <option value="v4" selected>CN-Road-V4 (符号监督, 未过验收 6/8)</option>
+      <option value="v4fast">CN-Road-V4-Fast (V4 蒸馏实时, 内部研究不可商用)</option>
       <option value="v3c">CN-Road-V3c (内部研究, 最高外测标线)</option>
       <option value="stage8">Stage8-RealFull (合规旗舰 s43)</option>
       <option value="joint">CQ-Joint (旧参考)</option>
@@ -1836,6 +1847,7 @@ def create_studio_app(
     viz_dir: Path | None = None,
     v3c_ckpt: Path | None = None,
     v4_ckpt: Path | None = None,
+    v4fast_ckpt: Path | None = None,
 ) -> FastAPI:
     app = FastAPI(title="CQ-RoadNet Studio")
     run_root = Path(models_dir) if models_dir is not None else DEFAULT_MODELS_DIR
@@ -1846,11 +1858,14 @@ def create_studio_app(
     # 可注入（与 cq_ckpt 同构），这样测试不必依赖本机是否存在那 103 MB 权重。
     cn_v3c_ckpt = Path(v3c_ckpt) if v3c_ckpt is not None else DEFAULT_V3C_CKPT
     cn_v4_ckpt = Path(v4_ckpt) if v4_ckpt is not None else DEFAULT_V4_CKPT
+    cn_v4fast_ckpt = (Path(v4fast_ckpt) if v4fast_ckpt is not None
+                      else DEFAULT_V4_FAST_CKPT)
 
     state: dict[str, object] = {
         "flagship": None, "flagship_mtime": 0.0,
         "v3c": None, "v3c_mtime": 0.0,
         "v4": None, "v4_mtime": 0.0,
+        "v4fast": None, "v4fast_mtime": 0.0,
         "joint": None, "joint_mtime": 0.0,
         "fast": None, "fast_mtime": 0.0,
         "custom": None, "custom_mtime": 0.0, "custom_path": None,
@@ -1867,8 +1882,12 @@ def create_studio_app(
         supervision: it recovered arrows/crosswalks substantially (0.0803 ->
         0.2062 and 0.4343 -> 0.4885) but still *missed* the frozen 0.25 / 0.50
         acceptance thresholds, so it is kept for side-by-side inspection only and
-        is explicitly not accepted; `joint` is the older RLMD-trained reference
-        kept for side-by-side demos; `fast` is the distilled runtime model;
+        is explicitly not accepted; `v4fast` is the Phase 3-B real-time student
+        distilled from a frozen V4 teacher (resnet18/96): same full-marking
+        capability in a real-time architecture, internal-research only for the
+        same RLMD reason as V4; `joint` is the older RLMD-trained reference
+        kept for side-by-side demos; `fast` is the older distilled runtime model
+        (``cq_fast_s42``, four-output legacy head -- no symbol channel);
         `custom` is whatever run the training dashboard last loaded (see
         ``/api/model/load_custom``). Each non-flagship arm falls back to the
         flagship path when its file is absent, and shares the flagship cache
@@ -1887,6 +1906,8 @@ def create_studio_app(
             return "v3c", cn_v3c_ckpt
         if variant == "v4" and cn_v4_ckpt.is_file():
             return "v4", cn_v4_ckpt
+        if variant == "v4fast" and cn_v4fast_ckpt.is_file():
+            return "v4fast", cn_v4fast_ckpt
         if variant == "fast" and DEFAULT_FAST_CKPT.is_file():
             return "fast", DEFAULT_FAST_CKPT
         if variant == "joint" and DEFAULT_CQ_CKPT.is_file():
@@ -2293,7 +2314,7 @@ def create_studio_app(
             raise HTTPException(status_code=400, detail="ema_alpha 必须在 (0, 1] 内")
         long_side = max(256, min(1536, int(long_side)))
         max_frames = max(1, min(3600, int(max_frames)))
-        if model_variant not in ("stage8", "flagship", "v3c", "v4",
+        if model_variant not in ("stage8", "flagship", "v3c", "v4", "v4fast",
                                  "joint", "fast", "custom"):
             raise HTTPException(status_code=400, detail=f"未知模型档位 {model_variant}")
 
