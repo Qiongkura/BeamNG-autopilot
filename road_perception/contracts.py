@@ -163,6 +163,37 @@ class RoadPerceptionConfig:
     # 设为 0.0 即完全关闭，逐位保持旧行为。
     road_fragment_min_rel_area: float = 0.05
 
+    # 连通域子类别一致性平滑（Phase 4 模块 1b，2026-11-24）。
+    #
+    # 解码时 ``subclass_map`` 是逐像素裸 argmax，于是同一条双黄线会半截黄
+    # 半截紫、斑马线里夹着零星箭头像素——这就是"花脸"。矢量化器**之后**会
+    # 按连通笔划做一次概率加权多数投票，所以对外输出的实例子类别已经是干净
+    # 的；但 ``subclass_map`` 本身（诊断四联图第 2 格、下游按像素取子类的
+    # 消费端）仍然是花的。
+    #
+    # 这道平滑只改 ``subclass_map`` 的像素归属，不改 ``line_mask`` 的拓扑：
+    # 对细长且纵向类占优的分量，把混进来的符号像素并回纵向多数类；对紧凑
+    # 分量，只把占比 < 8% 的零星类别并回多数类。真实的结构性混合
+    # （斑马线里同时有停止线）不受影响。
+    #
+    # 设为 False 时逐位保持旧行为。
+    smooth_component_subclass: bool = True
+
+    # 面状符号多边形实例提取（Phase 4 模块 1a，2026-11-24）。
+    #
+    # 旧路径对**所有**子类别统一走骨架细化 + 交点拆分。这对细长车道线是
+    # 对的（保拓扑、防跨空地拉弦），但对近处大白箭头和斑马线是一场灾难：
+    # 骨架会把分叉箭头剁成 3 根短棍、把短翼按 ``min_span`` 删掉，而且
+    # ``median(skel_d) > 15`` 那条防反光水渍规则会把宽 16–25 px 的近处箭头
+    # 整个判成水渍丢弃。
+    #
+    # 打开后，横向/符号组改走 ``findContours + approxPolyDP`` 提取**完整
+    # 闭合外轮廓**，整根组合箭头保持为 1 个实例（``is_closed_contour=True``）。
+    # 纵向车道线组的处理一字不动。
+    #
+    # 设为 False 时逐位保持旧行为。
+    polygon_symbol_instances: bool = True
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -186,6 +217,10 @@ class MarkingInstance:
     ego_valid: np.ndarray | None = None       # (N,) bool 可靠射程内标记
     ego_sigma_m: np.ndarray | None = None     # (N,) float32 雅可比横向标准差
 
+    #: 该实例是否来自闭合外轮廓（面状符号/斑马线的多边形提取路径）。
+    #: 默认 ``False``，对全部旧折线调用点保持兼容——它们构造实例时不传这个字段。
+    is_closed_contour: bool = False
+
     def summary(self) -> dict:
         valid_ego = (
             int(np.count_nonzero(self.ego_valid))
@@ -198,6 +233,7 @@ class MarkingInstance:
             "color": self.color,
             "style": self.style,
             "is_lane_boundary": bool(self.is_lane_boundary),
+            "is_closed_contour": bool(self.is_closed_contour),
             "confidence": round(float(self.confidence), 4),
             "points": int(len(self.pixels_uv)),
             "pixel_count": int(self.pixel_count),

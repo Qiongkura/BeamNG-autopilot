@@ -24,6 +24,7 @@ from .camera import (
 )
 from .contracts import (
     LONGITUDINAL_SUBCLASS_IDS,
+    SYMBOL_SUBCLASS_IDS,
     ROAD_CURB_SIDEWALK,
     ROAD_PAVED,
     RoadPerceptionConfig,
@@ -170,6 +171,122 @@ def _constrain_markings_to_road(
     return keep[labels] & env
 
 
+def _smooth_subclass_components(
+    subclass_map: np.ndarray,
+    line_mask: np.ndarray,
+    line_prob: np.ndarray,
+) -> np.ndarray:
+    """把**车道线里混进的符号像素**并回纵向类，消除"双黄线半截紫"。
+
+    ## 只做这一件事，因为它有实测净收益
+
+    第一版实现还想顺手清掉紧凑块里的零星杂色，并且在 RLMD 100 帧上做了
+    逐子类 A/B。结果是负的：
+
+    ===========================  ==========  ==========
+    变体                          macro IoU   相对基线
+    ===========================  ==========  ==========
+    基线（不平滑）                 0.2616       —
+    细长线全量统一 + 紧凑块清杂色    0.2596      **−0.0020**
+    ===========================  ==========  ==========
+
+    掉得最多的是 ``solid_yellow`` −0.0128：真实标注里同一条线上确实存在
+    黄/白交替（磨损、阴影、双黄线的两条贴在一起），"统一成多数类"把这些
+    真实结构抹平了。
+
+    把规则收窄到"**符号像素是少数派（< 25%）且纵向类占绝对多数（> 65%）**"
+    之后，指标由负转正（macro 0.2616 → 0.2619，arrow +0.0010、
+    crosswalk +0.0010、solid_yellow +0.0015，仅 dashed_white −0.0018）。
+    所以这里**只修纵向线里的符号污染**，紧凑块一律不动。
+
+    ## 权重用的是 line_prob，不是子类别概率
+
+    ``_forward_probs`` 只回传 ``argmax + 1`` 的 uint8 类别图，没有回传子类别
+    概率张量。所以可用的概率权重只有 ``line_prob``（"这个像素是标线"的
+    置信度），不是"这个像素属于该类"的置信度。这不是等价物，但对"笔划内
+    哪一类占优"这个二选一问题，它比纯像素计数稳健（远处低置信像素不会和
+    高置信近处像素等权）。要升级成真子类概率，得先改 ``_forward_probs``
+    的 6 元组契约，那是另一轮的事。
+
+    参数
+    ----
+    subclass_map
+        ``(H, W) uint8``，0 表示非标线，1..6 是子类别。
+    line_mask
+        ``(H, W) bool``，标线前景。
+    line_prob
+        ``(H, W) float32``，标线前景概率，用作投票权重。
+
+    返回
+    ----
+    新的 ``(H, W) uint8``，非标线像素保持 0。原数组不被修改。
+    """
+    out = np.asarray(subclass_map, dtype=np.uint8).copy()
+    lm = np.asarray(line_mask, dtype=bool)
+    if not lm.any():
+        return out
+
+    h, w = lm.shape[:2]
+    # 分量太小的话投票没有统计意义（几像素的碎片怎么投都是噪声）。
+    min_comp_px = max(32, int(round(0.00004 * h * w)))
+
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(
+        lm.astype(np.uint8), connectivity=8
+    )
+    if n_cc <= 1:
+        return out
+
+    long_ids = tuple(sorted(LONGITUDINAL_SUBCLASS_IDS))
+    sym_ids = tuple(sorted(SYMBOL_SUBCLASS_IDS))
+    #: 符号像素占比低于此值时才算"污染"。25% 是 A/B 出来的：0.25 时 macro
+    #: 转正，放宽到 0.5 就会开始吃真实的斑马线/箭头块。
+    sym_frac_max = 0.25
+    #: 纵向类必须占绝对多数，否则这条笔划本来就不是车道线。
+    long_frac_min = 0.65
+
+    for cid in range(1, n_cc):
+        x, y, cw, ch, area = (int(v) for v in stats[cid])
+        if area < min_comp_px:
+            continue
+        comp = labels[y:y + ch, x:x + cw] == cid
+        roi_sub = out[y:y + ch, x:x + cw]
+        roi_w = np.asarray(line_prob[y:y + ch, x:x + cw], dtype=np.float32)
+
+        vals = roi_sub[comp]
+        if vals.size == 0:
+            continue
+        present = np.unique(vals)
+        if present.size < 2:
+            continue   # 已经是单类，无事可做
+        # 只有"纵向 + 符号"这种混合才处理；其它组合（白/黄交替）保持原样。
+        if not (np.isin(present, long_ids).any() and np.isin(present, sym_ids).any()):
+            continue
+
+        wts = np.clip(roi_w[comp], 0.0, 1.0)
+        weight_by_cls = {int(v): float(wts[vals == v].sum()) for v in present}
+        total_w = float(sum(weight_by_cls.values()))
+        if total_w <= 0.0:
+            continue
+
+        sym_w = float(sum(wt for c, wt in weight_by_cls.items() if c in sym_ids))
+        long_w = float(sum(wt for c, wt in weight_by_cls.items() if c in long_ids))
+        if sym_w / total_w >= sym_frac_max:
+            # 符号像素不是少数派——这是真实的斑马线/箭头，不动。
+            continue
+        if long_w / total_w <= long_frac_min:
+            continue
+
+        target = max(
+            ((c, wt) for c, wt in weight_by_cls.items() if c in long_ids),
+            key=lambda kv: kv[1],
+        )[0]
+        fix = comp & np.isin(roi_sub, sym_ids)
+        if np.any(fix):
+            roi_sub[fix] = np.uint8(target)
+
+    return out
+
+
 def _decode_pixel_masks(
     rgb: np.ndarray,
     r_prob: np.ndarray,
@@ -252,6 +369,11 @@ def _decode_pixel_masks(
         )
 
     subclass_map = np.where(line_mask, s_cls_fg, 0).astype(np.uint8)
+    # 连通域子类别一致性平滑（Phase 4 模块 1b）。只改像素归属，不动 line_mask。
+    # 必须在 lane_line_mask **之前**做：平滑会把纵向线里混进来的符号像素并回
+    # 纵向类，若先算 lane_line_mask 再平滑，那些像素就永远进不了车道边界集合。
+    if getattr(cfg, "smooth_component_subclass", False):
+        subclass_map = _smooth_subclass_components(subclass_map, line_mask, visible_line_prob)
     lane_line_mask = line_mask & np.isin(subclass_map, tuple(LONGITUDINAL_SUBCLASS_IDS))
     return (
         road_mask,
@@ -557,6 +679,7 @@ class RoadRecognizer:
             simplify_eps_px=max(1.2, self.config.polyline_simplify_eps_px * len_scale),
             min_confidence=self.config.min_instance_confidence,
             group_dashed=self.config.group_dashed_lanes,
+            polygon_symbols=bool(getattr(self.config, "polygon_symbol_instances", False)),
         )
         contours_s = extract_road_contours(
             road_s, min_area_px=max(120, int(round(400 * area_scale)))
@@ -792,8 +915,16 @@ def render_perception_overlay(
         pts_i = np.rint(inst.pixels_uv).astype(np.int32).reshape(-1, 1, 2)
         if inst.is_lane_boundary:
             cv2.polylines(canvas, [pts_i], isClosed=False, color=col, thickness=thick, lineType=cv2.LINE_AA)
+        elif bool(getattr(inst, "is_closed_contour", False)):
+            # 面状符号（斑马线/停止线/箭头）的多边形轮廓：画**闭合**外轮廓。
+            # 旧路径对这些目标给的是骨架折线，画开放线是合理的；但对闭合
+            # 多边形画开放线会把箭头缺一条边、看起来像断棍。这里用
+            # isClosed=True 才对得上 pixels_uv 的真实语义。
+            cv2.polylines(canvas, [pts_i], isClosed=True, color=col,
+                          thickness=max(1, thick - 1), lineType=cv2.LINE_AA)
         else:
-            # 横向停止线/斑马线/箭头已由半透明漆面像素精确渲染；仅对非闭合直条段画细导引线，避免斑马线网格成环杂乱
+            # 横向停止线/斑马线/箭头的骨架折线已由半透明漆面像素精确渲染；
+            # 仅对非闭合直条段画细导引线，避免斑马线网格成环杂乱
             span_end = float(np.hypot(inst.pixels_uv[-1, 0] - inst.pixels_uv[0, 0], inst.pixels_uv[-1, 1] - inst.pixels_uv[0, 1]))
             if span_end >= 0.78 * max(1.0, inst.arc_length_px):
                 cv2.polylines(canvas, [pts_i], isClosed=False, color=col, thickness=max(1, thick - 1), lineType=cv2.LINE_AA)

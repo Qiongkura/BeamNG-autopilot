@@ -301,6 +301,96 @@ def group_dashed_lane_segments(
     return combined
 
 
+def _component_subclass(
+    comp: np.ndarray,
+    roi_sub: np.ndarray,
+    roi_prob: np.ndarray,
+    group_ids: tuple[int, ...],
+) -> int:
+    """按连通笔划内概率加权多数投票确定唯一子类别。
+
+    单类别组直接返回它；多类别组（纵向组的白/黄、虚/实）按标线概率加权
+    求和，取权重最大者。用概率加权而不是纯像素计数，是为了让高置信的近处
+    像素压过低置信的远端像素——夜间远端半衰减的黄线不应该和白线在投票里
+    等权。
+    """
+    if len(group_ids) == 1:
+        return int(group_ids[0])
+    roi_s = roi_sub[comp]
+    roi_w = roi_prob[comp]
+    best_sid, best_w = int(group_ids[0]), -1.0
+    for cand_sid in group_ids:
+        w_sum = float(roi_w[roi_s == cand_sid].sum())
+        if w_sum > best_w:
+            best_w, best_sid = w_sum, int(cand_sid)
+    return best_sid
+
+
+def _polygonize_component(
+    comp_u8: np.ndarray,
+    eps_px: float,
+    min_area_px: int,
+) -> list[np.ndarray]:
+    """把单个面状连通域提取为闭合外轮廓多边形（work 尺度坐标）。
+
+    与骨架路径的本质区别：这条路径**不细分叉**。一个"直行+左转"组合箭头
+    在骨架里是三条带公共交点的链，交点被 ``_split_junctions_and_trace_chains``
+    挖掉后就成了三根互不相连的短棍，其中两条短翼还会因为不够 ``min_span``
+    被删掉——于是整根箭头只剩中间一竖。用 ``RETR_EXTERNAL`` 取外边界则
+    天然保留完整形状：分叉是这个多边形的凹陷，不是断点。
+
+    返回的多边形**首尾点不重复**（``approxPolyDP`` 的原始语义）。闭合与否由
+    调用方通过 ``is_closed_contour`` 标记、由渲染器用 ``isClosed=True`` 表达；
+    若在这里补首点，``_upsample_decoded_outputs`` 用相邻差分重算周长时会
+    多算一段零长度，而 ``render_perception_overlay`` 的跨度判断会被首尾重合
+    弄成 0。
+
+    退化的碎片（面积不够或顶点不足 3）不返回。
+    """
+    # OpenCV 4.x 的 findContours 返回 2 元组（contours, hierarchy）；3.x 返回
+    # 3 元组。仓库其余调用点（``extract_road_contours``）都按 2 元组解包，
+    # 这里保持一致，不要写成 3 元组。
+    contours, _ = cv2.findContours(
+        comp_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+    if not contours:
+        return []
+    out: list[np.ndarray] = []
+    for cnt in contours:
+        if cv2.contourArea(cnt) < float(min_area_px):
+            continue
+        approx = cv2.approxPolyDP(cnt, float(eps_px), True)
+        poly = approx.reshape(-1, 2).astype(np.float32)
+        if len(poly) < 3:
+            # 太薄/太碎的轮廓（一两条像素宽的横向细线）appro 后会塌成线段，
+            # 这时回退到原始轮廓点，避免把一条真实停止线整根丢掉。
+            raw = cnt.reshape(-1, 2).astype(np.float32)
+            if len(raw) < 2:
+                continue
+            poly = np.vstack([raw[0], raw[len(raw) // 2], raw[-1]])
+        out.append(poly)
+    return out
+
+
+def _polygon_axis_angle(poly: np.ndarray) -> float:
+    """面状多边形的参考朝向（弧度），取最小外接矩形长边方向。
+
+    闭合轮廓没有"首尾方向"可用于 ``atan2``——首尾是同一个点。这里用
+    ``minAreaRect`` 的长边，对箭头/斑马线这种块状目标给出稳定的主轴。
+    退化为圆时返回 0.0。
+    """
+    pts = np.asarray(poly, dtype=np.float32).reshape(-1, 1, 2)
+    (_, _), (rw, rh), ang = cv2.minAreaRect(pts)
+    if rw <= 0.0 and rh <= 0.0:
+        return 0.0
+    # OpenCV 的 angle 定义域与版本有关（[-90,0) / [0,90)），统一折算到
+    # "长边方向"：宽小于高时把角度旋转 90 度。
+    a = math.radians(float(ang))
+    if rw < rh:
+        a += math.pi / 2.0
+    return float(a)
+
+
 def extract_marking_instances(
     line_mask: np.ndarray,
     subclass_map: np.ndarray,
@@ -312,8 +402,14 @@ def extract_marking_instances(
     simplify_eps_px: float = 2.0,
     min_confidence: float = 0.58,
     group_dashed: bool = True,
+    polygon_symbols: bool = False,
 ) -> list[MarkingInstance]:
-    """在有界工作分辨率下执行严格保拓扑骨架提取与掩码内折线简化。"""
+    """在有界工作分辨率下执行严格保拓扑骨架提取与掩码内折线简化。
+
+    ``polygon_symbols=True`` 时，**横向/符号组**（斑马线·停止线·箭头）改走
+    闭合外轮廓路径，整根组合箭头保持为 1 个实例。纵向车道线组的处理一字
+    不动——骨架细化对细长线是对的，换掉它会把弯道和虚线全拆散。
+    """
     _ = tangent_2theta
     lm_orig = np.asarray(line_mask, dtype=bool)
     if not lm_orig.any():
@@ -349,7 +445,16 @@ def extract_marking_instances(
         in_grp = np.isin(smap, group_ids)
         if not np.any(lm & in_grp):
             continue
-        if not is_longitudinal_group:
+        use_polygon = bool(polygon_symbols) and not is_longitudinal_group
+        if use_polygon:
+            # 横向/符号组走多边形路径：不锁 0.64 高门限、不做 MORPH_OPEN 腐蚀。
+            # 0.64 是给"防止骨架在低置信噪声上乱拉线"设的，而闭合轮廓只要
+            # 外边界，低置信边缘最多让轮廓胖一点，不会长出飞到漆面外的折线。
+            # MORPH_OPEN 更糟：它会啃掉箭头的细翼和斑马线的细条，正好是
+            # 我们要保住的部分。
+            raw_sub = (lm & in_grp & (prob_w >= float(min_confidence))).astype(np.uint8)
+            proc_sub = raw_sub
+        elif not is_longitudinal_group:
             core_th = max(float(min_confidence), 0.64)
             raw_sub = (lm & in_grp & (prob_w >= core_th)).astype(np.uint8)
             proc_sub = cv2.morphologyEx(raw_sub, cv2.MORPH_OPEN, k3)
@@ -363,6 +468,116 @@ def extract_marking_instances(
         allowed = cv2.dilate(proc_sub, k3, iterations=1) > 0
         n_comp, labels, stats, _ = cv2.connectedComponentsWithStats(proc_sub, connectivity=8)
 
+        if use_polygon:
+            # 面状符号：**逐连通域**取外轮廓。整域一起取再用质心归属是不行的——
+            # 组合箭头的质心常落在叉口的凹陷里，会被归到相邻分量上。
+            #
+            # 不做距离变换水渍过滤：近处大白箭头半宽常达 16–25 px，正好会撞上
+            # 那条按"细线笔划宽度"设计的上限。
+            eps_w = max(1.5, float(simplify_eps_px) * work_scale)
+            for cid in range(1, n_comp):
+                x, y, cw, ch, area = (int(v) for v in stats[cid])
+                if area < work_min_px:
+                    continue
+                comp = labels[y:y + ch, x:x + cw] == cid
+                roi_prob = prob_w[y:y + ch, x:x + cw]
+                conf = float(np.mean(roi_prob[comp]))
+                if conf < float(min_confidence):
+                    continue
+                sub_id = _component_subclass(comp, smap[y:y + ch, x:x + cw],
+                                             roi_prob, group_ids)
+                color, style, is_lane = subclass_color_and_style(sub_id)
+                sub_name = (SUBCLASS_NAMES[sub_id]
+                            if sub_id < len(SUBCLASS_NAMES) else "solid_white")
+
+                comp_u8 = comp.astype(np.uint8) * 255
+                polys_w = _polygonize_component(comp_u8, eps_w, work_min_px)
+                if not polys_w:
+                    # 极细的横向线（1–2 px）外接矩形面积为 0，``approxPolyDP``
+                    # 也会塌成线段。这类目标不能丢——停止线本来就是细的。
+                    # 退化为"取该分量最外两点 + 中点"的开放折线（is_closed=False），
+                    # 与旧路径的横向线语义一致。
+                    ys, xs = np.nonzero(comp)
+                    if xs.size < 2:
+                        continue
+                    span_x = float(xs.max() - xs.min())
+                    span_y = float(ys.max() - ys.min())
+                    if span_x >= span_y:
+                        a_i, b_i = int(np.argmin(xs)), int(np.argmax(xs))
+                    else:
+                        a_i, b_i = int(np.argmin(ys)), int(np.argmax(ys))
+                    mid_i = int(np.argmin(
+                        np.abs(xs - 0.5 * (xs[a_i] + xs[b_i]))
+                        + np.abs(ys - 0.5 * (ys[a_i] + ys[b_i]))
+                    ))
+                    line_w = np.array(
+                        [[xs[a_i], ys[a_i]], [xs[mid_i], ys[mid_i]], [xs[b_i], ys[b_i]]],
+                        dtype=np.float32,
+                    )
+                    line_w += np.array([float(x), float(y)], dtype=np.float32)
+                    poly_orig = np.column_stack(
+                        [line_w[:, 0] * inv_x, line_w[:, 1] * inv_y]
+                    ).astype(np.float32)
+                    diffs_o = np.diff(poly_orig, axis=0)
+                    arc_o = float(np.sum(np.hypot(diffs_o[:, 0], diffs_o[:, 1])))
+                    if arc_o < work_min_span:
+                        continue
+                    instances.append(
+                        MarkingInstance(
+                            instance_id=0,
+                            pixels_uv=poly_orig,
+                            subclass_id=sub_id,
+                            subclass=sub_name,
+                            color=color,
+                            style=style,
+                            is_lane_boundary=is_lane,
+                            confidence=conf,
+                            pixel_count=int(round(area * inv_x * inv_y)),
+                            arc_length_px=arc_o,
+                            mean_tangent_rad=math.atan2(
+                                float(poly_orig[-1, 1] - poly_orig[0, 1]),
+                                float(poly_orig[-1, 0] - poly_orig[0, 0]),
+                            ),
+                            is_closed_contour=False,
+                        )
+                    )
+
+                for k, poly_w in enumerate(polys_w):
+                    poly_w = poly_w + np.array([float(x), float(y)], dtype=np.float32)
+                    poly_orig = np.column_stack(
+                        [poly_w[:, 0] * inv_x, poly_w[:, 1] * inv_y]
+                    ).astype(np.float32)
+                    diffs_o = np.diff(poly_orig, axis=0)
+                    arc_o = float(np.sum(np.hypot(diffs_o[:, 0], diffs_o[:, 1])))
+                    # 闭合轮廓的周长要加上"末点回到首点"那一段。这里只用于
+                    # 排序与标签门限，不补也不影响渲染（渲染器显式 isClosed），
+                    # 但补上才与"周长"这个名字相符。
+                    arc_o += float(np.hypot(*(poly_orig[0] - poly_orig[-1])))
+                    if arc_o < work_min_span:
+                        continue
+                    # ``RETR_EXTERNAL`` 下一个 8 连通分量只有一个外边界，所以
+                    # 正常情况下 ``polys_w`` 长度为 1，整块面积归它。若真出现
+                    # 多个（理论上不会），按序号均摊——旧骨架路径的 bug 正是
+                    # 每条链都报整个连通域面积，实测一根组合箭头三段合计 300%。
+                    est_px = int(round(area * inv_x * inv_y / max(1, len(polys_w))))
+                    instances.append(
+                        MarkingInstance(
+                            instance_id=0,
+                            pixels_uv=poly_orig,
+                            subclass_id=sub_id,
+                            subclass=sub_name,
+                            color=color,
+                            style=style,
+                            is_lane_boundary=is_lane,
+                            confidence=conf,
+                            pixel_count=max(1, est_px),
+                            arc_length_px=arc_o,
+                            mean_tangent_rad=_polygon_axis_angle(poly_orig),
+                            is_closed_contour=True,
+                        )
+                    )
+            continue
+
         for cid in range(1, n_comp):
             x, y, cw, ch, area = (int(v) for v in stats[cid])
             if area < work_min_px:
@@ -374,17 +589,7 @@ def extract_marking_instances(
                 continue
 
             # 按连通笔划内概率加权多数投票确定唯一子类别，消除单根车道线中途颜色/虚实跳变碎裂
-            if len(group_ids) == 1:
-                sub_id = group_ids[0]
-            else:
-                roi_s = smap[y:y + ch, x:x + cw][comp]
-                roi_w = roi_prob[comp]
-                best_sid, best_w = group_ids[0], -1.0
-                for cand_sid in group_ids:
-                    w_sum = float(roi_w[roi_s == cand_sid].sum())
-                    if w_sum > best_w:
-                        best_w, best_sid = w_sum, cand_sid
-                sub_id = best_sid
+            sub_id = _component_subclass(comp, smap[y:y + ch, x:x + cw], roi_prob, group_ids)
             color, style, is_lane = subclass_color_and_style(sub_id)
             sub_name = SUBCLASS_NAMES[sub_id] if sub_id < len(SUBCLASS_NAMES) else "solid_white"
 
