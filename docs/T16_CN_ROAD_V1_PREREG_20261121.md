@@ -2564,3 +2564,507 @@ new flagship, and V4/V4-post remain unaccepted regardless.
   "640 cache export" prerequisite from the run plan in §12.5.
 - The studio output's stride-1 mapping is verified only up to source frame 550;
   any `max_frames` truncation beyond that is not covered by this analysis.
+
+### 12.8 Implementation findings (recorded 2026-11-24, before the run finished)
+
+These were discovered while implementing §12.4.1–§12.4.3 and are recorded here
+so they are not re-learned later. None of them changes a frozen threshold.
+
+**12.8.1 The `lowconfidence_appearance` target is achievable but not for
+saturated inputs.** Frozen target: road `p99` ∈ [200, 230], road mean ∈
+[25, 40], with `s ∈ [0.55, 0.85]` (§12.4.1 item 1). Measured on the real
+training cache, 3 samples per domain × 20 seeds (400 non-saturated cases):
+
+| quantity | result |
+|---|---|
+| `p99` in band | **400/400 = 100%** (p05 206, p50 220, p95 229) |
+| mean in band, dark-段 samples (base mean 30–50) | 397/400 = 99.3% (worst 40.7) |
+| mean in band, bright samples (base mean 80–124) | 0% — **correctly skipped** |
+
+Two implementation facts worth keeping:
+
+1. **The glare pools must cover strictly more than 1% of the road pixels.**
+   At exactly 1%, `p99` sits on the boundary between the dark bulk and the
+   core and `np.percentile` interpolates it back down (measured p99 147–165
+   on inputs whose base p99 was 185). The implementation targets 1.6–2.4%.
+2. **The transform only ever raises `p99`; it never compresses highlights.**
+   For inputs whose base `p99` is already 254 (`ceymo/train/1.npz`), the
+   frozen `s` range cannot bring it into [200, 230] and the sample stays at
+   253. Pushing it down would be the direction §12.4.1 explicitly rejects, so
+   this is recorded as a known boundary, not a defect. Those bright samples
+   are also outside the target population (real blind frames sit at road mean
+   30–35), and `p = 0.35` means they are skipped most of the time anyway.
+
+**12.8.2 `RLMD` and `CEYMO` carry no road annotation.** Their `road` channel
+is `255` (IGNORE) across the whole image. A naive `road == 1` gate therefore
+turns the augmentation into a no-op on 2 of the 4 domains. The implementation
+falls back to the lower 55% of the frame, using the same rule as
+`scripts/mine_hard_frames._road_roi`, and additionally falls back when the
+`road == 1` area is too small to support a `p99` estimate
+(`< max(2000, 0.5% of pixels)`; one BDD sample has only **71 px** of
+`road == 1`).
+
+**12.8.3 `--per-domain-val-guard` cannot cover BDD or CEYMO — they have no
+line GT.** This is the finding with the most consequence for how §12.6 must
+be read:
+
+| domain | val frames | frames with `line == 1` GT |
+|---|---|---|
+| `comma10k` | 276 | 253 |
+| `rlmd` | 78 | 78 |
+| `bdd100k_seg` | 964 | **0** |
+| `ceymo` | 252 | **0** |
+
+So the guard's `ok` verdict covers **comma and rlmd only**. BDD and CEYMO
+appear in the log as `(UNKNOWN)` and are excluded from the ok/veto decision.
+Two successive implementations were wrong here and both were caught during
+this work:
+
+- Comparing `line_iou` directly treats `0.0` as a baseline, so any later
+  non-zero value reads as an improvement — the domains were never guarded,
+  while the log showed `guard=ok`.
+- Using `line_union_px == 0` as the "no GT" test misses BDD, whose
+  `line_union_px` is **9271** because `line_union = |pred ∪ gt|` degenerates
+  to the prediction count when GT is empty.
+
+The correct gate is `frames_with_gt_line == 0`, which depends only on GT.
+Regression tests cover both failure modes
+(`test_domain_without_line_gt_is_unknown_not_pass`,
+`test_bdd_shape_no_gt_but_nonzero_pred_union_is_unknown`).
+
+**Consequence for §12.6:** criteria 1–12 are measured on the sealed holdout
+and on the `src 295–415` clip, **not** on these internal validation splits,
+so this does not change any acceptance number. It does mean the internal
+per-domain guard provides no protection for BDD/CEYMO, and no claim that
+"all domains were guarded" may be made.
+
+**12.8.4 §12.4.3's `|Δloss| < 1e-6` is not satisfiable by this loss
+function.** `ChannelQualifiedRoadLoss` contains OHEM (`topk` over the hardest
+20% of valid pixels) and a Tversky term normalised over the whole batch, so
+its value depends on *which* pixels are in the batch. Slicing the **same 8
+samples** into 8 single-sample micro-batches changes the loss by `1.4e-2`,
+far above the frozen `1e-6`. This is a property of the loss, not of gradient
+accumulation: a plain additive cross-entropy reference loss reproduces to
+`7.5e-9` under the identical slicing. The equivalence test therefore uses the
+additive reference loss, and a separate test
+(`test_batch_dependent_loss_cannot_satisfy_the_criterion`) pins the fact so
+the threshold is not silently relaxed later. The gradient-scaling semantics
+(`loss / N` per micro-batch, step only at the window end, counter reset) are
+pinned by `_accum_decision` unit tests.
+
+**12.8.5 The equivalence check must freeze more than BatchNorm.** The
+review comment predicted a `BatchNorm2d` false failure; the actual model has
+15 `BatchNorm2d` **and 32 `Dropout`** layers, and in `train()` the dropout
+masks differ per micro-batch, which is the larger effect. `model.eval()`
+freezes both. Measured: in `eval()` the forward is batch-size invariant to
+`7.3e-8`; in `train()` the sliced-vs-full loss differs by more than `1e-6`.
+
+### 12.9 V5-HD result: **not accepted**, and the run was invalidated by four implementation defects (2026-11-24)
+
+`cn_road_v5_hd_s43` completed all 35/35 epochs (`total_elapsed_s` 8547.71,
+`status: done`) and is **not accepted**. Five of the eight carried-over V4
+criteria and two of the four V5-specific criteria fail. More importantly, the
+training run itself was **invalid** — the checkpoint it produced is not a valid
+test of §12.4.1's augmentation hypothesis, because four implementation defects
+in the fine-tune harness (three reported by the reviewer, one found while
+archiving) corrupted the optimisation. Both facts are recorded here.
+
+**Nothing is deleted.** The failure artifacts are preserved at
+`data/road_perception_eval/v5hd_archive_20261124/`:
+
+| file | bytes | sha256 (first 32) |
+|---|---|---|
+| `train_history.json` | 93190 | `36c75ac9fefb3cc44bd9641d8341b26f` |
+| `train.log` | 3835 | `308074cc74d162b15d49507d1aa32942` |
+| `gates.json` | 4352 | `5f11c91f0ccb7f62e2a32e2c478facc8` |
+| `symbol_frac.json` | 3714 | (criterion 6, see 12.9.1) |
+| `sweep_v4_full.json` | 83007 | `1e91003337f5aecf3b184ae24b907477` |
+| `sweep_v5hd_full.json` | 83013 | `a98359fd1bb96b8c5feb45e315e0ad88` |
+
+Checkpoints are left in place, not moved or pruned:
+
+| file | sha256 |
+|---|---|
+| `cn_road_v4_s43/best.pt` (baseline) | `7900885d8a4b7cce…dabd75dd` |
+| `cn_road_v5_hd_s43/best.pt` (ep 1) | `3507464c4294dfd1…ebfd07` |
+| `cn_road_v5_hd_s43/last.pt` (ep 35) | `5e711fbfc27f5093…764e22` |
+
+`best.pt` is the **epoch-1** checkpoint: the per-domain guard vetoed every
+later epoch, so no epoch after 1 was ever promoted. `last.pt` is epoch 35.
+
+#### 12.9.1 Criterion-by-criterion result
+
+Gates were evaluated with `eval_cross_domain`'s suite functions directly
+(`data/_tmp_repro/verify_06f95/eval_gates_v5hd.py`), at `infer_long_side=768`,
+`line_prob_threshold=0.54`, on the same frozen holdouts as V4. The Sim foldC
+suite is **not** evaluated (its groups json
+`I:\projects\tmp_stage3p\out_final71_groups.json` no longer exists on disk), so
+the sim arm is UNKNOWN and is not counted either way.
+
+**Ruler check — V4 reproduces its frozen record exactly**, so the comparison is
+valid:
+
+| # | criterion | threshold | V4 frozen | V4 this pass | V5-HD | verdict |
+|---|---|---|---|---|---|---|
+| 1 | comma line IoU | ≥ 0.48 | 0.4851 | **0.4851** | **0.4487** | **FAIL** |
+| 2 | comma night line IoU | ≥ 0.49 | 0.5007 | **0.5007** | **0.4687** | **FAIL** |
+| 3 | empty_line_rate | ≤ 0.05 | 0.0281 | **0.02809** | **0.05618** | **FAIL** |
+| 4 | BDD road IoU | ≥ 0.90 | 0.9087 | **0.9087** | **0.8714** | **FAIL** |
+| 5 | offroad line FP | ≤ 2e-4 | 0.0001 | **0.000103** | 0.000082 | PASS |
+| 6 | comma `symbol_frac` p50 | ≤ 0.01 | 0.0 | **0.0** | **0.0** | PASS |
+| 7 | RLMD `arrow_or_symbol` | ≥ 0.25 | 0.2062 | 0.2072 | **0.1577** | **FAIL** |
+| 8 | RLMD `crosswalk_or_stop` | ≥ 0.50 | 0.4885 | 0.4893 | 0.5161 | PASS |
+| 9 | `arrow_or_symbol` vs V4 | ≥ 0.2062 | 0.2062 | 0.2072 | **0.1577** | **FAIL** |
+| 10 | `crosswalk_or_stop` vs V4 | ≥ 0.4885 | 0.4885 | 0.4893 | 0.5161 | PASS |
+| 11 | comma night line IoU vs V4 | ≥ 0.5007 | 0.5007 | 0.5007 | **0.4687** | **FAIL** |
+| 12 | dark-stretch true-paint hits | > V4, FP +≤10% | 61623 px | 193839 px | 226830 px | PASS with caveat (12.9.6) |
+
+**Summary: 5 PASS, 7 FAIL. V5-HD is not accepted.**
+
+Three things must be said plainly:
+
+- **Criterion 7 was never achievable by V5-HD as framed.** §11.5 froze
+  `arrow_or_symbol ≥ 0.25` for V4, and V4 itself scored **0.2072** — it failed
+  its own criterion 7 (§11.8 records V4 as 6/8). §12.6 then restated #9 as
+  "≥ V4's 0.2062, no regression". V5-HD's 0.1577 fails **both** the absolute
+  criterion and the no-regression restatement. The absolute criterion remains
+  unmet by every arm to date.
+- **Criteria 1–4 reproduce bit-for-bit for V4 and fail for V5-HD.** The
+  V5-HD losses are not marginal except #3 (`0.0562` vs `0.05`) and #4
+  (`0.8714` vs `0.90`); #1/#2/#11 are 0.03–0.03 below.
+- **Gate values for the RLMD subclass block moved by ~0.001** against the
+  frozen record (`0.4893` vs `0.4885`, `0.2072` vs `0.2062`), because the
+  runner now passes `subclass_map` instead of `None` (see 12.9.6). The four
+  five-gate numbers reproduce exactly, so this is a subclass-path difference,
+  not ruler drift.
+
+#### 12.9.2 Root cause 1 — `total_steps` does not divide by `grad_accum`
+
+`scripts/train_road_perception.py:1275` computed
+
+```python
+total_steps = args.epochs * args.steps_per_epoch   # 35 * 200 = 7000
+```
+
+but `--grad-accum 2` advances `scheduler.step()` once per **optimizer** step,
+i.e. `ceil(200/2) = 100` times per epoch. Over 35 epochs the scheduler advanced
+**3500** times against a `CosineAnnealingLR` with `T_max = 7000 - 120 = 6880`.
+The cosine therefore traversed only **half** its period, and the final learning
+rate never reached `eta_min`.
+
+Measured in `train_history.json`, and predicted by the formula to 6 digits:
+
+| quantity | value |
+|---|---|
+| `lr_head` at epoch 1 | 0.000300 |
+| `lr_head` at epoch 2 (peak, after warmup) | 0.000350 |
+| `lr_head` at epoch 35 (observed) | **0.000183** |
+| `lr_head` at epoch 35 (predicted by the buggy formula) | **0.00018320** |
+| `eta_min = lr * 0.02` | 0.000007 |
+| `lr_head` at epoch 35 under the corrected formula | **0.000007** (reaches `eta_min`) |
+
+The clean control is V4's own run, which used the **same code** with
+`grad_accum = 1`: its last three `lr_head` values are `1e-5, 8e-6, 7e-6`, i.e.
+fully annealed. The only difference is the accumulation flag, and it leaves the
+fine-tune stranded at **26× `eta_min`** at the end of training.
+
+#### 12.9.3 Root cause 2 — the learning rate is a from-scratch rate applied to a converged model
+
+`--lr 3.5e-4` is the rate V4 was trained at **from scratch**. V5-HD used the
+same rate while initialising from the fully converged V4 (`--init-full-ckpt`,
+472/472 keys matched, sha256 `7900885d…`). The damage is visible in the first
+four epochs on the internal validation split — the split this run was allowed
+to select on:
+
+| epoch | `train_loss.total` | `line_ce` | val `road_iou` | val `line_iou` | guard `real_comma` Δ |
+|---|---|---|---|---|---|
+| 1 | 0.9286 | 0.0768 | 0.8562 | 0.5505 | 0.0 (baseline) |
+| 2 | 0.7646 | 0.0501 | 0.8816 | **0.4836** | **−0.0403** |
+| 3 | 0.8123 | 0.0579 | 0.8766 | **0.4421** | **−0.1062** |
+| 4 | 0.7074 | 0.0479 | 0.8596 | **0.3902** | **−0.1236** |
+| 35 | 0.3275 | 0.0225 | 0.7462 | 0.4021 | −0.1195 |
+
+`train_loss` falls monotonically (0.929 → 0.328) while validation `line_iou`
+collapses from 0.5505 to 0.3902 in three epochs and never recovers. That is the
+signature of a rate large enough to leave the basin: the training objective is
+optimised, the held-out objective is destroyed.
+
+For reference, **V4's own epoch-1 internal `line_iou` was 0.1682**, and V4's
+converged value was 0.5605. V5-HD's epoch 1 (0.5505) is already close to V4's
+converged score and every later epoch is worse, so there is **no epoch at which
+V5-HD improves on the weights it was initialised from**.
+
+#### 12.9.4 Root cause 3 — `batch=4` micro-batches drift the `BatchNorm2d` running statistics
+
+Gradient accumulation accumulates gradients; it does **not** accumulate BN
+statistics. With `--batch 4 --grad-accum 2`, every forward pass updates
+`running_mean`/`running_var` from a 4-sample micro-batch drawn from four
+heterogeneous domains plus the new `lowconfidence_appearance` transform. Those
+statistics are what `eval()` uses, so the model evaluated on validation is not
+the model that was trained.
+
+Measured on the archived checkpoints, over all 15 `BatchNorm2d` layers:
+
+| checkpoint | median max\|Δrunning_mean\| | layers with max\|Δmean\| > 1.0 | median max\|Δrunning_var\| | max \|Δrunning_var\| |
+|---|---|---|---|---|
+| `best.pt` (ep 1) | 0.2366 | 2 / 15 | — | — |
+| `last.pt` (ep 35) | **1.3437** | **9 / 15** | **7.7460** | **181.24** |
+
+The drift is not a rounding artifact. V4's `running_var` spans
+`0.0136 .. 80.71`; V5's spans `0.0067 .. 248.09` — one layer's variance
+estimate nearly tripled. The worst offenders sit directly on the line/symbol
+path:
+
+| layer | V4 \|mean\| | max\|Δmean\| ep35 |
+|---|---|---|
+| `fuse_pyramid.0.block.1` | 2.4108 | **5.6515** |
+| `smooth4.block.1` | 1.0375 | **3.9272** |
+| `refine_half.0.block.1` | 1.9059 | **3.8194** |
+| `subclass_head.0.block.1` | 1.2060 | **3.5828** |
+| `road_head.0.block.1` | 1.3977 | **2.8585** |
+
+This is exactly the `train_loss`-down / `eval()`-`road_iou`-down split the
+reviewer described, and it explains why `road_iou` swings between 0.3271 and
+0.8816 across epochs while the training loss falls smoothly. It is
+**independent of root cause 1** — fixing the schedule alone would not have
+prevented it.
+
+The remedy is a `--freeze-bn` flag: put every `nn.BatchNorm2d` into `eval()`
+mode during training so V4's running statistics are locked, while the affine
+weights still receive gradients normally. §12.8.5 records the complementary
+finding that `model.eval()` also freezes 32 `Dropout` layers, which is the
+larger of the two effects and is desirable for the same reason.
+
+#### 12.9.5 Root cause 4 (found while archiving) — the guard's baseline is the *first post-update* epoch, not the initial weights
+
+`--per-domain-val-guard` is supposed to veto a checkpoint that regresses any
+domain. It reads:
+
+```python
+if per_domain_baseline is None:
+    per_domain_baseline = per_domain      # first epoch becomes the baseline
+```
+
+That baseline is measured **after** epoch 1's optimiser steps have already been
+applied. With `--lr 3.5e-4` epoch 1 is precisely the epoch that does the damage
+(root cause 2: `real_comma` Δ −0.0403 first appears at epoch 2, i.e. relative
+to the already-damaged epoch 1). The guard's reference point is therefore a
+**corrupted state**, and the run logs `guard=ok` for a model that has already
+lost line IoU on comma and RLMD before selection begins.
+
+Consequence, stated plainly: **the guard did not protect anything in this
+run.** It reported `real_comma: regressed` from epoch 2 onwards, which is true,
+but the baseline it compared against was not V4.
+
+The fix is to evaluate the per-domain baseline **before training**, from the
+`--init-full-ckpt` weights, and use that as the reference. The epoch-1
+`baseline` rows in the archived history are recorded as-is and are **not**
+rewritten; they document the defect.
+
+Two smaller defects in the same block, both of which made the run harder to
+read:
+
+- **`real_ceymo`'s `road_iou` is 0.0 in every epoch** because CEYMO has no
+  `road` annotation (§12.8.2). It is correctly marked `unknown(no_line_gt)`
+  for the line criterion, but its `road_iou` contribution to
+  `selection_score` is a structural zero, not a measurement.
+- **`real_bdd`/`real_ceymo` report `line_union_px` of 9569/0 at epoch 1 and
+  48981/0 at epoch 35** despite `frames_with_gt_line == 0`, i.e. the union
+  tracks **prediction volume** — exactly the trap §12.8.3 documents. No
+  decision used it, but it is another reason `frames_with_gt_line` is the only
+  admissible gate.
+
+#### 12.9.6 Criterion 12: passes, but the frozen baseline does not reproduce
+
+The dark stretch is `src 295–415`, 121 sampled frames of a 551-frame stride-1
+sweep with sequential EMA replay:
+
+| arm | frames | GT paint px | hit px | pred px | recall | FP px | FP share |
+|---|---|---|---|---|---|---|---|
+| V4 | 121 | 964409 | **193839** | 664113 | 20.10% | 242079 | 36.5% |
+| V5-HD | 121 | 984960 | **226830** | 676335 | 23.03% | 229973 | 34.0% |
+
+- **Hits: +32991 px (+17.0%) over V4 → PASS.**
+- **False positives: 229973 vs 242079 = −5.0%, inside the +10% allowance → PASS.**
+
+**The discrepancy that must be reported, not explained away:** §12.6 froze
+V4's baseline at **61623 px**, but the same sweep re-measures it at
+**193839 px**, a factor of 3.1. The original 61623 came from a different
+measurement pass whose exact window and ROI erosion are not recorded in this
+document. What **is** established is that the comparison is apples-to-apples:
+both arms ran the same script, same checkpoint-loading path, same proxy-GT
+function, same frame window, same EMA. The **direction** (+17% hits, −5% FP) is
+therefore admissible evidence; the **absolute** figure relative to 61623 is
+not, and criterion 12 is recorded as **PASS with baseline caveat**, not as a
+clean pass.
+
+This is also a **proxy** GT (bright neutral local-contrast pixels inside an
+eroded road mask), not human annotation. It is admissible for A/B comparison
+between two arms and **not** admissible as a quality claim about either arm
+alone.
+
+One more honest limitation: this is the criterion that most directly tests
+§12.4.1, and it passes on a model whose other capabilities collapsed. Since
+V5-HD fails criteria 1–4, 9 and 11, the augmentation is **not** validated by
+this run. The correct reading is "the augmentation did not prevent the
+collapse, and this run cannot say whether it helped."
+
+#### 12.9.7 What this run does **not** establish
+
+- **It is not evidence that `lowconfidence_appearance` is wrong.** The run was
+  invalidated by root causes 1–4 before the augmentation could be tested
+  fairly. Its unit tests and the 400/400 `p99` measurement (§12.8.1) stand; its
+  *training* effect is UNKNOWN.
+- **It is not evidence that 640×640 is wrong.** Resolution was not varied.
+- **It is not a new baseline and it is not promoted.** V4/V4-post remain
+  unaccepted per §11.8/§11.9; V5-HD does not replace them.
+- **The dark-stretch criterion's frozen baseline is now in question.** The
+  61623 figure should be re-frozen from a recorded sweep before it is used
+  again; this document does not do that retroactively.
+
+#### 12.9.8 Corrective plan (preregistered separately as §12.10)
+
+1. Fix `total_steps` to use `opt_steps_per_epoch = ceil(steps_per_epoch /
+   grad_accum)`, with a unit test asserting the final epoch's `lr` anneals to
+   near `eta_min`.
+2. Drop the fine-tune rate to `--lr 8e-5`. The from-scratch rate does not
+   apply to a converged initialisation.
+3. Add `--freeze-bn`, with a unit test asserting every `BatchNorm2d`'s
+   `running_mean`/`running_var` is byte-identical before and after a training
+   step **and** that conv/BN affine weights still receive gradients.
+4. Evaluate the per-domain guard baseline **before** training, from the
+   `--init-full-ckpt` weights (root cause 4).
+5. Re-run as `cn_road_v5_hd_r2_s43`: `--lr 8e-5 --freeze-bn --epochs 18
+   --steps-per-epoch 200`, same seed 43, same cache, same augmentation; report
+   all 12 criteria.
+
+### 12.10 V5-HD-r2 preregistration — the corrected fine-tune (frozen before the run)
+
+Written **before** the r2 run starts. It supersedes nothing in §12.5/§12.6: the
+same 12 criteria and the same thresholds apply unchanged. What changes is the
+optimisation harness, which §12.9 showed was broken in four places.
+
+#### 12.10.1 What is different from the V5-HD run
+
+| item | V5-HD (§12.5) | V5-HD-r2 | why |
+|---|---|---|---|
+| `--lr` | 3.5e-4 | **8e-5** | §12.9.3: the from-scratch rate scatters a converged init |
+| `--freeze-bn` | absent | **on** | §12.9.4: 4-sample micro-batches drift BN running stats |
+| `total_steps` | `epochs*steps_per_epoch` | **`epochs*ceil(steps_per_epoch/grad_accum)`** | §12.9.2: cosine only half-traversed |
+| guard baseline | first epoch, post-update | **pre-train, from `--init-full-ckpt`** | §12.9.5: the reference was a corrupted state |
+| `--epochs` | 35 | **18** | shorter schedule; with the anneal fixed, 18 epochs reach `eta_min` |
+| `--steps-per-epoch` | 200 | 200 | unchanged |
+| `--batch` / `--grad-accum` | 4 / 2 | 4 / 2 | unchanged (effective 8) |
+| base checkpoint | V4 `best.pt` | V4 `best.pt`, same sha256 `7900885d…` | unchanged |
+| seed | 43 | 43 | unchanged |
+| resolution | §12.5 froze 640×640; **not recorded in the run's artifacts** (see 12.10.4) | **640×640, recorded in `train_history.json` and the ckpt** | reproducibility gap closed |
+| augmentation | `lowconfidence_appearance` p=0.35, seed 43 | unchanged | the hypothesis under test |
+| guard tolerance | 0.005 | 0.005 | unchanged |
+
+Effective total optimizer steps in r2: `18 × ceil(200/2) = 18 × 100 = 1800`.
+With the fix, the cosine anneals over `1800 - 120 = 1680` steps and the final
+`lr_head` lands on `eta_min = 8e-5 × 0.02 = 1.6e-6`.
+
+#### 12.10.2 Acceptance is unchanged
+
+All 12 criteria of §12.6 (which carries over §11.5's eight) apply **exactly as
+frozen**, including:
+
+- #7 `arrow_or_symbol ≥ 0.25`, which **every arm including V4 has failed**;
+- #9 `arrow_or_symbol ≥ 0.2062` (no regression vs V4);
+- #11 `comma night line IoU ≥ 0.5007`;
+- #12 dark-stretch true-paint hits `> V4`, false positives `+≤10%`.
+
+**No threshold is relaxed for r2.** If r2 fails, it is recorded as a failure and
+the augmentation hypothesis is reported as unsupported. There is no third
+attempt with nudged parameters (§12.4.1 already says this; it is repeated here
+because a failed r1 creates exactly the pressure that produces silent retries).
+
+Two criteria carry the measurement caveats recorded in §12.9.1 and §12.9.6 and
+they remain in force:
+
+- #12's frozen V4 baseline is **61623 px**, but the recorded sweep re-measures
+  it at **193839 px**. r2 will be scored against the **recomputed** V4 number
+  (same ruler, both arms swept in one pass), and the discrepancy is reported
+  alongside the result rather than resolved by picking the more flattering
+  number.
+- The RLMD subclass criteria (#7–#10) are measured through the runner's
+  `subclass_map` output. That path is now correct; the frozen V4 numbers
+  (0.2062 / 0.4885) differ from the re-measured V4 (0.2072 / 0.4893) by ~0.001.
+  r2's verdict will be reported against **both** the frozen threshold and the
+  re-measured baseline, and a criterion is only marked PASS if it clears the
+  stricter of the two.
+
+#### 12.10.3 The four harness fixes, and how each is pinned
+
+| fix | unit test | mutation that must be caught |
+|---|---|---|
+| `total_steps` divides by `grad_accum` | `test_opt_steps_divides_by_grad_accum`, `test_final_lr_anneals_to_eta_min_with_grad_accum` (driven by an **independently computed** step count) | M1: drop the division → 2 tests fail |
+| `--freeze-bn` locks running stats | `test_running_stats_are_byte_identical_after_training`, `test_affine_weights_still_receive_gradients` | M2: `track_running_stats=False` → 4 tests fail |
+| freeze runs every epoch, after `train()` | `TestFreezeBnCallSite` (AST) | M3: `if freeze_bn and epoch == 1` → 1 test fails |
+| guard baseline is pre-train | `test_guard_baseline_is_computed_before_the_epoch_loop` (AST, positive **and** negative assertion) | M4: delete the pre-train block → 1 test fails |
+
+Measured and recorded because the first drafts of two of these tests were
+vacuous:
+
+- The first `test_final_lr_anneals_to_eta_min` drove the scheduler for
+  `total` steps **taken from the implementation under test**. Under M1 the
+  implementation reported 7000, the test fed 7000, and the cosine completed —
+  the test passed on the buggy code. It now computes `35 * ceil(200/ga)`
+  itself.
+- The first version of the AST baseline test only asserted that no assignment
+  happened *inside* the loop, so deleting the pre-train block entirely (M4)
+  passed. It now also asserts that an assignment with
+  `_evaluate_per_domain` on the right-hand side exists *outside* the loop.
+
+#### 12.10.4 Reproducibility gap found while archiving (recorded, not hidden)
+
+The V5-HD launch command was never written to disk, and neither
+`train_history.json` (V5-HD schema) nor `train.log` records `--train-h/--train-w`.
+§12.5 froze 640×640 and per-epoch wall time (median 242 s over 200 steps at
+effective batch 8) is consistent with it, but **the run's own artifacts do not
+prove the resolution**. That is a reproducibility failure independent of the
+four optimisation defects.
+
+Closed for r2 and onward: `train_history.json` and every checkpoint now carry
+`train_hw`, `grad_accum`, `effective_batch`, `opt_steps_per_epoch`,
+`total_opt_steps`, `freeze_bn`, `lowconf_appearance_p/seed`,
+`init_full_ckpt`, `fast_cache`, and the full `argv`. The V5-HD archive is **not**
+retroactively edited to add a resolution it cannot prove; §12.9 states it as
+unknown.
+
+#### 12.10.5 Frozen run command
+
+```
+.venv/Scripts/python.exe scripts/train_road_perception.py \
+  --mode real_only --backbone segformer_b2 \
+  --init-full-ckpt data/road_perception_models/cn_road_v4_s43/best.pt \
+  --lr 8e-5 --freeze-bn \
+  --epochs 18 --steps-per-epoch 200 --batch 4 --grad-accum 2 \
+  --train-h 640 --train-w 640 \
+  --seed 43 \
+  --fast-cache G:/fast_cache_768_v4 \
+  --lowconf-appearance-p 0.35 --lowconf-appearance-seed 43 \
+  --per-domain-val-guard --per-domain-val-tolerance 0.005 \
+  --out data/road_perception_models/cn_road_v5_hd_r2_s43
+```
+
+The command is written here **before** execution and will also be captured in
+the run's `argv` field, so the archive is self-describing this time.
+
+#### 12.10.6 What is UNKNOWN going in
+
+- Whether `--freeze-bn` is the right call versus raising `--batch` to 8. The
+  frozen stats prevent drift but also prevent the model from adapting its
+  normalisation to the 640×640 distribution, which is a real (if smaller)
+  change of input statistics. If r2 shows `road_iou` collapsing while
+  `line_iou` holds, this is the first thing to examine.
+- Whether `--lr 8e-5` is low enough. It is 4.4× below the from-scratch rate and
+  2× below V4's own peak, but nothing measured pins it. If validation
+  `line_iou` still drops in the first two epochs, the rate is still too high.
+- Whether 18 epochs is enough to express any benefit from the augmentation. A
+  shorter schedule was chosen because the anneal now completes; if r2 ends
+  still improving, the schedule was cut short and that is a **negative**
+  result for this recipe, not a reason to extend it after seeing the curve.
+- Whether the augmentation helps at all. This is the actual hypothesis and it
+  remains UNKNOWN until r2's criteria 1–4, 9, 11, 12 are all reported.
