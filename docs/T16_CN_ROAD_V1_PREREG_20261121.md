@@ -2252,3 +2252,315 @@ input for a Phase 2 taxonomy rebuild.
 Also recorded: RLMD val contains only 4 frames / 1332 px of dashed yellow, and
 V4 recovers **0.00%** of it. That figure has no statistical meaning in either
 direction and must be reported as UNKNOWN, not as "dashed yellow is bad".
+
+---
+
+## §12. CN-Road-V5-HD: 640×640 fine-tune + a low-confidence-appearance augmentation (2026-11-24)
+
+### 12.0 Why this section exists, and what it is not
+
+Phase 4 Batch 1 (modules 1+2) is committed (d8dadc5 / 94fb02d / 8ea92f5) and
+is a **geometry/instance-level** improvement. While accepting it the user
+supplied the source clip behind the studio output, which allowed the first
+honest measurement of V4 on real night highway footage. That measurement
+found the dominant remaining defect is **not** geometry: it is that V4 goes
+blind in the bridge-underside stretch (the *location* is descriptive; §12.1
+shows the *cause* is not darkness).
+
+This section preregisters the remedy. Nothing here is written after seeing a
+V5 result — no V5 run exists yet.
+
+### 12.1 The measured defect (evidence, before any change)
+
+Source clip `抖音20261123-773987.mp4` (1280×720, 792 frames), mapped 1:1 to
+the 600-frame studio output. Mapping was rebuilt strictly
+(`data/_tmp_repro/verify_06f95/mapping.json`); an earlier whole-frame
+thumbnail match that claimed "1:1 over all 600 frames" was **wrong** and is
+withdrawn — the output covers source frames 0..550 only.
+
+V4 (768 long side, line_prob_threshold 0.54, EMA alpha 0.55, motion_align on),
+60 samples, ground truth restricted to an eroded `road_mask`:
+
+| metric | p10 | p25 | p50 | p75 | p90 |
+|---|---|---|---|---|---|
+| recall (proxy GT) | 7.0% | 17.9% | 45.2% | 60.5% | 65.2% |
+| over-detection (proxy GT) | 5.9% | 12.0% | 19.5% | 26.7% | 43.8% |
+
+The proxy GT counts the ego-hood specular highlight as paint, so true recall
+is **higher** and over-detection **lower** than these numbers. These are
+directional, not precise, and must be quoted that way.
+
+The six worst frames are all inside source 295–415 (bridge underside):
+
+| source frame | recall | predicted px |
+|---|---|---|
+| 355 | **0.0%** | 0 |
+| 345 | 0.1% | 20 |
+| 415 | 0.7% | 1589 |
+| 305 | 0.8% | 149 |
+| 295 | 1.3% | 533 |
+| 335 | 3.2% | 844 |
+
+Frame 355 was inspected directly: a wide crosswalk, a stop line and dashed
+lanes are **plainly visible** in the source. This is model blindness, not
+absence of targets.
+
+### 12.2 Why the obvious remedy (LAB-L lifting) is already ruled out
+
+The first hypothesis was that local highlight had pulled camera AE down and
+pushed the road into a normalisation dead zone, so lifting L in LAB (leaving
+A/B untouched to protect yellow/white hue) should recover the region.
+
+Probe: `data/_tmp_repro/verify_06f95/probe_lift.py`, read-only, evaluated with
+the **same** `eval_comma10k_suite` and the same sealed holdout as
+`v4post_fivegates.json`. Baseline reproduced exactly (night IoU 0.5007,
+P 0.6835, R 0.6517), so the ruler is identical.
+
+| config | night IoU | night P | night R | dark-stretch median px |
+|---|---|---|---|---|
+| baseline (no lift) | **0.5007** | **0.6835** | 0.6517 | 3924 |
+| gain 0.15 γ 1.0 | 0.4975 (−0.0032) | 0.6826 | 0.6473 | 4164 (+6%) |
+| gain 0.15 γ 0.8 | 0.4983 (−0.0024) | 0.6815 | 0.6495 | 4396 (+12%) |
+| gain 0.30 γ 1.0 | — | — | — | 3306 (−16%) |
+| gain 0.50 γ 1.0 | — | — | — | 2897 (−26%), empty frames 4→14 |
+
+The extra dark-stretch pixels were then decomposed against the proxy GT over
+sources 295..415:
+
+- true-paint hits: **−1538 px (worse)**
+- false positives: **−14812 px (also lower)**
+
+So lifting does **not** let the model see more paint; it merely suppresses
+some false positives, while costing night IoU and precision on the sealed
+set. **Verdict: negative result, rejected as a remedy.** It is recorded here
+rather than deleted, per the standing rule that negative evidence is kept.
+
+Decisive statistic that reframes the problem — sharpness is *higher* in the
+dark stretch than in the bright stretch:
+
+| source frame | road mean | road std | avg abs Laplacian |
+|---|---|---|---|
+| 30 | 30.5 | 29.6 | 5.10 |
+| 200 | 25.1 | 22.0 | 4.12 |
+| 245 | 34.9 | 30.6 | 4.70 |
+| 335 | 29.0 | 28.8 | 5.93 |
+| 355 | 29.9 | 28.8 | 5.37 |
+| 415 | 34.4 | 32.4 | 6.13 |
+
+Edge contrast survives, so the signal is not lost — which is why a runtime
+transfer function cannot help (§12.2 confirms this empirically).
+
+**Correction (2026-11-24, after further probing). The "low light" causal
+reading above is NOT supported and must not be carried forward.** Two
+follow-up measurements overturn it:
+
+1. *Brightness does not separate blind from working frames.* Comparing per-frame
+   road-band means across the clip:
+
+   | source frame | road mean | road p99 | line px | status |
+   |---|---|---|---|---|
+   | 100 | **22.4** | 129 | 9270 | works (and is the **darkest** of the set) |
+   | 150 | 47.5 | 159 | 23743 | works |
+   | 300 | 34.3 | 213 | 12 | blind |
+   | 330 | 30.2 | 224 | 0 | blind |
+   | 356 | 30.2 | 215 | 0 | blind |
+   | 400 | 39.9 | 218 | 15457 | works |
+
+   Frame 100 is darker than every blind frame and detects 9270 px. Frame 330 is
+   brighter and detects nothing. "Too dark" is therefore **falsified as the
+   cause**. Within the dark stretch itself the road mean (p50 31.0) is
+   *higher* than the whole-clip median (29.4).
+
+2. *The failure is an internal confidence collapse, and it is input-dependent,
+   not temporal.* Reading the network's own `line_logits` probability map for
+   those frames (768 long side, config unchanged):
+
+   | source frame | line P p99 | line P p99.9 | max |
+   |---|---|---|---|
+   | 100 (works) | 0.651 | 0.998 | 1.000 |
+   | 240 (works) | 0.962 | 0.999 | 1.000 |
+   | 320 (blind) | **0.0014** | 0.0089 | **0.093** |
+   | 340 (blind) | 0.0061 | 0.3214 | 0.943 |
+   | 350 (blind) | 0.0027 | 0.1213 | 0.709 |
+   | 400 (works) | 0.951 | 0.983 | 0.991 |
+
+   At frame 320 the **maximum** probability anywhere in the image is 0.093.
+   No threshold change can recover that: lowering the cut to 0.01 still leaves
+   almost nothing, because the distribution has collapsed rather than shifted.
+   Re-running the same frames **single-frame with EMA disabled** reproduces the
+   collapse (frame 320 max 0.093; frame 360 max 0.996), so this is a property
+   of the network's response to those inputs, **not** temporal state pollution
+   from module 2's tracker.
+
+   `road_logits` stays healthy throughout (~110k–128k px above 0.5 in every
+   frame, blind or not), so the backbone has not failed globally — it is the
+   line/symbol branch that collapses on this appearance.
+
+3. *Marking geometry does not separate them either.* Over the clip the source
+   contains 33k–48k px of high-contrast bright structure per frame, with
+   connected-component median heights of 9–13 px in **both** blind and working
+   frames, and near-field component counts of 6–47 in both. So "the blind
+   frames simply have smaller/fewer far markings" is also not supported.
+
+**What this leaves as the operative hypothesis:** a specific appearance
+combination in these frames drives the line/symbol decoder out of
+distribution, and the only instrument that can change it is **training**
+exposure to that appearance. The exact covariate is still UNKNOWN — measured
+candidates that differ between the two groups are saturation (SAT p50 98 vs
+74) and road p99 (215–224 vs 129–159), but this section does **not** claim
+either is causal, and §12.6 criterion 12 is written to be satisfiable by any
+mechanism that actually raises true-paint hits.
+
+The numbers in §12.1 (0–3% recall over 295–415) remain correct; only the
+"because it is dark" explanation is withdrawn.
+
+### 12.3 Why the existing dark augmentation does not cover this case
+
+`road_perception/augmentations.py` step (3) darkens with `gamma ∈ [1.4, 2.7]`,
+`scale_dark ∈ [0.28, 0.68]` **and adds Gaussian noise** `σ ∈ [4, 15]`.
+
+That simulation does not match the measured target: the blind frames keep high
+local contrast (Laplacian 5.4–6.1, *above* the working frames) and carry no
+injected sensor noise, and §12.1 shows they are not the darkest frames at all.
+The existing transform is therefore training on a covariate that does not
+separate the classes. The new transform (§12.4.1) is complementary and is
+added under its own flag; the existing transform is left untouched.
+
+### 12.4 Change to make (three parts, all behind explicit flags)
+
+**12.4.1 `lowconfidence_appearance` augmentation (new, independent RNG seed)**
+
+**Design revision, same day as §12.1's correction.** The original draft of
+this subsection targeted "post-augmentation road mean 20–35" on the
+assumption that darkness was causal. §12.1 falsifies that (frame 100 is darker
+than every blind frame and works). Retargeting the augmentation at "make it
+dark" would therefore be optimising a covariate that does not separate the
+classes, which is the classic way to get an augmentation that costs accuracy
+and buys nothing.
+
+What the augmentation targets instead is the **measured appearance gap between
+blind and working frames**, deliberately without asserting which covariate is
+causal:
+
+1. **Level reduction without contrast loss.** Multiply the road region by
+   `s ∈ [0.55, 0.85]` in linear space, **no gamma compression**. This is
+   milder than the original draft (0.30–0.55) precisely because the target
+   population is *not* the darkest frames — the blind frames sit at road mean
+   30–35 while a working frame sits at 22.
+2. **Add local specular contrast so road `p99` rises into the blind range.**
+   This direction was **corrected before freezing**: the first draft said
+   "compress the top of the range", which was backwards. Measured, the blind
+   frames have road `p99` **213–224**, i.e. *higher* than the working frames'
+   **129–159**. Compressing highlights would move augmented samples *away*
+   from the blind appearance and *toward* the working one — the exact opposite
+   of the goal. The transform must instead **raise** `p99`: add several small,
+   high-contrast local reflections inside the road region (specular pool
+   edges / wet-asphalt glints), scaled so the post-augmentation road `p99`
+   lands in **200–230** while the road **mean** stays in 25–40. That "mid-low
+   mean + high p99 + elevated saturation" combination is what the blind frames
+   actually exhibit; a uniform brightening would raise mean and p99 together
+   and would not reproduce it.
+3. **Saturation perturbation toward the blind group.** Measured SAT p50 is 98
+   (blind) vs 74 (working). Apply a mild saturation gain
+   `k ∈ [1.05, 1.30]` on the road region; do **not** shift hue (yellow/white
+   discriminations depend on hue, and module 1's subclass work already showed
+   how sensitive that is).
+4. **Do not add Gaussian noise.** The existing transform does
+   (`σ ∈ [4, 15]`); the measured blind frames show no such degradation
+   (Laplacian 5.4–6.1, *higher* than working frames). Adding noise would train
+   on a covariate the target group does not have.
+5. **Explicitly no darkening-only mode.** A config that only multiplies by
+   `s` is rejected by construction, because §12.1 shows darkness is not
+   discriminative.
+
+Because the causal covariate is UNKNOWN (§12.1), this augmentation is a
+**hypothesis under test**, not an established fix. If V5-HD fails criterion 12
+the honest reading is "this appearance model was wrong", and it is recorded as
+a negative result rather than retried with the parameters nudged until it
+passes.
+
+Driven by its own `np.random.Generator` seeded from
+`--lowconf-appearance-seed` so arms are paired at identical augmentation
+streams; a test asserts the stream is reproducible and independent of the main
+RNG.
+
+**12.4.2 `--init-full-ckpt PATH`**
+
+Load a full checkpoint's **model** weights (not just an encoder), with strict
+key/shape validation against the freshly constructed model, and record the
+load report (matched / missing / unexpected / shape-mismatch) into the run
+manifest. Any mismatch is a hard error, never a silent partial load.
+
+**12.4.3 `--grad-accum N` and `--per-domain-val-guard`**
+
+- `--grad-accum N`: accumulate N micro-batches before one optimizer step;
+  the effective batch is logged. Must be bit-exact-equal to a real batch of
+  `N×B` for a fixed seed on a tiny fixture (test asserts max |Δloss| < 1e-6).
+- `--per-domain-val-guard`: per-domain validation subsets (`sim`, `comma`,
+  `bdd`, `rlmd` as available) each get their own best-checkpoint tracker;
+  a checkpoint is only promoted if **no** domain regresses beyond a frozen
+  tolerance relative to the previous best. The tolerance is frozen here at
+  **0.005 IoU** and applies symmetrically. This exists to stop a 640×640 run
+  from trading comma night for sim, which is exactly the failure mode §12.1
+  documents in the other direction.
+
+### 12.5 Run recipe (frozen)
+
+| item | value |
+|---|---|
+| base | `data/road_perception_models/cn_road_v4_s43/best.pt` via `--init-full-ckpt` |
+| resolution | **640×640** |
+| batch / accumulation | `--batch 4 --grad-accum 2` (effective 8) |
+| cache | `G:\fast_cache_768_v4` (reused; no re-export) |
+| seed | 43 |
+| symbol supervision | unchanged from V4 (same pool, same masks) |
+| new augmentation | `lowconfidence_appearance`, seed 43, probability 0.35 |
+| other augmentations | unchanged |
+| selection | `--per-domain-val-guard`, tolerance 0.005 |
+| holdout | sealed; **must not** be used for tuning |
+
+### 12.6 Acceptance thresholds (frozen now, before any run)
+
+All eight V4 criteria carry over unchanged (§11.5). V5-HD must additionally:
+
+| # | criterion | threshold |
+|---|---|---|
+| 9 | `arrow_or_symbol` vs V4's 0.2062 | **≥ 0.2062** (no regression) |
+| 10 | `crosswalk_or_stop` vs V4's 0.4885 | **≥ 0.4885** (no regression) |
+| 11 | comma night line IoU vs V4's 0.5007 | **≥ 0.5007** |
+| 12 | dark-stretch true-paint hits (src 295–415, proxy GT) | **> V4's 61623 px**, and false positives must not rise more than 10% |
+
+Criterion 12 is the one that matters and is deliberately expressed on the
+**decomposition** from §12.2, not on raw predicted pixels — §12.2 shows raw
+pixel count can rise while hits fall, so it is not an admissible metric.
+
+**V5-HD is not accepted unless criteria 1–12 all pass.** Partial passage is
+reported as a partial pass with the failing rows named; it does not become a
+new flagship, and V4/V4-post remain unaccepted regardless.
+
+### 12.7 What is UNKNOWN going in
+
+- Whether 640×640 helps at all on a 1280×720 source that is already downscaled;
+  the extra resolution could be neutral or negative for distant symbols.
+- Whether the low-confidence-appearance augmentation generalises to the **other** night
+  scenes in the clip (early frames are lit intersections, not bridge
+  undersides). If it overfits to one lighting condition, criterion 11 will
+  catch it and the run fails.
+- ~~Whether `G:\fast_cache_768_v4` can be reused at 640 without a re-export.~~
+  **RESOLVED (2026-11-24, before any training run).** The cache is reusable;
+  no re-export is needed. Verified two ways:
+  1. Cache contents are **variable-size original-aspect** arrays, not fixed
+     768 tensors — a sampled `comma10k/train` entry is `rgb (481, 768, 3)`,
+     `road/lane/symbol/sub (481, 768)`. The long side is 768, but the short
+     side varies per sample.
+  2. A 2-sample smoke load through `FastCacheDataset(..., out_h=640,
+     out_w=640, augmentor=None)` returns exactly the expected shapes:
+     `image (3, 640, 640)`, `road/line/subclass/lane/symbol (640, 640)`,
+     `qual_mask (4,)`. The same dataset at `out_h=out_w=768` returns
+     `(768, 768)`, so the resize path is driven by the constructor argument
+     and not by any baked-in cache size.
+
+  The `n=2400` train count is unchanged at both resolutions. This removes the
+  "640 cache export" prerequisite from the run plan in §12.5.
+- The studio output's stride-1 mapping is verified only up to source frame 550;
+  any `max_frames` truncation beyond that is not covered by this analysis.
