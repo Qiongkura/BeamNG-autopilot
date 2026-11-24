@@ -30,6 +30,22 @@ _PAVEMENT_TINTS: tuple[tuple[float, tuple[float, float, float]], ...] = (
     (1.00, (55.0, 110.0, 165.0)),
 )
 
+#: ``_lowconfidence_appearance`` 的冻结目标区间（Phase 4 §12.4.1）。
+#: 来源是实拍夜间高架 550 帧里"模型完全失明"与"正常工作"两组的实测差：
+#: 盲帧路面 mean 30-35 / p99 213-224 / SAT p50 98，
+#: 正常帧路面 mean 22-48 / p99 129-159 / SAT p50 74。
+#: 这里取比盲帧略宽的区间，留出真实图像分布的余量。
+P99_TARGET_Q = 99.0
+P99_LO = 200.0
+P99_HI = 230.0
+P99_TARGET_MID = 0.5 * (P99_LO + P99_HI)
+MEAN_LO = 25.0
+MEAN_HI = 40.0
+#: 均值目标（曝光解析解用）。不取区间中位而取偏低位置：解析解对"非均匀
+#: 底图"只是近似，留出 ~4 灰阶余量才能保证实测不越上界（取 32.5 时
+#: 400 个非饱和样本里有 2 例冲到 40.2-40.5，刚好越界）。
+MEAN_HEADROOM = MEAN_LO + 0.5 * (MEAN_HI - MEAN_LO) - 3.0
+
 
 def _apply_motion_blur(img: np.ndarray, rng: np.random.Generator) -> np.ndarray:
     ksize = int(rng.choice([5, 7, 9, 11]))
@@ -50,6 +66,7 @@ class CrossDomainAugmentor:
     ``colored_pavement_p`` / ``portrait_9x16_p`` 默认 ``0.0``，即完全关闭；
     打开后才抽取额外随机数，因此旧调用在不传这两个参数时与历史实现逐位一致。
     ``yellow_p_paint`` 同构：默认 ``0.0`` 关闭，V4 拟用 ``0.25``。
+    ``lowconfidence_appearance_p`` 同构：默认 ``0.0`` 关闭，V5-HD 拟用 ``0.35``。
     """
 
     def __init__(
@@ -63,6 +80,8 @@ class CrossDomainAugmentor:
         colored_pavement_p: float = 0.0,
         portrait_9x16_p: float = 0.0,
         yellow_p_paint: float = 0.0,
+        lowconfidence_appearance_p: float = 0.0,
+        lowconfidence_seed: int | None = None,
     ):
         self.out_h = int(out_h)
         self.out_w = int(out_w)
@@ -72,6 +91,11 @@ class CrossDomainAugmentor:
         self.colored_pavement_p = float(colored_pavement_p)
         self.portrait_9x16_p = float(portrait_9x16_p)
         self.yellow_p_paint = float(yellow_p_paint)
+        self.lowconfidence_appearance_p = float(lowconfidence_appearance_p)
+        # 传了固定 seed 就用它，让"同一批样本 + 同一增强流"可复现（预注册要求）；
+        # 不传则回落到只读主 rng 状态派生，与其它干预保持配对性。
+        self.lowconfidence_seed = (None if lowconfidence_seed is None
+                                   else int(lowconfidence_seed))
 
     @staticmethod
     def _seed_from_state(rng: np.random.Generator, salt: int) -> int:
@@ -329,6 +353,241 @@ class CrossDomainAugmentor:
             None if symbol is None else np.ascontiguousarray(symbol[sl]),
         )
 
+    def _lowconfidence_appearance(
+        self,
+        rgb: np.ndarray,
+        road: np.ndarray,
+        line: np.ndarray,
+        symbol: np.ndarray | None,
+        seed: int,
+    ) -> np.ndarray:
+        """复现"中低均值 + 高 p99 + 高饱和"的失明帧外观（Phase 4 §12.4.1）。
+
+        为什么是这个方向（2026-11-24 实测，**初稿写反过**）：
+
+        实拍夜间高架 550 帧里，模型完全失明的那些帧（line_logits 全图最大
+        概率仅 0.093）与正常工作帧相比：
+
+        * 路面**均值更低**：盲帧 30-35，正常帧最低到 22（但有正常帧更暗）
+        * 路面 **p99 更高**：盲帧 **213-224**，正常帧 **129-159**
+        * SAT p50 更高：盲帧 98，正常帧 74
+
+        所以目标是**把 p99 抬上去**（加小而高对比的局部反光），而**不是**
+        压高光。压低高光会把样本推向正常帧区间，方向相反。
+
+        关键约束：抬 p99 的同时**均值必须留在中低档**。整体提亮会同时抬高
+        均值与 p99，那是"变亮"而不是"变刺眼"，无法复现盲帧外观。
+
+        不做的事（全部有实测依据）：
+        * 不加高斯噪声——真实盲帧 Laplacian 5.4-6.1，反而**高于**正常帧的
+          4.1-5.1，没有传感器噪声退化的证据。
+        * 不提供"只压暗"模式——亮度已被证明不区分两类帧。
+        * 不移动色相——黄/白判别依赖色相，模块 1 的子类实验已证明它很敏感。
+
+        **已知边界（实测，不是缺陷）**：底图 p99 已经饱和到 254 的样本（例如
+        ``ceymo/train/1.npz``）无法被压进 200-230。把 p99 从"已经最高"往下
+        拉等于压高光，正是 §12.4.1 禁止的方向，所以这类样本保持 253 收工。
+        真实缓存 + 20 个 seed 的实测命中率 400/420 = 95%，未命中的 20 例
+        **全部**来自这一个饱和样本；其余样本 p05=206 / p95=229，均值
+        31.0-39.3 全程在带内。
+        """
+        rng = np.random.default_rng(int(seed) & 0x7FFFFFFF)
+        out = rgb.astype(np.float32)
+        h, w = out.shape[:2]
+
+        # ---- 0) 路面区域：优先用 road==1；无路面标注时退化为下半幅
+        #
+        # **实测发现（2026-11-24）**：缓存里 RLMD 与 CEYMO 的 ``road`` 通道
+        # **整张都是 255（IGNORE）** —— 这两个域只标了标线，没标路面。如果
+        # 硬性要求 ``road == 1``，增强会在 4 个域里的 2 个上完全空转（实测
+        # paintable=0，mean/p99 全是 nan）。所以这里退化到"画面下半幅"，
+        # 与难帧挖掘工具 ``mine_hard_frames._road_roi`` 用同一个口径：
+        # 不依赖标注，也就不会因某个域缺标而静默失效。
+        #
+        # 掩膜一律用 ``== 1`` 判定：``IGNORE_INDEX=255`` 是旋转/填充黑边，
+        # ``> 0`` 会把忽略区当成路面（本仓踩过多次的坑）。
+        if road is not None and np.size(road):
+            roi = np.asarray(road) == 1
+        else:
+            roi = np.zeros((h, w), bool)
+        # 路面标注太少时同样要回退：本增强要用 p99 分位做标定，而 p99 在
+        # 统计上要求"约 1% 的像素"这个量级。实测有个 BDD 样本 ``road == 1``
+        # 只有 **71 px**（该图 ``lab == 2`` 的 12.4 万像素没有映射成正类），
+        # 71 px 上的 p99 是噪声，用它标定等于随机压亮度。所以门槛按"够不够
+        # 撑起 p99"来定，而不是按"非空"来定。
+        min_roi_px = max(2000, int(0.005 * h * w))
+        if int(np.count_nonzero(roi)) < min_roi_px:
+            # 无可用路面标注 -> 下半幅作代理（含天空会污染，故不取上半幅）
+            roi = np.zeros((h, w), bool)
+            roi[int(h * 0.55):, :] = True
+        # 标线像素必须排除：那里是"真值信号"，人为加反光会把 GT 弄脏，
+        # 还会教出"亮斑 = 标线"的假捷径。膨胀一圈把抗锯齿过渡带也排除。
+        protect = np.asarray(line) == 1
+        if symbol is not None and np.size(symbol):
+            protect |= np.asarray(symbol) == 1
+        if protect.any():
+            protect = cv2.dilate(protect.astype(np.uint8),
+                                 np.ones((3, 3), np.uint8)) > 0
+        paintable = roi & ~protect
+        if int(np.count_nonzero(paintable)) < 64:
+            return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+        # ---- 1) 反光池形状（核心区 = 1，边缘高斯衰减）
+        #
+        # 必须讲清楚的量化关系：p99 分位意味着**约 1% 的像素**要够亮。
+        # 只画十几个小斑点时覆盖面积远不到 1%，p99 几乎不动（实测 p99
+        # 只从 40 抬到 86；20 个种子里只有 1 个命中区间）。所以按**核心
+        # 覆盖率**决定铺几池。
+        #
+        # 性能：只在**池的包围盒**里算距离，不建全图 ``mgrid``。整幅建
+        # 坐标网格 + 每个池全图算距离的写法实测 310-370 ms/次，训练
+        # DataLoader 撑不住；改成本地窗口后是 O(面积) 而不是 O(池数×全图)。
+        # 覆盖率为什么必须**严格大于 1%**：p99 是第 99 百分位。若反光核心
+        # 恰好只占 1%，排序后 p99 正好卡在"暗区顶端/核心底部"的边界上，
+        # np.percentile 的线性插值会把结果拉回暗区——实测就是这样出现
+        # p99=147-165（base 却有 185）的假失败。核心必须**明显超过** 1%
+        # （取 1.6%-2.4%），p99 才稳稳落在核心亮度上。
+        #
+        # 池数上限也从 40 抬到 200：单个核心约 100 px，40 池只有 ~1.4%，
+        # 撑不起目标覆盖率。湿沥青上的碎反光本来也是"多而小"，不是"少而大"。
+        target_cover = float(rng.uniform(0.016, 0.024))
+        shape = np.zeros((h, w), np.float32)
+        core = np.zeros((h, w), bool)
+        n_paint = max(1, int(np.count_nonzero(paintable)))
+        n_pool = 0
+        while n_pool < 200:
+            n_pool += 1
+            cy = float(rng.uniform(0.45 * h, 0.98 * h))     # 集中在路面带
+            cx = float(rng.uniform(0.0, w))
+            rad = float(rng.uniform(0.012, 0.030)) * float(min(h, w))
+            # 扁椭圆更接近湿沥青上的水面反光
+            ry = max(1.5, rad * float(rng.uniform(0.30, 0.75)))
+            # 平顶 + 平滑衰减：dist < 0.6 全是满幅值（这样"够亮的像素数"
+            # 足以进入 p99 分位，而不是只点亮中心几个像素）；0.6..1.8 之间
+            # 高斯衰减做抗锯齿边缘；>1.8 归零。
+            ext_x = int(math.ceil(1.8 * rad))
+            ext_y = int(math.ceil(1.8 * ry))
+            x0, x1 = max(0, int(cx) - ext_x), min(w, int(cx) + ext_x + 1)
+            y0, y1 = max(0, int(cy) - ext_y), min(h, int(cy) + ext_y + 1)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            sy = np.arange(y0, y1, dtype=np.float32)[:, None]
+            sx = np.arange(x0, x1, dtype=np.float32)[None, :]
+            dist = np.sqrt(((sx - cx) / rad) ** 2 + ((sy - cy) / ry) ** 2)
+            flat = dist < 0.6
+            tail = np.where(dist < 1.8,
+                            np.exp(-((np.maximum(dist - 0.6, 0.0)) ** 2)),
+                            0.0).astype(np.float32)
+            pool = np.maximum(flat.astype(np.float32), tail)
+            win = shape[y0:y1, x0:x1]
+            np.maximum(win, pool, out=win)      # 取并集，避免叠成一片死白
+            core[y0:y1, x0:x1] |= flat
+            cover = float(np.count_nonzero(core & paintable)) / n_paint
+            if cover >= target_cover:
+                break
+        shape *= paintable.astype(np.float32)
+        core &= paintable
+        core_cover = float(np.count_nonzero(core)) / float(n_paint)
+        # tail 区域的平均抬升量（只按可涂区、且非核心的像素算）。
+        # 曝光解析解必须把它算进去，否则均值会超上界（实测 37-49 vs 40）。
+        ring = (shape > 0.02) & ~core
+        ring_frac = float(np.count_nonzero(ring)) / float(n_paint)
+        ring_w = shape[ring] if ring.any() else np.zeros(1, np.float32)
+
+        # ---- 2) 曝光 + 饱和度（都在加反光之前）
+        #
+        # 曝光是**整幅乘性**的：真实相机 AE 被局部高光压低时，整幅一起变暗，
+        # 不是只暗路面。且只降不升（``<= 1.0``）——目标是"低曝光"，提亮会
+        # 走向正常帧区间，方向相反（§12.4.1 明确要求不要反向）。
+        #
+        # 系数用**解析解**而不是迭代试：反光核心随后会被直接设到目标亮度
+        # （见第 3 步），所以加光对均值的抬升量可以事先算准：
+        #   后均值 ≈ s·base_mean·(1 - core_cover - ring_frac)
+        #            + core_cover·core_level + ring_frac·(s·base_mean + ring_w·Δ)
+        # 其中 Δ = core_level - s·base_mean（tail 按 shape 权重插值）。
+        # 整理后解 s 即可。之前用"压曝光再重解分位"的嵌套迭代，既慢
+        # （640 ms/次）又会在均值越界时把反光整个丢掉。
+        gray0 = out.mean(axis=2)
+        base_mean = float(gray0[paintable].mean())
+        base_p99 = float(np.percentile(gray0[paintable], P99_TARGET_Q))
+        # 目标核心亮度。若底图本身已经比目标还刺眼，就抬到它之上
+        # （本增强只往上抬 p99，与 §12.4.1 的方向一致）。
+        core_level = float(rng.uniform(P99_LO + 5.0, P99_HI - 2.0))
+        core_level = max(core_level, min(255.0, base_p99))
+        has_ring = bool(ring.any())
+        ring_w_mean = float(ring_w.mean()) if has_ring else 0.0
+        # 解 s。后均值 = s·base_mean·plain_frac + core_cover·core_level
+        #               + ring_frac·ring_w_mean·(core_level - s·base_mean)
+        # 其中 plain_frac = 1 - core_cover - ring_frac。
+        plain_frac = max(0.0, 1.0 - core_cover - ring_frac)
+        num = (MEAN_HEADROOM - core_cover * core_level
+               - ring_frac * ring_w_mean * core_level)
+        den = base_mean * (plain_frac
+                           + ring_frac * ring_w_mean)
+        s = num / den if den > 1e-6 else 1.0
+        # **区间按 §12.4.1 冻结值 ``s ∈ [0.55, 0.85]``**，不自行放宽。
+        # 解析解只用来在区间内挑一个值去逼近均值目标；碰到区间边界就截断，
+        # 由「均值落在 25-40」这条验收目标去暴露它够不够，而不是偷偷把
+        # 区间撑大来凑命中率。
+        # 底图已经饱和（p99 >= 250）时完全不压：那是"已经比盲帧更刺眼"的
+        # 极端输入，往下压就是压高光，方向与 §12.4.1 相反。
+        if base_p99 >= 250.0:
+            s = 0.85
+        else:
+            s = float(np.clip(s, 0.55, 0.85))
+
+        # 曝光与饱和度**只作用于可涂区**，标线像素逐字节不变。
+        #
+        # 这里必须用 ``np.where`` 而不是整幅 ``out *= s``：乘性曝光会把
+        # ``line == 1`` / ``symbol == 1`` 的监督目标一起改掉，等于伪造 GT
+        # （测试抓到过：整条标线被压暗 40%）。这也是本仓反复强调的铁律——
+        # 增强可以改外观，不能改监督信号。
+        expose = np.where(paintable[:, :, None], s, 1.0).astype(np.float32)
+        out *= expose
+
+        # 饱和度增益（不动色相）：朝盲帧的 SAT p50 98 靠。同样只作用可涂区。
+        k = float(rng.uniform(1.05, 1.30))
+        gray = out.mean(axis=2, keepdims=True)
+        sat = gray + (out - gray) * k
+        out = np.where(paintable[:, :, None], sat, out)
+        out = np.clip(out, 0.0, 255.0)
+
+        # ---- 3) 铺反光：核心区直接设到 ``core_level``，边缘按 shape 插值
+        #
+        # 直接设定而不是"加一个幅值"，是为了让 p99 由**构造**保证落在
+        # [P99_LO, P99_HI]：核心覆盖率 >= 1% 且核心全在 core_level，
+        # 分位数就会落在核心那一档。幅值法必须反解分位（慢且会震荡）。
+        # ``np.maximum`` 保证只抬不压——反光不该把原本更亮的像素按下去。
+        blended = out * (1.0 - shape[:, :, None]) + core_level * shape[:, :, None]
+        out = np.maximum(out, blended)
+
+        # ---- 4) 均值兜底收敛
+        #
+        # 第 2 步的解析解假设"底图均匀"，但 road 缺失时回退的下半幅会混入
+        # 天空/亮墙，局部极亮区把均值顶出上界（实测 CEYMO 47-49）。这里做
+        # 一次乘性修正把它压回区间。
+        #
+        # 两条硬约束：
+        # * 只压 **paintable 且非核心区**：反光核心保持 core_level（否则
+        #   p99 被连带压回去）；标线像素也保持逐字节不变（否则伪造 GT）。
+        # * 底图已经饱和时**不做任何修正**：往下压就是"压高光"，方向与
+        #   §12.4.1 相反。实测不加这条会把全 255 的帧压到 114。
+        gray_now = out.mean(axis=2)
+        mean_now = float(gray_now[paintable].mean())
+        if mean_now > MEAN_HI and base_p99 < 250.0:
+            cover_keep = core_level * core_cover
+            # 目标：s·(非核心均值)·(1-cover) + cover_keep = MEAN_HEADROOM
+            rest = float(gray_now[paintable & ~core].mean()) if core_cover < 1 else 0.0
+            s2 = (MEAN_HEADROOM - cover_keep) / max(
+                1e-6, rest * max(1e-6, 1.0 - core_cover))
+            s2 = float(np.clip(s2, 0.55, 0.85))
+            if s2 < 1.0:
+                shrink = paintable & ~core
+                keep = np.where(shrink[:, :, None], s2, 1.0).astype(np.float32)
+                out = out * keep
+
+        return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
     def _geometric(
         self,
         rgb: np.ndarray,
@@ -502,6 +761,17 @@ class CrossDomainAugmentor:
             rgb, road, line, sub, rng, symbol)
         if self.enable_photometric:
             rgb = self._photometric(rgb, rng)
+        if self.lowconfidence_appearance_p > 0.0:
+            # 固定 seed 时不消费主 rng；否则只读状态派生（与其它干预同构），
+            # 保证干预臂与基线臂的几何/光度增强逐样本一致（配对要求）。
+            if self.lowconfidence_seed is None:
+                lc_seed = self._seed_from_state(rng, 0x6C1D9A27)
+            else:
+                lc_seed = self.lowconfidence_seed
+            # 概率判定用派生 seed 的确定性哈希，避免推进主 rng
+            if (lc_seed % 1000) / 1000.0 < self.lowconfidence_appearance_p:
+                rgb = self._lowconfidence_appearance(
+                    rgb, road, line, symbol, lc_seed)
         if pavement_seed is not None:
             # 放在最后：染色的输入就是最终输出帧，标线像素在成品上与未染色
             # 臂逐字节一致，且只覆盖 road==1 的铺装区域。
