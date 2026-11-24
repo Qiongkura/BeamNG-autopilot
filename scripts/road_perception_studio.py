@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 import cv2
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 import numpy as np
 from pydantic import BaseModel
@@ -660,6 +660,11 @@ _HTML_PAGE = """<!DOCTYPE html>
              onchange="document.getElementById('vAlphaWrap').style.opacity=this.checked?1:0.4" />
       启用时序平滑（跨帧概率 EMA，抑制闪烁）
     </label>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:6px;cursor:pointer;">
+      <input type="checkbox" id="videoMotionAlignChk" checked />
+      运动对齐（光流 + RANSAC 单应，消除高速双影/桥下漏检）
+      <span style="color:var(--muted);">单帧额外约 4 ms @768</span>
+    </label>
     <div id="vAlphaWrap">
       <label>EMA 当前帧权重 α：<span id="vAlphaVal">0.55</span>
         <span style="color:var(--muted);">（越小越平滑，1.0 = 关闭）</span></label>
@@ -685,6 +690,13 @@ _HTML_PAGE = """<!DOCTYPE html>
       </div>
     </div>
     <div id="videoNotice" class="vnotice" style="display:none"></div>
+    <div id="videoLiveWrap" style="display:none;margin-bottom:10px;">
+      <img id="videoLiveFrame" alt="实时预览"
+           style="width:100%;border-radius:8px;border:1px solid var(--border);background:#000;" />
+      <div class="v-hint" style="margin-top:4px;">
+        实时预览：当前已处理帧的标注结果；作业跑完会替换成完整 MP4。
+      </div>
+    </div>
     <div id="videoResultWrap" style="display:none">
       <video id="videoPlayer" controls playsinline preload="metadata"
              style="width:100%;border-radius:8px;border:1px solid var(--border);background:#000;"></video>
@@ -821,6 +833,7 @@ let videoStarted = false;
 let videoJobId = null;
 let videoPollTimer = null;
 let videoFile = null;
+let videoPollFails = 0;
 
 function ensureVideoStarted() {
   if (videoStarted) return;
@@ -894,6 +907,9 @@ async function startVideoJob() {
   setVideoNotice('', '');
   document.getElementById('videoResultWrap').style.display = 'none';
   document.getElementById('videoPlaceholder').style.display = 'block';
+  document.getElementById('videoLiveWrap').style.display = 'none';
+  document.getElementById('videoLiveFrame').removeAttribute('src');
+  videoPollFails = 0;
   setVideoProgress(0, '');
   document.getElementById('videoStatusText').innerText = '正在上传并排队...';
   document.getElementById('videoFrameText').innerText = '';
@@ -908,6 +924,7 @@ async function startVideoJob() {
   fd.append('max_frames', document.getElementById('videoMaxFrames').value);
   fd.append('temporal_ema', document.getElementById('videoTemporalChk').checked ? '1' : '0');
   fd.append('ema_alpha', document.getElementById('videoEmaAlpha').value);
+  fd.append('motion_align', document.getElementById('videoMotionAlignChk').checked ? '1' : '0');
   fd.append('show_paint', document.getElementById('videoPaintChk').checked ? '1' : '0');
 
   try {
@@ -916,6 +933,9 @@ async function startVideoJob() {
     if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
     videoJobId = d.job_id;
     cancelBtn.disabled = false;
+    // 右上角徽章初值是页面加载时的默认臂（Stage-8）。不切过来的话，用户
+    // 选了 V4 却看到徽章写着 Stage-8，会以为跑错了模型。
+    if (d.model_info) document.getElementById('modelStatus').innerText = d.model_info;
     document.getElementById('videoStatusText').innerText =
       '作业 ' + d.job_id + ' 已排队 · ' + d.model_arm;
     pollVideoJob();
@@ -933,6 +953,7 @@ async function pollVideoJob() {
     const r = await fetch('/api/video/status/' + videoJobId);
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || ('HTTP ' + r.status));
+    videoPollFails = 0;   // 一次成功就清零：短时抖动不该判死连接
     const total = d.total_frames || 0;
     const cur = d.current_frame || 0;
     const pct = total > 0 ? (100.0 * cur / total) : (d.status === 'done' ? 100 : 0);
@@ -942,11 +963,31 @@ async function pollVideoJob() {
       queued: '排队中', running: '推理中', cancelling: '正在取消',
       cancelled: '已取消', done: '已完成', failed: '失败'
     }[d.status] || d.status);
-    document.getElementById('videoStatusText').innerText = statusTxt + ' · 作业 ' + d.job_id;
+    // 臂名必须一直显示：之前每轮轮询都会把它覆盖掉，用户看不出跑的是哪个
+    // 模型（页面顶部的徽章是页面加载时的默认臂，不代表本作业）。
+    const armTxt = d.model_arm ? (' · ' + d.model_arm) : '';
+    document.getElementById('videoStatusText').innerText =
+      statusTxt + armTxt + ' · 作业 ' + d.job_id;
     document.getElementById('videoFrameText').innerText =
       total > 0 ? ('帧 ' + cur + ' / ' + total) : ('已产出 ' + (d.frames_written || 0) + ' 帧');
+    // 瞬时速度比"全程平均"更能说明它还活着（平均会被冷启动拉高）。
+    const etaTxt = (d.status === 'running' && total > 0 && d.avg_infer_ms != null)
+      ? (' · 剩余约 ' + Math.max(1, Math.round((total - cur) * d.avg_infer_ms / 1000)) + ' s')
+      : '';
     document.getElementById('videoMsText').innerText =
-      d.avg_infer_ms != null ? ('平均 ' + d.avg_infer_ms + ' ms/帧') : '';
+      d.avg_infer_ms != null ? ('平均 ' + d.avg_infer_ms + ' ms/帧' + etaTxt) : '';
+
+    // 实时预览：作业运行期间每轮换一张（带时间戳破缓存）。
+    const liveWrap = document.getElementById('videoLiveWrap');
+    const liveImg = document.getElementById('videoLiveFrame');
+    if (d.status === 'running' || d.status === 'queued') {
+      if (d.preview_available) {
+        liveWrap.style.display = 'block';
+        liveImg.src = '/api/video/preview/' + d.job_id + '?t=' + Date.now();
+      }
+    } else {
+      liveWrap.style.display = 'none';
+    }
 
     if (d.status === 'failed') {
       stopVideoPolling();
@@ -954,13 +995,22 @@ async function pollVideoJob() {
     } else if (d.status === 'cancelled') {
       stopVideoPolling();
       setVideoNotice('warn', '作业已取消，未保留半成品文件。');
-    } else if (d.has_file) {
+    } else if (d.status === 'done' && d.has_file) {
+      // 完成判定**必须以 status 为准**。曾经只判 d.has_file，而 ffmpeg 在
+      // 第一帧就创建了输出文件，于是作业跑到第 6 帧就被当成"已完成"，
+      // 轮询被停掉、播放器指向半成品 MP4 黑屏，界面就此冻结。
       stopVideoPolling();
       showVideoResult(d);
     }
   } catch (e) {
-    stopVideoPolling();
-    setVideoNotice('bad', '查询状态失败：' + e.message);
+    // 单次查询失败不再永久停轮询：服务端在做重活时偶尔慢一拍是正常的，
+    // 连续失败到阈值才判定连接断开。
+    videoPollFails += 1;
+    setVideoNotice('warn', '状态查询暂时失败（第 ' + videoPollFails + ' 次），正在重试…');
+    if (videoPollFails >= 8) {
+      stopVideoPolling();
+      setVideoNotice('bad', '查询状态连续失败，已停止轮询：' + e.message);
+    }
   }
 }
 
@@ -973,6 +1023,7 @@ function showVideoResult(d) {
   link.href = '/api/video/file/' + d.job_id + '?download=1';
   wrap.style.display = 'block';
   document.getElementById('videoPlaceholder').style.display = 'none';
+  document.getElementById('videoLiveWrap').style.display = 'none';
   document.getElementById('videoEncoderText').innerText =
     (d.encoder || '') + (d.frames_written ? (' · ' + d.frames_written + ' 帧') : '');
   document.getElementById('videoStartBtn').disabled = false;
@@ -1735,6 +1786,7 @@ def _run_video_job(
     max_frames: int,
     temporal_ema: bool,
     ema_alpha: float,
+    motion_align: bool,
     show_paint: bool,
     state: dict,
 ) -> None:
@@ -1763,7 +1815,9 @@ def _run_video_job(
         tracker = None
         if temporal_ema:
             from road_perception import TemporalRoadTracker
-            tracker = TemporalRoadTracker(recognizer, ema_alpha=float(ema_alpha))
+            tracker = TemporalRoadTracker(
+                recognizer, ema_alpha=float(ema_alpha), motion_align=bool(motion_align)
+            )
 
         infer_ms: list[float] = []
         counters = {"in": 0, "out": 0}
@@ -1804,6 +1858,23 @@ def _run_video_job(
                 overlay = render_perception_overlay(
                     rgb, out, draw_road_fill=True,
                     draw_paint_fill=show_paint, show_labels=False)
+                # 实时预览帧：让用户立刻看到推理在进行，而不是对着黑屏
+                # 播放器等两分钟（2026-11-24 实报的"卡住"就是这个体验）。
+                # 降到 480 长边 + q=72，实测编码约 2 ms，不影响吞吐。
+                try:
+                    oh, ow = overlay.shape[:2]
+                    pscale = min(1.0, 480.0 / float(max(oh, ow)))
+                    preview = overlay if pscale >= 0.999 else cv2.resize(
+                        overlay, (max(16, int(round(ow * pscale))),
+                                  max(16, int(round(oh * pscale)))),
+                        interpolation=cv2.INTER_AREA)
+                    ok_jpg, buf = cv2.imencode(
+                        ".jpg", cv2.cvtColor(preview, cv2.COLOR_RGB2BGR),
+                        [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+                    if ok_jpg:
+                        state["preview_jpeg"] = buf.tobytes()
+                except cv2.error:
+                    pass   # 预览失败绝不能影响主流程
                 counters["out"] += 1
                 state["current_frame"] = int(counters["out"])
                 state["avg_infer_ms"] = round(float(np.mean(infer_ms)), 1)
@@ -2299,6 +2370,7 @@ def create_studio_app(
         max_frames: int = Form(default=600),
         temporal_ema: str = Form(default="1"),
         ema_alpha: float = Form(default=0.55),
+        motion_align: str = Form(default="1"),
         show_paint: str = Form(default="1"),
     ):
         name = file.filename or ""
@@ -2369,6 +2441,7 @@ def create_studio_app(
             "error": None,
             "cancelled": False,
             "created_at": datetime.now().isoformat(timespec="seconds"),
+            "preview_jpeg": None,
         }
         video_jobs[job_id] = state_job
 
@@ -2385,6 +2458,7 @@ def create_studio_app(
                     max_frames=int(max_frames),
                     temporal_ema=(temporal_ema == "1"),
                     ema_alpha=float(ema_alpha),
+                    motion_align=(motion_align == "1"),
                     show_paint=(show_paint == "1"),
                     state=state_job,
                 )
@@ -2399,14 +2473,47 @@ def create_studio_app(
         threading.Thread(target=_worker, name=f"video-{job_id}",
                          daemon=True).start()
         return {"job_id": job_id, "status": "queued",
-                "model_arm": served_arm, "model_variant": model_variant}
+                "model_arm": served_arm, "model_variant": model_variant,
+                "model_info": (
+                    f"CQ-RoadNet [{served_arm}] "
+                    f"({recognizer.model.backbone_name}, {recognizer.device.upper()})"
+                )}
 
     @app.get("/api/video/status/{job_id}")
     def api_video_status(job_id: str):
         job = _require_job(job_id)
         payload = {k: v for k, v in job.items() if k != "cancelled"}
-        payload["has_file"] = (video_out_root / f"{job_id}.mp4").is_file()
+        # ``has_file`` 的语义是"成品可取"，**不是"文件存在"**。
+        #
+        # 这里曾经踩过一个很贵的坑：ffmpeg 在第一帧就创建输出文件，所以
+        # 只看 ``is_file()`` 时，作业刚跑几帧 ``has_file`` 就变成 true。前端
+        # 把这个字段当完成信号，于是停掉轮询、去播一个还在写入的半成品
+        # MP4——播放器黑屏、进度永久停在当时的帧号，用户只能去任务管理器
+        # 看进程还在不在（2026-11-24 实报）。
+        #
+        # 现在只有 status == "done" 时才认为成品可取；中途的帧走
+        # ``/api/video/preview/{job_id}`` 给实时预览。
+        complete = str(job.get("status") or "") == "done"
+        payload["has_file"] = bool(
+            complete and (video_out_root / f"{job_id}.mp4").is_file()
+        )
+        payload["preview_available"] = job.get("preview_jpeg") is not None
+        payload.pop("preview_jpeg", None)   # 二进制不进 JSON，走独立端点
         return payload
+
+    @app.get("/api/video/preview/{job_id}")
+    def api_video_preview(job_id: str):
+        """当前已处理帧的标注预览（JPEG）。
+
+        作业运行时每帧刷新一次，用于让用户**立刻看到**推理在进行，而不是
+        对着一个黑屏播放器等两分钟。作业结束后保留最后一帧。
+        """
+        job = _require_job(job_id)
+        blob = job.get("preview_jpeg")
+        if not blob:
+            raise HTTPException(status_code=404, detail="该作业还没有可用的预览帧")
+        return Response(content=bytes(blob), media_type="image/jpeg",
+                        headers={"Cache-Control": "no-store"})
 
     @app.post("/api/video/cancel/{job_id}")
     def api_video_cancel(job_id: str):
@@ -2420,7 +2527,13 @@ def create_studio_app(
 
     @app.get("/api/video/file/{job_id}")
     def api_video_file(job_id: str, download: str = "0"):
-        _require_job(job_id)
+        job = _require_job(job_id)
+        # 与 has_file 同一口径：作业没到 done 之前，输出文件只是 ffmpeg 正在
+        # 写的半成品，直接给出会得到一个播放器打不开的 MP4。
+        if str(job.get("status") or "") != "done":
+            raise HTTPException(
+                status_code=409,
+                detail=f"作业尚未完成（{job.get('status')}），成品文件暂不可下载")
         path = video_out_root / f"{job_id}.mp4"
         if not path.is_file() or path.stat().st_size <= 0:
             raise HTTPException(status_code=404, detail="视频尚未生成")

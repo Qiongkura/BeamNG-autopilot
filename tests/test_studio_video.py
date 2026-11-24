@@ -297,3 +297,121 @@ def test_existing_pages_and_model_arms_unaffected(tmp_path: Path):
         payload = resp.json()
         assert payload["model_arm"] == expected_arm, (variant, payload["model_arm"])
         assert payload["overlay_b64"] and payload["quad_b64"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-11-24 回归：作业未完成时绝不能把半成品报成"可取"
+# ---------------------------------------------------------------------------
+
+def test_has_file_stays_false_while_ffmpeg_is_still_writing(tmp_path: Path):
+    """作业运行中、输出文件已存在时，``has_file`` 必须仍为 False。
+
+    这是 2026-11-24 实报"卡在 6/600"的根因回归。ffmpeg 在**第一帧**就创建
+    输出文件，旧实现直接返回 ``is_file()``，于是作业刚跑几帧前端就认为完成：
+    停掉轮询、把半成品 MP4 塞进播放器（黑屏），进度永久冻结在当时的帧号。
+    用户只能靠任务管理器判断进程是否还在。
+
+    构造足够长的作业（240 帧），确保能在"文件已生成、作业未完成"这个窗口
+    里观察一次。
+    """
+    from fastapi.testclient import TestClient
+
+    client = TestClient(_make_app(tmp_path))
+    clip = _make_clip(tmp_path / "clip_long.mp4", 240)
+
+    resp = _post_start(client, clip, max_frames=240)
+    assert resp.status_code == 200, resp.text
+    job_id = resp.json()["job_id"]
+    out_path = tmp_path / "viz" / "video_outputs" / f"{job_id}.mp4"
+
+    observed_running_with_file = False
+    deadline = time.time() + _JOB_TIMEOUT_S
+    while time.time() < deadline:
+        st = client.get(f"/api/video/status/{job_id}").json()
+        if st["status"] in ("done", "failed", "cancelled"):
+            break
+        if st["current_frame"] >= 1 and out_path.is_file():
+            observed_running_with_file = True
+            assert st["has_file"] is False, (
+                f"作业还在跑（帧 {st['current_frame']}/{st['total_frames']}）"
+                f"但 has_file=True —— 前端会据此停掉轮询并播放半成品")
+            # 半成品也不能被直接下载：ffmpeg 正在写的 MP4 播放器打不开
+            mid = client.get(f"/api/video/file/{job_id}")
+            assert mid.status_code == 409, (
+                f"运行中下载返回 {mid.status_code}，应当拒绝半成品")
+            break
+        time.sleep(0.05)
+
+    status = _poll_until_terminal(client, job_id)
+    assert status["status"] == "done", status
+    assert status["has_file"] is True, "真正完成后 has_file 必须为 True"
+    assert observed_running_with_file, (
+        "没能在'文件已生成但作业未完成'的窗口内观察到状态；"
+        "请加长测试片，否则这条回归可能检测不到")
+
+
+def test_preview_endpoint_serves_a_jpeg_frame(tmp_path: Path):
+    """运行中可拿到实时预览帧；作业完成后仍保留最后一帧。"""
+    from fastapi.testclient import TestClient
+
+    client = TestClient(_make_app(tmp_path))
+    clip = _make_clip(tmp_path / "clip_prev.mp4", 40)
+
+    r = _post_start(client, clip, max_frames=40)
+    assert r.status_code == 200, r.text
+    job_id = r.json()["job_id"]
+
+    status = _poll_until_terminal(client, job_id)
+    assert status["status"] == "done", status
+    assert status["preview_available"] is True, status
+    # preview_jpeg 是二进制，不能混进 JSON（否则状态响应会被几十 KB 撑大）
+    assert "preview_jpeg" not in status, status.keys()
+
+    got = client.get(f"/api/video/preview/{job_id}")
+    assert got.status_code == 200, got.text
+    assert got.headers["content-type"].startswith("image/jpeg"), got.headers
+    assert len(got.content) > 512, "预览帧太小，可能编码失败"
+    # JPEG 魔数
+    assert got.content[:2] == b"\xff\xd8"
+
+
+def test_preview_404_for_unknown_job(tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    client = TestClient(_make_app(tmp_path))
+    assert client.get("/api/video/preview/deadbeef0000").status_code == 404
+
+
+def test_page_gates_completion_on_status_not_file_presence(tmp_path: Path):
+    """前端完成判定必须同时要求 ``status === 'done'``。
+
+    后端已经保证 has_file 只在 done 时为真，但这里把前端条件也钉住：两层
+    都守住，任何一层被改回"只看文件存在"都会立刻变红。
+    """
+    from fastapi.testclient import TestClient
+
+    html = TestClient(_make_app(tmp_path)).get("/").text
+    assert "d.status === 'done' && d.has_file" in html, (
+        "完成判定必须同时检查 status 与 has_file")
+    assert "videoLiveFrame" in html, "实时预览元素缺失"
+    assert "/api/video/preview/" in html, "实时预览端点未接线"
+    assert "videoPollFails" in html, "轮询重试计数缺失（单次抖动会永久停轮询）"
+
+
+def test_start_response_reports_the_served_model_info(tmp_path: Path):
+    """启动响应必须带上本次实际服务的臂名+骨干，供页面徽章同步。
+
+    页面徽章的初值是加载时的默认臂（Stage-8）。用户选了 V4 却看到徽章写着
+    Stage-8，会以为跑错了模型——2026-11-24 的截图里就是这个现象。
+    """
+    from fastapi.testclient import TestClient
+
+    client = TestClient(_make_app(tmp_path, v4=True))
+    clip = _make_clip(tmp_path / "clip_arm.mp4", 6)
+    r = _post_start(client, clip, model_variant="v4", max_frames=6)
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["model_arm"] == "cn_road_v4_s43", d
+    assert "cn_road_v4_s43" in d["model_info"], d
+    assert "resnet18" in d["model_info"], d
+    _poll_until_terminal(client, d["job_id"])
