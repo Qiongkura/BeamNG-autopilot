@@ -1907,3 +1907,34 @@ def test_panel_post_load_lua_uses_scenetree_and_set_field():
     assert "return 'ok'" in chunk
     assert m.panel_post_load_lua({"vehicles": {}}) is None
     assert m.panel_post_load_lua({"vehicles": {"cal_target": {}}}) is None
+
+
+def test_scene_record_persists_the_line_convention_it_was_generated_with():
+    """生成时用的线位约定必须随场景落盘，否则重载会得到不同的几何。
+
+    消费侧 ``fsd_drive._setup_scenario_and_env`` 会按这份 JSON **重建**
+    场景。它过去默认 ``right_lane``，而生成侧用的是 ``symmetric``
+    （±1.8 m）；两者相差一个常数横向平移
+    （``right_lane_lats(5.5, 0.6) = (-1.300, -4.900)``，中心 −3.100 m），
+    线位与 ego 一起被平移。于是拿 JSON 里的 ``mid`` 当车道中心核对运行
+    结果，会得出一个**不存在**的 3.1 m 偏差（2026-11-25 阶段 10 实测踩到，
+    见 ``docs/T16_STAGE10_CLOSED_LOOP_FIRST_DRIVE_20261125.md`` §8.6）。
+
+    这条测试锁两件事：
+    1. 站点记录里带 ``line_convention``，且等于实际生效的约定；
+    2. 不同约定下这个字段跟着变（不是写死的常量）。
+    """
+    m = _load()
+    src = (ROOT / "scripts" / "m5_controlled_scenes.py").read_text(
+        encoding="utf-8")
+    assert '"line_convention": str(_lc)' in src, (
+        "站点记录必须把生效的线位约定落盘；删掉它重载几何就会漂移")
+
+    # 两种约定给出的线位确实不同 —— 这正是必须持久化它的原因
+    ll_sym = -m.LAT_LANE_HALF if hasattr(m, "LAT_LANE_HALF") else -1.8
+    ll_rl, rl_rl = m.right_lane_lats(5.5, edge_margin_m=0.6)
+    assert abs(ll_sym - ll_rl) > 0.4, (
+        "symmetric 与 right_lane 的左线位必须可区分，否则持久化没有意义")
+    centre_shift = 0.5 * ((ll_rl + rl_rl) - (ll_sym + 1.8))
+    assert abs(centre_shift + 3.100) < 1e-6, (
+        f"重建平移应为 −3.100 m，实得 {centre_shift:+.3f}")

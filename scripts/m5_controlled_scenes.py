@@ -873,11 +873,16 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                    scene_names: list[str],
                    line_convention: str | None = None,
                    edge_margin_m: float = 0.6,
+                   line_span_m: float | None = None,
                    cal_target: dict | None = None):
     """把全部站点生成进**一个** Scenario（一次加载；扩量后站点分布在多条路段）。
 
     ``scene_types`` 是五类规格的键（决定生成什么），``scene_names`` 是每条站点的
     唯一名（报告/凭证的键）——扩量后同一类场景会在不同路段重复出现。
+
+    ``line_span_m`` 覆盖贴花的纵向延伸（默认 ``LINE_NODE_SPAN_M``）。闭环
+    验收要看持续巡航时，46 m 的线在 7 m/s 下 6.6 s 就走完了，所以这个值
+    要跟着目标的"跑多久"一起放大。
     """
     from beamngpy import Scenario, Vehicle
     from beamngpy.scenario.road import Road
@@ -885,6 +890,7 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
     from beamngpy.misc.quat import angle_to_quat
 
     _lc = line_convention or LINE_CONVENTION
+    _span = float(line_span_m or LINE_NODE_SPAN_M)
     scen = Scenario(str(map_name), "m5_controlled_scenes")
     site_of = {name: sites[k] for k, name in enumerate(scene_names)}
     record: dict = {"sites": {}, "line_instances": [], "vehicles": {}}
@@ -917,6 +923,17 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                "mid": site["mid"], "dir": site["dir"],
                "half_width_m": site["half_width_m"],
                "slope_pct": site["slope_pct"], "curve_deg": site["curve_deg"],
+               # 生成时用的线位约定**必须**随场景落盘：消费侧
+               # （``fsd_drive._setup_scenario_and_env``）会按这份 JSON 重建
+               # 场景，过去它默认 ``right_lane``，而生成侧用的是
+               # ``symmetric``（±1.8 m），于是重载后的线位与 ego 一起平移
+               # 了 −3.100 m —— 拿 JSON 里的 ``mid`` 当车道中心核对运行结果，
+               # 会得出一个不存在的 3.1 m 偏差（2026-11-25 实测踩到）。
+               "line_convention": str(_lc),
+               # 贴花纵向延伸同样要落盘：重载时用默认 50 m 会把一条为
+               # 持续巡航生成的长线剪短，闭环会提前
+               # scenario_reference_exhausted。
+               "line_span_m": float(_span),
                "line_generated": bool(spec["lines"]),
                "line_texture_embedded": False,
                "materials": {}, "lines": [], "gravel": None}
@@ -950,7 +967,7 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
         # 地图自带路面上"的历史行为不变。
         if spec.get("pave_width_m"):
             _pw = float(spec["pave_width_m"])
-            _pnodes = _line_nodes(site, 0.0)
+            _pnodes = _line_nodes(site, 0.0, span_m=_span)
             _prid = f"m5_pave_{name}"
             _add_road(MAT_PAVE, _prid, _pnodes, _pw, 10 + k)
             rec["pavement"] = {"id": _prid, "material": MAT_PAVE,
@@ -994,7 +1011,7 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                           min(float(site["half_width_m"]) - 0.3, lat))
             else:
                 lat = sign * LAT_LANE_HALF
-            nodes = _line_nodes(site, lat)
+            nodes = _line_nodes(site, lat, span_m=_span)
             if _lz:
                 # 线贴花抬到铺装之上（默认 0）：与铺装 decal 共面会 z-fighting，
                 # 画面里线被切成规则/不规则的虚线（2026-11-04 实测），候选
@@ -1024,7 +1041,7 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
             rec["lines"].append(inst)
             record["line_instances"].append({"scene": name, **inst})
         if spec.get("gravel"):
-            nodes = _line_nodes(site, +(site["half_width_m"] + 1.6))
+            nodes = _line_nodes(site, +(site["half_width_m"] + 1.6), span_m=_span)
             rid = f"m5_gravel_{name}"
             _add_road(MAT_GRAVEL, rid, nodes, GRAVEL_WIDTH_M, 20 + k)
             rec["materials"][rid] = MAT_GRAVEL
@@ -1731,6 +1748,10 @@ def main() -> int:
                     help="跳过前 K 个合格锚点（R3 要用**没进过训练/开发集**的"
                          "新路段；pick_anchors 是确定性的，不跳过就会重复采同一批）")
     ap.add_argument("--spacing-m", type=float, default=SITE_SPACING_M)
+    ap.add_argument("--line-span-m", type=float, default=None,
+                    help="贴花纵向延伸（米，自站点 mid 起算）。默认 "
+                         f"{LINE_NODE_SPAN_M:.0f}：46 m 的线在 7 m/s 下 "
+                         "6.6 s 就走完，闭环持续巡航验收要把它放大")
     args = ap.parse_args()
 
     global LINE_CONVENTION
@@ -1830,7 +1851,8 @@ def main() -> int:
             # 每站一个 Scenario（2 条线）——探针实测该结构全跨渲染
             scen_k, rec_k = build_scenario(
                 conn, [site], map_name=str(args.map),
-                scene_types=[scene_types[k]], scene_names=[name])
+                scene_types=[scene_types[k]], scene_names=[name],
+                line_span_m=args.line_span_m)
             with conn.io_lock:
                 scen_k.make(conn.bng)
                 conn.bng.scenario.load(scen_k)
@@ -1860,7 +1882,8 @@ def main() -> int:
                     _align_sites_to_ground(conn, [site], str(args.map))
                     scen_k, rec_k = build_scenario(
                         conn, [site], map_name=str(args.map),
-                        scene_types=[scene_types[k]], scene_names=[name])
+                        scene_types=[scene_types[k]], scene_names=[name],
+                        line_span_m=args.line_span_m)
                     with conn.io_lock:
                         scen_k.make(conn.bng)
                         conn.bng.scenario.load(scen_k)
