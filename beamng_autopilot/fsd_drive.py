@@ -267,6 +267,9 @@ DRIVE_MODES_ENABLED = (
 # keeps a real hysteresis but halves the band to +/-0.45 m/s.
 SPEED_DEADBAND_MPS = 0.2        # SpeedController coast deadband
 SPEED_HYST_MPS = 0.25           # SpeedController brake/throttle hysteresis
+# Crawl ceiling when the tick has NO reference line at all (neither a nav
+# route nor a scenario road reference).  See ``_no_route_crawl_cap_mps``.
+NO_ROUTE_CRAWL_MPS = 1.0
 # Plan-speed brake governor hysteresis: enter at +1.0 m/s overshoot,
 # release once back within +0.5 m/s, and brake gently (0.25) instead of
 # 1.0 - BeamNG's brake is highly nonlinear and even 0.4-0.7 stands the
@@ -1118,6 +1121,38 @@ def _ramped_target_speed(previous: float, target: float,
     reference = float(previous) + float(np.clip(
         float(target) - float(previous), -step, step))
     return final_target_speed(reference, plan_speed, target)
+
+
+def _no_route_crawl_cap_mps(nav_route, nav_route_ref) -> float:
+    """Speed ceiling for the "no route at all" guard.
+
+    The guard exists because a route-less run has no map prior and used to
+    creep onto the grass (opt13 2026-08-28).  But the tick always builds a
+    reference from ``nav_route if nav_route is not None else
+    nav_route_ref``, so the honest question is "is there ANY reference?",
+    not "is ``nav_route`` set?".
+
+    ``--scenario-json`` runs deliberately leave ``nav_route`` unset so the
+    route snap cannot drag the ego off the lane centre, and supply the
+    scene road reference through ``nav_route_ref`` instead
+    (``_build_route``).  Keying the guard on ``nav_route`` alone capped
+    those runs at 1.0 m/s even with a 60-point scene reference and a live
+    perception lane — the stage-10 closed loop crawled at 1.5 m/s for its
+    whole 40 s for exactly this reason (2026-11-25: ``target=1.0`` plus
+    the 0.45 m/s deadband+hysteresis band parks the pedals at
+    ``thr=0.000 brk=0.078``).
+
+    Returns ``inf`` when a reference exists (no cap), else the crawl
+    ceiling.  It never raises a caller's target — the caller takes the
+    ``min``.
+    """
+    for route in (nav_route, nav_route_ref):
+        try:
+            if route is not None and len(route) >= 2:
+                return float("inf")
+        except TypeError:
+            continue
+    return NO_ROUTE_CRAWL_MPS
 
 
 class ScenarioReferenceError(RuntimeError):
@@ -3881,13 +3916,13 @@ class FSDriveSession:
                                        - HEADING_DEV_FLOOR_MPS)
                                     * (1.0 - _k))
                         target = min(target, _hdg_cap)
-                # No-route guard: without a nav route there is no map prior to
-                # keep the car on the road - a straight-line reference drives
-                # straight onto grass (opt13 2026-08-28: no route after a game
-                # restart, car crept on the grass at 0-4 m/s).  Never cruise
-                # without a route; the caller must pass --goal.
-                if nav_route is None:
-                    target = min(target, 1.0)
+                # No-route guard: without ANY reference line there is no map
+                # prior to keep the car on the road (opt13 2026-08-28).  The
+                # test is "is there any reference?", not "is nav_route set?":
+                # `--scenario-json` runs leave nav_route unset on purpose and
+                # supply nav_route_ref instead.  See ``_no_route_crawl_cap_mps``.
+                target = min(target, _no_route_crawl_cap_mps(
+                    nav_route, nav_route_ref))
                 # Map road-edge guard: the nav centreline + real DecalRoad
                 # edge rows are the map prior for "where the road is".  Once
                 # the ego is beyond the local road edge (grass/verge on the

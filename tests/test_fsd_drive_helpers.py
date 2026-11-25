@@ -800,3 +800,53 @@ def test_environment_record_clear_nil_is_checked(monkeypatch):
     env = record["environment"]
     assert env["weather_after"] is None
     assert env["weather_readback_ok"] is True
+
+
+# --- _no_route_crawl_cap_mps -------------------------------------------
+def test_no_route_guard_caps_only_when_there_is_no_reference_at_all():
+    """无参考线才爬行；有场景参考线时不设限。
+
+    守卫的原始意图是"完全没有先验时别巡航上草地"。旧实现只看
+    ``nav_route``，而 ``--scenario-json`` 路径**故意**不设它（避免 snap
+    把车从车道中心拉走），改由 ``nav_route_ref`` 提供 60 点场景参考。
+    旧判据于是把这个有感知、有参考的运行压到 1.0 m/s —— 阶段 10 闭环
+    全程 40 s 卡在 1.5 m/s 就是这个原因（2026-11-25 实测
+    ``target=1.0`` + 0.45 m/s 死区 => ``thr=0.000 brk=0.078``）。
+    """
+    cap = fsd_drive._no_route_crawl_cap_mps
+    route = np.column_stack([np.linspace(0, 20, 11), np.zeros(11)])
+
+    # 两者都没有 -> 爬行
+    assert cap(None, None) == fsd_drive.NO_ROUTE_CRAWL_MPS
+    # 只有场景参考线（scenario-json 路径的形状）-> 不设限
+    assert cap(None, route) == float("inf")
+    # 只有 nav route -> 不设限
+    assert cap(route, None) == float("inf")
+    # 都有 -> 不设限
+    assert cap(route, route) == float("inf")
+
+
+def test_no_route_guard_treats_degenerate_references_as_missing():
+    """空/单点参考线不算参考线：``local_route`` 同样建不出可用窗口。"""
+    cap = fsd_drive._no_route_crawl_cap_mps
+    assert cap(np.zeros((0, 2)), None) == fsd_drive.NO_ROUTE_CRAWL_MPS
+    assert cap(None, np.zeros((1, 2))) == fsd_drive.NO_ROUTE_CRAWL_MPS
+    assert cap(np.zeros((1, 2)), np.zeros((0, 2))) == fsd_drive.NO_ROUTE_CRAWL_MPS
+
+
+def test_the_stage10_crawl_is_reproducible_from_the_cap() -> None:
+    """回归锁：1.0 m/s 上限 + deadband/hyst 足以复现实测的油门/刹车。
+
+    这是把"根因"钉住的证据测试，不是行为规定：只要 ``target=1.0`` 且
+    v≈1.5，SpeedController 就必须给出 ``thr≈0`` 和 ``brk≈0.075`` ——
+    与阶段 10 日志的 ``thr=0.000 brk=0.074..0.083`` 一致。若哪天常量改了
+    导致这条不再成立，说明爬行机理已变，必须重新归因。
+    """
+    from beamng_autopilot.control.speed import SpeedController
+
+    ctrl = SpeedController(deadband=fsd_drive.SPEED_DEADBAND_MPS,
+                           hyst_mps=fsd_drive.SPEED_HYST_MPS)
+    for _ in range(40):                      # settle into the band
+        thr, brk = ctrl.update(1.0, 1.5, dt=0.25)
+    assert thr < 0.01, f"target=1.0 v=1.5 应无油门，实得 {thr:.3f}"
+    assert 0.05 < brk < 0.10, f"实测刹车 0.074..0.083，实得 {brk:.3f}"
