@@ -3366,3 +3366,115 @@ a defect that belongs to how the command is assembled.
 - If r3 does not beat V4 on the internal split, the honest statement is that
   this fine-tune formulation failed at 3.5e-4, 8e-5 and 2.5e-5, and V4
   remains the best available arm — still unaccepted per §11.8.
+
+### 12.13 V5-HD-r3 result — all 15 epochs guard-VETOed, the line is closed (2026-11-25)
+
+r3 finished 15/15 epochs in 4081.8 s (mode `real_only`, seed 43, init from
+`cn_road_v4_s43/best.pt`, sha256 `7900885d8a4b…`). The §12.12.6 pre-flight
+assertion passed 13/13 before launch, so this run is **not** invalid for the
+reason r2 was. It is a clean, correctly-assembled experiment that failed.
+
+#### 12.13.1 The run
+
+`--lr` annealed `2.1e-5 → 1.0e-6` as frozen. `best_selection_score = -1.0`:
+**every one of the 15 epochs was VETOed** by `--per-domain-val-guard`. No
+`best.pt` was written. The directory contains only `last.pt` (epoch 15) and
+`train_history.json`.
+
+Internal global metrics, first and last epoch:
+
+| | ep1 | ep15 |
+|---|---|---|
+| `road_iou` | 0.8966 | 0.8901 |
+| `line_iou` | 0.5883 | 0.5689 |
+| `line_precision` | 0.7447 | 0.7379 |
+| `subclass_macro_iou` | 0.3302 | 0.3448 |
+| `symbol_iou` | 0.6396 | 0.6486 |
+| `selection_score` | 0.5033 | 0.4864 |
+
+`road_iou` across all 15 epochs spans **0.8901–0.8967**, with the maximum at
+ep3 and the minimum at ep15. The shape is a monotone-ish decline after ep3,
+not a flat line: ep1–ep3 sit at 0.8966/0.8966/0.8967, and ep13–ep15 are the
+three lowest epochs in the run. Any summary that quotes only the back half
+(e.g. "stable at 0.8901–0.8918") misrepresents the trajectory and is not used
+here.
+
+`line_iou` never exceeded its ep1 value. `selection_score` peaked at ep1
+(0.5033) and never recovered. V4's recorded internal `selection_score` is
+0.4716 (§11.8); r3's ep1 exceeds it, but no epoch was ever eligible for
+selection, so this comparison is descriptive only and is **not** a win.
+
+#### 12.13.2 Why the veto fired — and what the veto cannot see
+
+The guard compares `line_iou` per domain against a **pre-train snapshot** taken
+from the init checkpoint before epoch 1, identical in all 15 records:
+
+| domain | `line_iou` baseline | `frames_with_gt_line` | `n_frames` | guard status |
+|---|---|---|---|---|
+| `real_bdd` | 0.0000 | **0** | 964 | `unknown(no_line_gt)` |
+| `real_ceymo` | 0.0000 | **0** | 252 | `unknown(no_line_gt)` |
+| `real_comma` | 0.6681 | 253 | 276 | compared |
+| `real_rlmd` | 0.5293 | 78 | 78 | compared |
+
+So the veto was driven by **exactly two domains**. At ep15:
+
+- `real_comma` `line_iou` 0.6681 → 0.6376, **Δ = −0.0305**
+- `real_rlmd` `line_iou` 0.5293 → 0.4915, **Δ = −0.0378**
+
+Both exceed the frozen `tolerance = 0.005` by roughly 6× and 8×. The veto
+verdict is correct and is not an artifact.
+
+**The guard's blind spot, stated explicitly.** `_per_domain_guard`
+(`scripts/train_road_perception.py:515–576`) compares **only** `line_iou`, and
+excludes any domain whose `frames_with_gt_line == 0`. Two consequences:
+
+1. `real_bdd` `road_iou` degraded **0.8971 → 0.8870 (Δ = −0.0101)** over the run
+   and the guard could not see it, because `real_bdd` has no lane GT and the
+   guard does not read `road_iou`. This regression is **not** covered by the
+   VETO and would have gone unrecorded if only the guard verdict were reported.
+2. `real_ceymo` and `real_rlmd` report `road_iou = 0.0`. This is **not** model
+   collapse. `_ValAccumulator.metrics` returns `0.0` when `road_union == 0`
+   (`scripts/train_road_perception.py:412`), i.e. those domains carry no road
+   GT. Reading those zeros as "road IoU collapsed" is a units error and must be
+   avoided in every downstream report.
+
+#### 12.13.3 The 12 criteria are UNKNOWN — NOT RUN
+
+`last.pt` at epoch 15 is an intermediate state of a run that never produced a
+selectable checkpoint, and it is the **lowest-`road_iou` epoch of the run**
+(0.8901). §12.11.5 already set the precedent for r2, which also had a
+`last.pt` (epoch 4): with no `best.pt` there is nothing to evaluate under
+§12.6, and scoring `last.pt` "would produce numbers that look like a result and
+mean nothing."
+
+The same holds for r3. The 12 criteria are **UNKNOWN — NOT RUN**, not failed
+and not passed. Scoring ep15 would additionally be biased pessimistic by
+construction, since ep15 is the worst epoch by the only metric that is valid
+across all four domains.
+
+#### 12.13.4 `lowconfidence_appearance` verdict
+
+**UNKNOWN.** r3 controlled the augmentation recipe but never produced a
+selectable checkpoint, so the augmentation's effect cannot be isolated from the
+run's overall failure. This matches what §12.12.7 anticipated as a likely and
+acceptable outcome.
+
+#### 12.13.5 What closes
+
+The V5-HD line is **closed**. This fine-tune formulation failed at `3.5e-4`
+(V5-HD), `8e-5` (r2, additionally invalid) and `2.5e-5` (r3, valid). There is
+no fourth attempt.
+
+- **No `r4` will be launched.** Per §12.10.2 the three-run cap was the
+  commitment and it is spent.
+- **V4** (`cn_road_v4_s43/best.pt`) remains the best available arm and remains
+  **unaccepted** per §11.8.
+- **V3c** remains the locked deliverable; **Stage-8** remains the compliant
+  flagship.
+
+Artifacts are archived at
+`data/road_perception_eval/v5hd_r3_archive_20261125/` (`train_history.json`,
+`train.log`, `preflight.txt`, `sha256_manifest.json`). `last.pt` is retained in
+place at `data/road_perception_models/cn_road_v5_hd_r3_s43/last.pt`
+(sha256 `073cf2f34b13e9df…`) and is **not** an evaluation artifact. No artifact
+from any run on this line was deleted.
