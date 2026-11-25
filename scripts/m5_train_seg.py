@@ -71,6 +71,9 @@ from beamng_autopilot.vision.dataset_split import (
 from beamng_autopilot.vision.sampling import (
     QuotaSampler, frame_identity, plan_epochs,
 )
+from beamng_autopilot.vision.seg_losses import (
+    WHITE_LINE_FRAME_MIN_FRAC, WHITE_MX_MIN, WHITE_RB_MAX,
+)
 
 
 #: 训练过程可视化的进程内状态（供异常处理器写"失败"任务记录）
@@ -923,9 +926,27 @@ def _augment_lowlight(colour: np.ndarray,
     return colour
 
 
+def _white_line_pixels(colour: np.ndarray, label: np.ndarray) -> np.ndarray:
+    """白线像素的 bool 掩码（numpy 版，与 ``seg_losses.white_line_mask`` 同口径）。
+
+    材质平衡 M2/M3 用。口径见 ``T16_MATERIAL_BALANCE_PREREG_20261116.md`` §2：
+    ``label==2 & (R-B <= 10) & (max(R,G,B) >= 150)``。注解调色板不区分
+    白/黄（west 左右线都是 ``SOLID_LINE``），所以只能从 RGB 推。
+    """
+    line = np.asarray(label) == 2
+    if not line.any():
+        return line
+    px = np.asarray(colour).astype(np.int16)[line]
+    rb = px[:, 0] - px[:, 2]
+    mx = px.max(axis=1)
+    out = np.zeros_like(line)
+    out[line] = (rb <= WHITE_RB_MAX) & (mx >= WHITE_MX_MIN)
+    return out
+
+
 def _augment(frame, rng: np.random.Generator,
             line_morph: bool = False, scale_jitter: float = 0.0,
-            lowlight: bool = False):
+            lowlight: bool = False, white_line_aug: float = 0.0):
     """在线数据增强（colour/label 同步变换），提升路段泛化。
 
     关键：色相/饱和度扰动 + 模糊，逼模型学"标线结构"而不是记住
@@ -1003,6 +1024,22 @@ def _augment(frame, rng: np.random.Generator,
         # 放在几何增强之后：几何变换不改变亮度统计，先做完再按天空锚点
         # 重映射，避免裁剪改变天空区域导致增益算错。
         colour = _augment_lowlight(colour, rng)
+    if white_line_aug > 0.0 and rng.random() < 0.5:
+        # 材质平衡 M3（预注册 T16_MATERIAL_BALANCE_PREREG_20261116）：
+        # 只对**白线像素**做亮度/对比抖动，逼模型不依赖白线的绝对亮度。
+        # 与全局亮度扰动（上面那条 0.6–1.4 增益）的区别：那条对所有像素
+        # 同增益，白线与路面的**对比度**不变；这里单独改白线，直接改变
+        # 对比度，针对的正是"白线对比低 -> 模型学成低置信"的机制。
+        # 只改像素值，**不改标签**。
+        wm = _white_line_pixels(colour, label)
+        if wm.any():
+            lo = 1.0 - float(white_line_aug)
+            hi = 1.0 + float(white_line_aug)
+            gain = float(rng.uniform(lo, hi))
+            offset = float(rng.uniform(-40.0, 40.0)) * float(white_line_aug)
+            c = colour.astype(np.float32)
+            c[wm] = np.clip(c[wm] * gain + offset, 0, 255)
+            colour = c.astype(np.uint8)
     if line_morph and rng.random() < 0.45 and (label == 2).any():
         # 标线形态扰动：模拟远距离细线/断线/磨损，逼模型学标线结构
         # 而不是记住粗线。粗线->弥合（dilate），细线->收缩（erode），
@@ -1202,6 +1239,19 @@ def main() -> None:
                     help="加权行带下界（归一化画面高度，默认 0.35）")
     ap.add_argument("--band-loss-hi", type=float, default=0.60,
                     help="加权行带上界（归一化画面高度，默认 0.60）")
+    ap.add_argument("--white-line-weight", type=float, default=1.0,
+                    help="白线像素 CE 加权乘子（材质平衡 M1，预注册 "
+                         "T16_MATERIAL_BALANCE_PREREG_20261116）。默认 1.0 = "
+                         "关闭，逐位保持既有行为。只作用于白线像素"
+                         "（R-B<=10 且 mx>=150），不改类权重/空间权重/区域损失。"
+                         "与 --band-loss-weight 互斥")
+    ap.add_argument("--white-line-oversample", type=int, default=0,
+                    help="白线帧过采样倍数（材质平衡 M2）。默认 0 = 关闭。"
+                         "按白线像素占比取前一半帧重复 N 次；与 "
+                         "--weak-line-oversample 的区别是选帧依据为白线占比")
+    ap.add_argument("--white-line-aug", type=float, default=0.0,
+                    help="白线区域亮度/对比抖动幅度（材质平衡 M3）。默认 0 = "
+                         "关闭。只改训练期像素值，不改标签")
     ap.add_argument("--line-cldice-weight", type=float, default=1.0,
                     help="line-channel soft-clDice term weight (keeps the "
                          "predicted line connected); 0 disables")
@@ -1520,6 +1570,37 @@ def main() -> None:
                   f"时间尾切分（这是 temporal-tail 开发验证，不是 episode/组"
                   f"隔离；要组隔离请用 holdout_groups）-> "
                   f"{_leak['leaked_groups'][:6]}", flush=True)
+    # 材质平衡的**设计有效性检查**（T16_MATERIAL_BALANCE_REDESIGN_PREREG_20261116
+    # §4/§5 判据 5）：训练侧白线帧数必须 >= 60，否则该轮作废。
+    # 上一轮 W 折的失败正是这个数实际为 0（italy 6 帧被 --split tail 划到验证侧），
+    # 而当时没有任何日志能看出这一点——所以这里主动打印，不靠事后推断。
+    #
+    # 口径必须与预注册 §2 一致：**白线像素占该帧 line 像素 >= 0.30** 才算
+    # "白线帧"。不能用 `.any()`（只要有一个白线像素就算）——两者在实测里差
+    # 95 帧 vs 64 帧（2026-11-16），用错口径会让判据 5 变成空过。
+    #
+    # **必须在过采样之前数**（2026-11-25 修）：判据 5 问的是"训练集里有多少
+    # 帧白线原料"，不是"采样后出现多少次"。原先这段在下面两个 `oversample`
+    # 块的 `extend` 之后统计，`extend(_pick)` 会把同一帧复制 N 份、被分开计数，
+    # 于是 `--white-line-oversample 20` 能把 3 个不同帧数成 60，判据 5 自证。
+    # 历史 redesigned 两臂 `oversample` 都是 0，未受污染；但 M2 臂一旦启用就是
+    # 空过。现在提前到 `weak_line_oversample` / `white_line_oversample` 之前。
+    if args.white_line_weight != 1.0 or args.white_line_oversample > 0 \
+            or args.white_line_aug > 0.0:
+        def _is_white_frame(_f):
+            _m = _white_line_pixels(_f[0], _f[1])
+            _line = np.asarray(_f[1]) == 2
+            if not _line.any():
+                return False
+            return float(_m.sum()) / float(_line.sum()) >= WHITE_LINE_FRAME_MIN_FRAC
+        _tw = sum(1 for _f in train_frames if _is_white_frame(_f))
+        _vw = sum(1 for _f in val_frames if _is_white_frame(_f))
+        print(f"[train] 白线帧（占比>={WHITE_LINE_FRAME_MIN_FRAC}）: "
+              f"训练侧 {_tw} / 验证侧 {_vw}"
+              f"（材质平衡判据 5 要求训练侧 >= 60）", flush=True)
+        if _tw < 60:
+            print(f"[train] 警告：训练侧白线帧只有 {_tw} < 60，"
+                  f"该轮按预注册 §6 作废", flush=True)
     # 弱线增补（--weak-line-oversample）追加的重复帧：按内容身份自然继承来源
     # （见 build_sampler_pool），这里不再单独记录位置
     if args.weak_line_oversample > 0 and train_frames:
@@ -1541,6 +1622,44 @@ def main() -> None:
         else:
             print(f"[train] weak-line band {args.weak_line_low}.."
                   f"{args.weak_line_high}: 没有符合条件的帧", flush=True)
+    if args.white_line_oversample > 0 and train_frames:
+        # 材质平衡 M2（预注册 T16_MATERIAL_BALANCE_PREREG_20261116 §11.2）：
+        # 按**绝对阈值**选帧，不是"取前一半"。实测白线占比是双峰的
+        # （真正的白线场景 0.43–0.82，其余 ≤0.03），取前一半会把零星
+        # 白线像素的帧也选进来。0.30 落在两峰之间的空档。
+        # 与 --weak-line-oversample 的区别：后者按 line 像素**总占比**选
+        # "弱线"，本开关按**白线**占比选"白线场景"，针对的是材质。
+        _wfrac = []
+        for _i, _frame in enumerate(train_frames):
+            _lab = _frame[1]
+            _col = _frame[0]
+            _line = _lab == 2
+            if not _line.any():
+                continue
+            _px = _col.astype(np.int16)[_line]
+            _rb = _px[:, 0] - _px[:, 2]
+            _mx = _px.max(axis=1)
+            _w = int(((_rb <= WHITE_RB_MAX) & (_mx >= WHITE_MX_MIN)).sum())
+            _f = _w / float(_line.sum())
+            if _f >= WHITE_LINE_FRAME_MIN_FRAC:
+                _wfrac.append((_f, _i))
+        if _wfrac:
+            _wfrac.sort(reverse=True)
+            _pick = [train_frames[i] for _f, i in _wfrac]
+            for _ in range(int(args.white_line_oversample)):
+                train_frames.extend(_pick)
+            print(f"[train] white-line oversample: {len(_pick)} 帧 x"
+                  f"{int(args.white_line_oversample)} 已加入训练集"
+                  f"（白线占比 >= {WHITE_LINE_FRAME_MIN_FRAC}；"
+                  f"占比范围 {_wfrac[-1][0]:.3f}–{_wfrac[0][0]:.3f}）",
+                  flush=True)
+            if len(_pick) <= 8:
+                print(f"[train] 警告：只有 {len(_pick)} 帧满足白线阈值，"
+                      f"过采样倍数 {args.white_line_oversample} 会显著过拟合"
+                      f"这些帧；结果解读需按预注册 §11.2 的限定", flush=True)
+        else:
+            print(f"[train] white-line oversample: 没有白线占比 >= "
+                  f"{WHITE_LINE_FRAME_MIN_FRAC} 的帧", flush=True)
     train_bounds = train_run_bounds(
         frames, per_run, args.split, args.val_frac,
         train_only_runs=train_only_runs)
@@ -1686,7 +1805,11 @@ def main() -> None:
                        tversky_beta=args.line_tversky_beta,
                        w_boundary=args.line_boundary_weight,
                        band_weight=args.band_loss_weight,
-                       band_range=(args.band_loss_lo, args.band_loss_hi))
+                       band_range=(args.band_loss_lo, args.band_loss_hi),
+                       white_weight=args.white_line_weight)
+    if args.white_line_weight != 1.0:
+        print(f"[train] 白线材质加权: weight={args.white_line_weight} "
+              f"（材质平衡 M1；只作用于白线像素的 CE）", flush=True)
     if args.band_loss_weight != 1.0:
         print(f"[train] 行带损失加权: band=({args.band_loss_lo},"
               f"{args.band_loss_hi}) weight={args.band_loss_weight} "
@@ -1847,7 +1970,8 @@ def main() -> None:
                     _arng = rng
                 batch = [_augment(f, _arng, line_morph=args.line_morph,
                                     scale_jitter=float(args.aug_scale),
-                                    lowlight=bool(args.aug_lowlight))
+                                    lowlight=bool(args.aug_lowlight),
+                                    white_line_aug=float(args.white_line_aug))
                          for f in batch]
             xs = torch.stack([to_tensor(f, device)[0] for f in batch])
             ys = torch.stack([to_tensor(f, device)[1] for f in batch])
@@ -1908,7 +2032,7 @@ def main() -> None:
                             ys_eval[_b][ys[_b] == 2] = 255
                             cmask[_b, 2] = False
                         _IGN["frames"] += sum(1 for _ok in flags if not _ok)
-                loss = crit(logits, ys_eval, class_mask=cmask)
+                loss = crit(logits, ys_eval, class_mask=cmask, rgb=xs)
             if train:
                 scaler.scale(loss).backward()
                 # 梯度范数要在 unscale 之后算：AMP 下 .backward() 的梯度带了
@@ -2288,6 +2412,12 @@ def main() -> None:
                 "line_boundary_weight": args.line_boundary_weight,
                 "band_loss_weight": args.band_loss_weight,
                 "band_loss_range": [args.band_loss_lo, args.band_loss_hi],
+                # 材质平衡三臂（M1/M2/M3）。必须落盘：否则各臂 checkpoint
+                # 无法区分，事后无法证明某臂真的开了开关（2026-11-16 实测
+                # 五个臂的 train_args 里都查不到这三个值）。
+                "white_line_weight": args.white_line_weight,
+                "white_line_oversample": args.white_line_oversample,
+                "white_line_aug": args.white_line_aug,
                 "line_tversky_alpha": args.line_tversky_alpha,
                 "line_tversky_beta": args.line_tversky_beta,
                 "line_morph": args.line_morph,
@@ -2520,6 +2650,9 @@ def main() -> None:
                            "band_loss_weight": args.band_loss_weight,
                            "band_loss_range": [args.band_loss_lo,
                                                args.band_loss_hi],
+                           "white_line_weight": args.white_line_weight,
+                           "white_line_oversample": args.white_line_oversample,
+                           "white_line_aug": args.white_line_aug,
                            "line_tversky_alpha": args.line_tversky_alpha,
                            "line_tversky_beta": args.line_tversky_beta,
                            "line_morph": args.line_morph,
