@@ -727,3 +727,181 @@ centered`，**前 17 s 全程 `lane=sensor/P`**（自然路段上第一次持续
 `logs/stage11_natural_run1..3/run.log`、
 `logs/m5_e2e/shadow_fsd_1795603247_*.npz`（xy5）、
 `logs/m5_e2e/shadow_fsd_1795603416_*.npz`（xy6）。
+
+---
+
+## 11. 阶段 12 起步：纵向限速归因 + `cam_dx_off` A/B（2026-11-25）
+
+### 11.1 纵向限速可观测性（零行为变更）
+
+**问题**：逐帧 `target` 是十几道独立 `min` 叠出来的，日志只打 `plan_v`
+（规划速度），所以 xy6 实跑里 `target` 从 6.0 掉到 0、车 30 s 只走 4.97 m
+时，看不出是哪一道闸压下来的——排查只能读源码反推。
+
+**补法**：`_SpeedCap(float)`。候选值在 `min` 里包一层来源标签，内建 `min`
+选中的那一份自带 `.who`：
+
+```python
+target = min(_SpeedCap(verd.target_speed, "monitor"), _SpeedCap(plan_speed, "plan"),
+             _SpeedCap(float(args.speed), "args_speed"), _SpeedCap(dqn_cap, "dqn"))
+...
+target = min(target, _SpeedCap(cap if not force_stop else 0.0, "clearance"))
+```
+
+判据**仍然是 `min` 本身**，没有手写等价物——NaN 传播、平局取先出现者都是
+`min` 自己的语义。逐帧 `hist` 新增 `speed_cap`，控制台新增
+`plan_v=6.0/cap=1.0:clearance`。
+
+**等价性验证**：完整 11 道 min 链、6 万组随机输入（含 `0.0 / -1.0 / inf /
+nan / 1e9`），`repr(float(新)) == repr(旧)` **0 处不一致**。
+`tests/test_speed_cap_attribution.py` 锁住这条性质。
+
+**零债务**：`max_func_lines 2534 → 2534`。
+
+**它立刻起了作用**——A 对照基线里直接读出限速来源分布：
+`plan 21 / monitor 20 / dqn 6 / minimal 6 / stale_tick 1`。
+
+### 11.2 `--cam-dx-off`：显式对照开关（默认 0.0）
+
+Stage 3M 标定的共享横向安装偏移 `−0.327857 m` 从未进入 live 路径。补上
+开关，但**默认 0.0**：它一开就整体平移 0.33 m，配对宽度 / `body_cross` /
+压线判定全跟着走，只能当测量杠杆。
+
+链路：`scripts/m5_fsd_drive.py --cam-dx-off` → `fsd_drive` →
+`FSDStack` → `build_camera_ring_provider` → `TechCameraRingProvider` →
+`CameraMount.camera_model(cam_dx_off=...)` → `shift_mount_offset()`。
+
+默认路径不分配、不改写共享 mount 常量（`tests/test_cam_dx_off_switch.py`）。
+
+### 11.3 对照 A：140 m 受控 `known_line` 长场景
+
+同场景同参数各跑 30 s，只差 `--cam-dx-off`：
+
+```
+.venv\Scripts\python.exe scripts\m5_cq_fsd_drive.py --runtime tech ^
+  --map west_coast_usa --scenario-json logs\stage11_scene\scene_known_line_a0s0.json ^
+  --speed 7 --seconds 30 --lane-mode sensor --strict ^
+  [--cam-dx-off=-0.327857] --out logs\ab_cam_dx\A_off0.json
+```
+
+| 指标 | `off=0.0` | `off=−0.328` | 方向 |
+| --- | ---: | ---: | --- |
+| 帧数 | 54 | 54 | — |
+| 平均速度 m/s | 2.416 | 2.769 | ↑ |
+| 中位速度 m/s | 1.513 | 1.683 | ↑ |
+| 最大速度 m/s | 7.123 | 7.195 | — |
+| 行驶距离 m | 73.88 | 84.46 | ↑ |
+| `brake≥0.5` 帧 | 12 | 8 | ↓ 好 |
+| `speed<0.2` 帧 | 10 | 8 | ↓ 好 |
+| **压线帧** | **0** | **0** | 都不压线 |
+| `|lane_dev|` 均值 m | **0.016** | **0.282** | **↑ 17 倍，变差** |
+| `|lane_dev|` 最大 m | **0.088** | **2.395** | **变差** |
+| `pair_width` 均值 m | 2.850 | 3.119 | 向真值 3.60 靠近 |
+| `pair_width` 中位 m | 2.850 | 2.955 | 同上 |
+| **`lane_paired` 帧** | **54/54** | **37/54** | **↓ 配对崩了** |
+
+限速来源分布：
+
+| `off=0.0` | `off=−0.328` |
+| --- | --- |
+| `plan 21 / monitor 20 / dqn 6 / minimal 6 / stale_tick 1` | `plan 21 / monitor 17 / dqn 11 / minimal 4 / stale_tick 1` |
+
+**结论（否定）**：横向外参确实把感知车道宽从 2.85 m 推向真值 3.60 m
+（+0.27 m），说明"右线读偏外"这个定性是对的；但**代价是配对稳定性和横向
+精度**——配对帧 54→37，`|lane_dev|` 均值 0.016→0.282 m、最大 2.395 m。
+
+所以 `cam_dx_off = −0.328` **不能直接当默认值**。它修正了一个方向的偏差，
+却把几何整体平移了 0.33 m，配对窗口（`LANE_PAIR_*`）和 `body_cross` 都是
+按旧几何标定的。下一步要么把偏移并入配对门限一起重标，要么把"横向"与
+"垂向"分开验证（§10.1(d) 显示 `(−0.328, −0.062)` 才同时归零两侧）。
+
+压线帧两臂都是 0，说明**压线不是这个偏移造成的**——§9.5 的 5 帧压线属于
+路径规划层的 `body_cross` 口径问题，与本实验无关。
+
+### 11.4 对照 B：`east_coast_usa` 自然路段 xy6
+
+同一 spawn、同参数各跑 30 s，只差 `--cam-dx-off`：
+
+```
+.venv\Scripts\python.exe scripts\m5_cq_fsd_drive.py --runtime tech ^
+  --map east_coast_usa --teleport -163.23 920.46 168.45 ^
+  --lane-mode sensor --strict --speed 7 --seconds 30 ^
+  [--cam-dx-off=-0.327857] --out logs\ab_cam_dx\B_off0.json
+```
+
+| 指标 | `off=0.0` | `off=−0.328` | 方向 |
+| --- | ---: | ---: | --- |
+| 帧数 | 43 | 42 | — |
+| 平均速度 m/s | 0.228 | 0.056 | ↓ 更差 |
+| 中位速度 m/s | 0.003 | 0.010 | — |
+| 最大速度 m/s | 2.511 | 1.230 | ↓ |
+| 行驶距离 m | 6.56 | 2.02 | ↓ 更差 |
+| `brake≥0.5` 帧 | 37 | 40 | ↓ |
+| `speed<0.2` 帧 | 36 | 39 | ↓ |
+| **`painted_body_cross` 帧** | **14** | **32** | **↓ 翻倍，更差** |
+| **`lane_paired` 帧** | **22/43** | **41/42** | **↑ 明显变好** |
+| `|lane_dev|` 均值 m | 0.000 | 0.018 | 略差 |
+| `pair_width` 均值 m | 4.367 | 3.500 | ↓ 收窄 0.87 m |
+
+限速来源分布：
+
+| `off=0.0` | `off=−0.328` |
+| --- | --- |
+| `minimal 18 / body_cross 14 / plan 7 / dqn 3 / monitor 1` | `body_cross 32 / plan 8 / dqn 2` |
+
+`effective_rule` 分布：
+
+| `off=0.0` | `off=−0.328` |
+| --- | --- |
+| `no_drivable_path 20 / None 19 / obstacle_risk 2 / lane_boundary_recovery 1 / path_hold 1` | `None 42`（全部为空） |
+
+**结论（否定）**：xy6 在**两臂都没有**达到 ≥20 s 连续巡航、0 停车。
+
+**纵向被压的真正触发者不是 `obstacle_risk`**，而是
+**`body_cross`（规划路径越界强制停车）**——`off=0.0` 14 帧、`off=−0.328`
+32 帧，占全部压速帧的 33% / 76%。`obstacle_risk` 全程只有 **2 帧**
+（frame 1、17），`risk_kind=braking_obstacle`、`risk_closest_m` 0.68 / 0.03 m、
+`min_ttc` 0.37 / 5.22 s，随后自行解除。
+
+逐帧链路（`off=0.0` 前 12 帧）：
+
+| 帧 | v m/s | `speed_cap` | `effective_rule` |
+| ---: | ---: | --- | --- |
+| 0 | 0.34 | monitor | lane_boundary_recovery |
+| 1 | 1.44 | body_cross | obstacle_risk |
+| 2 | 2.51 | body_cross | — |
+| 3 | 0.11 | body_cross | — |
+| 4 | 0.00 | dqn | — |
+| 5–11 | ≈0.00 | body_cross / plan | — |
+
+即：起步 2 帧后就被 `body_cross` 按住，之后一直起不来。
+
+**横向外参的作用方向与受控场景相反**：在 xy6 上它把配对从 22/43 提到
+41/42、把感知车道宽从 4.37 m 收到 3.50 m（更接近真实双车道），但**边界
+随之向里收，规划路径更容易蹭到边界**，`body_cross` 反而翻倍。
+
+**两臂失败的原因不同**：
+- `off=0.0`：`no_drivable_path`（20 帧）先把车按住，`body_cross` 接着按住；
+- `off=−0.328`：`no_drivable_path` 完全消失，但 `body_cross` 独占 76%。
+
+`risk_n_roadside` 全程 41–64（护栏/树/杆），`n_tracks=120`——这条路两侧
+杂物极密，`no_drivable_path` 与 `body_cross` 都在这种密环境下触发。
+
+**未采集到的**：逐帧遥测只落 `risk_n_braking` / `risk_n_roadside` /
+`risk_closest_m` / `risk_kind` 这类计数与距离，**没有单个障碍物的世界坐标**，
+所以"触发障碍的坐标"这一项本轮无法给出——需要单独给
+`assess_obstacles` 的返回加坐标落盘，属于下一步。
+
+### 11.5 结论与下一步
+
+1. `cam_dx_off = −0.328` **不能当默认值**：受控场景里它修宽度却毁配对与
+   横向精度（配对 54→37，`|lane_dev|` 0.016→0.282 m）；自然路段里它修配对
+   却让 `body_cross` 翻倍（14→32）。
+2. 它证明的是一件事：**横向外参确实是宽度偏差的来源**（两臂都把感知宽度
+   推向真值），但**不能单独改**——配对门限、`body_cross`、压线判定都按旧
+   几何标定，必须一起重标。
+3. **阶段 12 的第一优先级变成 `body_cross`**，不是 `obstacle_risk`。
+   §9.5 的压线问题、xy6 的起步压死，都是同一个 `FSD_PLANNED_CROSS_HARD_M`
+   口径问题。改它属于安全判据变更，需要单独预注册。
+4. 纵向归因字段（`speed_cap`）已经落地，后续任何"车不走"的现场都能一眼
+   看出是谁压的。
