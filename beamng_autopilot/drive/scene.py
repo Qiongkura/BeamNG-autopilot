@@ -112,22 +112,69 @@ def _scenario_reference_window(doc, pos, *, back_m: float, ahead_m: float):
     return mid[None, :] + ss[:, None] * d[None, :]
 
 
-def scenario_reference_exhausted(ref, pos, *, min_ahead_m: float = 2.0) -> bool:
+def scenario_extent_geometry(scenario_json):
+    """场景声明的 ``(extent_m, mid, dir)``，供 ``scenario_reference_exhausted`` 用。
+
+    返回 ``None`` 表示场景 JSON 不可用或没有可用的延伸声明（调用方保持旧的
+    窗口弧长判据）。``extent_m`` 的含义与 ``_scenario_along_extent`` 一致：
+    自 ``scene.mid`` 起算的沿路米数。
+    """
+    try:
+        doc = json.loads(Path(scenario_json).read_text(encoding="utf-8"))
+        sc = doc["scene"]
+        mid = np.asarray(sc["mid"][:2], dtype=float)
+        d = np.asarray(sc["dir"][:2], dtype=float)
+        n = float(np.linalg.norm(d))
+        extent = _scenario_along_extent(doc)
+        if n <= 1e-9 or extent is None:
+            return None
+        return float(extent), mid, d / n
+    except (OSError, ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def _scene_along_m(scene_end_m, scene_mid, scene_dir, pos, min_ahead_m):
+    """自车到场景声明末端的剩余沿路米数是否不足 ``min_ahead_m``。
+
+    几何读不出来时返回 ``None``，让调用方回退到它自己的弧长判据：算不出来
+    不等于耗尽。
+    """
+    try:
+        end = float(scene_end_m)
+        mid = np.asarray(scene_mid[:2], dtype=float)
+        d = np.asarray(scene_dir[:2], dtype=float)
+        n = float(np.linalg.norm(d))
+        if n <= 1e-9 or not math.isfinite(end):
+            return None
+        s = float((np.asarray(pos[:2], dtype=float) - mid) @ (d / n))
+        return (end - s) < float(min_ahead_m)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+#: ``scenario_reference_exhausted`` 的 ``scene_end_m`` 参数：``ref`` 是
+#: ``_scenario_reference_window`` 造的固定前视窗口（默认只前看 80 m），
+#: 拿它的末端当场景末端会让长贴花被提前掐断（2026-11-25 阶段 11：136 m
+#: 的线跑到 75 m 就报 exhausted）。给了场景声明的延伸就按它判。
+def scenario_reference_exhausted(ref, pos, *, min_ahead_m: float = 2.0,
+                                 scene_end_m: float | None = None,
+                                 scene_mid=None, scene_dir=None) -> bool:
     """场景参考线在自车前方还剩多少可用长度。
 
     返回 True 表示剩余前向弧长不足 ``min_ahead_m``：自车已经在场景末端
     （或参考线不可用）。此时 ``local_route`` 会退化成"过自车的直线"，strict
-    侧向门会重新 reject=side；调用方必须先停车（fail-closed），不能把合成
-    直线当道路继续开。
+    侧向门会重新 reject=side；调用方必须先停车（fail-closed）。
     """
-    if ref is None:
+    r = None if ref is None else np.asarray(ref, dtype=float)
+    if r is None or r.ndim != 2 or len(r) < 2:
         return True
-    r = np.asarray(ref, dtype=float)
-    if r.ndim != 2 or len(r) < 2:
-        return True
-    pos = np.asarray(pos[:2], dtype=float)
-    car_arc, total = _closest_arc_and_length(r, pos)
-    return (total - car_arc) < float(min_ahead_m)
+    if scene_end_m is not None and scene_mid is not None:
+        by_extent = _scene_along_m(
+            scene_end_m, scene_mid, scene_dir, pos, min_ahead_m)
+        if by_extent is not None:
+            return by_extent
+    arc, total = _closest_arc_and_length(r, np.asarray(pos[:2], float))
+    return (total - arc) < float(min_ahead_m)
 
 
 def _closest_arc_and_length(r, pos):
