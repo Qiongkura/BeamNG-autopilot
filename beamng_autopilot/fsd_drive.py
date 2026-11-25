@@ -46,7 +46,7 @@ from beamng_autopilot.drive.geometry import (
 )
 from beamng_autopilot.drive.scene import (
     _save_probe_frame, _scenario_road_reference,
-    scenario_reference_exhausted,
+    scenario_extent_geometry, scenario_reference_exhausted,
 )
 from beamng_autopilot.drive.telemetry import (
     _perception_age_s, _sensor_snapshot_age,
@@ -1123,6 +1123,23 @@ def _ramped_target_speed(previous: float, target: float,
     return final_target_speed(reference, plan_speed, target)
 
 
+def _scenario_ref_exhausted(ref, pos, extent_geo) -> bool:
+    """Has the ego run past the end of the scene it is driving in?
+
+    ``extent_geo`` is ``scenario_extent_geometry``'s ``(extent_m, mid, dir)``
+    tuple (or ``None``).  Passing it turns the check from "the 80 m
+    look-ahead window ran out" into "the scene really ended": the window is a
+    fixed snapshot built once at start-up, so a 136 m decal was reported
+    exhausted after 75 m and the car fail-closed to a stop with 61 m of
+    painted lane still ahead (2026-11-25 stage 11).
+    """
+    if not extent_geo:
+        return scenario_reference_exhausted(ref, pos)
+    return scenario_reference_exhausted(
+        ref, pos, scene_end_m=extent_geo[0],
+        scene_mid=extent_geo[1], scene_dir=extent_geo[2])
+
+
 def _no_route_crawl_cap_mps(nav_route, nav_route_ref) -> float:
     """Speed ceiling for the "no route at all" guard.
 
@@ -1239,6 +1256,10 @@ class FSDriveSession:
 
     def __init__(self, args) -> None:
         self.args = args
+        # ``(extent_m, mid, dir)`` from the scenario JSON, or None when the
+        # run has no scenario file.  Set by ``_build_route``; the exhaustion
+        # check reads it every tick.
+        self._scenario_extent = None
 
     def _build_route(self, conn, *, scenario_ready: bool = True):
         """Build and ground-snap the navigation route for this session.
@@ -1419,6 +1440,13 @@ class FSDriveSession:
                 else:
                     _ref = _scenario_road_reference(
                         args.scenario_json, conn.get_state().pos)
+                    # The scene's own extent, so the exhaustion check can
+                    # tell "the 80 m look-ahead window ran out" from "the
+                    # scene really ended".  Without it a long decal is cut
+                    # short: a 136 m line reported exhausted after 75 m
+                    # (2026-11-25 stage 11).
+                    self._scenario_extent = scenario_extent_geometry(
+                        args.scenario_json)
                     if _ref is not None and len(_ref) >= 4:
                         nav_route_ref = _ref
                         _ref_msg = ("[fsd-drive] scenario road-centre "
@@ -2109,11 +2137,32 @@ class FSDriveSession:
                     str(args.map or "gridmap_v2"), overrides=_ov or None)
                 _sname = Path(args.scenario_json).stem
                 _scene_type = str(_doc.get("scene_type") or "known_line")
+                # Rebuild with the convention the scene was GENERATED with.
+                # The generator writes it into ``scene.line_convention``;
+                # older files predate that field, and for those the CLI
+                # default still applies.  Getting this wrong silently shifts
+                # every line AND the ego by a constant lateral offset
+                # (symmetric +-1.8 m vs right_lane -1.300/-4.900 = 3.100 m),
+                # which then reads as a mysterious "the car is off the lane"
+                # when the run is checked against the JSON's ``mid``
+                # (2026-11-25 stage 10).
+                _lc_scene = str(_sc.get("line_convention") or "")
+                _lc = _lc_scene or str(getattr(
+                    args, "scenario_line_convention", "right_lane"))
+                if _lc_scene:
+                    _run_record.setdefault("scenario", {})[
+                        "line_convention_source"] = "scene_json"
+                # Same persistence rule for the decal span: a scene built for
+                # a sustained-cruise run carries a long line, and rebuilding
+                # it with the 50 m default would trim it and end the run
+                # early with scenario_reference_exhausted.
+                _span_scene = _sc.get("line_span_m")
                 _scen, _ = _mcs.build_scenario(
                     conn, [_site], map_name=str(args.map or "gridmap_v2"),
                     scene_types=[_scene_type], scene_names=[_sname],
-                    line_convention=str(getattr(
-                        args, "scenario_line_convention", "right_lane")),
+                    line_convention=_lc,
+                    line_span_m=(float(_span_scene)
+                                 if _span_scene is not None else None),
                     edge_margin_m=float(getattr(
                         args, "scenario_edge_margin", 0.6)))
                 with conn.io_lock:
@@ -2645,8 +2694,8 @@ class FSDriveSession:
                 st = conn.get_state()
                 pos = np.asarray(st.pos, dtype=float)
                 heading = float(st.heading)
-                if _scenario_ref_required and scenario_reference_exhausted(
-                        nav_route_ref, pos):
+                if _scenario_ref_required and _scenario_ref_exhausted(
+                        nav_route_ref, pos, self._scenario_extent):
                     # No new log line: the termination reason goes into the
                     # session audit and the summary's "done" line (see
                     # _emit_run_summary), keeping stdout sites unchanged.
