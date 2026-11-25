@@ -3068,3 +3068,301 @@ the run's `argv` field, so the archive is self-describing this time.
   result for this recipe, not a reason to extend it after seeing the curve.
 - Whether the augmentation helps at all. This is the actual hypothesis and it
   remains UNKNOWN until r2's criteria 1–4, 9, 11, 12 are all reported.
+
+### 12.11 V5-HD-r2 result: not accepted, and the run is **invalid** — five frozen V4 flags were never passed (2026-11-25)
+
+`cn_road_v5_hd_r2_s43` was stopped at epoch 4/18 (1370 s) because of a
+scheduling constraint, and the four epochs it produced are **not an admissible
+test of anything**. §12.10's own acceptance apparatus worked correctly: the
+guard vetoed all four epochs, `best_selection_score` stayed at `-1.0`, and
+**`best.pt` was never written**. That is the guard doing its job, not a
+failure of it.
+
+The reason the run is invalid was found by the reviewer after the fact and is
+verified here: the r2 launch command **omitted five flags that V4 was trained
+with**, so r2 was not a fine-tune of a comparable recipe. §12.5 said "other
+augmentations: unchanged from V4"; the command did not honour that.
+
+**Nothing is deleted.** Artifacts are preserved at
+`data/_tmp_repro/v5hd_r2_archive_20261125/`:
+
+| file | bytes | sha256 (first 32) |
+|---|---|---|
+| `train_history.json` | 18356 | `79200243c9a9bf384409b440a578d912` |
+| `train.log` | 1349 | `a7ae337edb0f0cb2f9ec18879763276e` |
+
+| checkpoint | bytes | sha256 |
+|---|---|---|
+| `cn_road_v5_hd_r2_s43/last.pt` (ep 4) | 103042997 | `c50ddff1…bbcd3af3` |
+
+`last.pt` is kept in place and reads back cleanly (472 tensors). There is no
+`best.pt`: the guard vetoed every epoch.
+
+#### 12.11.1 The five omitted flags, verified against r2's own `argv`
+
+r2's `argv` field (added in 1bce91a, and V5-HD lacks it) lists every flag it
+ran with. Compared against V4's recorded recipe in §11.8:
+
+| flag | V4 (§11.8) | r2 `argv` |
+|---|---|---|
+| `--comma-symbol-negatives` | present | **MISSING** |
+| `--colored-pavement-p` | `0.22` | **MISSING** |
+| `--portrait-p` | `0.30` | **MISSING** |
+| `--yellow-paint-p` | `0.25` | **MISSING** |
+| `--collapse-guard` | present | **MISSING** |
+
+All five are live on the `--fast-cache` path, not dead flags
+(`scripts/train_road_perception.py`): `colored_pavement_p`/`portrait_p`/
+`yellow_paint_p`/`comma_symbol_negatives` are forwarded into
+`FastCacheDataset`/the augmentor at lines 1153–1157, and
+`comma_symbol_negatives` additionally gates the symbol-negative mask at line
+698. `collapse_guard` switches the selection score at line 1527. So omitting
+them changes the actual training and selection, not just the log.
+
+Two consequences worth separating:
+
+- **The augmentation comparison is broken.** `--colored-pavement-p 0.22`,
+  `--portrait-p 0.30` and `--yellow-paint-p 0.25` are three of the four
+  augmentations V4 used. Dropping them changes the training distribution in
+  ways unrelated to §12.4.1's hypothesis, so no r2 result can be attributed to
+  `lowconfidence_appearance`.
+- **The selection instrument was disarmed.** Without `--collapse-guard` the
+  score is the raw `0.48*line_iou + 0.14*prec + 0.22*road_iou + 0.16*sub`,
+  which is exactly the score §11.8 showed is maximised by predicting almost
+  nothing. The r2 scores in the table below (`0.61`-`0.62`) are therefore
+  **not comparable** to V5-HD's `0.4734` or V4's `0.4716` — different formula.
+  This also means the `selection_score` column of r2 must not be quoted
+  alongside earlier runs.
+
+#### 12.11.2 The measured consequence: symbol false positives into `line_union`
+
+The reviewer's quantified evidence reproduces exactly. `real_bdd` has
+`frames_with_gt_line == 0` (§12.8.3), so its `line_union_px` degenerates to the
+prediction count — a direct read-out of how much the model is inventing:
+
+| epoch | `real_bdd.line_union_px` | vs pre-train baseline | `real_comma.line_iou` | `real_rlmd.line_iou` |
+|---|---|---|---|---|
+| **pre-train (V4)** | **3974** | 1.00× | **0.6681** | **0.5293** |
+| 1 | 29903 | **7.52×** | 0.6404 | 0.5100 |
+| 2 | 35712 | **8.99×** | 0.6276 | 0.4875 |
+| 3 | 21294 | 5.36× | 0.6327 | 0.4764 |
+| 4 | 27653 | 6.96× | 0.6316 | 0.4873 |
+
+The 3974 / 29903 / 35712 figures are the reviewer's and they check out
+digit-for-digit. Comma10k holds 40% of the quota; without
+`--comma-symbol-negatives` its `road == 0` symbol negatives disappear, the
+symbol head stops being told "no marking here", and symbol false positives get
+fused into the foreground before `line_union` is computed. That is a
+mechanism consistent with the measured 7-9× rise, and it is the best available
+explanation — but note it is **one step removed from proof**: the run did not
+ablate the flag in isolation, so "symbol negatives alone caused this" is an
+inference from mechanism plus timing, not a controlled result.
+
+#### 12.11.3 What §12.10 got right, and what it did not cover
+
+Worked as intended:
+
+- **The pre-train guard baseline is what caught this.** Because the baseline
+  came from V4's own weights (comma `0.6681`, rlmd `0.5293`) instead of from a
+  post-update epoch, every one of r2's four epochs was vetoed on both guarded
+  domains. The deltas were `comma −0.0277/−0.0405/−0.0354/−0.0365` and
+  `rlmd −0.0193/−0.0418/−0.0529/−0.0420`. Under the old (V5-HD) baseline rule
+  epoch 1 would have been recorded as `baseline` and `best.pt` written.
+- **`--freeze-bn` held.** §12.11.4.
+- **The anneal fix held.** r2's `lr_head` came off warmup at `8.00e-5` and was
+  already descending (`6.90e-5 → 8.00e-5 → 7.80e-5 → 7.50e-5`), with
+  `opt_steps_per_epoch=100` and `total_opt_steps=1800` recorded.
+
+Not covered by §12.10, and this is the real lesson:
+
+- **§12.10 froze the harness but not the recipe.** It itemised `--lr`,
+  `--freeze-bn`, epochs and the guard, and said "augmentation unchanged",
+  without enumerating the five flags that "unchanged" implied. A recipe
+  expressed as a delta from a previous run is only reproducible if the base
+  is restated in full. §12.12 fixes this by listing every flag explicitly.
+- **`argv` recording was not enough on its own.** It made this diagnosis
+  possible after the run — but nothing compared the recorded `argv` against
+  the frozen recipe before the run started. §12.12 adds that check as a
+  pre-flight step.
+
+#### 12.11.4 `--freeze-bn` is verified on real training, not just in unit tests
+
+Checked against V4's `best.pt` over all 15 `BatchNorm2d` layers in the ep-4
+`last.pt`:
+
+| quantity | result |
+|---|---|
+| `running_mean` byte-identical (`torch.equal`) | **15 / 15** |
+| `running_var` byte-identical | **15 / 15** |
+| `num_batches_tracked` identical | **15 / 15** |
+
+For contrast, V5-HD after 35 epochs had **9 / 15** layers with
+`max|Δrunning_mean| > 1.0` and a `running_var` max delta of 181. §12.9.4's
+defect is closed.
+
+Also consistent with the fix: r2's `road_iou` held at
+`0.8954 / 0.8898 / 0.8924 / 0.8892` across four epochs — flat, not the
+`0.3271–0.8816` oscillation V5-HD showed. The reviewer's reading of this as
+evidence that `--freeze-bn` works is correct, **but it is confounded**: r2 also
+used `--lr 8e-5` instead of `3.5e-4`, so "flat road_iou" cannot be attributed
+to `--freeze-bn` alone. Both changes were made at once.
+
+#### 12.11.5 The 12 criteria are UNKNOWN for r2
+
+No `best.pt` exists, so there is nothing to evaluate under §12.6. The 12
+criteria are **UNKNOWN — NOT RUN**, not "failed" and certainly not "passed".
+`last.pt` at epoch 4 is an intermediate state of an invalid recipe; scoring it
+against the frozen gates would produce numbers that look like a result and
+mean nothing.
+
+### 12.12 V5-HD-r3 preregistration — the last run on this line (frozen before the run, 2026-11-25)
+
+This is the **final run** on the V5-HD line. Whatever it measures is the
+conclusion. No fourth attempt, no parameter nudging after seeing the curve.
+
+#### 12.12.1 What is different from r2
+
+r2 was invalid because five frozen V4 flags were absent from its command
+(§12.11.1). r3 restores them and drops the learning rate.
+
+| item | V5-HD | r2 | **r3** |
+|---|---|---|---|
+| `--lr` | 3.5e-4 | 8e-5 | **2.5e-5** (encoder 7.5e-6) |
+| `--epochs` | 35 | 18 | **15** |
+| `--comma-symbol-negatives` | absent | **absent (invalidating)** | **present** |
+| `--colored-pavement-p` | absent | **absent (invalidating)** | **0.22** |
+| `--portrait-p` | absent | **absent (invalidating)** | **0.30** |
+| `--yellow-paint-p` | absent | **absent (invalidating)** | **0.25** |
+| `--collapse-guard` | absent | **absent (invalidating)** | **present** |
+| `--freeze-bn` | absent | on | on |
+| `--grad-accum` / `--batch` | 2 / 4 | 2 / 4 | **2 / 4** (unchanged) |
+| `--group-split` | present | present | present |
+| `--domain-quotas` | .17/.40/.25/.18 | same | same |
+| augmentation | `lowconfidence_appearance` p=0.35 seed 43 | same | same |
+| guard | n/a (baseline was broken) | pre-train | pre-train |
+
+**Note on V5-HD itself:** it too ran without all five flags. So V5-HD was
+never a clean test of §12.4.1 either — §12.9 recorded its failure as invalid
+for four *different* reasons, and this adds a fifth. The two runs were invalid
+in overlapping but not identical ways, which means **no comparison between
+V5-HD and r3 isolates the augmentation**. That is stated here, before the run,
+so it cannot be discovered conveniently later.
+
+#### 12.12.2 Why `--lr 2.5e-5`
+
+V4 finished at `lr_head = 7e-6` (`eta_min`, §12.9.2). r3 starts its backbone
+at `7.5e-6`, which is the same order as where V4 stopped, so the fine-tune
+begins at approximately the rate the base model converged at rather than 50×
+above it. The head starts at `2.5e-5`. With 1500 optimizer steps the schedule
+is `warmup 120 → cosine 1380`, ending at `eta_min = 5e-7`.
+
+This is a judgement, not a measurement: nothing pins 2.5e-5 as optimal. It is
+chosen to satisfy the constraint "start near V4's converged rate" and nothing
+more. If r3 also fails to reach V4's baseline, the conclusion is that this
+fine-tune formulation does not work at any of the three rates tried, **not**
+that a fourth rate should be tried.
+
+#### 12.12.3 Why batch stays at 4
+
+r2 measured `batch=4 @ 640` at **11.3 / 12.2 GB** VRAM, so `batch=8` would OOM
+on this card. `--grad-accum 2 --freeze-bn` is therefore the only available way
+to get an effective batch of 8 at 640. `road_iou` held at
+`0.889–0.895` across r2's four epochs, consistent with BN being stable —
+**confounded** with the lower lr, and recorded as such (§12.11.4).
+
+#### 12.12.4 Acceptance: all 12 criteria, unchanged, reported as N/12
+
+Every threshold in §12.6 (which carries over §11.5's eight) applies **exactly
+as frozen** and will be reported as `N/12` with each row named. Nothing is
+relaxed, nothing is re-expressed.
+
+Two rows already have a known outcome and are stated now so the report cannot
+look like a surprise later:
+
+- **#7 `arrow_or_symbol ≥ 0.25` will almost certainly FAIL.** §11.9.3 measured
+  that **87.7% of RLMD's class-6 ground truth is not a directional arrow**
+  (waiting-area and stop-line material is folded into the same class), so the
+  ceiling for an arrow detector on this metric is low by construction. V4 —
+  the arm everything is compared to — scored **0.2072**. This criterion has
+  never been met by any arm. If r3 clears it that is a genuine surprise and
+  will be reported as one.
+- **The measurement caveats of §12.9.1 / §12.9.6 stay in force.** #12's frozen
+  V4 baseline (61623 px) does not reproduce (recomputed 193839 px); r3 will be
+  scored against the recomputed number in the same sweep as V4, with the
+  discrepancy reported alongside. RLMD subclass criteria will be reported
+  against both the frozen threshold and the re-measured baseline, and a row
+  only counts as PASS if it clears the stricter of the two.
+
+**The Sim foldC arm remains UNKNOWN** — its groups json is not on disk. It is
+not counted as a pass or a fail.
+
+#### 12.12.5 Frozen run command
+
+```
+.venv/Scripts/python.exe scripts/train_road_perception.py \
+  --mode real_only --backbone segformer_b2 \
+  --init-full-ckpt data/road_perception_models/cn_road_v4_s43/best.pt \
+  --lr 2.5e-5 --freeze-bn \
+  --epochs 15 --steps-per-epoch 200 --batch 4 --grad-accum 2 \
+  --train-h 640 --train-w 640 \
+  --seed 43 \
+  --fast-cache G:/fast_cache_768_v4 \
+  --group-split \
+  --domain-quotas real_rlmd=0.17,real_comma=0.40,real_bdd=0.25,real_ceymo=0.18 \
+  --comma-symbol-negatives \
+  --colored-pavement-p 0.22 --portrait-p 0.30 --yellow-paint-p 0.25 \
+  --collapse-guard \
+  --lowconf-appearance-p 0.35 --lowconf-appearance-seed 43 \
+  --per-domain-val-guard --per-domain-val-tolerance 0.005 \
+  --num-workers 6 --no-ram-cache \
+  --out data/road_perception_models/cn_road_v5_hd_r3_s43
+```
+
+#### 12.12.6 Pre-flight check, run **before** training starts
+
+Because the r2 failure was a *missing flag* and not a code defect, no unit test
+could have caught it. Reading the `argv` back after the first history write
+does not fix this either — at that point the run is already going, which is
+exactly r2's situation. The check therefore runs on the **command line itself,
+before launch**, and refuses to start if any flag is absent or has the wrong
+value.
+
+Required (name → required value; "flag" means bare presence):
+
+| flag | required |
+|---|---|
+| `--comma-symbol-negatives` | flag |
+| `--colored-pavement-p` | `0.22` |
+| `--portrait-p` | `0.30` |
+| `--yellow-paint-p` | `0.25` |
+| `--collapse-guard` | flag |
+| `--group-split` | flag |
+| `--domain-quotas` | `real_rlmd=0.17,real_comma=0.40,real_bdd=0.25,real_ceymo=0.18` |
+| `--freeze-bn` | flag |
+| `--grad-accum` | `2` |
+| `--train-h` | `640` |
+| `--train-w` | `640` |
+| `--lr` | `2.5e-5` |
+| `--epochs` | `15` |
+
+The comparison is against V4's recorded recipe (§11.8) joined with the r3
+deltas of §12.12.1, so "unchanged from V4" is checked as a literal flag
+comparison rather than as an intention. The passing result is recorded in the
+run log; a failing result is a hard stop with no training performed.
+
+This remains a manual step (a shell assertion, not a change to the training
+script) — recorded as such so the gap stays visible instead of being assumed
+handled. Automating it inside `train_road_perception.py` would make it a
+better gate, and is not done here because it would change a frozen module for
+a defect that belongs to how the command is assembled.
+
+#### 12.12.7 What closes when r3 finishes
+
+- §12.6's 12 criteria get a final `N/12` for the V5-HD line.
+- `lowconfidence_appearance` gets a verdict of **supported / not supported /
+  UNKNOWN**, where UNKNOWN is the outcome if r3 is invalid for a new reason.
+  Given that no run in this line has yet controlled for the augmentation in
+  isolation, **UNKNOWN is a likely and acceptable answer**.
+- If r3 does not beat V4 on the internal split, the honest statement is that
+  this fine-tune formulation failed at 3.5e-4, 8e-5 and 2.5e-5, and V4
+  remains the best available arm — still unaccepted per §11.8.
