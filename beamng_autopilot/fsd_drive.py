@@ -1582,6 +1582,11 @@ class FSDriveSession:
                              or os.environ.get("BEAMNG_PAVED_LANE",
                                                "0") == "1"),
                          cam_w=args.cam_w, cam_h=args.cam_h,
+                         # Calibration Stage 3M shared lateral mount offset.
+                         # OPT-IN (--cam-dx-off, default 0.0): applying it
+                         # moves every lateral measurement, so it stays a
+                         # measurement lever rather than a default.
+                         cam_dx_off=float(getattr(args, "cam_dx_off", 0.0)),
                          temporal=True,
                          # Strict sensor contract: FULL sensor refresh
                          # every tick.  range_every_n=3 reuse at the
