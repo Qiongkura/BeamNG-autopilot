@@ -689,7 +689,8 @@ class FSDStack:
                  lane_mode: str = "map",
                  strict_sensor: bool = False,
                  corridor_fallback: bool = False,
-                 paved_fallback: bool = False):
+                 paved_fallback: bool = False,
+                 cam_dx_off: float = 0.0):
         self.conn = conn
         # Pairing-free strict-mode lane fallback (bev corridor right edge
         # + half a lane, width-gated).  Default OFF: it changes which
@@ -720,7 +721,8 @@ class FSDStack:
         self.lane_envelope: SensorLaneEnvelope | None = None
 
         ring, self.mode = build_camera_ring_provider(
-            conn, mode, cam_w, cam_h, roles=ring_roles)
+            conn, mode, cam_w, cam_h, roles=ring_roles,
+            cam_dx_off=cam_dx_off)
         self.ring = ring
         if self.ring is None:
             self.mode = "steam-front"    # front camera only available
