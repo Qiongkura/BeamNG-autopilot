@@ -1188,6 +1188,29 @@ def _strict_sensor_mode(args) -> bool:
                 and str(getattr(args, "lane_mode", "map")) == "sensor")
 
 
+class _SpeedCap(float):
+    """带来源标签的速度上限；``min`` 选中的那一份自己说得出是谁。
+
+    逐帧的 ``target`` 是十几道独立 ``min`` 叠出来的（安全判定、规划速度、
+    DQN、模式策略、航向偏离、无参考线、终点、热身上限、陈旧 tick、路缘
+    急停、清障上限……）。日志过去只打 ``plan_v``（规划速度），所以
+    ``target`` 从 6.0 掉到 1.0 时看不出是谁压的——阶段 11 的 xy6 实跑里
+    车 30 s 只走 4.97 m，排查只能靠读源码反推。
+
+    只做归因、不参与控制：它是 ``float`` 的子类，值就是上限本身，比较、
+    算术、格式化、JSON 序列化全部按原值走。**比较仍然由内建 ``min`` 做**，
+    所以不存在"手写等价物"的风险——NaN 传播、平局取先出现者，都是 ``min``
+    自己的语义。调用点只需把候选值包一层，行数与改动前一致。
+    """
+
+    __slots__ = ("who",)
+
+    def __new__(cls, value, who):
+        obj = float.__new__(cls, value)
+        obj.who = str(who)
+        return obj
+
+
 class _CommandStream:
     """One receipt stream for tick, substep and protective control sends."""
 
@@ -3940,11 +3963,11 @@ class FSDriveSession:
                     PLAN_UP_RATE_MPS2 * dt))
                 plan_sm = float(plan_sm + _dplan)
                 plan_speed = plan_sm
-                target = min(verd.target_speed, plan_speed,
-                             float(args.speed), dqn_cap)
+                target = min(_SpeedCap(verd.target_speed, "monitor"), _SpeedCap(plan_speed, "plan"),
+                             _SpeedCap(float(args.speed), "args_speed"), _SpeedCap(dqn_cap, "dqn"))
                 if mode_policy is not None                         and np.isfinite(mode_policy.max_speed_mps):
                     # D5: CONTROLLED_STOP caps to zero, RECOVERY creeps
-                    target = min(target, float(mode_policy.max_speed_mps))
+                    target = min(target, _SpeedCap(float(mode_policy.max_speed_mps), "mode_policy"))
                 # Heading-error speed scrub: the nav route is the intent;
                 # when the nose drifts off it (oscillation / over-rotation)
                 # slow down so the steering loop converges instead of
@@ -3964,14 +3987,14 @@ class FSDriveSession:
                                     + (HEADING_DEV_CAP_MPS
                                        - HEADING_DEV_FLOOR_MPS)
                                     * (1.0 - _k))
-                        target = min(target, _hdg_cap)
+                        target = min(target, _SpeedCap(_hdg_cap, "heading_dev"))
                 # No-route guard: without ANY reference line there is no map
                 # prior to keep the car on the road (opt13 2026-08-28).  The
                 # test is "is there any reference?", not "is nav_route set?":
                 # `--scenario-json` runs leave nav_route unset on purpose and
                 # supply nav_route_ref instead.  See ``_no_route_crawl_cap_mps``.
-                target = min(target, _no_route_crawl_cap_mps(
-                    nav_route, nav_route_ref))
+                target = min(target, _SpeedCap(_no_route_crawl_cap_mps(
+                    nav_route, nav_route_ref), "no_route"))
                 # Map road-edge guard: the nav centreline + real DecalRoad
                 # edge rows are the map prior for "where the road is".  Once
                 # the ego is beyond the local road edge (grass/verge on the
@@ -3996,16 +4019,16 @@ class FSDriveSession:
                 # over the edge line at the road end (opt15).
                 if rem_end is not None:
                     if rem_end < END_STOP_M:
-                        target = 0.0
+                        target = _SpeedCap(0.0, "route_end_stop")
                     elif rem_end < END_START_SLOW_M:
-                        target = min(target, END_SLOW_MPS)
+                        target = min(target, _SpeedCap(END_SLOW_MPS, "route_end_slow"))
                 # Warm-up crawl + stale-tick scrub (real-time mode): before
                 # the object head is live, or after an unusually long tick,
                 # the car has been driving open-loop - keep it slow.
                 if time.time() < warmup_until and not out.meta.get("object_head"):
-                    target = min(target, WARMUP_SPEED_MPS)
+                    target = min(target, _SpeedCap(WARMUP_SPEED_MPS, "warmup"))
                 if _wall_dt > STALE_CTRL_S:
-                    target = min(target, STALE_CTRL_SPEED_MPS)
+                    target = min(target, _SpeedCap(STALE_CTRL_SPEED_MPS, "stale_tick"))
                 # Safety clearance along the CHOSEN path (FSD vector-space
                 # safety layer): the grid obstacle layer the planner itself
                 # scored against is the authority, so a wall beside the nose
@@ -4030,7 +4053,7 @@ class FSDriveSession:
                 force_stop = bool(
                     painted_body_cross or verd.level == "minimal_risk")
                 if force_stop:
-                    target = 0.0
+                    target = _SpeedCap(0.0, "body_cross" if painted_body_cross else "minimal")
                 fwd_clear = float("inf")
                 clear_src = "none"
                 clear_valid = False
@@ -4069,7 +4092,7 @@ class FSDriveSession:
                     clearance_stop, cap = emergency_speed_limit_mps(
                         fwd_clear_guarded, need)
                     force_stop = bool(force_stop or clearance_stop)
-                    target = min(target, cap if not force_stop else 0.0)
+                    target = min(target, _SpeedCap(cap if not force_stop else 0.0, "clearance"))
                 # Smooth the effective target: ramp toward the raw plan at a
                 # bounded rate (sim time), so the corner governor stepping the
                 # plan from 6 to 3.2 m/s in one tick cannot flip the pedals.
@@ -4745,7 +4768,7 @@ class FSDriveSession:
                     "substeps_shortfall": _sub_digest["shortfall"],
                     "substeps_skip_reason": _sub_digest["skip_reason"],
                     "control_interval_s": round(_control_interval, 3),
-                    "substep_commands": _sub_receipts,
+                    "substep_commands": _sub_receipts, "speed_cap": [getattr(target, "who", "?")],
                 })
                 frames += 1
                 _fdir = getattr(args, "pairing_probe_frames_dir", None)
@@ -4761,7 +4784,7 @@ class FSDriveSession:
                           f"level={verd.level} src={chosen.source:4s} "
                           f"reason={verd.reason or '-':22s} "
                           f"steer={steer:+.2f} thr={thr:.2f} "
-                          f"plan_v={plan_speed:.1f} {_e2e_s}"
+                          f"plan_v={plan_speed:.1f}/cap={target:.1f}:{getattr(target, 'who', '?')} {_e2e_s}"
                           f"rev={int(reversing)} signed={signed:+.2f} "
                           f"lane={out.meta.get('lane_src', '?')}/"
                           f"{'P' if out.meta.get('lane_paired') else '1'} "
