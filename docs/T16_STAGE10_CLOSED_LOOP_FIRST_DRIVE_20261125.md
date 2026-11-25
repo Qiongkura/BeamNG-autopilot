@@ -436,3 +436,98 @@ ego 同时在 `m5_controlled_scenes.py:1040-1048` 被平移 `ego_lat = −3.100`
 在这条路上会读到错的颜色。**未修**，需要单独立项核对
 （是材质渲染色偏差，还是模型的颜色先验在强光沥青上退化）。
 
+---
+
+## 9. 阶段 11：长场景持续巡航（140 m 线，30 s）
+
+### 9.1 先堵住两个"重新加载即变形"的坑
+
+`scene_*.json` 过去只存 `mid/dir/half_width_m`，**不存生成时用的线位约定**，
+也不存贴花纵向延伸。消费侧 `fsd_drive._setup_scenario_and_env` 重建场景时
+用 CLI 默认 `right_lane` + 默认 50 m，于是：
+
+| 项 | 生成时 | 重载后（修复前） | 后果 |
+| --- | --- | --- | --- |
+| 线位约定 | `symmetric`（±1.800） | `right_lane`（−1.300 / −4.900） | 线位与 ego 一起平移 **−3.100 m** |
+| 贴花延伸 | `--line-span-m` 给定 | 恒 50 m | 长场景被剪短 |
+
+修复：`scene.line_convention` / `scene.line_span_m` 随场景落盘，消费侧优先读
+JSON，缺字段才退回 CLI 默认。回归测试
+`tests/test_controlled_scenes.py::test_scene_record_persists_the_line_convention_it_was_generated_with`。
+
+### 9.2 再堵住"参考窗口用完 = 场景用完"的误判
+
+`scenario_reference_exhausted` 原先只看 `ref` 自己的弧长。而 `ref` 是
+`_scenario_reference_window` 造的**固定前视窗口**（`[s0−10, s0+80]`，一次性
+快照）。于是 136 m 的贴花跑到 **75 m** 就被判耗尽并 fail-closed 停车，线还
+剩 61 m——**加长场景完全无效**。
+
+修复：`scenario_extent_geometry` 从 JSON 读场景声明延伸，判据改成"车在场景上
+的里程是否已到末端"，几何读不出来时回退旧判据（fail-safe，不是 fail-open）。
+回归测试见 `tests/test_fsd_drive_helpers.py`。
+
+### 9.3 跑出来什么：跑满了 30 s，但纵向不合格
+
+```
+[fsd-drive] t=  5.3 v= 7.0 level=degraded  reason=planned boundary crossing ahead  lane=sensor/P
+[fsd-drive] t=  7.7 v= 0.4 level=safe                                    lane=sensor/P
+[fsd-drive] t= 12.5 v= 0.1 level=degraded  src=hold reason=path hold (creep)  lane=perception-unavailable/1
+[fsd-drive] t= 26.9 v= 1.5 level=minimal_risk src=none reason=no drivable path  lane=sensor/P
+[fsd-drive] painted line lateral (left=+): mean=-0.09m p50=-0.11m min=-0.74 max=+1.43 (5 frames car left of line)
+[fsd-drive] done: 51 frames, 1 stops (completed)
+```
+
+| 项 | 结果 | 判读 |
+| --- | --- | --- |
+| 终结原因 | **`completed`** | ✅ 跑满 30 s（修复前是 `scenario_reference_exhausted`，16 帧就停） |
+| 帧数 | 51 | ✅ |
+| 车速 | 7.0 → **0.4** → 6.0 → **0.1** → 1.5 | ❌ 纵向急停震荡 |
+| `level=minimal_risk` | t=26.9 `no drivable path` | ❌ 一次安全降级 |
+| 停车次数 | **1** | ❌ |
+| `lane` | 全程 `sensor/P`，t=12.5 掉成 `perception-unavailable/1` | ⚠️ 一帧感知掉线 |
+| 横向偏移 | **最大 0.583 m**（车道半宽 1.8 m） | ✅ 全程在车道内 |
+| 压线 | `5 frames car left of line`, max=+1.43 | ❌ |
+
+### 9.4 感知这次是对的
+
+三条采样帧用生产链重放，**都正确配到场景自己的两条线**：
+
+| 帧 | 左（场景白线 y=−253.63） | 右（场景黄线 y=−250.03） | 地图干扰线 |
+| --- | ---: | ---: | ---: |
+| frame_00001 | −253.57（距 **0.07 m**） | −249.34（距 0.58 m） | 无 |
+| frame_d00019 | −253.60（距 **0.03 m**） | −249.27（距 0.73 m） | 无 |
+| frame_d00051 | −253.58（距 **0.02 m**，这次判成白色 ✅） | −249.44（距 0.49 m） | 无 |
+
+对比阶段 10 的 run2（3 条线、含 2 条地图自带），这一跑**只有场景那两条**。
+§8.7 的颜色错判在 `frame_d00051` 上也没有复现（判成 `white`）。
+
+### 9.5 所以纵向的问题不是感知错配
+
+`planned boundary crossing ahead` 的判据是
+`body_cross >= FSD_PLANNED_CROSS_HARD_M (=4.0)`：**规划路径前方 4 m 内
+车体就会越界**。横向偏移最大只有 0.583 m，所以这是**路径规划层**的问题，
+不是配错线。
+
+右侧感知线比场景右线稳定偏外 **0.5–0.7 m**（4.2 m 的感知车道宽 vs 3.6 m
+的实际），边界因此读得更远，规划器容易在前方收敛不良时预测越界。
+
+**未修**。这是阶段 12 的第一件事，需要单独的预注册（改 `body_cross` 的
+计算口径属于安全判据变更）。
+
+### 9.6 复现
+
+```
+# 1. 生成 140 m 线（`--line-span-m` 是阶段 11 新增）
+.venv\Scripts\python.exe scripts\m5_controlled_scenes.py --map west_coast_usa ^
+  --scenes known_line --sites 1 --anchors 1 --frames 4 --line-span-m 140 ^
+  --out logs\stage11_scene
+
+# 2. 跑 30 s 闭环
+.venv\Scripts\python.exe scripts\m5_cq_fsd_drive.py --runtime tech ^
+  --map west_coast_usa --scenario-json logs\stage11_scene\scene_known_line_a0s0.json ^
+  --speed 7 --seconds 30 --lane-mode sensor --strict ^
+  --pairing-probe-frames-dir logs\stage11_run2\frames
+```
+
+产物：`logs/stage11_scene/`、`logs/stage11_run2/run.log`、
+`logs/m5_e2e/shadow_fsd_1795600342_20261125_175302.npz`。
