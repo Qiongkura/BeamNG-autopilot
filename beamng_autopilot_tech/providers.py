@@ -576,13 +576,18 @@ class TechCameraRingProvider(CameraProvider):
     def __init__(self, conn, width: int = 1076, height: int = 806,
                  roles: tuple[str, ...] | None = None,
                  annotations: bool = False,
-                 mounts: tuple[CameraMount, ...] | None = None) -> None:
+                 mounts: tuple[CameraMount, ...] | None = None,
+                 cam_dx_off: float = 0.0) -> None:
         check_graphics_quality(conn.user_dir)
         from beamngpy.sensors import Camera
 
         self.conn = conn
         self.width = int(width)
         self.height = int(height)
+        # Calibration Stage 3M shared lateral mount offset, applied to every
+        # ring model.  Default 0.0 = the nominal mount, i.e. unchanged
+        # geometry; see ``CameraMount.camera_model`` for the measurement.
+        self.cam_dx_off = float(cam_dx_off)
         # Annotation rendering is off by default: it costs an extra render
         # target per camera and driving never consumes it.  A LABEL
         # COLLECTION pass turns it on for every mount at once, so one
@@ -668,7 +673,8 @@ class TechCameraRingProvider(CameraProvider):
         # Build models from the mounts this provider actually created, not
         # from the global eight-mount registry: calibration-only views must
         # come back with their own offset/FOV basis.
-        models = {role: mount.camera_model(self.width, self.height)
+        models = {role: mount.camera_model(self.width, self.height,
+                                           cam_dx_off=self.cam_dx_off)
                   for role, mount in self._mounts.items()}
         # Warm-up only ONCE per provider (first grab after creation): the
         # GPU prepass buffer is re-authored on a fresh ring and the first
@@ -730,7 +736,8 @@ class TechCameraRingProvider(CameraProvider):
                      fallback: CameraModel | None = None,
                      rotation=None) -> CameraModel:
         # Front-main model for the legacy single-camera consumers.
-        return camera_ring_models(int(width), int(height))[FRONT_MAIN]
+        return camera_ring_models(int(width), int(height),
+                                  cam_dx_off=self.cam_dx_off)[FRONT_MAIN]
 
     def close(self) -> None:
         with self.conn.io_lock:
