@@ -63,22 +63,25 @@ def test_two_sided_paint_centre_sits_between_the_lines():
 
 
 def test_three_sided_junction_layout_pairs_nothing():
-    """实车位姿下实测的 3 簇（-2.97 / -0.38 / +4.25）**不构成一条车道**。
+    """实车位姿下实测的 3 簇（-2.97 / -0.38 / +4.25）**不得配出一条合法车道**。
 
     实测结果（2026-11-25）：``lane=None``，拒绝原因是 ``width`` + ``center_max``。
     - ``-2.97`` 与 ``+4.25`` 相距 7.22 m，是道路两侧路缘，超过单车道上限；
     - ``-0.38`` 那条贴车太近，与任何一侧组合出的中心都不在合理位置。
 
-    这是**正确**行为，不是缺陷：这一点路上本来就没有车道分隔线
-    （PNG 目视确认）。把它写成必须成功，等于要求配出一条不存在的车道。
+    这是**正确**行为：这一点路上本来就没有车道分隔线（PNG 目视确认）。
+
+    断言的是业务不变量而**不是**实现细节：将来配对算法若能从路缘布局里
+    返回一个 ``paired=False`` 的降级单侧对象，那是进步，不该被这条测试拦住。
+    被禁止的只有"判成 paired 的合法车道"——那等于跨路缘夹持。
     """
     dbg: dict = {}
     lane = pair_lane_markings(
         [_marking(-2.97), _marking(-0.38), _marking(+4.25)],
         (10.0, 20.0), 0.0, debug=dbg)
-    assert lane is None, (
-        "3 簇路缘布局不得配出车道；若实现能配出，必须先证明它不是跨路缘"
-        "夹持（阶段 10 §1.4 的 PNG 证据）")
+    assert not (lane is not None and lane.paired), (
+        "3 簇路缘布局不得配出 paired 车道；若实现能配出，必须先证明它不是"
+        "跨路缘夹持（阶段 10 §1.4 的 PNG 证据）")
     rejects = (dbg.get("pair_rejects") or {})
     assert rejects, f"拒绝必须留下原因，实得 {rejects}"
 
