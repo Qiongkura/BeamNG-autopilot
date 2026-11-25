@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -134,3 +135,82 @@ def test_band_weight_keeps_ignore_excluded():
     a = float(loss(lg1, tgt).detach())
     b = float(loss(lg2, tgt).detach())
     assert abs(a - b) < 1e-6, f"ignore 区影响了损失：{a} vs {b}"
+
+
+@pytest.mark.parametrize("class_mask", [None, [True, False, True],
+                                         [[True, False, True]]])
+def test_weighted_band_ce_and_gradients(class_mask):
+    """类权重分母不含 ignore 或空间乘子，梯度也与手工公式一致。"""
+    target = torch.tensor([[[0, 2], [255, 0], [2, 255], [0, 2]]])
+    weight = torch.tensor([0.5, 2.0, 3.0])
+    logits = torch.randn(1, 3, 4, 2, generator=torch.Generator().manual_seed(42),
+                         requires_grad=True)
+    reference_logits = logits.detach().clone().requires_grad_()
+    loss = LineSegLoss(weight=weight, w_tversky=0, w_cldice=0,
+                       band_weight=3, band_range=(0.25, 0.75))
+    actual = loss(logits, target, class_mask=class_mask)
+    ref = reference_logits
+    if class_mask is not None:
+        ref = ref.masked_fill(torch.tensor([False, True, False]).view(1, 3, 1, 1),
+                              float('-inf'))
+    per_pixel = F.cross_entropy(ref, target, weight=weight, ignore_index=255,
+                                reduction='none')
+    band = band_weight_map(4, 2, band=(0.25, 0.75), weight=3)
+    expected = (per_pixel * band).sum() / weight[target[target != 255]].sum()
+    torch.testing.assert_close(actual, expected)
+    actual.backward()
+    expected.backward()
+    torch.testing.assert_close(logits.grad, reference_logits.grad)
+    assert torch.count_nonzero(logits.grad.permute(0, 2, 3, 1)[target == 255]) == 0
+    if class_mask is not None:
+        assert torch.count_nonzero(logits.grad[:, 1]) == 0
+
+
+def test_weighted_band_zero_denominator_raises():
+    loss = LineSegLoss(weight=torch.tensor([0., 1., 0.]), w_tversky=0,
+                       w_cldice=0, band_weight=2)
+    target = torch.tensor([[[0, 2], [255, 0]]])
+    with pytest.raises(ValueError, match="类权重之和为零"):
+        loss(torch.randn(1, 3, 2, 2), target)
+
+
+def test_weighted_band_all_ignore_backward():
+    loss = LineSegLoss(weight=torch.zeros(3), w_tversky=0, w_cldice=0,
+                       band_weight=2)
+    logits = torch.randn(1, 3, 2, 2, requires_grad=True)
+    result = loss(logits, torch.full((1, 2, 2), 255, dtype=torch.long))
+    result.backward()
+    assert result.item() == 0
+    assert torch.count_nonzero(logits.grad) == 0
+
+
+@pytest.mark.parametrize("band_weight", [1., 2.])
+@pytest.mark.parametrize("class_mask", [[True, False, True],
+                                         [[True, False, True]]])
+def test_mask_conflict_raises_in_both_paths(band_weight, class_mask):
+    loss = LineSegLoss(w_tversky=0, w_cldice=0, band_weight=band_weight)
+    with pytest.raises(ValueError, match="被屏蔽的类出现在目标里"):
+        loss(torch.randn(1, 3, 2, 2), torch.ones(1, 2, 2, dtype=torch.long),
+             class_mask=class_mask)
+
+
+@pytest.mark.parametrize("band_weight", [1., 2.])
+def test_mask_ignores_class_id_used_as_ignore_index(band_weight):
+    loss = LineSegLoss(ignore_index=1, w_tversky=0, w_cldice=0,
+                       band_weight=band_weight)
+    logits = torch.randn(1, 3, 2, 2, requires_grad=True)
+    target = torch.tensor([[[0, 1], [2, 1]]])
+    result = loss(logits, target, class_mask=[True, False, True])
+    result.backward()
+    assert torch.isfinite(result)
+    assert torch.count_nonzero(logits.grad[:, 1]) == 0
+
+
+def test_default_weighted_ce_matches_pytorch():
+    logits = _logits(9)
+    target = torch.randint(0, 3, (1, 16, 16), generator=torch.Generator().manual_seed(8))
+    target[:, :2] = 255
+    weight = torch.tensor([0.5, 2., 3.])
+    loss = LineSegLoss(weight=weight, w_tversky=0, w_cldice=0)
+    assert torch.equal(loss(logits, target),
+                       F.cross_entropy(logits, target, weight=weight, ignore_index=255))
