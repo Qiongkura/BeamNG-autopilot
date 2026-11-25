@@ -151,6 +151,18 @@ def build_parser() -> argparse.ArgumentParser:
                          "guardrail, because the road mask classifies the "
                          "gravel shoulder as pavement.  Needs a trustworthy "
                          "pavement edge (fine-tuned model) + live A/B.")
+    ap.add_argument("--cam-dx-off", type=float, default=0.0,
+                    help="OPT-IN, comparison only: shift every front camera "
+                         "model along vehicle-right by this many metres.  "
+                         "Calibration Stage 3M measured -0.327857 m for the "
+                         "shared mount offset, but the live path never "
+                         "applied it; back-projecting paint with the "
+                         "nominal mount put the right line 0.166 m off while "
+                         "the left stayed at 0.000.  Default 0.0 = the "
+                         "shipped geometry, unchanged.  Applying it moves "
+                         "EVERY lateral measurement (pairing width, "
+                         "body_cross, line crossing), so it stays a "
+                         "measurement lever, not a default.")
     ap.add_argument("--e2e-model", type=str, default=None,
                     help="trained E2ENetTorch checkpoint to rank as the "
                          "neural planning candidate (default: "
