@@ -29,6 +29,31 @@ import numpy as np
 
 from .projection import CameraModel
 
+# Calibration Stage 3M measured a shared LATERAL mount offset of
+# -0.327857 m (8-fold spread 0.0087 m, three-start spread 0.0023 m) that
+# the live camera path never applied.  Back-projecting paint with the
+# nominal mount leaves the left line at +0.000 m but the right line at
+# -0.166 m; a 2-D sweep showed one lateral plus one vertical parameter
+# zeroes BOTH sides.  Applying the shift moves EVERY lateral measurement
+# (pairing width, body_cross, line crossing), so it stays behind an
+# explicit switch and defaults to 0.0 = the nominal geometry, bit for bit.
+CAM_DX_OFF_NOTE = "calibration Stage 3M shared lateral mount offset (m)"
+
+
+def shift_mount_offset(offset, cam_dx_off: float = 0.0) -> np.ndarray:
+    """Offset (right, fwd, up) shifted along vehicle-right by metres.
+
+    Returns the input array unchanged when the shift is zero, so the
+    default path allocates nothing and compares equal to the shipped
+    geometry.
+    """
+    off = np.asarray(offset, dtype=float)
+    if not cam_dx_off:
+        return off
+    off = off.copy()
+    off[0] += float(cam_dx_off)
+    return off
+
 # Camera roles (FSD nomenclature, ordered around the car).
 FRONT_MAIN = "front_main"
 FRONT_NARROW = "front_narrow"
@@ -83,9 +108,11 @@ class CameraMount:
     fwd_local: np.ndarray
     up_local: np.ndarray
 
-    def camera_model(self, width: int = 1076, height: int = 806) -> CameraModel:
+    def camera_model(self, width: int = 1076, height: int = 806,
+                     cam_dx_off: float = 0.0) -> CameraModel:
+        """This mount's model; see ``CAM_DX_OFF_NOTE`` for ``cam_dx_off``."""
         return CameraModel(
-            offset=np.asarray(self.offset, dtype=float),
+            offset=shift_mount_offset(self.offset, cam_dx_off),
             fwd_local=np.asarray(self.fwd_local, dtype=float),
             up_local=np.asarray(self.up_local, dtype=float),
             fov_deg=self.fov_deg,
@@ -191,9 +218,11 @@ CALIBRATION_RING: tuple[CameraMount, ...] = (
 )
 
 
-def camera_ring_models(width: int = 1076, height: int = 806) -> dict[str, CameraModel]:
+def camera_ring_models(width: int = 1076, height: int = 806,
+                       cam_dx_off: float = 0.0) -> dict[str, CameraModel]:
     """Registry of ``{role: CameraModel}`` for the default ring."""
-    return {m.role: m.camera_model(width, height) for m in CAMERA_RING}
+    return {m.role: m.camera_model(width, height, cam_dx_off=cam_dx_off)
+            for m in CAMERA_RING}
 
 
 def pan_deg_of(cam: CameraModel) -> float:
