@@ -4,12 +4,31 @@
 前置：阶段 8 M5（`T16_STAGE8_M5_CLOSED_LOOP_20261121.md`，判定"未跑通"）、
 阶段 9（`T16_STAGE9_PAIRING_FIX_PREREG_20261121.md` §6，停损撤回契约修改）。
 
+> ## ✅ 勘误（2026-11-25 晚，实测追加 + 自我更正）
+>
+> 本节最初写成"车偏 3.1 m、根本没在场景车道里"。**那个判断是错的**，
+> 原因是我拿 `scene.mid` 当车道中心核对，而 `m5_cq_fsd_drive.py` 重建场景时
+> 用的是 `line_convention="right_lane"`，线位与 ego 一起平移了 −3.100 m。
+>
+> 用重建后的几何重算（§8.6）：**ego 世界坐标 y=−248.748，重建后车道中心
+> y=−248.752，差 2 mm。车确实在车道的几何中心。**
+>
+> 因此 §0–§3 的结论**成立**，包括"受控 known_line 提供两侧漆线"。
+> 唯一需要记的偏差是**颜色**：重建后的左侧白线被感知判成 `solid_yellow`
+> （置信 0.962），而不是白色（§8.7）——这不影响配对（位置对），
+> 但会误导"白左/黄右"的语义假设。
+>
+> §8.2–§8.4 保留了错误推断的完整过程与推翻它的证据，因为"用哪个
+> 坐标系核对"本身就是本轮踩到的坑。
+
 ---
 
 ## 0. 结论
 
 **`placed=True`，车真实行驶 40 s / 54 帧 / 0 stops，全程 `lane=sensor/P`（paired），
 0 帧压线。**
+
+> 见上方勘误：这些数字成立，但**不能读作"跑在受控场景车道内"**。
 
 | 量 | 阶段 8 M5 | 阶段 9 B3 | **本次** |
 | --- | ---: | ---: | ---: |
@@ -243,3 +262,177 @@ m5_cq_fsd_drive.py --runtime tech --map west_coast_usa \
    路径保持、还是控制器的安全门压着。**未查**。
 3. **更长的场景**：40 s 撞到 `scenario_reference_exhausted`，需要更长的
    known_line 序列才能测持续行驶与弯道。
+
+---
+
+## 8. 更正与第二跑（2026-11-25 晚）
+
+### 8.1 先修了 1.5 m/s 爬行——根因是 `nav_route is None` 守卫误伤
+
+§3.2 限制 1 说"速度停在 1.5 m/s，未查"。查清了。
+
+**证据链**（全部来自 `logs/m5_e2e/shadow_fsd_1795597129_20261125_165936.npz`）：
+
+| 观测 | 值 | 说明 |
+| --- | --- | --- |
+| `target_speed` 记录值 | 恒 8.0 | 这是 `verd.target_speed`，**压之前的** |
+| 实际 `throttle` | 51/54 帧为 0.000 | 油门被清掉 |
+| 实际 `brake` | 0.074–0.083 稳定 | 小刹车把车压住 |
+| `speed` | 1.48–1.55（44/54 帧在 1.4–1.6） | 卡在窄带里 |
+| 加速度中位数 | 0.003 m/s² | 完全稳态，不是下坡加速 |
+
+离线复算 `SpeedController(target=1.0, v=1.5)` → `thr=0.000, brk=0.075`，
+与实测 `brk=0.074..0.083` 吻合。所以**实际生效的 `target` 是 1.0，不是 8.0**。
+
+**根因**（`fsd_drive.py` 原 L3889-3890）：
+
+```python
+if nav_route is None:
+    target = min(target, 1.0)
+```
+
+`--scenario-json` 路径**故意**不设 `nav_route`（避免 snap 把车从车道中心拉回
+道路中心，见 `fsd_drive.py:1370-1377`），改由 `nav_route_ref` 提供 60 点场景参考。
+而 `route_local` 的实际取值是
+`nav_route if nav_route is not None else nav_route_ref`（L2675）——参考线**是存在**的。
+守卫只看 `nav_route`，于是把有感知、有参考的运行压到 1.0 m/s。
+
+**修法**：抽出 `_no_route_crawl_cap_mps(nav_route, nav_route_ref)`，
+判"两者是否**都**没有可用参考线"，而不是只看 `nav_route`。
+真正的无参考运行仍然爬 1.0 m/s，**安全语义没有放宽**。
+回归测试：`tests/test_fsd_drive_helpers.py` 新增 3 项（含把爬行机理钉死的
+证据测试）。
+
+**第二个跑（`logs/stage10_scene_run2/`）**：
+
+```
+[fsd-drive] t=  3.0 v= 4.1 level=safe src=fsd  thr=0.25 plan_v=8.0 lane=sensor/P dev=0.00
+[fsd-drive] t=  5.5 v= 6.7 level=safe src=fsd  thr=0.09 plan_v=8.0 lane=sensor/P dev=0.00
+[fsd-drive] done: 16 frames, 0 stops (scenario_reference_exhausted)
+```
+
+**提速成立**：1.5 → 6.6–6.95 m/s（设定 `--speed 7`），0 stops，
+`lane=sensor/P` 全程。代价是 16 帧就跑完了 40 s 的场景（速度×4 ⇒ 里程×4）。
+
+### 8.2 ~~但提速暴露了更严重的问题：车根本不在场景车道里~~（此判断已被 §8.6 推翻）
+
+> **保留本节的错误推理过程**，因为它记录的正是本轮真正的坑：
+> 拿 `scene.mid` 当车道中心去核对，而运行时的场景是被**重建**过的。
+
+`painted line lateral` 从"0 帧压线"变成"1 帧压线"，追下去先得出一个**错的**结论。
+
+**场景 JSON 里记录的几何**（`scene_known_line_a0s0.json`）：
+
+| 线 | 相对 `scene.mid` 的横向 | 沿路范围 |
+| --- | ---: | --- |
+| 左（白） | **+1.800 m** | +4.0 … +50.0 m |
+| 右（黄） | **−1.800 m** | +4.0 … +50.0 m |
+
+`mid = [377.311, −251.852]`，按这个算车道中心应在 `y = −251.852`。
+
+**车实际在哪**（`shadow` 的 `x/y` 与 probe 帧 `pos` 一致，两跑相同）：
+
+| 跑 | 车 y 范围 | 相对 `scene.mid` |
+| --- | ---: | ---: |
+| run1（1.5 m/s，54 帧） | −248.749 … −248.416 | **+3.09 … +3.43 m** |
+| run2（6.7 m/s，16 帧） | −248.750 … −248.546 | **+3.09 … +3.30 m** |
+
+**错在这儿**：这 3.1 m 不是"车跑偏了"，而是场景被重建时线位和 ego
+**一起**平移的量（§8.6）。
+
+### 8.3 三条感知线对到重建后几何上的位置
+
+把 run2 的 probe 帧用**生产链**（`RoadPerceptionSegmenterAdapter.detect_lines`，
+带 `ground_z`，与 `fsd_stack` 一致）重放：
+
+| 感知线 | y 中位数 | 换算成 `scene.mid` 的横向 |
+| --- | ---: | ---: |
+| `white solid`（conf 0.884） | −242.99 | **−8.862 m** |
+| `yellow solid`（conf 0.952） | −246.27 | **−5.582 m** |
+| `yellow solid`（conf 0.962） | −250.45 | **−1.402 m** |
+
+而重建后的场景线位（§8.6）是 `left=−1.300`（白材质）、`right=−4.900`（黄材质）。
+
+对照：`−1.402 ≈ −1.300`（场景左线），`−5.582 ≈ −4.900`（场景右线），
+`−8.862` 没有对应的场景线 → 来自 `west_coast_usa` 地图本身。
+
+**所以两条场景线都在感知结果里**；多出来的一条是地图自带标线
+（这本身正常：场景只贴了两条线，没有义务抹掉地图原画）。
+
+### 8.4 ~~所以阶段 10 的结论要这样重读~~（结论已被 §8.6 推翻）
+
+> 这里原本写的是"配对靠一条场景线 + 一条地图线，左边界是地图的"。
+> 按 §8.6 的重建几何，两条场景线都在，左边界**是**场景的。
+
+**唯一保留下来的真问题**（已查清，见 §8.7）：场景左线材质是 `line_white`，
+但感知把它判成 `solid_yellow`（置信 0.962，比它给真白线的 0.884 还高）。
+
+### 8.5 复现
+
+```
+.venv\Scripts\python.exe scripts\m5_cq_fsd_drive.py --runtime tech ^
+  --map west_coast_usa --scenario-json logs\stage10_scene\scene_known_line_a0s0.json ^
+  --speed 7 --seconds 40 --lane-mode sensor --strict ^
+  --pairing-probe-frames-dir logs\stage10_scene_run2\frames
+```
+
+离线核对（把 probe 帧按生产链重放，逐条线量到场景线距离）：
+见 §8.3 的表，复算脚本口径为 `detect_lines(..., ground_z=pos[2]-EGO_ORIGIN_GROUND_GAP_M)`。
+
+### 8.6 真正的解释：场景被 `right_lane` 重建了，线位与 ego 一起平移 −3.100 m
+
+`fsd_drive._setup_scenario_and_env`（L2111-2118）重建场景时，
+`line_convention` 默认取 **`"right_lane"`**：
+
+```python
+_scen, _ = _mcs.build_scenario(
+    conn, [_site], ...,
+    line_convention=str(getattr(args, "scenario_line_convention", "right_lane")))
+```
+
+而生成阶段 10 那个 JSON 时用的是 `known_line` 的默认左/右约定（±1.800）。
+`right_lane` 分支（`m5_controlled_scenes.py:979-984`）把双线整体贴到右侧铺装边：
+
+```python
+_ll, _rl = right_lane_lats(site["half_width_m"], edge_margin_m=edge_margin_m)
+lat = _ll if role == "left" else _rl
+```
+
+`right_lane_lats(5.5, 0.6) = (−1.300, −4.900)`，车道中心 **−3.100**；
+ego 同时在 `m5_controlled_scenes.py:1040-1048` 被平移 `ego_lat = −3.100`。
+
+**把重建后的线位换算成世界坐标，与实测逐项对齐：**
+
+| 项 | 重建后世界 y | 实测/感知 y | 差 |
+| --- | ---: | ---: | ---: |
+| **ego（车道中心）** | **−248.752** | **−248.748**（probe `pos`） | **0.004 m** |
+| 左线（白材质，lat −1.300） | −250.552 | −250.45（感知 `yellow`） | 0.10 m |
+| 右线（黄材质，lat −4.900） | −246.952 | −246.27（感知 `yellow`） | 0.68 m |
+
+**ego 对到 4 mm。车确实站在重建后车道的几何中心。**
+（`right` 线 0.68 m 的差是感知把远处点投影到 3D 的误差，不是几何错位。）
+
+**所以阶段 10 §0–§3 的结论成立**：受控 known_line 场景**确实**提供了
+两侧漆线夹住自车的起点，车也确实在车道中心。
+
+**但记一条运行时的坑**：`scene.known_line_a0s0.json` 只存了
+`mid/dir/half_width_m`，**没存线位和 ego 位置**，所以"重新加载"出来的场景
+与"生成时"的场景**几何不同**（差 3.100 m 平移）。任何按 JSON 里的
+`mid` 去核对运行结果的分析都会得出错误的 3.1 m 偏差——本轮就踩了这个坑。
+
+### 8.7 遗留：场景左侧白线被感知判成黄色
+
+| 场景材质 | 重建后 lat | 感知 `subclass` | 置信 |
+| --- | ---: | --- | ---: |
+| `line_white`（左） | −1.300 | **`solid_yellow`** | 0.962 |
+| `line_yellow`（右） | −4.900 | `solid_yellow` | 0.952 |
+| （地图自带） | −8.862 | `solid_white` | 0.884 |
+
+位置全部对得上，但**左线的颜色判错了**，而且它给错判的置信度（0.962）
+高于它给真白线的置信度（0.884）。
+
+影响面：配对只吃位置和 `kind=solid`，所以本次没影响配对结果；
+但任何依赖 `white/yellow` 语义的判据（例如"白线是左边界、黄线是对向分隔"）
+在这条路上会读到错的颜色。**未修**，需要单独立项核对
+（是材质渲染色偏差，还是模型的颜色先验在强光沥青上退化）。
+
