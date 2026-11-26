@@ -89,3 +89,32 @@ def test_downstream_float_usage_is_unchanged():
 def test_an_unwrapped_value_degrades_to_an_unknown_source():
     """万一某道闸忘了贴标签，日志里出现 ``?`` 而不是崩掉。"""
     assert getattr(min(1.0, 2.0), "who", "?") == "?"
+
+
+# --- 脱壳：下游永远看不到子类 ---------------------------------------
+def _unwrap(target):
+    """和 run() 里那一步完全一致。"""
+    return getattr(target, "who", "?"), float(target)
+
+
+def test_the_label_is_unwrapped_before_it_reaches_downstream():
+    """``min`` 链末尾必须脱壳：值是同一个，但类型回到内建 float。
+
+    ``_SpeedCap`` 只是日志用的标签，一旦漏到下游，``type(x) is float``
+    这类严格校验就会失败——而这条链的下游是执行器路径。
+    """
+    who, target = _unwrap(min(_wrap(6.0, "plan"), _wrap(1.0, "clearance")))
+    assert (who, target) == ("clearance", 1.0)
+    assert type(target) is float
+    assert not hasattr(target, "who")
+
+
+def test_an_unlabelled_target_unwraps_to_unknown_without_raising():
+    who, target = _unwrap(3.0)
+    assert who == "?" and target == 3.0 and type(target) is float
+
+
+def test_unwrapping_preserves_nan():
+    import math as _m
+    _, target = _unwrap(min(_wrap(NAN, "a"), _wrap(1.0, "b")))
+    assert _m.isnan(target) and type(target) is float

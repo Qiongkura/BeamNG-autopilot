@@ -4094,10 +4094,10 @@ class FSDriveSession:
                 fwd_clear_guarded = float(clear_read.value)
                 if np.isfinite(fwd_clear_guarded):
                     need = emergency_stop_clearance_m(v)
-                    clearance_stop, cap = emergency_speed_limit_mps(
-                        fwd_clear_guarded, need)
+                    clearance_stop, cap = emergency_speed_limit_mps(fwd_clear_guarded, need)
                     force_stop = bool(force_stop or clearance_stop)
                     target = min(target, _SpeedCap(cap if not force_stop else 0.0, "clearance"))
+                _tgt_who, target = getattr(target, "who", "?"), float(target)  # unwrap: type() stays float
                 # Smooth the effective target: ramp toward the raw plan at a
                 # bounded rate (sim time), so the corner governor stepping the
                 # plan from 6 to 3.2 m/s in one tick cannot flip the pedals.
@@ -4773,7 +4773,7 @@ class FSDriveSession:
                     "substeps_shortfall": _sub_digest["shortfall"],
                     "substeps_skip_reason": _sub_digest["skip_reason"],
                     "control_interval_s": round(_control_interval, 3),
-                    "substep_commands": _sub_receipts, "speed_cap": [getattr(target, "who", "?")],
+                    "substep_commands": _sub_receipts, "speed_cap": [_tgt_who],
                 })
                 frames += 1
                 _fdir = getattr(args, "pairing_probe_frames_dir", None)
@@ -4789,7 +4789,7 @@ class FSDriveSession:
                           f"level={verd.level} src={chosen.source:4s} "
                           f"reason={verd.reason or '-':22s} "
                           f"steer={steer:+.2f} thr={thr:.2f} "
-                          f"plan_v={plan_speed:.1f}/cap={target:.1f}:{getattr(target, 'who', '?')} {_e2e_s}"
+                          f"plan_v={plan_speed:.1f}/cap={target:.1f}:{_tgt_who} {_e2e_s}"
                           f"rev={int(reversing)} signed={signed:+.2f} "
                           f"lane={out.meta.get('lane_src', '?')}/"
                           f"{'P' if out.meta.get('lane_paired') else '1'} "
