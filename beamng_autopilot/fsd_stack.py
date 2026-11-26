@@ -1729,10 +1729,10 @@ class FSDStack:
         out.observed = getattr(grid, "observed", None)
 
         # --- 3) lane perception -----------------------------------------
-        # ``has_nav_route``: only a caller-supplied map/nav route carries
-        # real road geometry for the map-prior own-lane fallback; a
-        # synthetic straight line does not.
-        has_nav_route = route_ref is not None and len(route_ref) >= 2
+        # ``has_nav_route``: only a real nav route carries road geometry;
+        # a fabricated ``local_route`` straight line does not (default True).
+        has_nav_route = (getattr(self, "route_is_real", True)
+                         and route_ref is not None and len(route_ref) >= 2)
         if route_ref is None or len(route_ref) < 2:
             xs = np.linspace(0, 40, 41)
             route_ref = np.column_stack(
