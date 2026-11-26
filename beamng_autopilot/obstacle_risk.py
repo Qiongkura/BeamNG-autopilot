@@ -237,6 +237,75 @@ def ttc_speed_cap(gap_m: float, closing_mps: float = 0.0,
     return math.sqrt(2.0 * max(1e-3, float(decel_mps2)) * usable)
 
 
+def _contact_distance_m(gap_m: float, lateral_m: float,
+                        corridor_half_m: float) -> float:
+    """Distance from an obstacle to the swept corridor, not along the path.
+
+    ``gap_m`` is the ALONG-PATH projection and ``contact_band_m`` is a
+    distance from the car: they are only the same number when the obstacle
+    sits on the centreline.  Measured 2026-11-26 on xy6: every one of 12
+    ``hard_collision`` gradings was 4.05-6.54 m off to the side while its
+    along-projection was 0.29-2.84 m, so a tree 4.9 m outside a 1.6 m
+    half-width corridor was graded "inside contact band" with ``cap=0.0``
+    and the car was parked.  Comparing an along-path number against a
+    distance threshold is a unit error, and it cannot be fixed by moving
+    the threshold: enlarging the band would also let a real obstacle in
+    front of the car through.
+
+    Inside the corridor ``max(0, |lat| - half)`` is 0 and ``hypot(gap, 0)``
+    returns ``|gap|`` unchanged, so in-corridor gradings are bit-for-bit
+    what they were.  Outside it the result is strictly larger than ``gap``,
+    so an obstacle can only become LESS urgent, never more.
+    """
+    beyond = max(0.0, abs(float(lateral_m)) - float(corridor_half_m))
+    return math.hypot(float(gap_m), beyond)
+
+
+def _predicts_intrusion(point, obs_vel, gap: float, ego_v: float,
+                        horizon_s: float, *, pth, pos, fwd, left,
+                        corridor_half_m: float) -> bool:
+    """Will the obstacle reach the corridor while the ego is still there?
+
+    Sampling only the TTC instant (the first version) missed a crossing
+    vehicle that reaches the corridor slightly later: it stayed "roadside
+    clutter" until it was already in the way.  The horizon is sampled in
+    steps so the crossing is caught when it happens, not only if it
+    happens to land on the TTC.
+
+    The obstacle is extrapolated but the EGO IS NOT: sampling the full
+    horizon in the ego's frame as if the car stood still asks "will it
+    eventually cross my lane", not "will it cross while I am still here".
+    Measured 2026-11-26 on xy6: self travelled 46.6 m in 30 s, an object
+    0.93 m ahead at 3.2 m/s was passed 0.98 s later, yet a 3 s
+    extrapolation still declared intrusion and the car stopped.  Samples
+    where the ego's TAIL is already past the obstacle cannot collide.
+
+    ``max(p_along, gap)`` keeps the obstacle's own forward progress (a
+    vehicle pacing us is never passed) while stopping tracker noise that
+    jumps backwards from satisfying the passed test early.
+    """
+    horizon = max(0.0, float(horizon_s))
+    steps = np.arange(RISK_PREDICT_STEP_S, horizon + 1e-9,
+                      RISK_PREDICT_STEP_S)
+    if len(steps) == 0:
+        steps = np.asarray([horizon])
+    for t in steps:
+        pred = (point + obs_vel * float(t))[None, :]
+        if pth is not None:
+            p_along, p_lat, _ = _project_to_path(np.asarray(pred, float), pth)
+            p_gap = float(p_along[0])
+            inside = abs(float(p_lat[0])) <= float(corridor_half_m)
+        else:
+            rel_p = np.asarray(pred, float)[0] - pos
+            p_gap = float(rel_p @ fwd)
+            inside = abs(float(rel_p @ left)) <= float(corridor_half_m)
+        if max(p_gap, gap) < ego_v * float(t) - HALF_LENGTH_M:
+            continue           # ego's tail has passed it: unreachable
+        if inside:
+            return True
+    return False
+
+
 def _inside_ego(track, pos, heading: float,
                 along_m: float = EGO_SELF_ALONG_M,
                 half_width: float = HALF_WIDTH_M,
@@ -407,30 +476,12 @@ def assess_obstacles(tracks, pos, heading: float,
         frames_seen = int(getattr(tr, "matches", 1) or 1)
         lost = int(getattr(tr, "lost", 0) or 0)
         confirmed = frames_seen >= int(min_confirm_frames) and lost == 0
-        # Will it be INSIDE the corridor at any point within the horizon?
-        # Sampling only the TTC instant (the first version) missed a
-        # crossing vehicle that reaches the corridor slightly later: it
-        # stayed "roadside clutter" until it was already in the way.  The
-        # horizon is sampled in steps so the crossing is caught when it
-        # happens, not only if it happens to land on the TTC.
-        predicted_intrusion = False
-        _horizon = max(0.0, float(horizon_s))
-        _steps = np.arange(RISK_PREDICT_STEP_S, _horizon + 1e-9,
-                           RISK_PREDICT_STEP_S)
-        if len(_steps) == 0:
-            _steps = np.asarray([_horizon])
-        for _t in _steps:
-            pred = (xy[i] + obs_vel * float(_t))[None, :]
-            if pth is not None:
-                _p_along, p_lat, _ = _project_to_path(
-                    np.asarray(pred, dtype=float), pth)
-                _inside = abs(float(p_lat[0])) <= float(corridor_half_m)
-            else:
-                rel_p = np.asarray(pred, dtype=float)[0] - p
-                _inside = abs(float(rel_p @ left)) <= float(corridor_half_m)
-            if _inside:
-                predicted_intrusion = True
-                break
+        # See _predicts_intrusion: the ego's own motion decides whether a
+        # crossing object can still matter (stage 14).
+        predicted_intrusion = _predicts_intrusion(
+            xy[i], obs_vel, gap, max(0.0, float(ego_speed_mps)), horizon_s,
+            pth=pth, pos=p, fwd=fwd, left=left,
+            corridor_half_m=float(corridor_half_m))
 
         cap = float("inf")
         why = ""
@@ -439,6 +490,10 @@ def assess_obstacles(tracks, pos, heading: float,
         # "已经无法在剩余距离内刹停" is an explicit no-wait case.
         stop_gap_m = stop_distance_m(ego_speed_mps, decel_mps2) + margin_m
         treat_in_corridor = bool(in_corridor or predicted_intrusion)
+        # Distance to the swept corridor, not the along-path projection:
+        # the contact band is a distance and the two only coincide on the
+        # centreline (see _contact_distance_m).
+        contact_m = _contact_distance_m(gap, lateral, corridor_half_m)
         if not in_corridor and not predicted_intrusion:
             # Corridor gate FIRST, before even the contact band: a tree,
             # kerb or parked car BESIDE the lane is a lane bound, and a
@@ -451,13 +506,13 @@ def assess_obstacles(tracks, pos, heading: float,
             # it is distance WITHIN the driven corridor that is.
             kind = RISK_ROADSIDE
             why = "outside the driven corridor"
-        elif gap <= float(contact_band_m) and not _contradicted(tr, i):
+        elif contact_m <= float(contact_band_m) and not _contradicted(tr, i):
             # Inside the corridor and this close: no confirmation wait and
             # no TTC needed.
             kind = RISK_HARD_COLLISION
             cap = 0.0
             why = "inside contact band"
-        elif gap <= float(contact_band_m):
+        elif contact_m <= float(contact_band_m):
             # In the contact band, but a SINGLE-FRAME return the fused
             # occupancy shows as free.  Two evidence sources disagree at
             # contact distance - the grid path is clear while a speck
