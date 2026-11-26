@@ -2469,6 +2469,14 @@ class FSDriveSession:
                 and nav_route is None and _strict_sensor_mode(args))
             (rule_planner, stack, e2e_rt, bc_rt,
              dqn_rt) = self._setup_runtime(conn, args)
+            # Tell the stack whether any real route exists.  The lane SIDE
+            # gate compares a perceived lane centre against a road
+            # centreline; with no route local_route fabricates a straight
+            # line THROUGH the ego and the gate would measure against that
+            # instead (stage 13: live xy6 passed the crossing state and
+            # rejected the correctly centred one on 20/55 frames).
+            stack.route_is_real = bool(nav_route is not None
+                                       or nav_route_ref is not None)
             # Realistic gearbox locked into a forward gear (D).  A real stack
             # never leaves the car in reverse; keep the D input on every
             # control frame so an impact can never leave the gearbox in R.
