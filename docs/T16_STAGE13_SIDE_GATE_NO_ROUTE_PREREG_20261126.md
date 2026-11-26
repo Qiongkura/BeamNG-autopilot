@@ -229,8 +229,16 @@ fsd_stack: has_nav_route = route_ref is not None and len(route_ref) >= 2
 
 ### 5.4 全量门禁
 
-见第 6 节。
+- `pytest tests/ --ignore=tests/test_seg_autoloop.py -p no:randomly`：
+  **0 FAILED，0 ERROR**（第一次跑有 1 个 `test_seg_collect_unattended`
+  失败，确认是三次实跑留下的 9 个 BeamNG 进程——杀掉后该测试单独通过，
+  再跑全量亦通过）；
+- `scripts/check_commit_scope.py --last 4`：OK（4 个提交各一个模块）；
+- `scripts/m5_debt_meter.py --check`：OK，无新增债务。
 
+---
+
+## 6. 遗留（本阶段不修）
 
 1. **前视盲区**：最近可见漆线恒在 fwd ≥ 3.55 m，`painted_body_cross` 对
    "真骑线"仍漏报（阶段 12 §1.4 已记录）。需多帧历史或鸟瞰投影，另立阶段。
@@ -238,3 +246,15 @@ fsd_stack: has_nav_route = route_ref is not None and len(route_ref) >= 2
    源头排序未改；若其它消费方也吃这个锯齿，需要单独评估。
 3. **`fsd_stack` 合成 fallback 的语义污染**：本阶段只让侧向门不再误用它；
    其它把 `route_ref` 当道路中心线的消费者需逐个排查。
+4. **路线终点附近的局部退化（审查发现，未触发）**：
+   `planning/local_route.py:91-95` 在**真 nav route 临近终点、前向点不足**
+   时同样退回合成直线，而 `stack.route_is_real` 是会话级静态值——那种帧
+   侧向门会重新拿到一条穿过自车的直线。本次 179.9 m 目标未走到终点故未
+   触发（`side` 拒绝 0/54）。若将来测到终点尾帧出现 `side` 伪拒，正确
+   修法是把 `route_is_real` 改为逐帧透传（由 `local_route` 返回
+   `is_synthetic`），而不是放宽门。
+5. **T09 `lat_left_m` / `lat_right_m` 取错轴（审查发现，只读）**：
+   `fsd_stack.py:1942-1949` 的 `lateral_risk` 入参直接写了
+   `median(lane_left[:, 1]) - pos[1]`，即**世界 Y 坐标差**，而非车体横向
+   投影；在非 `+X` 航向下符号与数值都错。当前仅写入只读 meta，不影响
+   控制，故审查明确要求本轮不混改。启用 T09 之前必须先修。
