@@ -406,6 +406,20 @@ BEND_GOV_MIN_TURN_DEG = 40.0
 PLAN_DOWN_RATE_MPS2 = 2.0
 PLAN_UP_RATE_MPS2 = 1.0
 
+# Painted-body-cross qualifier (T16 stage 12): a marking only gets to say
+# "the body is over the line" through a segment that runs ALONG travel.
+# The near end of a back-projected line is a lateral smear of the bottom
+# pixel row, and against it the longitudinal gap reads as a lateral
+# overshoot (xy6: 32/32 triggers hit a segment at |cos| 0.05-0.38 while the
+# line sat 3.55 m ahead of the nose).  0.5 = within 60 deg of travel; the
+# 0.3-0.7 sweep gives the identical answer on both xy6 arms, so this sits on
+# a plateau and is not a fitted value.  Does NOT relax the existing gates.
+PAINTED_SEG_ALONG_COS = 0.5
+PAINTED_BODY_SEARCH_M = 25.0
+PAINTED_BODY_MIN_POINTS = 4
+PAINTED_BODY_LEFT_MLAT = 0.1
+PAINTED_BODY_CROSS_CLAT = 0.05
+
 
 
 
@@ -444,6 +458,87 @@ def _painted_line_lat(out, pos, heading, marks=None):
         return round(float(np.mean(lats)), 3) if lats else None
     except Exception:
         return None
+
+
+def _nearest_seg_along_cos(mw, point, fwd) -> float:
+    """``|cos|`` between the polyline segment nearest ``point`` and ``fwd``.
+
+    Mirrors ``boundary_lateral``'s own nearest-segment scan (same ``t``
+    clamp, same distance, first-minimum wins) so the answer describes the
+    exact segment that produced the lateral sign.
+    """
+    pts = np.asarray(mw, dtype=float)[:, :2]
+    best, best_k = float("inf"), None
+    for k in range(len(pts) - 1):
+        ax, ay = pts[k]
+        bx, by = pts[k + 1]
+        abx, aby = bx - ax, by - ay
+        l2 = abx * abx + aby * aby
+        if l2 < 1e-12:
+            continue
+        t = float(((point[0] - ax) * abx + (point[1] - ay) * aby) / l2)
+        tc = min(1.0, max(0.0, t))
+        d = math.hypot(point[0] - (ax + tc * abx), point[1] - (ay + tc * aby))
+        if d < best:
+            best, best_k = d, k
+    if best_k is None:
+        return 0.0
+    seg = pts[best_k + 1] - pts[best_k]
+    n = float(np.linalg.norm(seg))
+    if n < 1e-12:
+        return 0.0
+    return abs(float(seg @ np.asarray(fwd, dtype=float)) / n)
+
+
+def _painted_body_cross(marks, pos, heading) -> bool:
+    """Whether the ego body sits ACROSS a painted line the sensor can see.
+
+    ``boundary_lateral`` reports which side of a *segment* a corner lies on,
+    and its sign magnitude is that corner's distance to the segment.  That
+    is only a crossing when the segment actually runs along the road: the
+    back-projection lays the bottom-row pixels of one depth shell out
+    laterally, so the near end of every perceived line carries a few
+    segments almost perpendicular to travel (measured |cos| 0.05-0.38 over
+    the xy6 episode).  Against such a segment the longitudinal gap between
+    the corner and the line reads as a huge lateral overshoot - the car
+    was flagged as crossing a line 3.55 m ahead of its own nose.
+
+    So a hit only counts on a segment that runs along travel.  Everything
+    else here keeps the established thresholds untouched: this ADDS a
+    qualifier, it never loosens the 0.05 m overshoot or the left-side
+    requirement.
+    """
+    marks = marks or []
+    p2 = np.asarray(pos[:2], dtype=float)
+    fwd = np.array([math.cos(heading), math.sin(heading)])
+    left = np.array([-fwd[1], fwd[0]])
+    corners = footprint_corners(p2, float(heading))
+    for mk in marks:
+        world = getattr(mk, "world", None)
+        if world is None:
+            continue
+        mw = np.asarray(world, dtype=float)
+        if mw.ndim != 2 or mw.shape[1] < 2:
+            continue
+        mw = mw[:, :2]
+        near = mw[np.linalg.norm(mw - p2, axis=1) < PAINTED_BODY_SEARCH_M]
+        if len(near) < PAINTED_BODY_MIN_POINTS:
+            continue
+        # A marking visibly left of the ego is the centre/left boundary
+        # under right-hand traffic.  Do not treat a right-edge marking as
+        # a centreline.
+        if float(np.mean((near - p2) @ left)) <= PAINTED_BODY_LEFT_MLAT:
+            continue
+        for corner in corners:
+            clat, cov = _boundary_lateral(
+                float(corner[0]), float(corner[1]), mw, fwd)
+            if not (cov and clat > PAINTED_BODY_CROSS_CLAT):
+                continue
+            if _nearest_seg_along_cos(mw, corner, fwd) >= PAINTED_SEG_ALONG_COS:
+                return True
+            # Segment runs across travel: not a lane line, its distance is
+            # longitudinal.  Keep looking at the other corners.
+    return False
 
 
 def _perception_off_road_m(out, pos, heading) -> float:
@@ -2909,31 +3004,8 @@ class FSDriveSession:
                 painted_body_cross = False
                 if _plmarks:
                     try:
-                        _fbody = np.array([math.cos(heading), math.sin(heading)])
-                        _lbody = np.array([-_fbody[1], _fbody[0]])
-                        _pbody = np.asarray(pos[:2], dtype=float)
-                        _corners_body = footprint_corners(
-                            _pbody, float(heading))
-                        for _mk in _plmarks:
-                            _mw = np.asarray(_mk.world, dtype=float)[:, :2]
-                            _nearw = _mw[np.linalg.norm(_mw - _pbody, axis=1) < 25.0]
-                            if len(_nearw) < 4:
-                                continue
-                            _mlat = float(np.mean((_nearw - _pbody) @ _lbody))
-                            # A marking visibly left of the ego is the centre/
-                            # left boundary under right-hand traffic.  Do not
-                            # treat a right-edge marking as a centreline.
-                            if _mlat <= 0.1:
-                                continue
-                            for _corner in _corners_body:
-                                _clat, _cov = _boundary_lateral(
-                                    float(_corner[0]), float(_corner[1]), _mw,
-                                    _fbody)
-                                if _cov and _clat > 0.05:
-                                    painted_body_cross = True
-                                    break
-                            if painted_body_cross:
-                                break
+                        painted_body_cross = _painted_body_cross(
+                            _plmarks, pos, float(heading))
                     except Exception:
                         painted_body_cross = False
 
