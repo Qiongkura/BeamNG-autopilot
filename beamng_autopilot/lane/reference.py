@@ -613,7 +613,8 @@ class LaneReference:
 
 
 def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
-                       lane_mode: str, strict_lane: bool) -> dict:
+                       lane_mode: str, strict_lane: bool,
+                       has_nav_route: bool = True) -> dict:
     """三维门（航向 / 转角 / 侧向）对**一个候选感知车道**的裁决。
 
     2026-10-20 从 ``select_lane_reference`` 里原样搬出来的纯判定：不改任何
@@ -632,6 +633,10 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
 
     靠 hd 头（``lane_heading_ok`` / ``lane_route_turn_ok`` / ``lane_side_ok``）
     的异常照旧抛给调用方：那里有 ``_warn``，换成在这里吞掉会丢诊断。
+
+    ``has_nav_route`` 为 False 时 ``route_ref`` 不是道路中心线（``fsd_stack``
+    用**穿过自车**的直线顶替它），侧向门因此失据、整个跳过；航向与转角门
+    不受影响。默认 True，漏传的调用点行为与加参数前一致。
     """
     from beamng_autopilot.planning.arbiter import (
         lane_heading_ok, lane_route_turn_ok, lane_side_ok,
@@ -640,18 +645,28 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
     side_bad = False
     corner_bad = False
     rejected = False
-    try:
-        side_off = lane_side_offset_m(lane_ref, route_ref, pos)
-    except Exception:                                    # noqa: BLE001
-        side_off = None
-    # 侧向门的阈值随模式收紧：strict 要求车道中心至少在路线右侧 0.2 m；
-    # map 模式允许 0.4 m 的来袭侧容差（弯心），auto/sensor 允许 0.5 m。
-    side_limit = (-0.2 if strict_lane
-                  else (-0.4 if lane_mode == "map" else 0.5))
+    side_off = None
+    side_limit = None
+    if has_nav_route:
+        try:
+            side_off = lane_side_offset_m(lane_ref, route_ref, pos)
+        except Exception:                                # noqa: BLE001
+            side_off = None
+        # 侧向门的阈值随模式收紧：strict 要求车道中心至少在路线右侧 0.2 m；
+        # map 模式允许 0.4 m 的来袭侧容差（弯心），auto/sensor 允许 0.5 m。
+        side_limit = (-0.2 if strict_lane
+                      else (-0.4 if lane_mode == "map" else 0.5))
+    # else：无真 nav route，route_ref 是合成直线，不含任何道路中心线信息。
+    # 拿它判左右无依据——与 lane_side_ok 在 off is None 时返回 True 的既有
+    # 契约一致：不做结论，而不是伪造一个 0（2026-11-26 xy6：车压中线时
+    # -0.715 放行、正确居中时 +0.159 判为逆行，即由它造成）。
     meta = {
+        # None（不是 0.0）：0.0 会被读成"压在道路中心线上"。
         "lane_side_off_m": (None if side_off is None
                             else round(float(side_off), 3)),
-        "lane_side_limit_m": float(side_limit),
+        # None：这一帧侧向门没有参与，不是"限值是 0"。
+        "lane_side_limit_m": (None if side_limit is None
+                              else float(side_limit)),
         # 配对到底产出了什么：车道宽的配对是"一条车道"，路宽的配对是"整条路"。
         "pair_width_m": (round(float(getattr(lane_frame, "width", 0.0)
                                      or 0.0), 2)
@@ -674,7 +689,8 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
             max_turn_deg=LANE_ROUTE_TURN_MAX_DEG):
         rejected = True
         corner_bad = True
-    elif not lane_side_ok(lane_ref, route_ref, pos, left_max_m=side_limit):
+    elif has_nav_route and not lane_side_ok(
+            lane_ref, route_ref, pos, left_max_m=side_limit):
         rejected = True
         side_bad = True
     reason = ("side" if side_bad
@@ -996,13 +1012,18 @@ def _build_map_lane(route_ref, pos, heading, warn):
 def _gate_lane_candidate(
     lane_frame, *, lane_ref, sensor_paired, lane_left, lane_right,
     lane_width, route_ref, pos, heading, lane_mode: str,
-    strict_lane: bool, map_lane, warn,
+    strict_lane: bool, map_lane, warn, has_nav_route: bool = True,
 ) -> tuple:
     """Run the heading/corner/side gate; a rejected lane loses ALL geometry.
 
     2026-11-11 从 ``select_lane_reference`` 原样搬出。Rejecting only the
     centre would leave a possibly-wrong hard edge in the no-cross rule, so
     the centre and both boundaries are dropped together.
+
+    ``has_nav_route`` is forwarded to :func:`_lane_gate_verdict`, which
+    skips the side gate when the route is the synthetic straight line
+    ``fsd_stack`` substitutes for a missing nav route.  It defaults to
+    True so any caller that does not know about it keeps the full gate.
     """
     # Heading gate: a PAIRED sensor lane is only trustworthy when its
     # near-ahead direction agrees with the nav route (or the ego
@@ -1034,7 +1055,7 @@ def _gate_lane_candidate(
             verdict = _lane_gate_verdict(
                 lane_frame=lane_frame, lane_ref=lane_ref, route_ref=route_ref,
                 pos=pos, heading=heading, lane_mode=lane_mode,
-                strict_lane=strict_lane)
+                strict_lane=strict_lane, has_nav_route=has_nav_route)
             gate_meta = verdict["meta"]
             if verdict["rejected"]:
                 lane_rejected = True
@@ -1324,7 +1345,8 @@ def select_lane_reference(
         lane_frame, lane_ref=lane_ref, sensor_paired=sensor_paired,
         lane_left=lane_left, lane_right=lane_right, lane_width=lane_width,
         route_ref=route_ref, pos=pos, heading=heading, lane_mode=lane_mode,
-        strict_lane=strict_lane, map_lane=map_lane, warn=warn)
+        has_nav_route=has_nav_route, strict_lane=strict_lane,
+        map_lane=map_lane, warn=warn)
 
     (lane_ref, lane_left, lane_right, lane_width, lane_src_sel,
      src_published) = _map_prior_reference(
@@ -1397,17 +1419,11 @@ def select_lane_reference(
         lane_width = 0.0
         map_lane = None
     ref_out = LaneReference(
-        center=center,
-        left=lane_left,
-        right=lane_right,
-        width=float(lane_width),
-        src=lane_src_sel,
-        src_published=src_published,
-        map_lane=map_lane,
-        rejected=lane_rejected,
-        reject_reason=reject_reason,
-        strict=strict_lane,
-        boundaries=boundaries,
+        center=center, left=lane_left, right=lane_right,
+        width=float(lane_width), src=lane_src_sel,
+        src_published=src_published, map_lane=map_lane,
+        rejected=lane_rejected, reject_reason=reject_reason,
+        strict=strict_lane, boundaries=boundaries,
         frame_used=bool(lane_frame is not None),
         # Evidence provenance, read from the frame that was actually
         # accepted (plan §3.3-6): ``paired`` alone is not enough - the

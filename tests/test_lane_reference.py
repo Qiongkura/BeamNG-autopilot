@@ -555,6 +555,107 @@ def test_unmeasurable_offset_is_reported_as_unknown_not_zero() -> None:
     assert ref.meta["lane_side_limit_m"] == pytest.approx(-0.2)
 
 
+# --------------------------------------------------------------------------
+# the side gate without a nav route (stage 13, 2026-11-26)
+#
+# fsd_stack substitutes a straight line THROUGH the ego when no nav route
+# exists (fsd_stack.py:1735-1740).  That line carries no road-centreline
+# information, so the side gate has no reference frame and must abstain -
+# exactly like lane_side_ok already does when the offset is None.
+#
+# Live xy6 evidence for why this matters: while the car rode the centre
+# line the gate saw side_off=-0.715 and PASSED, and once the car was
+# correctly centred in its own lane it saw +0.026..+0.481 and rejected
+# every frame (47 frames of no_drivable_path after the painted_body_cross
+# false positive was fixed).
+# --------------------------------------------------------------------------
+def _synthetic_route(pos=np.zeros(3), heading: float = 0.0) -> np.ndarray:
+    """The fallback fsd_stack builds when there is no nav route."""
+    xs = np.linspace(0.0, 40.0, 41)
+    return np.column_stack([pos[0] + xs * np.cos(heading),
+                            pos[1] + xs * np.sin(heading)])
+
+
+def test_without_a_nav_route_the_side_gate_abstains() -> None:
+    """A correctly centred lane must not be refused by a synthetic route.
+
+    The ego lane sits 1.8 m right of the road centreline; with no nav
+    route the fallback line passes through the car, so measuring the
+    lane centre against it yields ~0 and strict mode (limit -0.2 m)
+    rejects the correct lane on every frame.  The gate must abstain and
+    publish None - never a 0.0, which reads as "on the centre line".
+    """
+    ref = select_lane_reference(
+        lane_frame=_sensor_lane_at(-LANE_HALF_M),
+        pos=np.zeros(3), heading=0.0,
+        route_ref=_synthetic_route(), has_nav_route=False,
+        lane_mode="sensor", strict_sensor=True,
+    )
+    assert ref.src == SRC_SENSOR
+    assert ref.center is not None
+    assert ref.meta.get("lane_reject_reason", "") == ""
+    assert ref.meta["lane_side_off_m"] is None, "abstain, do not fabricate 0.0"
+    assert ref.meta["lane_side_limit_m"] is None, "the gate did not run"
+
+
+def test_with_a_nav_route_the_same_centred_lane_still_passes() -> None:
+    """has_nav_route=True keeps the gate: -1.8 m is the own lane."""
+    ref = select_lane_reference(
+        lane_frame=_sensor_lane_at(-LANE_HALF_M),
+        pos=np.zeros(3), heading=0.0,
+        route_ref=_route(), has_nav_route=True,
+        lane_mode="sensor", strict_sensor=True,
+    )
+    assert ref.src == SRC_SENSOR
+    assert ref.meta["lane_side_off_m"] == pytest.approx(-LANE_HALF_M, abs=1e-6)
+    assert ref.meta["lane_side_limit_m"] == pytest.approx(-0.2)
+
+
+def test_with_a_nav_route_the_oncoming_lane_is_still_refused() -> None:
+    """The regression this must not break: +0.16 m is oncoming, reject it.
+
+    Widening or skipping the gate whenever the offset is near zero would
+    turn the crossing state into an accepted one - the exact inversion
+    the live run exhibited.
+    """
+    ref = select_lane_reference(
+        lane_frame=_sensor_lane_at(+0.16),
+        pos=np.zeros(3), heading=0.0,
+        route_ref=_route(), has_nav_route=True,
+        lane_mode="sensor", strict_sensor=True,
+    )
+    assert ref.src == SRC_UNAVAILABLE
+    assert ref.center is None
+    assert ref.meta["lane_reject_reason"] == "side"
+    assert ref.meta["lane_side_off_m"] == pytest.approx(0.16, abs=1e-6)
+
+
+def test_without_a_nav_route_the_heading_gate_still_bites() -> None:
+    """Only the side gate loses its reference: heading must still reject."""
+    back = _sensor_lane(heading_axis="back")
+    ref = select_lane_reference(
+        lane_frame=back,
+        pos=np.zeros(3), heading=0.0,
+        route_ref=_synthetic_route(), has_nav_route=False,
+        lane_mode="sensor", strict_sensor=True,
+    )
+    assert ref.src == SRC_UNAVAILABLE
+    assert ref.center is None
+    assert ref.meta["lane_reject_reason"] == "heading"
+
+
+def test_the_gate_defaults_to_run_the_side_check() -> None:
+    """Omitting has_nav_route must not silently bypass the side gate."""
+    from beamng_autopilot.lane.reference import _lane_gate_verdict
+
+    oncoming = _sensor_lane_at(+0.16)
+    v = _lane_gate_verdict(
+        lane_frame=oncoming, lane_ref=oncoming.center,
+        route_ref=_route(), pos=np.zeros(3), heading=0.0,
+        lane_mode="sensor", strict_lane=True)
+    assert v["rejected"] is True and v["reason"] == "side"
+
+
 class _Marking:
     """Minimal LaneMarking stand-in for the divider fallback."""
 
