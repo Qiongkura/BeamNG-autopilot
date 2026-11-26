@@ -905,3 +905,81 @@ Stage 3M 标定的共享横向安装偏移 `−0.327857 m` 从未进入 live 路
    口径问题。改它属于安全判据变更，需要单独预注册。
 4. 纵向归因字段（`speed_cap`）已经落地，后续任何"车不走"的现场都能一眼
    看出是谁压的。
+
+---
+
+## 12. 阶段 12 取证：`painted_body_cross` 是真实压线，不是误报（2026-11-26）
+
+### 12.1 先纠正我自己的一个归因错误
+
+§11.4 把 xy6 的纵向压死笼统写成 "`body_cross`（规划路径越界强制停车）"，
+把两件事混成了一件。查代码与遥测后确认是**两个不同的闸**：
+
+| 闸 | 代码位置 | 判据 | 对照 B 里的实际帧数 |
+| --- | --- | --- | --- |
+| `FSD_PLANNED_CROSS_HARD_M` | `safety_monitor` | 规划路径前方 4 m 内车体越界 | **0**（两臂 `effective_rule` 从无 `planned_boundary_crossing`） |
+| `painted_body_cross` | `fsd_drive.py:2909-2938` | 车体四角对 `_plmarks` 里任一 `_mlat > 0.1` 的漆线做 `_clat > 0.05` | **14 / 32** |
+
+实测对齐：`painted_body_cross == 1` 的帧索引集合与 `speed_cap == "body_cross"`
+**完全相同**（`off0` 14/14、`off328` 32/32）。所以压死 xy6 的是
+`painted_body_cross`，`FSD_PLANNED_CROSS_HARD_M` 全程没参与。
+
+### 12.2 离线复现：车体是真的压在线上了
+
+新增 `scripts/m5_painted_body_cross_diag.py`。它用 shadow episode 里逐帧的
+RGB + 位姿 + 语义 label（2 = line）重跑 `painted_line_markings`，然后**照着
+生产代码的 `break` 语义**（命中第一条就停）复算触发判定。
+
+`off=-0.328`（`xy6`，前 5 个触发帧）：
+
+| 帧 | 命中 mark | `_mlat` | 线到车体中心最近距离 | 判定 |
+| ---: | ---: | ---: | ---: | --- |
+| 0 | #0 | +0.255 | **0.001 m** | 真实压线 |
+| 3 | #0 | +0.433 | **0.007 m** | 真实压线 |
+| 4 | #0 | +0.573 | 0.075 m | 真实压线 |
+| 6 | #0 | +0.504 | 0.088 m | 真实压线 |
+| 7 | #0 | +0.524 | 0.046 m | 真实压线 |
+
+`off=0.0`（同场景）：
+
+| 帧 | 命中 mark | `_mlat` | 线到车体中心最近距离 | 判定 |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | #0 | +0.824 | 0.362 m | 真实压线 |
+| 2 | #0 | +1.363 | 0.824 m | 真实压线 |
+| 3 | #0 | +1.529 | 0.902 m | 尚未压到车身 |
+| 5 | #0 | +1.483 | 0.849 m | 真实压线 |
+| 6 | #0 | +1.496 | 0.848 m | 真实压线 |
+
+**`off=-0.328` 把车体中心到线的距离从 0.85 m 压到 0.001 m。** 这不是误报，
+是**真的开在线上了**——`force_stop` 拦住它是对的。
+
+（诊断脚本第一版漏了生产代码的 `break`，让后面的 mark 覆盖了真正生效的
+那条，一度读出 m。修正命中顺序后结论翻转：生效的始终是 `mark#0`，即最近的
+那条真实车道线。）
+
+### 12.3 对照 A 掉配对的真实原因
+
+17 个未配对帧的 `pair_width_m` 全是 **3.5**、`pair_conf` 在 0.505–0.570
+（门限 `LANE_MIN_CONF=0.3`）、`span` 6.46–11.50（门限
+`LANE_PAIRED_VISION_MIN_SPAN_M=6.0`）——**没有一道门限被顶爆**。
+
+真正的差别在参考稳定性：
+
+| | `off=0.0` | `off=-0.328` |
+| --- | --- | --- |
+| `ref_stability_reason` | 54/54 "paired and stable for N ticks" | 13 帧 "unpaired reference (single edge / divider / hold)"、6 帧 "no measurable reference"、3 帧 "not yet stable (1/2 ticks)" |
+| `lane_sel` | sensor 54 | sensor 48 / perception-unavailable 6 |
+
+即：0.33 m 平移**没有让配对失败**，而是让感知更频繁地退化成**单边参考**
+（另一侧的线读不到了）。单边参考下 `lane_dev` 只能做小幅修正，横向精度随之
+从 0.016 m 掉到 0.282 m——与 §11.3 的观测一致。
+
+### 12.4 阶段 12 的靶子
+
+**靶子是 `painted_body_cross`，不是 `FSD_PLANNED_CROSS_HARD_M`。**
+
+而 §12.2 已经证明 xy6 上的触发是**真实压线**，所以最小改动方案**不是放宽
+阈值**，而是让车在被 `force_stop` 按住之前能**向内回正**——现在 `force_stop`
+只把 `target` 置 0，车停在原地无法转向脱困，形成死锁。
+
+预注册草案见 `docs/T16_STAGE12_PAINTED_BODY_CROSS_PREREG_20261126.md`。
