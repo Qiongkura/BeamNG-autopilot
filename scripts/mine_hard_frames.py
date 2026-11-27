@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import sys
 import time
@@ -90,7 +91,7 @@ def _rolling_median(vals: list[int], i: int, win: int = 12) -> float:
     return float(np.median(neigh))
 
 
-def score_frames(records: list[dict]) -> list[dict]:
+def score_frames(records: list[dict], *, use_collapse: bool = True) -> list[dict]:
     """给每帧算难帧分数。输入需含 ``px`` / ``gray_mean`` / ``edge``。
 
     分数是三条判据的**并集**（不同失效模式不该互相稀释），不是加权和：
@@ -101,6 +102,10 @@ def score_frames(records: list[dict]) -> list[dict]:
 
     **"低照度"是相对本片自身分布的**：夜间片整段都暗，用绝对阈值会把
     几乎每一帧都判成难帧（首版 544/550，等于没有筛选）。
+
+    ``use_collapse=False`` 时跳过"检出塌陷"：该判据靠**时间邻域**滑动
+    中位数，图片池没有时序，算出来的 ratio 只是拿随机文件名相邻比较，
+    没有意义。调用方（``--images`` 分支）负责传 False。
     """
     px = [r["px"] for r in records]
     means = [r["gray_mean"] for r in records]
@@ -127,7 +132,7 @@ def score_frames(records: list[dict]) -> list[dict]:
                            f"cut={dark_cut:.1f},edge={r['edge']:.2f},"
                            f"ratio={ratio:.2f})")
 
-        if ratio < COLLAPSE_RATIO and med > 0:
+        if ratio < COLLAPSE_RATIO and med > 0 and use_collapse:
             score = max(score, 0.6 + float(np.clip(1.0 - ratio, 0, 1)))
             reasons.append(f"detect_collapse(px={r['px']},median={med:.0f},"
                            f"ratio={ratio:.2f})")
@@ -145,7 +150,12 @@ def score_frames(records: list[dict]) -> list[dict]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--video", required=True)
+    ap.add_argument("--video", default=None,
+                    help="单段视频；与 --images 二选一")
+    ap.add_argument("--images", default=None,
+                    help="图片目录（递归）。与 --video 二选一。图片池没有时序，"
+                         "``detect_collapse`` 判据不适用，脚本会自行跳过并在"
+                         "输出里标注 which criteria ran。")
     ap.add_argument("--ckpt", default=str(
         ROOT / "data/road_perception_models/cn_road_v4_s43/best.pt"))
     ap.add_argument("--out", required=True)
@@ -159,6 +169,12 @@ def main() -> int:
     ap.add_argument("--device", default=None)
     args = ap.parse_args()
 
+    if bool(args.video) == bool(args.images):
+        ap.error("必须且只能指定 --video 或 --images 之一")
+    # 图片池没有时间邻域，"检出塌陷"判据会退化成拿随机文件名比较，
+    # 必须显式关掉，而不是让它悄悄产出无意义的 ratio。
+    use_collapse = bool(args.video)
+
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -169,15 +185,53 @@ def main() -> int:
         device=args.device,
     )
     tracker = None
-    if not args.no_ema:
+    # EMA 跨帧融合上一帧的概率图，前提是"下一帧就是时间上的下一帧"。
+    # 图片池里相邻文件只是文件名相邻，把无关场景的概率混进来会让检出量
+    # 既可能虚高也可能被压掉——这条判据在图片池上比 detect_collapse 更隐蔽，
+    # 因为它不会报错，只会让每个 px 都不再是这一帧自己的结果。
+    # 所以图片模式强制关 EMA，不靠用户记得加 --no-ema。
+    if not args.no_ema and args.video:
         tracker = TemporalRoadTracker(recognizer=rec, ema_alpha=0.55,
                                       motion_align=True)
+    elif not args.no_ema and args.images:
+        print("[mine] --images 模式下 EMA 已自动关闭"
+              "（图片池无时间邻接，跨帧融合无意义）")
 
-    cap = cv2.VideoCapture(args.video)
-    if not cap.isOpened():
-        print(f"打不开视频: {args.video}")
-        return 2
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    # 两种素材源统一成一个"取下一帧"的迭代器，主循环只有一份。
+    if args.video:
+        cap = cv2.VideoCapture(args.video)
+        if not cap.isOpened():
+            print(f"打不开视频: {args.video}")
+            return 2
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+
+        def _frames():
+            i = 0
+            while True:
+                ok, bgr = cap.read()
+                if not ok:
+                    break
+                yield i, bgr
+                i += 1
+        source_desc = str(args.video)
+    else:
+        _paths = sorted(
+            p for p in glob.glob(str(Path(args.images) / "**" / "*"),
+                                 recursive=True)
+            if Path(p).is_file()
+            and Path(p).suffix.lower() in (".jpg", ".jpeg", ".png", ".bmp"))
+        if not _paths:
+            print(f"目录里没有图片: {args.images}")
+            return 2
+        total = len(_paths)
+
+        def _frames():
+            for i, p in enumerate(_paths):
+                bgr = cv2.imread(p, cv2.IMREAD_COLOR)
+                if bgr is None:
+                    continue
+                yield i, bgr
+        source_desc = str(args.images)
 
     records: list[dict] = []
     kept_rgb: dict[int, np.ndarray] = {}
@@ -186,12 +240,8 @@ def main() -> int:
     idx = 0
     n_done = 0
     t0 = time.perf_counter()
-    while True:
-        ok, bgr = cap.read()
-        if not ok:
-            break
+    for cur, bgr in _frames():
         take = (idx % max(1, args.stride)) == 0
-        cur = idx
         idx += 1
         if not take:
             continue
@@ -215,9 +265,10 @@ def main() -> int:
         n_done += 1
         if n_done % 100 == 0:
             print(f"  ..{n_done}/{total or '?'}", flush=True)
-    cap.release()
+    if args.video:
+        cap.release()
 
-    scored = score_frames(records)
+    scored = score_frames(records, use_collapse=use_collapse)
     ranked = sorted(scored, key=lambda r: (-r["score"], r["frame"]))
     n_hard = sum(1 for r in ranked if r["score"] > 0)
 
@@ -247,12 +298,18 @@ def main() -> int:
 
     payload = {
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "video": str(args.video),
+        "source": source_desc,
+        "source_kind": "video" if args.video else "images",
+        "video": str(args.video) if args.video else None,
+        "images": str(args.images) if args.images else None,
+        "criteria_used": (["lowlight_blind", "detect_collapse", "zero_detect"]
+                          if use_collapse
+                          else ["lowlight_blind", "zero_detect"]),
         "ckpt": str(args.ckpt),
         "long_side": args.long_side,
         "line_thresh": args.line_thresh,
         "stride": args.stride,
-        "ema": not args.no_ema,
+        "ema": bool(tracker is not None),
         "n_frames": len(records),
         "n_hard": n_hard,
         "thresholds": {"dark_rel_ratio": DARK_REL_RATIO, "edge_min": EDGE_MIN,
