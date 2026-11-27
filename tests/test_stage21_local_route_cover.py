@@ -1,27 +1,34 @@
 # -*- coding: utf-8 -*-
-"""阶段 21 缺陷 B：``local_route_with_flag`` 的覆盖判据。
+"""``local_route_with_flag`` 只回答 provenance（阶段 22 收窄）。
 
-尾帧 ``side`` 伪拒的根因**不是**合成直线，而是**真切片太短**：
-``local_route`` 的 ``len(seg) >= 4 or 2 points ahead`` 门槛会让一条 3 点
-1.59 m 的残段通过，侧向门把所有车道采样点投到残段末端，横向偏移退化成
-"到端点的距离"、符号随残段方向翻。实测第 48 帧：伪 ``+5.934`` vs 真
-``+0.409``。
+**历史。** 阶段 21 把"这条窗口够不够侧向门量一次偏移"的弧长判据
+（``MIN_SIDE_GATE_COVER_M = 15.0``）折进了这个布尔。尾帧 ``side`` 伪拒
+确实因此消失，但同一个布尔也用 ``fsd_stack`` 的 ``route_is_real`` →
+``has_nav_route`` 控制 ``_build_map_lane``：车开到参考线末端那 15 m 里，
+``map``/``auto`` 模式的地图车道兜底被顺带关掉了，而那正是那里唯一还剩
+的横向参考（阶段 22 预注册 §3.1 的实跑表：``has_nav_route=False`` 时
+``src=""``、``center=None``）。
 
-本文件锁四件事：
+**现在。** 两件事分开：
 
-1. 判据是**弧长**，不是点数（重采样步长一变点数就变）；
-2. 合成直线仍然 False（阶段 13 的既有契约不被削弱）；
-3. **``local_route`` 逐位不变**——旧调用方零风险；
-4. 门槛落在实测拐点之上（13 m 收敛，取 15 m）。
+* 本模块回答 provenance：窗口是切自真路，还是 ``local_route`` 在无路可
+  切时穿过自车造出来的直线；
+* 可测性（弧长是否够支撑一次投影）归 ``lane.reference``，因为侧向门
+  在那里，弃权也由它执行（``MIN_SIDE_GATE_COVER_M`` 随阈值扫描一起搬
+  过去了，见 ``tests/test_stage22_gate_cover_timing.py``）。
+
+本文件锁三件事：① 真实切片无论是 40 m 还是 3 m 都是 ``True``；② 合成
+直线是 ``False``（阶段 13 的契约不被削弱）；③ ``local_route`` 逐位不变
+——旧调用方零风险。
 """
 from __future__ import annotations
+
+import inspect
 
 import numpy as np
 import pytest
 
 from beamng_autopilot.planning.local_route import (
-    AHEAD_M,
-    MIN_SIDE_GATE_COVER_M,
     local_route,
     local_route_with_flag,
 )
@@ -38,103 +45,69 @@ def _span(seg) -> float:
     return float(np.sum(np.linalg.norm(np.diff(seg[:, :2], axis=0), axis=1)))
 
 
-class TestFlagSemantics:
-    def test_a_full_length_real_route_is_usable(self):
-        seg, ok = local_route_with_flag(np.array([5.0, 0.0]), 0.0,
-                                        _straight_route(120.0))
-        assert ok is True
-        assert _span(seg) >= MIN_SIDE_GATE_COVER_M
+class TestFlagIsProvenanceOnly:
+    """弧长不再参与判定——短的真切片和长的真切片一样是 ``True``。"""
 
-    def test_the_synthetic_straight_line_is_not_usable(self):
+    @pytest.mark.parametrize("length_m", [3.0, 10.0, 14.9, 15.0, 40.0, 120.0])
+    def test_every_real_slice_is_real(self, length_m):
+        seg, is_real = local_route_with_flag(
+            np.array([0.0, 0.0]), 0.0, _straight_route(length_m))
+        assert len(seg) >= 2
+        assert is_real is True, (
+            f"{length_m} m 的真切片被判为合成直线——弧长判据又漏回来了"
+            f"（span={_span(seg):.2f}）")
+
+    def test_the_stage14_frame48_stub_is_real(self):
+        """第 48 帧那 1.59 m 残段**是**真路，必须报 True。
+
+        阶段 21 这里报 False。报 False 的问题不在侧向门（门确实该弃权），
+        而在于同一个布尔还会关掉 ``_build_map_lane``。弃权改由门自己按
+        弧长做，所以这里必须回到 True。
+        """
+        stub = np.array([[2.24, 0.0], [3.05, 0.0], [3.84, 0.0]])
+        seg, is_real = local_route_with_flag(np.array([2.0, 0.0]), 0.0, stub)
+        assert _span(seg) == pytest.approx(1.6, abs=1e-9)
+        assert is_real is True
+
+    def test_the_synthetic_straight_line_is_not_real(self):
         """没有 route 时返回合成直线——阶段 13 的既有契约，不得被削弱。"""
         for nav in (None, np.zeros((0, 2)), np.zeros((1, 2))):
-            seg, ok = local_route_with_flag(np.array([5.0, 0.0]), 0.0, nav)
-            assert ok is False, f"nav={nav!r} 不该判为可用"
+            seg, is_real = local_route_with_flag(
+                np.array([5.0, 0.0]), 0.0, nav)
+            assert is_real is False, f"nav={nav!r} 不该判为真路"
             assert len(seg) == 25
 
-    def test_a_short_real_slice_is_not_usable(self):
-        """**本条是这个缺陷的核心**：真切片但太短，必须被判为不可用。
-
-        用 4 点 3 m 的切片——它满足 ``local_route`` 的通过门槛
-        （``len(seg) >= 4``），所以改动前会被当成"真路线"放行。
-        """
-        short = _straight_route(3.0)
-        seg, ok = local_route_with_flag(np.array([0.0, 0.0]), 0.0, short)
-        assert len(seg) >= 4, "这条输入必须真的通过 local_route 的门槛"
-        assert ok is False, "3 m 的切片不足以支撑侧向门，必须弃权"
-
-    def test_the_stage14_frame48_stub_is_not_usable(self):
-        """复现第 48 帧的几何：3 点 1.59 m 残段。"""
-        stub = np.array([[2.24, 0.0], [3.05, 0.0], [3.84, 0.0]])
-        seg, ok = local_route_with_flag(np.array([2.0, 0.0]), 0.0, stub)
-        assert ok is False, f"1.59 m 残段必须弃权，实际 span={_span(seg):.2f}"
-
-    def test_a_route_ending_exactly_at_the_threshold_is_usable(self):
-        """边界值：弧长 == 门槛必须算可用（``>=``，不是 ``>``）。"""
-        r = _straight_route(MIN_SIDE_GATE_COVER_M)
-        seg, ok = local_route_with_flag(
-            np.array([0.0, 0.0]), 0.0, r,
-            back_m=0.0, ahead_m=MIN_SIDE_GATE_COVER_M)
-        assert _span(seg) == pytest.approx(MIN_SIDE_GATE_COVER_M, abs=1e-9)
-        assert ok is True
+    def test_a_degenerate_two_point_input_is_not_a_real_route(self):
+        """只有 1 个点等于没有折线，走合成直线分支。"""
+        seg, is_real = local_route_with_flag(
+            np.array([0.0, 0.0]), 0.0, np.array([[1.0, 1.0]]))
+        assert is_real is False
+        assert len(seg) == 25
 
 
-class TestThresholdIsArcLengthNotPointCount:
-    def test_same_arc_different_point_count_gives_the_same_verdict(self):
-        """同弧长（40.00 m）、点数差一倍（101 vs 51），判定必须一致。
+class TestThresholdIsGoneFromThisModule:
+    """15 m 这个数**不再**住在 planning 里。"""
 
-        构造要点：两条路的弧长完全相等，但采样步长不同，所以窗口点数
-        差一倍。步长必须落在 ``(DUP_MIN_M=0.35, RESAMPLE_M*0.75=0.6]``
-        之间：太低会被去重过滤掉只剩 1 个点（退化成合成直线），太高会被
-        ``_resample`` 重新归一成同样的点数——两种情况都测不出密度差异。
+    def test_the_constant_is_not_defined_here(self):
+        import beamng_autopilot.planning.local_route as lr
 
-        **这条只证明"同弧长同判定"这个较弱事实**：默认门槛 15 m 下，
-        点数判据也会把 101 和 51 都判成 True。真正能把点数判据打红的是
-        下面那条门槛扫描（实测：把 ``span >=`` 改成 ``len(seg) >=`` 时，
-        只有那一条失败）。保留本条件是为了钉住构造前提，不夸大它的
-        证明力。
-        """
-        dense = local_route_with_flag(
-            np.array([0.0, 0.0]), 0.0, _straight_route(60.0, step=0.4))
-        sparse = local_route_with_flag(
-            np.array([0.0, 0.0]), 0.0, _straight_route(60.0, step=0.6))
-        d_seg, d_ok = dense
-        s_seg, s_ok = sparse
-        # 前提：两条窗口的弧长确实相等，点数确实不同
-        assert _span(d_seg) == pytest.approx(_span(s_seg), abs=1e-9)
-        assert _span(d_seg) == pytest.approx(40.0, abs=1e-6)
-        assert len(d_seg) != len(s_seg), (
-            "构造失效：两条窗口点数相同，这条用例就不再区分密度")
-        # 结论：判定必须相同
-        assert d_ok is s_ok, (
-            f"同弧长不同点数给出不同判定（{len(d_seg)}pts -> {d_ok} vs "
-            f"{len(s_seg)}pts -> {s_ok}）：判据用的是点数而非弧长")
+        assert not hasattr(lr, "MIN_SIDE_GATE_COVER_M"), (
+            "覆盖门槛必须只有一个家：lane.reference（侧向门的 owner）。"
+            "planning 侧留着它就是第二个真值源。")
 
-    def test_the_verdict_follows_the_threshold_at_every_density(self):
-        """扫 ``min_cover_m``：同弧长的两条路在每个门槛下判定都一致。"""
-        dense = _straight_route(60.0, step=0.4)
-        sparse = _straight_route(60.0, step=0.6)
-        for mc in (5.0, 15.0, 40.0, 80.0, 101.0):
-            v1 = local_route_with_flag(np.array([0.0, 0.0]), 0.0, dense,
-                                       min_cover_m=mc)[1]
-            v2 = local_route_with_flag(np.array([0.0, 0.0]), 0.0, sparse,
-                                       min_cover_m=mc)[1]
-            assert v1 is v2, f"min_cover_m={mc} 下密度影响了判定"
-            # 且判定必须与"弧长 >= 门槛"一致
-            expect = 40.0 >= mc
-            assert v1 is expect, (
-                f"min_cover_m={mc}：弧长 40 m 应判 {expect}，实际 {v1}")
+    def test_no_cover_parameter_survives(self):
+        """签名里不许再有 ``min_cover_m``——改名保留同样违反单一 owner。"""
+        sig = inspect.signature(local_route_with_flag)
+        assert set(sig.parameters) == {"pos", "heading", "nav_route",
+                                       "ahead_m", "back_m"}, sig.parameters
 
-    def test_the_threshold_sits_above_the_measured_knee(self):
-        """门槛必须高于实测收敛点 13 m。
+    def test_the_module_does_not_import_the_lane_package(self):
+        """分层红线：planning 不得 import lane（反向也不行）。"""
+        import beamng_autopilot.planning.local_route as lr
 
-        实测（预注册 §3.3）：11 m 时误差 0.198 m，13 m 起误差 0。
-        取 13 m 以下就有机会让一个 0.2 m 量级的误差穿过 strict 的
-        0.2 m 限值——门槛的意义正是避免这个。
-        """
-        assert MIN_SIDE_GATE_COVER_M >= 13.0
-        assert MIN_SIDE_GATE_COVER_M <= AHEAD_M, (
-            "门槛不能超过前向视距，否则正常帧也会被弃权")
+        src = inspect.getsource(lr)
+        assert "from beamng_autopilot.lane" not in src
+        assert "import beamng_autopilot.lane" not in src
 
 
 class TestLocalRouteIsBitIdentical:
@@ -172,21 +145,3 @@ class TestLocalRouteIsBitIdentical:
         seg = local_route(np.array([9.6, 0.0]), 0.0, route, ahead_m=40.0)
         assert len(seg) >= 15
         assert float(np.max(seg[:, 1])) > 8.0
-
-
-class TestAbstentionNeverWidens:
-    def test_the_flag_carries_no_threshold_of_its_own(self):
-        """``local_route_with_flag`` 只回答"几何够不够"，不带任何安全阈值。
-
-        这条用签名断言：它只多出 ``min_cover_m`` 一个参数，没有边距、
-        半车宽或任何与门限相关的东西——弃权判据不许悄悄长出安全语义。
-        """
-        import inspect
-        sig = inspect.signature(local_route_with_flag)
-        params = set(sig.parameters)
-        assert params == {"pos", "heading", "nav_route", "ahead_m", "back_m",
-                          "min_cover_m"}, params
-        # 门槛是关键字参数且可显式关闭（传 0 即恢复"永不用覆盖弃权"），
-        # 便于将来定位问题——但默认值必须是 15 m。
-        assert sig.parameters["min_cover_m"].default == MIN_SIDE_GATE_COVER_M
-        assert sig.parameters["min_cover_m"].kind is inspect.Parameter.KEYWORD_ONLY

@@ -28,24 +28,6 @@ BACK_M = 2.0         # keep ~2 m of route behind the nearest vertex: at a
 RESAMPLE_M = 0.8     # resample the route at ~0.8 m before windowing
 DUP_MIN_M = 0.35     # drop near-duplicate vertices (a corner stub vertex)
 
-#: Window arc length (m) below which a REAL route slice carries too little
-#: geometry for the lane side gate to measure against.
-#:
-#: The side gate (``lane_side_offset_m``) samples the lane centre 0.5-20 m
-#: ahead and projects each sample onto ``route_ref``.  Once the window is
-#: shorter than those samples, every far sample collapses onto the window's
-#: last vertex: the measured "lateral offset" becomes the distance to that
-#: end point and its SIGN follows the residual segment direction.  Measured
-#: sweep at the stage-14 frame-48 pose (true lateral +0.409 m):
-#:
-#:     2 m -> +4.073 | 4 m -> +3.576 | 6 m -> +2.976 | 9 m -> +1.505
-#:    11 m -> +0.607 | 13 m -> +0.409 | 16/21/31/41 m -> +0.409
-#:
-#: 15 m is above that knee with 2 m margin.  This is an ABSTENTION limit,
-#: not a safety threshold: below it the gate declines to rule (side_off is
-#: None, the pre-existing "no measurement" contract), it never widens.
-MIN_SIDE_GATE_COVER_M = 15.0
-
 
 def local_route(pos, heading, nav_route, ahead_m: float = AHEAD_M,
                 back_m: float = BACK_M) -> np.ndarray:
@@ -67,46 +49,37 @@ def local_route(pos, heading, nav_route, ahead_m: float = AHEAD_M,
 
 def local_route_with_flag(pos, heading, nav_route, ahead_m: float = AHEAD_M,
                           back_m: float = BACK_M,
-                          *, min_cover_m: float = MIN_SIDE_GATE_COVER_M,
                           ) -> tuple[np.ndarray, bool]:
-    """Return ``(window, route_is_usable)``.
+    """Return ``(window, is_real_route)``.
 
-    ``route_is_usable`` says whether the returned window carries enough
-    real road geometry to MEASURE against.  It is False in two distinct
-    cases, and the difference matters:
+    ``is_real_route`` answers ONE question, **provenance**: was the
+    returned window cut out of a real supplied route, or is it the
+    synthetic straight line ``local_route`` fabricates through the ego
+    when there is no usable ``nav_route`` at all?  It is False only in
+    that second case.
 
-    * the synthetic straight line (no usable ``nav_route`` at all) - the
-      original case stage 13 handled;
-    * a REAL slice that is simply too short - the car has driven to the
-      end of the supplied reference.  ``local_route`` still returns the
-      3-4 point stub (its ``len(seg) >= 4 or 2 points ahead`` gate passes),
-      and the lane side gate then projects every lane sample onto the
-      stub's last vertex: the "lateral offset" degenerates into "distance
-      to the end point" and its SIGN flips with the residual segment
-      direction.  Stage 14 ``known_line_fixed`` frame 48 is exactly this:
-      a 1.59 m / 3-point window produced ``lane_side_off_m = +5.934``
-      against a true +0.409 m, and the correctly-centred lane was rejected
-      with ``lane_reject='side'``.
+    It deliberately does NOT answer "is this window long enough for the
+    lane side gate to measure against".  That is a separate question
+    (measurability) with a separate owner: ``lane.reference`` owns the
+    gate, so it owns the abstention limit too
+    (``lane.reference.MIN_SIDE_GATE_COVER_M``, with the measured sweep
+    recorded there).  Conflating the two is what stage 21 got wrong: the
+    car reaching the end of its reference produces a REAL but short
+    slice, and folding the arc-length test in here set
+    ``route_is_real=False``, which silently stopped ``map``/``auto``
+    modes from building their map-prior lane for the last 15 m - the one
+    lateral reference still available there.
 
-    The threshold is an ABSTENTION criterion, not a safety threshold.  When
-    it says False the side gate steps out entirely (``side_off = None`` ->
-    the existing ``lane_side_ok`` contract returns True), which is the same
-    degradation path stage 13 established for the synthetic line.  When it
-    says True the gate runs with its unchanged thresholds.  Nothing here
-    relaxes a gate; it only stops the gate from ruling on geometry that
-    cannot support a ruling.
-
-    ``min_cover_m = 15.0`` comes from a measured sweep at the frame-48
-    pose (true lateral +0.409 m): 2 m -> +4.073, 4 m -> +3.576,
-    6 m -> +2.976, 9 m -> +1.505, 11 m -> +0.607, 13 m and beyond ->
-    +0.409 exactly.  15 m sits above that knee with 2 m of margin.
+    Signature note: this function used to take a ``min_cover_m`` keyword.
+    It is gone on purpose, not renamed - a caller that wants the old
+    combined verdict would have to re-add a threshold parameter, which
+    the stage-22 pre-registration explicitly forbids.
     """
     seg, synthetic = _window_route(pos, heading, nav_route,
                                    ahead_m=ahead_m, back_m=back_m)
     if synthetic or len(seg) < 2:
         return seg, False
-    span = float(np.sum(np.linalg.norm(np.diff(seg[:, :2], axis=0), axis=1)))
-    return seg, bool(span >= float(min_cover_m))
+    return seg, True
 
 
 def _window_route(pos, heading, nav_route, ahead_m: float, back_m: float,
