@@ -129,8 +129,10 @@ def main() -> int:
         fused_symbol, symbol_frac, symbol_saturated = rec._fuse_symbol_head(
             l_s, sym_s)
         if fused_symbol:
-            fg = np.maximum(l_s[1], sym_s[1])
-            l_s = np.stack([1.0 - fg, fg], axis=0).astype(np.float32)
+            # 与生产 ``_finalize_from_probs`` 保持一致：只保留前景 2D 图，不再拼
+            # 那个没人读的 ``1 - fg`` 通道（阶段 20 已删掉）。剖析脚本若继续
+            # 走旧写法，测的就不是生产代码，`3_symbol_fuse` 会永远停在旧值。
+            l_s = np.maximum(l_s[1], sym_s[1]).astype(np.float32, copy=False)
         t_fuse = time.perf_counter()
 
         area_scale = float(inf_h * inf_w) / float(max(1, orig_h * orig_w))
@@ -139,7 +141,7 @@ def main() -> int:
             rgb_in, r_s, l_s, s_s, unc_s, cfg)
         t_decode = time.perf_counter()
 
-        vis_line_s = l_s[1]
+        vis_line_s = l_s[1] if l_s.ndim == 3 else l_s
         instances = extract_marking_instances(
             line_s, sub_s, vis_line_s,
             min_pixels=max(8, int(round(cfg.min_instance_pixels * area_scale))),
@@ -158,7 +160,7 @@ def main() -> int:
         _upsample_decoded_outputs(
             orig_h, orig_w, road_s, curb_s, line_s, lane_s, sub_s, unk_s,
             r_s[ROAD_PAVED].astype(np.float32),
-            l_s[1].astype(np.float32),
+            vis_line_s.astype(np.float32),
             unc_s[1].astype(np.float32) if unc_s.ndim == 3 else unc_s,
             instances,
             contours_s,
