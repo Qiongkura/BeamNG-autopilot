@@ -1380,7 +1380,7 @@ class FSDriveSession:
         self._scenario_extent = None
 
     def _route_window(self, pos, heading, nav_route, nav_route_ref, args):
-        """本帧的局部前向路线 + "这条参考能否用来测横向"。
+        """本帧的局部前向路线 + 它是不是真路几何。
 
         两件事：
 
@@ -1392,14 +1392,17 @@ class FSDriveSession:
         ``side``）。同一个函数、同样的默认值，只是锚点跟着车走。
 
         builder 返回 None 表示**场景本身**已耗尽（剩余点不足 4），此时
-        保留上一帧参考线，由 ``route_is_real=False`` 让门弃权——清空 ref
-        会改变下游行为。
+        保留上一帧参考线——清空 ref 会改变下游行为。
 
-        **2. ``route_is_real`` 逐帧而非会话级。** 旧值回答"有没有 nav
-        route"，于是"参考线跑完了但确实是真路线"照样算真，侧向门继续在
-        退化残段上下结论。现在回答"这条窗口的几何够不够支撑一次测量"，
-        由 ``local_route_with_flag`` 的弧长判据给出（详见
-        ``planning/local_route.py:MIN_SIDE_GATE_COVER_M``）。
+        **2. ``route_is_real`` 回答 provenance，只回答 provenance。** 它
+        是 ``True`` 当且仅当这条窗口切自真路几何；合成直线（没有任何
+        nav route）时为 ``False``，让侧向门从"参考系失据"这一侧弃权。
+
+        它**不**回答"这条窗口够不够长到能测"。那是可测性问题，归侧向门
+        自己的 owner（``lane.reference.MIN_SIDE_GATE_COVER_M``）。阶段 21
+        把弧长判据折进了这个布尔，结果车开到参考线末端时
+        ``route_is_real=False`` 顺带把 ``map``/``auto`` 模式的地图车道兜底
+        一起关掉了——而那 15 m 里它恰恰是唯一还剩的横向参考。
 
         返回 ``(route_local, route_is_real, nav_route_ref)``——参考线是
         逐帧演化的状态，必须回传。
@@ -1413,8 +1416,8 @@ class FSDriveSession:
             if _now is not None and len(_now) >= 4:
                 nav_route_ref = _now
         ref = nav_route if nav_route is not None else nav_route_ref
-        route_local, usable = local_route_with_flag(pos, heading, ref)
-        return route_local, usable, nav_route_ref
+        route_local, is_real = local_route_with_flag(pos, heading, ref)
+        return route_local, is_real, nav_route_ref
 
     def _build_route(self, conn, *, scenario_ready: bool = True):
         """Build and ground-snap the navigation route for this session.
@@ -2922,12 +2925,13 @@ class FSDriveSession:
                 # Scenario runs: re-anchor the road reference at THIS pose and
                 # window the forward route.  Both steps are in ``_route_window``
                 # - it documents why a frozen reference made the lane side gate
-                # rule on a 1.6 m stub (stage 14 frame 48) and what
-                # ``route_is_real`` now means.
-                route_local, _route_has_geometry, nav_route_ref =\
+                # rule on a 1.6 m stub (stage 14 frame 48) and why the flag it
+                # returns is provenance only (the arc-length abstention lives
+                # in the lane gate itself).
+                route_local, _route_is_real, nav_route_ref =\
                     self._route_window(pos, heading, nav_route,
                                        nav_route_ref, args)
-                stack.route_is_real = bool(_route_has_geometry)
+                stack.route_is_real = bool(_route_is_real)
                 # Strict FSD never even builds the map-prior lane: the
                 # route is navigation intent, not a lateral reference.
                 _strict_lane = bool(

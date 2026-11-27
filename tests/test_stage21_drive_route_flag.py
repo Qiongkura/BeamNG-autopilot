@@ -125,17 +125,31 @@ class TestReferenceIsReanchoredPerFrame:
 
 
 class TestRouteFlagIsPerFrame:
-    """``stack.route_is_real`` 必须逐帧写，且取自窗口覆盖判定。"""
+    """``stack.route_is_real`` 必须逐帧写，且取自窗口的 provenance 判定。"""
 
     def test_the_loop_writes_the_flag_every_frame(self):
         src = inspect.getsource(fd.FSDriveSession.run)
-        assert "stack.route_is_real = bool(_route_has_geometry)" in src
+        assert "stack.route_is_real = bool(_route_is_real)" in src
 
     def test_the_flag_comes_from_the_window_verdict(self):
         src = inspect.getsource(fd.FSDriveSession.run)
-        assert "_route_has_geometry" in src
+        assert "_route_is_real" in src
         helper = inspect.getsource(fd.FSDriveSession._route_window)
         assert "local_route_with_flag(" in helper
+
+    def test_the_flag_is_provenance_not_coverage(self):
+        """阶段 22：弧长判据**不许**回到这条链路上。
+
+        ``route_is_real`` 同时控制 ``_build_map_lane``；把"够不够长"折进
+        来会让 ``map``/``auto`` 在参考线末端 15 m 丢掉地图车道兜底
+        （预注册 §3.1 的实跑表：``src=""``、``center=None``）。覆盖弃权
+        归 ``lane.reference`` 的门自己管。
+        """
+        helper = inspect.getsource(fd.FSDriveSession._route_window)
+        body = helper.split('"""')[-1]        # 只看代码，不看解释性 docstring
+        assert "span" not in body, (
+            "窗口 helper 里又出现了弧长计算——覆盖判据回到 provenance 链上了")
+        assert "15.0" not in body
 
     def test_the_flag_write_follows_the_window_call(self):
         """顺序：先算窗口，再写标志——写反了标志就永远是上一帧的值。"""
