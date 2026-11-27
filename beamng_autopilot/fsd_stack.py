@@ -654,6 +654,89 @@ def _pose_and_ground(st) -> tuple:
     return pos, heading, rotation, ground_z, meta
 
 
+#: T09 近场横向窗口（米）：只量车头前方这一段边界。
+#:
+#: 为什么不是整条边界：``lane_left`` / ``lane_right`` 是从车前铺到 20 m 外
+#: 的折线（``lane_side_offset_m`` 采样到 20 m，配对 ``span_m`` 实测
+#: 1.5–8.6 m）。弯道上远处点的横向偏移与近场差好几米，对整条折线取中位数
+#: 得到的既不是近场间隙、也不是任何一处真实间隙——而 ``signed_gap_m`` 会
+#: 拿它减半车宽，给出一个不存在的数。
+LATERAL_RISK_NEAR_M = 20.0
+
+
+def _body_lateral_m(boundary, pos, heading,
+                    near_m: float = LATERAL_RISK_NEAR_M) -> float | None:
+    """边界折线在**车体系**下的有符号横向偏移中位数（``+ = left``）。
+
+    这是 T09 ``lat_left_m`` / ``lat_right_m`` 的唯一正确取法。旧写法是
+    ``median(boundary[:, 1]) - pos[1]``——世界 Y 的标量差，只在 ``heading
+    == 0`` 时等于车体横向（实测 0°/90°/168.45°/270° 分别给出
+    ``+1.800 / +10.000 / +0.239 / −10.000``，真值恒 ``+1.800``）。
+
+    旋转不变性来自构造：``fwd`` / ``lft`` 随 ``heading`` 一起转，``d`` 同向
+    转，两次点积都不变。所以同一自车 + 同一（整体旋转过的）边界在任何航向
+    下给出同一个数——这正是这一步必须满足的性质，否则风险报告随车头一偏
+    就变。
+
+    近场窗口是第二道修正：只取 ``0 <= ahead <= near_m`` 的点。取不到至少
+    两个点就返回 ``None``（UNKNOWN），**不外推、不补 0**——``signed_gap_m``
+    对 ``None`` 的处理是"缺边界"，对 ``0.0`` 的处理是"贴着边界"，两者在
+    安全语义上相反。
+    """
+    if boundary is None:
+        return None
+    try:
+        pts = np.asarray(boundary, dtype=float)
+        if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+            return None
+        fwd = np.array([math.cos(float(heading)), math.sin(float(heading))])
+        lft = np.array([-fwd[1], fwd[0]])
+        d = pts[:, :2] - np.asarray(pos, dtype=float)[:2]
+        ahead = d @ fwd
+        lateral = d @ lft
+        near = (ahead >= 0.0) & (ahead <= float(near_m))
+        if int(near.sum()) < 2:
+            return None
+        val = float(np.median(lateral[near]))
+    except (TypeError, ValueError, IndexError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _publish_lateral_risk(out, lane_ref_out, pos, heading, st, stack) -> None:
+    """T09 只读风险报告：发布到 ``out.meta["lateral_risk"]``。
+
+    边界取自 ``lane_ref_out``（本帧被接受的那条参考），**不是**
+    ``out.lane_left`` / ``out.lane_right``——后者在 ``tick`` 里要更靠后
+    才赋值（``lane_ref_out.boundaries`` 那段），在这里读它拿到的是
+    上一帧的几何，或首帧的 None。gap 是"车身到漆线"的距离，必须量在
+    本帧实际接受的几何上。
+
+    横向值在**车体系近场**里算（``_body_lateral_m``）。旧写法是世界 Y 的
+    标量差，只在 ``heading == 0`` 时等于车体横向。
+
+    缺陷（UNKNOWN）显式发布；这里不除以接近零的接近速度。
+    """
+    from beamng_autopilot.lane.lateral_risk import lateral_risk
+    from beamng_autopilot.obstacle_risk import RISK_BRAKE_DECEL_MPS2
+
+    _sh = out.meta.get("lane_shadow") or {}
+    _risk = lateral_risk(
+        body_half_width_m=float(geometry.FOOTPRINT_HALF_WIDTH_M),
+        lat_left_m=_body_lateral_m(lane_ref_out.left, pos, heading),
+        lat_right_m=_body_lateral_m(lane_ref_out.right, pos, heading),
+        e_m=_sh.get("e_m"), e_dot_mps=_sh.get("e_dot_mps"),
+        speed_mps=float(getattr(st, "speed", 0.0) or 0.0),
+        latency_s=float(getattr(stack, "risk_latency_s", 0.35)),
+        a_min_mps2=float(getattr(stack, "a_min_mps2",
+                                 RISK_BRAKE_DECEL_MPS2)),
+        evidence_age_s=out.meta.get("line_evidence_age_s"),
+        history_only_frac=(out.meta.get("lane_ref_support") or {}
+                           ).get("history_only_frac")
+        if isinstance(out.meta.get("lane_ref_support"), dict) else None)
+    out.meta["lateral_risk"] = _risk.as_dict()
+
+
 def _publish_lane_reference(out, lane_ref_out) -> None:
     """把选源结果发布进 tick 输出：meta + 几何身份 + 三个证据位。
 
@@ -1929,34 +2012,11 @@ class FSDStack:
         except Exception as exc:
             out.meta["lane_shadow_error"] = str(exc)
         # --- T09 bounded lateral risk (read-only) -----------------------
-        # Signed gaps to the published boundaries, the first crossing (only
-        # while the car actually closes on one), the stopping margin with
-        # its declared inputs, and how current the evidence is.  UNKNOWN is
-        # published explicitly; nothing here is divided by a near-zero rate.
+        # Implementation in ``_publish_lateral_risk``: it documents why the
+        # boundaries must come from ``lane_ref_out`` (this tick) and why the
+        # lateral is measured in the body frame near field.
         try:
-            from beamng_autopilot.lane.lateral_risk import lateral_risk
-            from beamng_autopilot.obstacle_risk import RISK_BRAKE_DECEL_MPS2
-            _sh = out.meta.get("lane_shadow") or {}
-            _risk = lateral_risk(
-                body_half_width_m=float(geometry.FOOTPRINT_HALF_WIDTH_M),
-                lat_left_m=(None if out.lane_left is None
-                            else float(np.median(np.asarray(
-                                out.lane_left, dtype=float)[:, 1])
-                                - float(pos[1]))),
-                lat_right_m=(None if out.lane_right is None
-                             else float(np.median(np.asarray(
-                                 out.lane_right, dtype=float)[:, 1])
-                                 - float(pos[1]))),
-                e_m=_sh.get("e_m"), e_dot_mps=_sh.get("e_dot_mps"),
-                speed_mps=float(getattr(st, "speed", 0.0) or 0.0),
-                latency_s=float(getattr(self, "risk_latency_s", 0.35)),
-                a_min_mps2=float(getattr(self, "a_min_mps2",
-                                         RISK_BRAKE_DECEL_MPS2)),
-                evidence_age_s=out.meta.get("line_evidence_age_s"),
-                history_only_frac=(out.meta.get("lane_ref_support") or {}
-                                   ).get("history_only_frac")
-                if isinstance(out.meta.get("lane_ref_support"), dict) else None)
-            out.meta["lateral_risk"] = _risk.as_dict()
+            _publish_lateral_risk(out, lane_ref_out, pos, heading, st, self)
         except Exception as exc:
             out.meta["lateral_risk_error"] = str(exc)
         lane_left = lane_ref_out.left
