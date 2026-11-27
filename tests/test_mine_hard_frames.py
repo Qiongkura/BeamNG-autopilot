@@ -181,3 +181,56 @@ class TestEdgeStrength:
         roi = mhf._road_roi(flat)
         assert (mhf._edge_strength(noisy, roi)
                 > 5 * mhf._edge_strength(flat, roi))
+
+
+class TestImagePoolHasNoCollapseCriterion:
+    """图片池没有时序，``detect_collapse`` 必须被显式关掉。
+
+    ``--images`` 加进来是为了在 holdout 图片池上挖难帧。该判据拿
+    ``_rolling_median`` 比"时间邻域"，图片池里相邻的只是文件名排序，
+    算出来的 ratio 没有物理意义，可能凭空造出难帧，也可能掩盖真难帧。
+    所以 ``score_frames(use_collapse=False)`` 必须彻底不产生该 reason。
+    """
+
+    def test_collapse_reason_absent_when_disabled(self):
+        # 构造一个"某帧检出骤降"的序列：开判据时它会命中 collapse
+        recs = [_rec(i, 12000, gray_mean=60.0) for i in range(10)]
+        recs[5] = _rec(5, 0, gray_mean=60.0)   # 亮度正常、检出归零
+        on = mhf.score_frames(recs, use_collapse=True)
+        assert any("detect_collapse" in " ".join(r["reasons"]) for r in on)
+
+        off = mhf.score_frames(recs, use_collapse=False)
+        assert not any("detect_collapse" in " ".join(r["reasons"])
+                       for r in off)
+
+    def test_zero_detect_still_fires_when_disabled(self):
+        """关掉 collapse 不等于关掉整个判据：零检出必须还在。
+
+        这两条判据不同源——collapse 是相对邻域，zero_detect 是绝对像素数。
+        只关前者，后者保留，图片池才不会漏掉"完全看不见"的帧。
+        """
+        recs = [_rec(i, 12000, gray_mean=60.0) for i in range(10)]
+        recs[5] = _rec(5, 0, gray_mean=60.0)
+        off = mhf.score_frames(recs, use_collapse=False)
+        assert "zero_detect" in off[5]["reasons"][0] or any(
+            "zero_detect" in x for x in off[5]["reasons"])
+        assert off[5]["score"] > 0
+
+    def test_lowlight_still_fires_when_disabled(self):
+        recs = [_rec(i, 12000, gray_mean=30.0) for i in range(30)]
+        recs[15] = _rec(15, 12000, gray_mean=20.0)
+        off = mhf.score_frames(recs, use_collapse=False)
+        flagged = [r for r in off if r["score"] > 0]
+        assert [r["frame"] for r in flagged] == [15]
+        assert "lowlight_blind" in off[15]["reasons"][0]
+
+    def test_scores_identical_to_old_behaviour_when_enabled(self):
+        """默认参数必须与加参数前逐位一致——不能悄悄改了视频路径。"""
+        recs = [_rec(i, 12000 - i * 100, gray_mean=60.0 - i * 0.5)
+                for i in range(20)]
+        recs[7] = _rec(7, 0, gray_mean=40.0)
+        a = mhf.score_frames(recs)
+        b = mhf.score_frames(recs, use_collapse=True)
+        assert [r["score"] for r in a] == [r["score"] for r in b]
+        assert [r["reasons"] for r in a] == [r["reasons"] for r in b]
+
