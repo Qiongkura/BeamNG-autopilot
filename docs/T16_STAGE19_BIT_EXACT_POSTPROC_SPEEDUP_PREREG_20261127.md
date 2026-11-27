@@ -258,10 +258,23 @@ if not b.any():
 
 ### 4.4 门禁
 
-- 全量 `pytest tests/ --ignore=tests/test_seg_autoloop.py -q -p no:randomly -rs`
-- `scripts/m5_debt_meter.py --check`
-- `scripts/check_commit_scope.py`
-- 新增单测 `tests/test_stage19_bit_exact_postproc.py`（23 个）：
+实测结果（2026-11-27）：
+
+| 门禁 | 结果 |
+| --- | --- |
+| `pytest tests/ --ignore=tests/test_seg_autoloop.py -p no:randomly -rs` | **4483 passed, 1 skipped, 0 failed**（1019 s） |
+| `m5_debt_meter.py --check` | OK（173 文件，最长函数 2519 行，无新增债务） |
+| `check_commit_scope.py --last 4` | OK（每个提交只动一个模块） |
+| 新增单测 | `tests/test_stage19_bit_exact_postproc.py` 23 个，全过 |
+
+唯一 skip 是 `test_train_domain_quotas.py:134: v2 缓存不存在`，与本阶段无关（既有）。
+19 条 warning 全是 numpy overflow / torch lr_scheduler 的既有警告。
+
+> **踩到的坑**：`pytest.ini` 里 `addopts = -q`，命令行再加 `-q` 会变成 `-qq`，
+> 把最后的统计行也压掉——于是"退出码 0"拿不到"多少个 passed"。要确切数字得
+> 用 `-o addopts=""` 覆盖。
+
+**新增单测 `tests/test_stage19_bit_exact_postproc.py`（23 个）**：
   - 平手与极值：三通道全等 / c1==c2>c0 / c0==c1>c2 / c0==c2>c1 /
     各通道严格最大 ×3 / 互斥性（8 个）
   - 与 `np.argmax` 参考实现比对：随机浮点 20 组 + 量化到 3 档 20 组（平手密集）
@@ -284,6 +297,19 @@ if not b.any():
 `MIN_ROAD_ROI_SHARE > 0` 这类**不执行分支**的检查——把条件改错，18 个测试全绿。
 变异验证是唯一能证明"测试真的在执行这段逻辑"的手段。**测过的绿灯不算数，
 必须证明它抓得住已知的错。**
+
+### 4.5 生产路径确认（不是只在剖析脚本里生效）
+
+两处改动都在真实入口上：
+
+- `recognize()` → `_decode_pixel_masks`（`recognizer.py:696`）→ `_road_class_masks`
+- `extract_marking_instances` → `_zhang_suen_thinning`（`vectorizer.py:601`）
+
+逐位对账脚本调用的就是 `RoadRecognizer.recognize()`，所以 200 帧 × 2 checkpoint
+的 PASS 直接覆盖生产路径，不是旁路测量。
+
+**红线自查**：4 个文件 988 行新增 / 3 行删除，未触及任何 `RISK_*` 常量、
+配置默认值、模型权重、`TemporalRoadTracker`。
 
 ---
 
