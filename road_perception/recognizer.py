@@ -287,6 +287,29 @@ def _smooth_subclass_components(
     return out
 
 
+def _road_class_masks(r_prob: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """返回 ``(is_paved, is_curb)``，等价于 ``argmax(r_prob, axis=0) == 1 / == 2``。
+
+    ``r_prob`` 形状 ``(3, H, W)``，通道维在最外层。``np.argmax(..., axis=0)``
+    每一步要跨 ``H*W*4``（本仓库生产尺度约 8.9 MB），缓存基本全失效（实测
+    9.32 ms）。而标签图全仓库只用于 ``== ROAD_PAVED`` / ``== ROAD_CURB_SIDEWALK``
+    两处比较，所以不必真的构造标签图——三张通道图顺序读一遍即可（实测 2.52 ms）。
+
+    等价性来自 ``np.argmax`` 平手取**最小索引**：
+
+    - ``argmax == 1`` ⟺ ``c1 > c0`` 且 ``c1 >= c2``
+      （``c0 == c1`` 时返回 0，故对 c0 必须严格大于）
+    - ``argmax == 2`` ⟺ ``c2 > c0`` 且 ``c2 > c1``
+      （必须严格大于前两者，否则返回更小索引）
+
+    两个掩码互斥但不是互补的：三者全等或通道 0 最大时都为 ``False``。
+    """
+    c0, c1, c2 = r_prob[0], r_prob[1], r_prob[2]
+    is_paved = (c1 > c0) & (c1 >= c2)
+    is_curb = (c2 > c0) & (c2 > c1)
+    return is_paved, is_curb
+
+
 def _decode_pixel_masks(
     rgb: np.ndarray,
     r_prob: np.ndarray,
@@ -302,9 +325,11 @@ def _decode_pixel_masks(
     )
     unknown_mask = (uncertainty >= float(cfg.uncertainty_gate)) | extreme_blind
 
-    road_cls = np.argmax(r_prob, axis=0)
+    # 只用于 ``== ROAD_PAVED`` / ``== ROAD_CURB_SIDEWALK`` 两处比较，所以直接
+    # 算布尔掩码而不构造标签图；等价性推导见 ``_road_class_masks``。
+    is_paved, is_curb = _road_class_masks(r_prob)
     road_raw = (
-        (road_cls == ROAD_PAVED)
+        is_paved
         & (r_prob[ROAD_PAVED] >= float(cfg.road_prob_threshold))
         & ~extreme_blind
     )
@@ -330,7 +355,7 @@ def _decode_pixel_masks(
     road_mask = keep_r[r_labels]
 
     curb_cand = (
-        (road_cls == ROAD_CURB_SIDEWALK)
+        is_curb
         & (r_prob[ROAD_CURB_SIDEWALK] >= 0.76)
         & ~extreme_blind
     )
