@@ -90,7 +90,7 @@ from beamng_autopilot.planning.longitudinal import (
     LongitudinalPlanner,
 )
 from beamng_autopilot.planning.local_route import (
-    map_lane_edges, _project_arc, _route_turn_deg,
+    map_lane_edges, local_route_with_flag, _project_arc, _route_turn_deg,
 )
 from beamng_autopilot.planning.speed_profile import\
     MIN_SPEED as _PROF_MIN_SPEED,\
@@ -1378,6 +1378,43 @@ class FSDriveSession:
         # run has no scenario file.  Set by ``_build_route``; the exhaustion
         # check reads it every tick.
         self._scenario_extent = None
+
+    def _route_window(self, pos, heading, nav_route, nav_route_ref, args):
+        """本帧的局部前向路线 + "这条参考能否用来测横向"。
+
+        两件事：
+
+        **1. 场景参考线必须按当帧位姿重锚。** 它是一条**前视窗口**
+        （``_scenario_road_reference(pos, ahead_m=80)``），启动时建一次就
+        冻结在 ``[s0-10, s0+80]``。车开出自己的参考线之后，尾帧的侧向门
+        会拿一条 1.6 m 残段判左右（阶段 14 ``known_line_fixed`` 第 48 帧：
+        ``lane_side_off_m`` 报 +5.934，真值 +0.409，居中正确的车道被判
+        ``side``）。同一个函数、同样的默认值，只是锚点跟着车走。
+
+        builder 返回 None 表示**场景本身**已耗尽（剩余点不足 4），此时
+        保留上一帧参考线，由 ``route_is_real=False`` 让门弃权——清空 ref
+        会改变下游行为。
+
+        **2. ``route_is_real`` 逐帧而非会话级。** 旧值回答"有没有 nav
+        route"，于是"参考线跑完了但确实是真路线"照样算真，侧向门继续在
+        退化残段上下结论。现在回答"这条窗口的几何够不够支撑一次测量"，
+        由 ``local_route_with_flag`` 的弧长判据给出（详见
+        ``planning/local_route.py:MIN_SIDE_GATE_COVER_M``）。
+
+        返回 ``(route_local, route_is_real, nav_route_ref)``——参考线是
+        逐帧演化的状态，必须回传。
+        """
+        if getattr(args, "scenario_json", None) and nav_route is None:
+            _now = None
+            try:
+                _now = _scenario_road_reference(args.scenario_json, pos)
+            except (OSError, ValueError, TypeError, KeyError):
+                _now = None
+            if _now is not None and len(_now) >= 4:
+                nav_route_ref = _now
+        ref = nav_route if nav_route is not None else nav_route_ref
+        route_local, usable = local_route_with_flag(pos, heading, ref)
+        return route_local, usable, nav_route_ref
 
     def _build_route(self, conn, *, scenario_ready: bool = True):
         """Build and ground-snap the navigation route for this session.
@@ -2882,12 +2919,15 @@ class FSDriveSession:
                     yaw_rate = _d / dt
                 last_h = float(heading)
 
-                # one full FSD tick -> best trajectory (planned along the
-                # LOCAL forward route anchored at the ego; the full nav
-                # route tail is a map prior that can cut through a corner
-                # wall when the car drifts (town runs 2026-08-21) - the
-                # local forward route is what the planner may follow.
-                route_local = local_route(pos, heading, nav_route if nav_route is not None else nav_route_ref)
+                # Scenario runs: re-anchor the road reference at THIS pose and
+                # window the forward route.  Both steps are in ``_route_window``
+                # - it documents why a frozen reference made the lane side gate
+                # rule on a 1.6 m stub (stage 14 frame 48) and what
+                # ``route_is_real`` now means.
+                route_local, _route_has_geometry, nav_route_ref =\
+                    self._route_window(pos, heading, nav_route,
+                                       nav_route_ref, args)
+                stack.route_is_real = bool(_route_has_geometry)
                 # Strict FSD never even builds the map-prior lane: the
                 # route is navigation intent, not a lateral reference.
                 _strict_lane = bool(
