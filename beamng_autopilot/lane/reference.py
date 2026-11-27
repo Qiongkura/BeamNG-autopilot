@@ -90,6 +90,35 @@ LANE_ROUTE_TURN_MAX_DEG = 25.0
 LANE_ROUTE_TURN_LOOK_M = 12.0
 
 
+# Route arc length (m) below which a REAL route slice carries too little
+# geometry for the side gate to measure against.
+#
+# ``lane_side_offset_m`` samples the lane centre 0.5-20 m ahead and
+# projects each sample onto ``route_ref``.  Once the reference is shorter
+# than those samples, every far sample collapses onto its last vertex: the
+# measured "lateral offset" becomes the distance to that end point and its
+# SIGN follows the residual segment direction.  Measured sweep at the
+# stage-14 frame-48 pose (true lateral +0.409 m):
+#
+#     2 m -> +4.073 | 4 m -> +3.576 | 6 m -> +2.976 | 9 m -> +1.505
+#    11 m -> +0.607 | 13 m -> +0.409 | 16/21/31/41 m -> +0.409
+#
+# 15 m is above that knee with 2 m margin.
+#
+# This is an ABSTENTION limit, never a safety threshold: below it the gate
+# declines to rule, which is the pre-existing "no measurement" contract of
+# ``lane_side_ok`` (``off is None`` -> True).  It cannot widen anything.
+#
+# It lives HERE, next to the gate that uses it, and deliberately not in
+# ``planning.local_route``: the coverage question and the provenance
+# question are separate (see ``select_lane_reference``).  Keeping one
+# copy also means ``lane`` never has to import a threshold back from
+# ``planning``; the pinned layering rule only forbids the other
+# direction (``planning`` must not import ``lane``), so no new
+# dependency edge is added either way.
+MIN_SIDE_GATE_COVER_M = 15.0
+
+
 def _warn(warn, key: str, msg: str) -> None:
     """Emit a one-shot diagnostic through the caller's warner, if any."""
     if warn is None:
@@ -612,6 +641,38 @@ class LaneReference:
         return self.center
 
 
+def _route_has_gate_cover(route_ref) -> bool:
+    """``route_ref`` 的折线弧长够不够侧向门量一次偏移。
+
+    ``False`` 时调用方必须弃权（``side_off = side_limit = None``）。这是
+    **可测性**判据，不是安全阈值，也不是 provenance 判据：
+
+    * provenance（``has_nav_route``）：这条参考是不是真路几何；
+    * 可测性（本函数）：这条几何够不够长到投影不饱和。
+
+    两者可以分离——车开到参考线末端时最后几米仍**是**真路，但
+    ``lane_side_offset_m`` 会饱和（见 ``MIN_SIDE_GATE_COVER_M`` 的实测
+    扫描），此时量出的数不是横向偏移。
+
+    弧长按**折线总长**计算（``sum |Δp|``），阈值 ``>=`` 通过。这个口径与
+    阶段 21 在 ``planning.local_route`` 里的实测扫描一致（那份扫描就是
+    这个阈值的来源），但那个模块现在只回答 provenance，不再持有门槛。
+    参考为 ``None`` 或点数 < 2 时返回 False——没有折线就没有弧长，无从
+    判断"够不够"。
+    """
+    if route_ref is None:
+        return False
+    try:
+        r = np.asarray(route_ref, dtype=float)
+        if r.ndim != 2 or len(r) < 2 or r.shape[1] < 2:
+            return False
+        span = float(np.sum(np.linalg.norm(np.diff(r[:, :2], axis=0),
+                                           axis=1)))
+    except (TypeError, ValueError, IndexError):
+        return False
+    return bool(np.isfinite(span) and span >= float(MIN_SIDE_GATE_COVER_M))
+
+
 def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
                        lane_mode: str, strict_lane: bool,
                        has_nav_route: bool = True) -> dict:
@@ -637,6 +698,17 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
     ``has_nav_route`` 为 False 时 ``route_ref`` 不是道路中心线（``fsd_stack``
     用**穿过自车**的直线顶替它），侧向门因此失据、整个跳过；航向与转角门
     不受影响。默认 True，漏传的调用点行为与加参数前一致。
+
+    **弧长不足同样弃权，而且这是第二个独立条件。** ``has_nav_route`` 只
+    回答"这条参考是不是真路几何"（provenance）；它**不**回答"这条几何
+    够不够量一次侧向偏移"（measurability）。两条真值可以分离：车开到
+    参考线末端时，最后那几米**是**真路（该让 ``map``/``auto`` 继续据此
+    构造地图车道），但太短，``lane_side_offset_m`` 会把远处采样点全部
+    投到末端顶点、让符号随残段方向翻（阶段 14 第 48 帧：伪 +5.934 vs
+    真 +0.409）。用同一个布尔表达两件事，就会在修好短残段的同时把
+    非 strict 模式的地图车道兜底一起关掉——这正是阶段 21 引入的回归
+    （``has_nav_route=False`` 时 map/auto/sensor 三模式的 ``_build_map_lane``
+    全部不产出）。所以这里按弧长单独弃权。
     """
     from beamng_autopilot.planning.arbiter import (
         lane_heading_ok, lane_route_turn_ok, lane_side_ok,
@@ -647,7 +719,11 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
     rejected = False
     side_off = None
     side_limit = None
-    if has_nav_route:
+    # 侧向门只在"有真参考系"且"该参考系的几何够量"时参与。两个条件
+    # 独立：provenance（has_nav_route）说参考是不是真路，cover 说它够不够
+    # 长到能支撑一次投影。任一不成立都弃权，侧向门整块跳过。
+    measurable = bool(has_nav_route) and _route_has_gate_cover(route_ref)
+    if measurable:
         try:
             side_off = lane_side_offset_m(lane_ref, route_ref, pos)
         except Exception:                                # noqa: BLE001
@@ -660,6 +736,10 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
     # 拿它判左右无依据——与 lane_side_ok 在 off is None 时返回 True 的既有
     # 契约一致：不做结论，而不是伪造一个 0（2026-11-26 xy6：车压中线时
     # -0.715 放行、正确居中时 +0.159 判为逆行，即由它造成）。
+    #
+    # 弧长不足时同理：那条残段仍是真路，只是短到 projection 会饱和，
+    # 量出来的数不是横向偏移而是"到末端的距离"。side_limit 也置 None，
+    # 与 has_nav_route=False 时的发布一致："门没有参与"，不是"限值是 0"。
     meta = {
         # None（不是 0.0）：0.0 会被读成"压在道路中心线上"。
         "lane_side_off_m": (None if side_off is None
@@ -689,7 +769,7 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
             max_turn_deg=LANE_ROUTE_TURN_MAX_DEG):
         rejected = True
         corner_bad = True
-    elif has_nav_route and not lane_side_ok(
+    elif measurable and not lane_side_ok(
             lane_ref, route_ref, pos, left_max_m=side_limit):
         rejected = True
         side_bad = True
