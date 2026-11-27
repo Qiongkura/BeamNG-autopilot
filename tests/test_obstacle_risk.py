@@ -516,3 +516,63 @@ def test_the_pass_test_is_the_same_with_and_without_a_path() -> None:
                           path=_straight(0.0))
     assert off.items[0].predicted_intrusion is on.items[0].predicted_intrusion
     assert off.items[0].kind == on.items[0].kind
+
+
+# --- A lost track must not be extrapolated (stage 15) ---------------------
+# Measured 2026-11-27 on xy6: 7 of 8 hard_collision gradings used a track
+# that had not been re-observed for 1-4 frames.  id=314 sat motionless
+# (0.01 m of world displacement over 13 calls) while its frozen 1.92 m/s
+# kept "crossing into the corridor" and parked the car.
+
+def test_a_lost_track_is_not_extrapolated_into_the_corridor() -> None:
+    """The id=314 shape: 4.05 m right, 1.3 m ahead, stale 2.44 m/s inward.
+
+    With a live observation it is a genuine crossing and stops the car.
+    Without one there is no current evidence for the crossing at all.
+    """
+    live = _track(1.31, -4.05, vx=0.976, vy=2.443, lost=0)
+    stale = _track(1.31, -4.05, vx=0.976, vy=2.443, lost=2)
+    seen = assess_obstacles([live], (0.0, 0.0), 0.0, 0.0)
+    unseen = assess_obstacles([stale], (0.0, 0.0), 0.0, 0.0)
+    assert seen.items[0].predicted_intrusion is True
+    assert seen.stop is True
+    assert unseen.items[0].predicted_intrusion is False
+    assert unseen.items[0].kind == RISK_ROADSIDE
+    assert unseen.stop is False
+
+
+def test_a_lost_track_in_the_corridor_still_stops() -> None:
+    """Losing track of something in front of the car is worse, not safer:
+    the corridor and contact-band gradings are untouched."""
+    in_corridor = _track(2.0, 0.3, lost=3)
+    risk = assess_obstacles([in_corridor], (0.0, 0.0), 0.0, 3.0)
+    assert risk.items[0].in_corridor is True
+    assert risk.items[0].kind == RISK_HARD_COLLISION
+    assert risk.stop is True
+
+
+def test_a_lost_track_beside_the_car_caps_nothing() -> None:
+    """Far enough out that no extrapolation could reach: roadside."""
+    beside = _track(1.0, -5.0, vy=2.0, lost=1)
+    risk = assess_obstacles([beside], (0.0, 0.0), 0.0, 0.0)
+    assert risk.items[0].predicted_intrusion is False
+    assert risk.items[0].kind == RISK_ROADSIDE
+    assert math.isinf(risk.target_speed_cap)
+
+
+def test_losing_the_track_is_the_only_thing_that_changes() -> None:
+    """Same geometry, same velocity, only ``lost`` differs: every graded
+    field except the prediction must be identical."""
+    def grade(lost: int):
+        return assess_obstacles(
+            [_track(3.0, -4.5, vx=0.5, vy=2.0, lost=lost)],
+            (0.0, 0.0), 0.0, 2.0).items[0]
+
+    fresh, stale = grade(0), grade(2)
+    assert fresh.distance_m == pytest.approx(stale.distance_m, abs=1e-12)
+    assert fresh.lateral_m == pytest.approx(stale.lateral_m, abs=1e-12)
+    assert fresh.in_corridor == stale.in_corridor
+    assert fresh.closing_speed_mps == pytest.approx(stale.closing_speed_mps,
+                                                    abs=1e-12)
+    assert fresh.predicted_intrusion is True
+    assert stale.predicted_intrusion is False
