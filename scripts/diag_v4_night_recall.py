@@ -99,8 +99,6 @@ def main() -> int:
         if bgr is None:
             continue
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-        roi = road_roi(gray)
-        sub = gray[roi]
         out = rec.recognize(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
 
         # ``line_mask`` 是最终二值标线掩码；像素数即"检出了多少标线"。
@@ -109,11 +107,30 @@ def main() -> int:
         rm = np.asarray(getattr(out, "road_mask", None), dtype=np.uint8)
         road_px = int((rm > 0).sum()) if rm.size else 0
 
+        # 亮度口径：优先用模型预测的路面掩码，而不是固定下半幅。
+        # 固定 0.55*H..H 会被车内中控台/引擎盖的黑边污染，把白天帧的
+        # 均值也拉到低亮度档——阶段 17 用那个口径得出的分箱结果是错的。
+        # 掩码为空或过小时回退到下半幅，并在记录里标注用了哪一个。
+        #
+        # ``edge`` 只在 fallback 分支才算：它量的是"下半幅这块固定区域"
+        # 的纹理强度，用于解释"亮度低但这个区域确实有结构"。走了
+        # ``road_mask`` 时区域是不规则的路面掩码，与下半幅的 edge 不同源，
+        # 放在一起会误导，所以该分支下写 0.0 表示"不适用"（不是"没有边缘"）。
+        roi = road_roi(gray)
+        sub = gray[roi]
+        if rm.size and road_px >= 500 and rm.shape == gray.shape:
+            brightness = float(gray[rm > 0].mean())
+            basis = "road_mask"
+        else:
+            brightness = float(sub.mean()) if sub.size else 0.0
+            basis = "lower_half_fallback"
+
         recs.append({
             "path": str(Path(p).name),
-            "gray_mean": round(float(sub.mean()), 2) if sub.size else 0.0,
-            "edge": round(float(np.abs(cv2.Laplacian(sub, cv2.CV_32F)).mean()), 2)
-            if sub.size else 0.0,
+            "gray_mean": round(brightness, 2),
+            "brightness_basis": basis,
+            "edge": (round(float(np.abs(cv2.Laplacian(sub, cv2.CV_32F)).mean()), 2)
+                     if basis == "lower_half_fallback" and sub.size else 0.0),
             "line_px": px,
             "road_px": road_px,
         })
