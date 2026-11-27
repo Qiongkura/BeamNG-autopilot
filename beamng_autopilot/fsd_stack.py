@@ -715,11 +715,20 @@ def _publish_lateral_risk(out, lane_ref_out, pos, heading, st, stack) -> None:
     横向值在**车体系近场**里算（``_body_lateral_m``）。旧写法是世界 Y 的
     标量差，只在 ``heading == 0`` 时等于车体横向。
 
+    **调用时机是被测对象的一部分。** 它读 ``out.meta`` 里的两个键——
+    ``line_evidence_age_s``（``semantic_to_meta`` 写）和
+    ``lane_ref_support``（T03 支持度块写）——所以必须在两者都写完之后
+    调用。``out`` 每个 tick 新建，提前调用读到的永远是 ``None``：
+    ``evidence_interval`` 会因此一律报 "UNKNOWN"，而它本来要做的
+    "证据陈旧就降级"那条分支永远不执行（阶段 21 的调用点就早了一步，
+    且早于任一写入）。
+
     缺陷（UNKNOWN）显式发布；这里不除以接近零的接近速度。
     """
     from beamng_autopilot.lane.lateral_risk import lateral_risk
     from beamng_autopilot.obstacle_risk import RISK_BRAKE_DECEL_MPS2
 
+    _sup = out.meta.get("lane_ref_support")
     _sh = out.meta.get("lane_shadow") or {}
     _risk = lateral_risk(
         body_half_width_m=float(geometry.FOOTPRINT_HALF_WIDTH_M),
@@ -731,9 +740,8 @@ def _publish_lateral_risk(out, lane_ref_out, pos, heading, st, stack) -> None:
         a_min_mps2=float(getattr(stack, "a_min_mps2",
                                  RISK_BRAKE_DECEL_MPS2)),
         evidence_age_s=out.meta.get("line_evidence_age_s"),
-        history_only_frac=(out.meta.get("lane_ref_support") or {}
-                           ).get("history_only_frac")
-        if isinstance(out.meta.get("lane_ref_support"), dict) else None)
+        history_only_frac=(_sup.get("history_only_frac")
+                           if isinstance(_sup, dict) else None))
     out.meta["lateral_risk"] = _risk.as_dict()
 
 
@@ -2011,14 +2019,6 @@ class FSDStack:
             out.meta["lane_shadow"] = _shadow_state.as_dict()
         except Exception as exc:
             out.meta["lane_shadow_error"] = str(exc)
-        # --- T09 bounded lateral risk (read-only) -----------------------
-        # Implementation in ``_publish_lateral_risk``: it documents why the
-        # boundaries must come from ``lane_ref_out`` (this tick) and why the
-        # lateral is measured in the body frame near field.
-        try:
-            _publish_lateral_risk(out, lane_ref_out, pos, heading, st, self)
-        except Exception as exc:
-            out.meta["lateral_risk_error"] = str(exc)
         lane_left = lane_ref_out.left
         lane_right = lane_ref_out.right
         lane_width = lane_ref_out.width
@@ -2093,6 +2093,26 @@ class FSDStack:
             except Exception as exc:
                 _warn_once("topology", f"topology head failed: {exc}")
         out.meta.update(semantic_to_meta(out.head_outputs))
+        # --- T09 bounded lateral risk (read-only) -----------------------
+        # Implementation in ``_publish_lateral_risk``: it documents why the
+        # boundaries must come from ``lane_ref_out`` (this tick) and why the
+        # lateral is measured in the body frame near field.
+        #
+        # ORDER: this must stay AFTER both evidence blocks above.  The risk
+        # report carries an ``evidence`` state built from
+        # ``line_evidence_age_s`` (written by ``semantic_to_meta`` just
+        # above) and ``lane_ref_support.history_only_frac`` (written by the
+        # T03 support block, further up).  While this call sat before them
+        # it read two keys that had not been assigned yet on a per-tick
+        # fresh ``out``, so ``evidence_interval`` always saw
+        # ``age_s=None`` and reported "UNKNOWN" - the degradation branch it
+        # exists for could never fire.  The boundaries still come from
+        # ``lane_ref_out`` so this reads no earlier than the tick it
+        # describes.
+        try:
+            _publish_lateral_risk(out, lane_ref_out, pos, heading, st, self)
+        except Exception as exc:
+            out.meta["lateral_risk_error"] = str(exc)
         # --- 4) canonical perception snapshot ---------------------------
         # Sensing is complete here: ring -> heads -> BEV -> tracking ->
         # lane envelope.  Freeze it into the ONE snapshot every downstream

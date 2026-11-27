@@ -211,11 +211,15 @@ class TestReadsThisTicksBoundary:
         assert "[:, 1])" not in block, (
             "tick 附近仍出现世界 Y 的 [:, 1] 取法")
 
-    def test_the_assignment_really_happens_after_the_call(self):
-        """把"顺序"本身钉住：赋值行必须在 ``lateral_risk`` 调用之后。
+    def test_the_call_happens_after_lane_left_is_published(self):
+        """顺序：边界仍取本帧 ``lane_ref_out``，而 ``out.lane_left`` 的赋值
+        在调用**之前**完成。
 
-        若哪天有人把发布块挪到前面去，这条会失败并提醒重新评估——那时
-        ``out.lane_left`` 是新值，用例 A3 的前提变了。
+        阶段 21 这条断言是反过来的（"赋值必须在调用之后"），因为当时
+        ``lateral_risk`` 真去读 ``out.lane_left``。阶段 22 把调用下移到
+        证据写入之后，顺序自然地翻了过来：现在 ``out.lane_left`` 已经
+        是本帧的值。**两种顺序下都不许读它**——A3 的正确性来自读
+        ``lane_ref_out``，不来自碰巧谁先谁后。
         """
         import inspect
         import beamng_autopilot.fsd_stack as mod
@@ -223,6 +227,17 @@ class TestReadsThisTicksBoundary:
         src = inspect.getsource(mod.FSDStack.tick)
         call_at = src.index("_publish_lateral_risk(")
         assign_at = src.index("out.lane_left = np.asarray")
-        assert assign_at > call_at, (
-            "发布 out.lane_left 的语句仍在 lateral_risk 之后，"
-            "所以读 out.* 必然是上一帧")
+        assert assign_at < call_at, (
+            "发布块又被挪到 out.lane_left 赋值之前了——重新评估 A3 的前提")
+
+    def test_both_orderings_would_still_read_lane_ref_out(self):
+        """把两种顺序下的正确性问题一次说清。
+
+        真正的不变量是**读哪个对象**，不是语句先后：
+        ``_publish_lateral_risk`` 必须从 ``lane_ref_out`` 取边界，
+        这样无论它被放在赋值之前还是之后，拿到的都是本帧几何。
+        """
+        body = TestReadsThisTicksBoundary._body_without_docstring()
+        assert "lane_ref_out.left" in body
+        assert "lane_ref_out.right" in body
+        assert "out.lane_left" not in body
