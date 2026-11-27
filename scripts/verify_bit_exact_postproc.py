@@ -69,13 +69,18 @@ DIGEST_FIELDS = (
 INSTANCE_ARRAYS = ("pixels_uv", "ego_xy", "ego_valid", "ego_sigma_m")
 
 
-def _digest(a: np.ndarray) -> str:
-    """数组的 SHA-256。dtype/shape 一起进哈希，形状变了必然报不同。"""
+def _digest(a: np.ndarray) -> dict:
+    """数组的指纹：``{"dtype", "shape", "sha256"}``。
+
+    dtype 与 shape 一起进哈希（否则"同字节不同形状"会撞成相同摘要），
+    同时**单独记一份**——这样不等时能直接报出是形状变了还是值变了，
+    而不是只给一句"sha256 不同"。三者都要一致才算相同。
+    """
     h = hashlib.sha256()
     h.update(str(a.dtype).encode())
     h.update(str(a.shape).encode())
     h.update(np.ascontiguousarray(a).tobytes())
-    return h.hexdigest()
+    return {"dtype": str(a.dtype), "shape": list(a.shape), "sha256": h.hexdigest()}
 
 
 def _snapshot(out) -> dict:
@@ -90,7 +95,7 @@ def _snapshot(out) -> dict:
         if arr is None:
             snap[name] = None
         elif name in DIGEST_FIELDS:
-            snap[name] = {"sha256": _digest(np.asarray(arr))}
+            snap[name] = _digest(np.asarray(arr))
         else:
             snap[name] = {"array": np.asarray(arr)}
 
@@ -147,7 +152,7 @@ def _save_frame(path: Path, snap: dict) -> None:
         if v is None:
             meta[name] = None
         elif "sha256" in v:
-            meta[name] = {"sha256": v["sha256"]}
+            meta[name] = dict(v)
         else:
             arrays[f"arr/{name}"] = v["array"]
             meta[name] = {"npz": f"arr/{name}"}
@@ -193,7 +198,7 @@ def _load_frame(path: Path) -> dict:
             if v is None:
                 snap[name] = None
             elif "sha256" in v:
-                snap[name] = {"sha256": v["sha256"]}
+                snap[name] = dict(v)
             else:
                 snap[name] = {"array": z[v["npz"]]}
         snap["road_contour_uv"] = {
