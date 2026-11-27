@@ -156,10 +156,15 @@ predicted_intrusion = (lost == 0 and _predicts_intrusion(...))
 它本帧确实被观测到，只是新点恰好落在 `match_m` 边界上。本阶段的
 `lost` 判据管不到它。留着，如实记录。
 
-### 5.3 DQN 纵向限速
+### 5.3 DQN 纵向限速（已由阶段 16 更正）
 
-`plan_speed` 3.8–3.9 而 `final_target_speed` 被压到 0.0–1.5。与安全门
-无关，是选项 C 「≥20 s 连续」的另一半瓶颈。
+~~`plan_speed` 3.8–3.9 而 `final_target_speed` 被压到 0.0–1.5。与安全门
+无关，是选项 C 「≥20 s 连续」的另一半瓶颈。~~
+
+**更正**：DQN 有 `max(0.5, …)` 下界压不到 0.0；`final_target_speed=0.0`
+的帧 `speed_cap` 是 `['monitor']` / `['minimal']`。真实瓶颈是
+`body_crosses_boundary` 的二值悬崖（阶段 16 §3）。剥掉 DQN 后
+`v<0.2` 仍有 8 帧，但最长连续升到 25.6 s，**首次过 20 s**。
 
 ---
 
@@ -267,6 +272,18 @@ EXIT=0，0 FAILED / 0 ERROR，100% 完成。**
 全程 `lane_src=sensor`。
 
 `0 停车` 这一条在安全门意义上达成了（`risk_stop` 与 `hard_collision`
-均为 0）；但 `v < 0.2` 的帧仍有 10 个，它们来自 DQN 把
-`final_target_speed` 压到 0（阶段 14 §5.5 已归因）。
-`≥20 s 连续巡航` 仍未达成（17.9 s），瓶颈是 DQN 纵向限速，不是安全门。
+均为 0）；但 `v < 0.2` 的帧仍有 10 个。本文档原先把它们归因于
+「DQN 把 `final_target_speed` 压到 0」——**该归因已被阶段 16 否证**，
+详见 `docs/T16_STAGE16_NO_DQN_CONTROL_PREREG_20261127.md`：
+
+- `action_to_target` 有 `max(0.5, …)` 下界（`rl/dqn_runtime.py:50`），
+  DQN 压不到 0.0；
+- `final_target_speed = 0.0` 的帧 `speed_cap` 是 `['monitor']` /
+  `['minimal']`，不是 `['dqn']`；
+- 真因是 `body_crosses_boundary`（`minimal_risk` → `target=0.0`）
+  与 `obstacle_risk` 制动带的急刹，低速帧是**急刹谷底**；
+- `--no-dqn` 对照仍有 8 帧 `v<0.2`，但最长连续从 18.6 s 升到 **25.6 s**
+  ——**首次达成 `≥20 s`**。
+
+`≥20 s 连续巡航` 在 `--no-dqn` 下达成（25.6 s / 23.0 s 两种计时法），
+在带 DQN 的默认模式下仍未达成（17.0–18.6 s）。

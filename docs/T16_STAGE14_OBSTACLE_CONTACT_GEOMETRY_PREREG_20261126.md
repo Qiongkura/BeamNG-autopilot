@@ -349,8 +349,20 @@ eff_along = max(p_along_t, along)          # 保留同向前进量，同时防�
 | `known_line` | monitor 15 / dqn 11 / plan 21 | 2.0, 1.0, 0.8, 0.0 ×5 |
 
 **`plan_speed` 始终是 3.8–3.9（规划要往前走），实际速度却被压到 0.1。**
-压它的是 DQN 决策策略（`cap=['dqn']`、`throttle=0.00`），不是安全门。
-这是既有的纵向控制/策略层特性，**不是本阶段引入，也不属安全门**。
+本文档**当初**把它归因于 DQN 决策策略，**这个归因已被阶段 16 的
+`--no-dqn` 对照实验否证**（见
+`docs/T16_STAGE16_NO_DQN_CONTROL_PREREG_20261127.md` §3）。两处事实错误：
+
+1. `action_to_target` 有 `max(0.5, …)` 下界（`rl/dqn_runtime.py:50`），
+   DQN **压不到 0.0**，最低 0.5–0.7 m/s。
+2. 实测 `final_target_speed = 0.0` 的帧，`speed_cap` 是 `['monitor']`
+   （`mon_target = 0.0`）或 `['minimal']`，**不是** `['dqn']`。
+
+正确归因：`body_crosses_boundary`（`minimal_risk` → `target=0.0`，
+`brake=1.00`）与 `obstacle_risk` 的制动带，才是急刹源；低速帧是
+**急刹后的速度谷底**（`v<0.2` 帧里 5/10 前一帧 `brake>0.1`）。
+DQN 只是把上限压低、**放大**了波动，不是 0 停车的来源——
+`--no-dqn` 跑仍有 8 帧 `v<0.2` 即为反证。
 
 ### 5.6 40 s 实跑暴露的残留缺陷（已取证，未修）
 
@@ -409,11 +421,22 @@ EMA。路侧静止点被反复重新关联，位置在 97 次调用里漂 17.2 m
 的位置残差与速度的一致性**，或引入静止假设检验；绝不能靠抬高
 `RISK_STATIC_OBJ_MAX_MPS` 绕过。
 
-### 6.3 DQN 纵向限速
+### 6.3 DQN 纵向限速（已由阶段 16 更正）
 
-`plan_speed` 3.8–3.9 而 `final_target_speed` 被 DQN 压到 0.0–1.5，
+~~`plan_speed` 3.8–3.9 而 `final_target_speed` 被 DQN 压到 0.0–1.5，
 `throttle = 0.00`。这是选项 C「≥20 s 连续巡航 + 0 停车」当前的实际
-瓶颈（与安全门无关）。
+瓶颈（与安全门无关）。~~
+
+**上述结论部分错误，阶段 16 已核实更正**：
+
+- DQN **压不到 0.0**（`action_to_target` 下界 `max(0.5, …)`）。
+- `final_target_speed = 0.0` 的帧 `speed_cap` 是 `['monitor']` /
+  `['minimal']`，不是 `['dqn']`。
+- 真实瓶颈是 `body_crosses_boundary` 的**二值悬崖**（`first_cross_m`
+  3.06 / 2.87 m 落在 4.0 m 阈值之内，直接刹到 0），见阶段 16 §3。
+- 剥掉 DQN 后 `v<0.2` 只从 10 降到 8 帧，**DQN 不是源头**。
+  但 `--no-dqn` 确实把最长连续从 18.6 s 拉到 **25.6 s**，
+  说明 DQN 是重要的**放大器**。
 
 ### 6.4 前视盲区
 
