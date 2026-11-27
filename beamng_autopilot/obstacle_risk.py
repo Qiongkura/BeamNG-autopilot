@@ -478,10 +478,21 @@ def assess_obstacles(tracks, pos, heading: float,
         confirmed = frames_seen >= int(min_confirm_frames) and lost == 0
         # See _predicts_intrusion: the ego's own motion decides whether a
         # crossing object can still matter (stage 14).
-        predicted_intrusion = _predicts_intrusion(
+        #
+        # A LOST track is not extrapolated (stage 15): ``vx``/``vy`` are
+        # whatever the last observation implied, and predicting a future
+        # from a stale velocity invents geometry.  Measured 2026-11-27 on
+        # xy6: 7 of 8 hard_collision gradings used a track that had not
+        # been re-observed for 1-4 frames; id=314 sat motionless (0.01 m
+        # of world displacement over 13 calls) while its frozen 1.92 m/s
+        # kept "crossing into the corridor" for 6 consecutive calls and
+        # parked the car.  Everything else still grades a lost track -
+        # in_corridor, the contact distance, hard_collision and braking
+        # are unchanged; only the extrapolation is withheld.
+        predicted_intrusion = (lost == 0 and _predicts_intrusion(
             xy[i], obs_vel, gap, max(0.0, float(ego_speed_mps)), horizon_s,
             pth=pth, pos=p, fwd=fwd, left=left,
-            corridor_half_m=float(corridor_half_m))
+            corridor_half_m=float(corridor_half_m)))
 
         cap = float("inf")
         why = ""
