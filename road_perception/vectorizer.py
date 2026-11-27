@@ -20,7 +20,13 @@ from .contracts import (
     SUB_DASHED_YELLOW,
     SUBCLASS_NAMES,
     subclass_color_and_style,
+    subclass_lut,
 )
+
+
+#: ``group_ids`` → 256 元 bool LUT 的缓存。分组集合在进程内是固定几组
+#: （纵向组 + 每个横向/符号子类各一组），建表成本可忽略，但没必要每次重建。
+_LUT_CACHE: dict[tuple[int, ...], np.ndarray] = {}
 
 
 def _zhang_suen_thinning(binary_bool: np.ndarray, max_iters: int = 40) -> np.ndarray:
@@ -447,7 +453,10 @@ def extract_marking_instances(
         groups.append(((trans_id,), False))
 
     for group_ids, is_longitudinal_group in groups:
-        in_grp = np.isin(smap, group_ids)
+        in_grp = _LUT_CACHE.get(group_ids)
+        if in_grp is None:
+            in_grp = _LUT_CACHE[group_ids] = subclass_lut(group_ids)
+        in_grp = in_grp[smap]
         if not np.any(lm & in_grp):
             continue
         use_polygon = bool(polygon_symbols) and not is_longitudinal_group
@@ -469,8 +478,6 @@ def extract_marking_instances(
         if cv2.countNonZero(proc_sub) < work_min_px:
             continue
 
-        dist_map = cv2.distanceTransform(proc_sub, cv2.DIST_L2, 3)
-        allowed = cv2.dilate(proc_sub, k3, iterations=1) > 0
         n_comp, labels, stats, _ = cv2.connectedComponentsWithStats(proc_sub, connectivity=8)
 
         if use_polygon:
@@ -582,6 +589,13 @@ def extract_marking_instances(
                         )
                     )
             continue
+
+        # ``dist_map`` / ``allowed`` 只服务于下面的骨架分支（水渍过滤与
+        # ``_mask_verified_simplify`` 的掩码约束）。多边形分支在上面就
+        # ``continue`` 了，不需要它们——所以放到这里算，避免白跑一次全图
+        # 距离变换 + 膨胀（实测 0.82 ms/组）。
+        dist_map = cv2.distanceTransform(proc_sub, cv2.DIST_L2, 3)
+        allowed = cv2.dilate(proc_sub, k3, iterations=1) > 0
 
         for cid in range(1, n_comp):
             x, y, cw, ch, area = (int(v) for v in stats[cid])
