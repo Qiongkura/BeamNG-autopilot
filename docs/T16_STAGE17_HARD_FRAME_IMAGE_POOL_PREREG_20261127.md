@@ -213,12 +213,24 @@ elif not args.no_ema and args.images:
 **全量 `pytest tests/ --ignore=tests/test_seg_autoloop.py -q -p no:randomly`：**
 
 - 进度 `[1%]` → `[100%]` 完整跑完，**`EXIT=0`**
-- 4524 passed / 237 skipped / **0 failed / 0 error**
-- 日志：`logs/stage17/pytest_full.log`
+- 收集 **4443** 个测试（`--co -q` 按文件累加，`logs/stage17/collect.log`）
+- **skip 1 个**（`-rs` 实测：`test_train_domain_quotas.py:134`，原因
+  “v2 缓存不存在”）
+- **0 failed / 0 error**
+- 日志：`logs/stage17/pytest_full.log`、`logs/stage17/pytest_rs.log`
 
-> 记录一次误判：第一次看日志只 `tail` 了最后几行，只看到 warnings 段，
-> 一度以为测试在 79% 被中断。实际进度行全在文件中段。**只看 tail 不足以
-> 判断全量测试跑完没有**，必须查 `[100%]` 与统计行。
+> **本阶段我在统计上错了三次，全部记录，因为这类错误会伪造门禁结论：**
+>
+> 1. 只 `tail` 日志末尾，看到 warnings 段就断定测试在 79% 被中断，
+>    多跑了一整轮全量。实际进度行全在文件中段。
+> 2. 用 `grep -o "[.sFE]"` 数日志字符，得出「4524 passed / 237 skipped」。
+>    该命令把 warnings 文本里的 `.`／`F`／`E` 也算进去了。
+> 3. 随后在文档里写「737 个 skip」，那个数字**是猜的**，没有任何测量
+>    支撑——比前两个错误更严重，前两个是方法错，这个是凭空写数。
+>    实测是 1 个。
+>
+> 正确的做法：**用 `--co -q` 取收集数，用 `-rs` 取 skip 明细，
+> 不去用正则数日志字符，更不在没测的情况下往文档里填数字。**
 
 **`scripts/m5_debt_meter.py --check`：** OK，无新增债务（173 文件，
 最长函数 2519 未变）。
