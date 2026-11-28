@@ -665,3 +665,134 @@ def assess_obstacles(tracks, pos, heading: float,
         # ROADSIDE item leaves it untouched.
         out.target_speed_cap = min(out.target_speed_cap, float(cap))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Read-only forensics (stage 23B)
+# ---------------------------------------------------------------------------
+#
+# ``assess_obstacles`` returns one ``ObstacleRisk`` per graded track, but the
+# fields that decide WHY a ``RISK_BRAKING`` grade happened are not all in it:
+# ``contact_m`` (recomputed), the track's raw ``vx``/``vy``, ``lost`` and the
+# fused-occupancy answer at that cell are dropped.  ``RiskVerdict.closest_m``
+# and ``min_ttc_s`` are also polluted by ``RISK_ROADSIDE`` (the ``min()`` at
+# the call site does not filter by class), so a 0.02 m reading there is a
+# roadside tree beside the door, not the graded obstacle.
+#
+# These helpers are DERIVED from a verdict that was already computed: they
+# read the returned items and the input tracks, never re-grade, and nothing in
+# ``assess_obstacles`` calls them.  A telemetry block that cannot change a
+# decision is the only way to satisfy prereg F-V/G-V ("same log, same
+# decision, before and after").
+
+
+def _track_index(tracks) -> dict:
+    """``track_id -> track`` for the debug lookup (last one wins)."""
+    out = {}
+    for tr in tracks or ():
+        try:
+            out[int(getattr(tr, "track_id", -1))] = tr
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def threat_closest_m(verdict) -> float | None:
+    """Nearest obstacle that is a THREAT, not merely nearby.
+
+    ``RiskVerdict.closest_m`` minimises over every class including
+    ``RISK_ROADSIDE``; on the 2026-11-28 ``xy6`` run it read 0.02 m on 22
+    frames while the class that actually capped the speed was
+    ``RISK_BRAKING``.  This counts ``RISK_BRAKING``/``RISK_HARD_COLLISION``
+    only, so the two numbers being far apart is the measurement of that
+    pollution rather than a second guess at it.
+
+    ``None`` when nothing graded as a threat (the honest answer - there is no
+    threat distance, not "inf").
+    """
+    best = None
+    for it in getattr(verdict, "items", ()) or ():
+        if it.kind not in (RISK_BRAKING, RISK_HARD_COLLISION):
+            continue
+        d = float(it.distance_m)
+        if not math.isfinite(d):
+            continue
+        best = d if best is None else min(best, d)
+    return best
+
+
+def risk_debug_rows(verdict, tracks, pos, heading: float, *,
+                    corridor_half_m: float = CORRIDOR_HALF_WIDTH_M,
+                    grid=None, kinds=(RISK_BRAKING,)) -> list[dict]:
+    """Per-obstacle forensics for the graded items, JSON-safe.
+
+    One row per item whose ``kind`` is in ``kinds``, carrying the inputs that
+    ``ObstacleRisk`` does not keep.  ``gap``/``lateral`` are the PATH-projected
+    numbers the grader used (arc length from the path start, signed lateral);
+    ``ego_along_m``/``ego_left_m`` are the same point in the ego frame
+    (heading axis), which differ on a curved path - recording both is what
+    lets stage 24 tell a corridor-geometry error from a projection error.
+
+    ``grid_occ`` is ``grid_occupied_at``'s answer (``None`` = no evidence),
+    i.e. whether the fused occupancy corroborates the return.
+    """
+    items = getattr(verdict, "items", ()) or ()
+    wanted = tuple(kinds)
+    if not items or not wanted:
+        return []
+    p = np.asarray(pos, dtype=float).ravel()[:2]
+    h = float(heading)
+    fwd = np.array([math.cos(h), math.sin(h)])
+    left = np.array([-fwd[1], fwd[0]])
+    by_id = _track_index(tracks)
+    rows = []
+    for it in items:
+        if it.kind not in wanted:
+            continue
+        tr = by_id.get(int(it.track_id))
+        gap = float(it.distance_m)
+        lateral = float(it.lateral_m)
+        # The obstacle's world point is the track's own (x, y); the item does
+        # not carry it, and re-deriving it from gap/lateral would need the
+        # path.  A missing track simply loses the ego-frame and grid columns.
+        if tr is not None:
+            wx = float(getattr(tr, "x", 0.0) or 0.0)
+            wy = float(getattr(tr, "y", 0.0) or 0.0)
+            rel = np.array([wx, wy]) - p
+            ego_along = float(rel @ fwd)
+            ego_left = float(rel @ left)
+            occ = grid_occupied_at(grid, wx, wy)
+            vx = float(getattr(tr, "vx", 0.0) or 0.0)
+            vy = float(getattr(tr, "vy", 0.0) or 0.0)
+            lost = int(getattr(tr, "lost", 0) or 0)
+        else:
+            ego_along = ego_left = None
+            occ = None
+            vx = vy = None
+            lost = None
+        cap = float(it.target_speed_cap)
+        rows.append({
+            "track_id": int(it.track_id),
+            "category": str(it.category),
+            "kind": str(it.kind),
+            "gap": round(gap, 3),
+            "lateral": round(lateral, 3),
+            "contact_m": round(_contact_distance_m(
+                gap, lateral, float(corridor_half_m)), 3),
+            "ego_along_m": (None if ego_along is None
+                            else round(ego_along, 3)),
+            "ego_left_m": (None if ego_left is None else round(ego_left, 3)),
+            "in_corridor": int(bool(it.in_corridor)),
+            "predicted_intrusion": int(bool(it.predicted_intrusion)),
+            "frames_seen": int(it.frames_seen),
+            "confirmed": int(bool(it.confirmed)),
+            "lost": lost,
+            "vx": None if vx is None else round(vx, 3),
+            "vy": None if vy is None else round(vy, 3),
+            "closing": round(float(it.closing_speed_mps), 3),
+            "ttc": None if it.ttc_s is None else round(float(it.ttc_s), 3),
+            "cap": None if not math.isfinite(cap) else round(cap, 3),
+            "why": str(it.why),
+            "grid_occ": None if occ is None else int(bool(occ)),
+        })
+    return rows
