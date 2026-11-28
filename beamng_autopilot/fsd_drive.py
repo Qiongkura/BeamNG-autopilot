@@ -5726,6 +5726,20 @@ class FSDriveSession:
                 round(float(verd.risk_closest_m), 2)
                 if getattr(verd, "risk_closest_m", None) is not None
                 else None),
+            # Stage 23B forensics (prereg §2.5).  ``risk_closest_m`` above
+            # minimises over EVERY class, so on the 2026-11-28 xy6 run it
+            # read 0.02 m on 22 frames while the class that actually capped
+            # the speed was RISK_BRAKING mid-lane: the 0.02 m was a roadside
+            # tree grazing the door.  ``threat_closest_m`` counts only
+            # RISK_BRAKING/RISK_HARD_COLLISION, and ``risk_debug`` carries
+            # one row per braking obstacle with the branch it took.  Both
+            # are None unless something graded RISK_BRAKING - they explain a
+            # ghost brake, they do not exist without one.
+            "threat_closest_m": (
+                round(float(verd.threat_closest_m), 2)
+                if getattr(verd, "threat_closest_m", None) is not None
+                else None),
+            "risk_debug": getattr(verd, "risk_debug", None),
             "closest_obs": (round(float(verd.closest_obs_m), 2)
                             if verd.closest_obs_m < 900.0 else None),
             "pp_tgt": ([round(float(v), 2) for v in pp_tgt[:2]]
