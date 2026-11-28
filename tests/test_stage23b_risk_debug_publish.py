@@ -161,6 +161,39 @@ class TestTheBlockNeverChangesADecision:
             f"{v.risk_closest_m!r}")
 
 
+class TestTheDiagnosticsDoNotLeakIntoIdentity:
+    """``compare=False`` —— 取证不参与 verdict 的相等性。
+
+    两个做出了**相同决策**的 verdict 就是同一个 verdict。若诊断行参与
+    ``__eq__``，一个调用方（或一条测试）只因为诊断列表不同就会被告知
+    「决策不同」，那正是 F-V 要禁止的语义泄漏。
+    """
+
+    def test_two_verdicts_with_different_debug_are_still_equal(self):
+        import dataclasses as dc
+        a = _verdict([_track(12.0, 0.0, vx=-6.0)])
+        b = _verdict([_track(12.0, 0.0, vx=-6.0)])
+        assert a == b
+        # Force a difference in the diagnostics only.
+        a.risk_debug = [{"track_id": 999, "kind": "fake"}]
+        a.threat_closest_m = -1.0
+        assert a == b, "risk_debug / threat_closest_m 泄漏进了 verdict 相等性"
+
+    def test_the_fields_are_declared_compare_false(self):
+        import dataclasses as dc
+        from beamng_autopilot.safety_monitor import SafetyVerdict
+        by_name = {f.name: f for f in dc.fields(SafetyVerdict)}
+        for name in ("threat_closest_m", "risk_debug"):
+            assert by_name[name].compare is False, name
+            assert by_name[name].repr is False, name
+
+    def test_repr_stays_short(self):
+        """20 字段的行列表不该出现在 repr 里（日志噪音）。"""
+        v = _verdict([_track(12.0, 0.0, vx=-6.0)])
+        assert v.risk_debug, "本例本应产生诊断行"
+        assert "risk_debug" not in repr(v)
+
+
 class TestTheRowsCarryTheGradingEvidence:
     """F-I / F-II / F-III 的字段必须真的落地。"""
 

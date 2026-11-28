@@ -502,8 +502,17 @@ class SafetyVerdict:
     # derived from the verdict that was already returned and are published
     # only when something graded as RISK_BRAKING.  Nothing here feeds a
     # decision.
-    threat_closest_m: float | None = None
-    risk_debug: list[dict] | None = None
+    #
+    # ``compare=False`` keeps them out of equality: two verdicts that took
+    # the same decision are the same verdict, and a caller (or a test)
+    # comparing verdicts must not be told otherwise because a diagnostic
+    # list differs.  ``repr=False`` keeps them out of log lines - the rows
+    # are already published through the telemetry row, and a 20-field
+    # dict per obstacle in every repr is pure noise.
+    threat_closest_m: float | None = field(
+        default=None, repr=False, compare=False)
+    risk_debug: list[dict] | None = field(
+        default=None, repr=False, compare=False)
 
     @property
     def safe(self) -> bool:
