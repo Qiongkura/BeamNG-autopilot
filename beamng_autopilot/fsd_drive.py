@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import math
 import os
 import sys
@@ -40,6 +41,8 @@ from beamng_autopilot.control.substep import ControlSubstep
 from beamng_autopilot.drive.control import (
     _final_stop_controls, final_target_speed,
 )
+
+logger = logging.getLogger(__name__)
 from beamng_autopilot.drive.geometry import (
     _climb_clearance_ok, _path_curvature_ff, _path_errors_steer_frame,
     _path_radius_m, _ref_bearing, _snap_heading, _trim_backtrack,
@@ -1895,6 +1898,130 @@ class FSDriveSession:
                     print(f"[fsd-drive] pairing probe write failed: "
                           f"{type(_ppe).__name__}: {_ppe}", flush=True)
                     globals()["_PAIR_PROBE_WARNED"] = True
+
+    def _write_track_trace(self, out, verd, state, t0) -> None:
+        """Append one full track-trace record (STEP2 F channel, default off).
+
+        ``T16_STAGE24_STEP2_PREREG_20261128.md`` §2.  The point is that
+        ``risk_debug`` only publishes on frames where ``n_braking > 0``,
+        so a roadside return that is graded RISK_BRAKING for one or two
+        ticks can never accumulate the four world-coordinate frames F-T1
+        requires.  This channel records EVERY track of EVERY tick, plus
+        the ids ``risk_debug`` flagged, and is decoupled from the verdict
+        so F-V still holds: nothing here is read by the grade, the cap or
+        the stop decision.
+
+        Read-only.  ``out.tracks`` and ``verd.risk_debug`` are inspected,
+        never mutated; a write failure prints once and is otherwise
+        ignored, exactly like ``_write_pairing_probe``.
+        """
+        _tt_dir = getattr(getattr(self, "args", None),
+                          "track_trace_out", None)
+        if not _tt_dir or out is None:
+            return
+        try:
+            _tf = getattr(self, "_track_trace_file", None)
+            if _tf is None:
+                os.makedirs(str(_tt_dir), exist_ok=True)
+                _tf = open(str(_tt_dir) + "/track_trace.jsonl", "a",
+                           encoding="utf-8")
+                self._track_trace_file = _tf
+            _tracks = []
+            for _tr in (getattr(out, "tracks", None) or ()):
+                try:
+                    _tracks.append({
+                        "track_id": int(getattr(_tr, "track_id", -1)),
+                        "x": round(float(getattr(_tr, "x", 0.0) or 0.0), 3),
+                        "y": round(float(getattr(_tr, "y", 0.0) or 0.0), 3),
+                        "vx": round(float(getattr(_tr, "vx", 0.0) or 0.0), 3),
+                        "vy": round(float(getattr(_tr, "vy", 0.0) or 0.0), 3),
+                        "matches": int(getattr(_tr, "matches", 0) or 0),
+                        "lost": int(getattr(_tr, "lost", 0) or 0),
+                        "category": str(getattr(_tr, "category", "")
+                                        or ""),
+                    })
+                except (TypeError, ValueError, AttributeError):
+                    continue
+            # The ids the monitor actually flagged this tick.  Reused from
+            # the existing forensics rows - never recomputed, so this
+            # channel cannot disagree with the published grade.
+            _braking = sorted({
+                int(_r["track_id"])
+                for _r in (getattr(verd, "risk_debug", None) or ())
+                if isinstance(_r, dict) and "track_id" in _r})
+            _tt_rec = {
+                "t": round(time.time() - t0, 3),
+                "ego_speed": round(float(getattr(state, "speed", 0.0)
+                                         or 0.0), 4),
+                "pos": [round(float(_x), 3) for _x in state.pos],
+                "heading": round(float(state.heading), 4),
+                "tracks": _tracks,
+                "braking_ids": _braking,
+            }
+            _tf.write(json.dumps(_tt_rec, ensure_ascii=False,
+                                 default=str) + "\n")
+            _tf.flush()
+        except (OSError, ValueError, TypeError, AttributeError) as _tte:
+            if not globals().get("_TRACK_TRACE_WARNED"):
+                logger.warning("track trace write failed: %s: %s",
+                               type(_tte).__name__, _tte)
+                globals()["_TRACK_TRACE_WARNED"] = True
+
+    def _write_pair_mask(self, out, state, ticks, t0) -> None:
+        """Dump road_mask + candidate overlay for wide pairs (STEP2 G).
+
+        ``T16_STAGE24_STEP2_PREREG_20261128.md`` §3.  Only frames with
+        ``mode == "pair"`` and ``width_m >= 4.0`` are written: those are
+        the ones G-A/G-B must adjudicate against the Tech annotation
+        ground truth.  Read-only; default off (``--pair-mask-out``).
+        """
+        _pm_dir = getattr(getattr(self, "args", None), "pair_mask_out", None)
+        if not _pm_dir or out is None:
+            return
+        try:
+            _dbg = out.meta.get("lane_pair_debug") or {}
+            if _dbg.get("mode") != "pair":
+                return
+            _w = _dbg.get("width_m")
+            if _w is None or float(_w) < 4.0:
+                return
+            os.makedirs(str(_pm_dir), exist_ok=True)
+            _stem = f"{int(ticks):06d}"
+            # The mask itself.  ``out`` carries the semantic head's line
+            # mask under ``head_outputs['semantic'].masks['line']``; a
+            # missing mask is not an error, it is a frame with nothing to
+            # adjudicate and is recorded as such.
+            _sem = (getattr(out, "head_outputs", {}) or {}).get("semantic")
+            _mask = ((getattr(_sem, "masks", {}) or {}).get("line")
+                     if _sem is not None else None)
+            _mask_shape = (list(np.shape(_mask)) if _mask is not None
+                           else None)
+            if _mask is not None:
+                try:
+                    np.save(str(_pm_dir) + "/" + _stem + "_line.npy",
+                            np.asarray(_mask, dtype=np.uint8))
+                except (OSError, ValueError, TypeError):
+                    pass
+            # Candidate overlay: the numbers the decision used, so the
+            # adjudication can be done offline without re-running.
+            _rec = {
+                "t": round(time.time() - t0, 3),
+                "ticks": int(ticks),
+                "pos": [round(float(_x), 3) for _x in state.pos],
+                "heading": round(float(state.heading), 4),
+                "line_mask_shape": _mask_shape,
+                "pair": {k: _dbg.get(k) for k in
+                         ("mode", "width_m", "center0", "pair_width_near_m",
+                          "pair_width_spread", "cands", "result")},
+            }
+            with open(str(_pm_dir) + "/" + _stem + "_pair.json", "w",
+                      encoding="utf-8") as _pf:
+                json.dump(_rec, _pf, ensure_ascii=False, default=str)
+        except (OSError, ValueError, TypeError, AttributeError) as _pme:
+            if not globals().get("_PAIR_MASK_WARNED"):
+                logger.warning("pair mask write failed: %s: %s",
+                               type(_pme).__name__, _pme)
+                globals()["_PAIR_MASK_WARNED"] = True
 
     def _print_placement_diag(self, out, state, ticks) -> None:
         """Print the every-20-ticks placement diagnostic line.
@@ -4833,6 +4960,13 @@ class FSDriveSession:
                     else:
                         _no_path_mech = "no_candidates_or_unrecorded"
                 hist.append(self._build_telemetry_row(locals()))
+                # STEP2 forensics channels (both default off, both
+                # read-only).  Placed AFTER the telemetry row is built so
+                # they observe exactly what that row observed; neither
+                # writes back into ``out`` / ``verd`` / ``st``, so the
+                # decision is the same with or without them (prereg F-V).
+                self._write_track_trace(out, verd, st, t0)
+                self._write_pair_mask(out, st, len(hist), t0)
                 if getattr(args, "probe_geometry", False):
                     _geometry_t0 = time.monotonic()
                     try:
