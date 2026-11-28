@@ -227,6 +227,26 @@ ASYNC_HEAD_TIMEOUT_S = 1.5
 # tests/test_fsd_stack_async.py.
 ASYNC_HEADS_ENABLED = os.environ.get("BEAMNG_ASYNC_HEADS", "0") == "1"
 
+# LiDAR clustering has its OWN switch (2026-11-28).  It used to ride the
+# head gate above, and that gate is a WHOLE-BUS switch: ``=1`` moves the
+# object *and* semantic heads off the tick in one step.  The two have
+# nothing in common with ``range`` as a safety input -
+# ``_modality_age`` (safety_monitor) requires the semantic head and reads
+# its age with NO tolerance (``None`` -> inf -> stale_sensor), while range
+# is judged only by ``range_age_s > STALE_RANGE_S`` (2.0 s), a bound the
+# clustering (146 ms) sits two orders of magnitude inside.  So the A/B that
+# made ``BEAMNG_ASYNC_HEADS=1`` look bad - 49.6 m driven vs 89.5 m, stall
+# 99 vs 78, off-road 63 vs 23 (docs/tech_ab_20260920.md §2) and "every
+# tick stale, both fail-closed gates reading not checked"
+# (scripts/m5_phase1_ab.py) - measured the semantic/object move, not the
+# clustering move, and cannot be read either way about ``range``.
+# Default OFF for the same reason every behaviour-changing perception
+# switch here is: it has to be decided on live evidence.  With
+# ``BEAMNG_ASYNC_RANGE=1`` the fetch stays on this thread (the connector
+# lock is not thread-safe) and only the pure-CPU clustering goes to the
+# worker.
+ASYNC_RANGE_ENABLED = os.environ.get("BEAMNG_ASYNC_RANGE", "0") == "1"
+
 
 # --- scheduler keep-alive (2026-09-20) ---------------------------------
 # The tick-budget governor defers a due modality whenever the tick has
@@ -949,6 +969,7 @@ class FSDStack:
         rng = None
         ran_ms = None
         _adopted = _submitted = _scanned = _deferred = _forced = False
+        _first_sample = False
         result = runner.poll()
         if result is not None:
             if result.ok:
@@ -973,7 +994,24 @@ class FSDStack:
             # its bound either (the same rule the synchronous path and the
             # every-n throttle obey).
             _forced = _keepalive_expired("range", _age)
-            if (budget is not None and (time.time() - tick_t0) > budget
+            _no_cache = getattr(self, "_last_range", None) is None
+            if _no_cache:
+                # FIRST sample: there is nothing to serve while a worker
+                # runs, and the caller raises on a None sample, so the
+                # initial fetch+cluster is taken synchronously here.
+                # ``providers.scan`` IS ``process(fetch(...))`` - the same
+                # work on this thread, not a second acquisition - which is
+                # why this is a fallback and not a duplicate read.
+                _t_scan = time.perf_counter()
+                _scan_started_t = time.time()
+                rng = self.range_prov.scan(pos)
+                ran_ms = round(
+                    (time.perf_counter() - _t_scan) * 1000.0, 1)
+                self._last_range = rng
+                self._last_range_t = _scan_started_t
+                _scanned = True
+                _first_sample = True
+            elif (budget is not None and (time.time() - tick_t0) > budget
                     and not _forced):
                 # over budget this tick: keep the compensated cache, fetch
                 # on the next affordable tick (same rule as the sync path)
@@ -1009,6 +1047,8 @@ class FSDStack:
             state = "async_adopted"
         elif _submitted:
             state = "async_submitted"
+        elif _first_sample:
+            state = "first_sample"
         elif _scanned:
             state = "scanned_fallback"
         elif _deferred:
@@ -1429,7 +1469,7 @@ class FSDStack:
         try:
             # getattr defaults keep __new__-built test stubs
             # (no __init__) working: they always scan.
-            if ASYNC_HEADS_ENABLED and bool(
+            if ASYNC_RANGE_ENABLED and bool(
                     getattr(self.range_prov, "range_split", False)):
                 # LiDAR decoupling (plan A4): the provider declared the
                 # fetch/process split, so the clustering runs off this
