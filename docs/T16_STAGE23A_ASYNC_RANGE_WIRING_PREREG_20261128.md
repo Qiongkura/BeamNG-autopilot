@@ -232,11 +232,28 @@ semantic 的异步行为完全保留原语义。
 
 ## 7. 实测结果
 
-### 7.1 配置
+### 7.1 配置 —— 本轮 A/B 有一处环境混杂，必须修正后才可作行驶质量对照
 
 同 teleport（`-163.23 920.46 168.45`）、同 goal（`-310.19 950.49`）、
 同 `--map east_coast_usa --seconds 40 --speed 7 --lane-mode sensor --strict
---no-dqn --ring front --traffic 0`。唯一变量 `BEAMNG_ASYNC_RANGE`。
+--no-dqn --ring front --traffic 0`。唯一有意变量 `BEAMNG_ASYNC_RANGE`。
+
+**但 `runtime` 与 `cq_model` 没对齐**（Antigravity 复核指出，已核对
+`.session.json`）：
+
+| run | `runtime` | `cq_model` | `cq_long_side` |
+|---|---|---|---|
+| 昨测 | `tech` | `data/road_perception_models/cq_fast_s42/best.pt` | 0 |
+| 23A OFF | **`auto`** | **`None`** | **`None`** |
+| 23A ON | **`auto`** | **`None`** | **`None`** |
+
+缺 `--cq-model` 使两组都在 26–37 m 处报大量 `perception_lane_missing`
+并停死——这正是 ON 组 48 帧 `control_not_eligible`、ON/OFF 可驾驶帧数
+26 vs 45 的原因。**所以本轮只可用于验证调度机制（tick / range /
+`no_control_slack` / async state），不可用于比较行驶质量与子步率的
+绝对水平。** 重跑必须补齐
+`--runtime tech --cq-model data/road_perception_models/cq_fast_s42/best.pt
+--cq-long-side 0`。
 
 日志：`logs/stage16/xy6_40s_nodqn_23a_OFF.json`（70 帧）、
 `..._23a_ON.json`（74 帧）；参照 `xy6_40s_nodqn.json`（昨测 71 帧）。
@@ -258,13 +275,26 @@ semantic 的异步行为完全保留原语义。
 **E-XI 达成**：`range_age_s` 全程远低于 2.0 s（异步 73 帧全部 `adopted`）。
 **E-VIII 达成**：74/74 帧有 `range_worker` 健康摘要。
 
-**E-X 未达成，且判据需要拆开看**：全帧率 4.9% → 8.9%，但分母里
-48/74 帧是 `control_not_eligible`（停车、无路径、被安全门拦下）——
-那些帧**本来就不该发子步**。剔除后 4.6% → **25.4%**（5.5×），仍是
-未到 50%。剩下的差距不在 range：ON 组 tick 外时间 138 → **319 ms**
-（子步 17 → 53 次，每步约 4.6 ms），说明省下的时间确实被子步吃掉了，
-但单步 `assess_obstacles` 的全量重算（100+ tracks）把步频压住了。
-那是阶段 23B/24 的题目，不属于「压降 range」这一阶段。
+**E-X 未达成（4.6% → 25.4%，未到 50%），且我第一版的归因是错的。**
+我原先写「tick 外时间 138 → 319 ms，子步 17 → 53 次，每步 4.6 ms」——
+那个 4.6 ms/步 是**错的**，因为 319 ms 里并不全是子步可用的余量。
+Antigravity 指出 `local + tick + grid_mon + rest` 全部发生在进入
+`_apply_control_substeps`（`fsd_drive.py:4867`）**之前**，真正留给
+`_sub_until = _f0 + 500 ms` 的只有 40–125 ms。
+
+根因是同一个：**`assess_obstacles` 在 `path` 分支上很贵**。实测
+（150 个 `TrackedObject` + 30 点路径）：
+
+| 输入 | 单次耗时 |
+|---|---|
+| `path=` 30 点折线 | **35.0 ms** |
+| `path=None` | 4.2 ms |
+
+`_predicts_intrusion` 对每个 track × 每个时间步单独调 `_project_to_path`
+（140 tracks × 6 步 ≈ 840 次 Python 路径投影）。主循环在 `rest` 里调了
+2–3 次 `monitor.evaluate`，进子步后每步又付一次，自然只跑得出 1–2 步。
+`_project_to_path` 本身已支持 `(N,2)` 批量输入，一次性批处理
+`(M*K,2)` 是数学等价的无损提速——那是下一步（见 §7.7）。
 
 ### 7.3 E-VI 撤销：控制周期不该、也不能缩短
 
@@ -325,6 +355,16 @@ OFF 组停得较少但也没跑完。**这一轮只用于验证调度机制**（
 `test_the_head_switch_alone_does_not_turn_range_async_on`，并新增反向用例
 `test_range_switch_alone_does_not_turn_async_heads_on`。
 
+### 7.7 下一步：`assess_obstacles` 的无损批量化（独立模块，单独提交）
+
+`_predicts_intrusion` 的逐 track × 逐步 `_project_to_path` 是 `rest`
+膨胀与子步慢的共同根因（§7.2）。`_project_to_path`（`obstacle_risk.py:141-168`）
+已支持 `(N,2)` 批量输入，把 `lost == 0` 的全部 track 在 `steps` 上的
+预测点拼成 `(M*K, 2)` 一次投影，是**数学等价**的无损提速。
+
+红线：不改任何 `RISK_*` 常量，不改任何判定分支，`path=None` 分支同样
+矩阵化，逐字段 Bit/Bool 等价单测 + 150 tracks 耗时断言（目标 `< 5 ms`）。
+
 ## 8. 变更记录
 
 - 2026-11-28 首版。断言「`_range_async_step` 零调用方 + 打开总闸」。
@@ -345,3 +385,13 @@ OFF 组停得较少但也没跑完。**这一轮只用于验证调度机制**（
   **108.7** ms，`no_control_slack` **归零**，可驾驶帧子步率 4.6% →
   **25.4%**；撤销 E-VI（与 `REALTIME_CTRL_HZ` 定速器矛盾）；新增 E-XIV
   （`no_control_slack` 归零）；记录首帧同步代价及四个既有用例的改写。
+- 2026-11-28 **Antigravity 复核后的两处自我纠正**：
+  1. **A/B 环境混杂**：23A 的 OFF/ON 两组都漏传
+     `--runtime tech --cq-model …/cq_fast_s42/best.pt --cq-long-side 0`
+     （`.session.json` 里 `cq_model=None`、`runtime=auto`），导致两组
+     在 26–37 m 处报大量 `perception_lane_missing` 停死。本轮结论
+     **只可用于验证调度机制**，不可用于比较行驶质量（§7.1）。
+  2. **E-X 归因错误**：原先按「tick 外 319 ms ÷ 53 步 = 4.6 ms/步」
+     归因是错的。`local + tick + grid_mon + rest` 全在进子步循环**之前**，
+     真正余量只有 40–125 ms。根因是 `assess_obstacles` 在 `path` 分支
+     实测 35.0 ms/次（`path=None` 仅 4.2 ms），已写入 §7.2 并新增 §7.7。
