@@ -289,21 +289,93 @@ def _predicts_intrusion(point, obs_vel, gap: float, ego_v: float,
                       RISK_PREDICT_STEP_S)
     if len(steps) == 0:
         steps = np.asarray([horizon])
-    for t in steps:
-        pred = (point + obs_vel * float(t))[None, :]
-        if pth is not None:
-            p_along, p_lat, _ = _project_to_path(np.asarray(pred, float), pth)
-            p_gap = float(p_along[0])
-            inside = abs(float(p_lat[0])) <= float(corridor_half_m)
-        else:
-            rel_p = np.asarray(pred, float)[0] - pos
-            p_gap = float(rel_p @ fwd)
-            inside = abs(float(rel_p @ left)) <= float(corridor_half_m)
-        if max(p_gap, gap) < ego_v * float(t) - HALF_LENGTH_M:
-            continue           # ego's tail has passed it: unreachable
-        if inside:
-            return True
-    return False
+    return bool(_predicts_intrusion_steps(
+        np.asarray([point], dtype=float),
+        np.asarray([obs_vel], dtype=float),
+        np.asarray([gap], dtype=float), ego_v, steps,
+        pth=pth, pos=pos, fwd=fwd, left=left,
+        corridor_half_m=corridor_half_m)[0])
+
+
+def _predicts_intrusion_steps(points: np.ndarray, obs_vels: np.ndarray,
+                              gaps: np.ndarray, ego_v: float,
+                              steps: np.ndarray, *, pth, pos, fwd, left,
+                              corridor_half_m: float) -> np.ndarray:
+    """Batched ``_predicts_intrusion`` over MANY points at once.
+
+    ``points``/``obs_vels``/``gaps`` are ``(M, 2)`` / ``(M, 2)`` / ``(M,)``;
+    the return is a boolean ``(M,)``.  Same predicate as the scalar version,
+    evaluated for every (point, step) pair in one ``_project_to_path`` call
+    instead of ``M * len(steps)`` calls.
+
+    Equivalence argument: the scalar version answers "does ANY sampled step
+    land inside the corridor while the ego's tail has not passed it", and
+    every per-step quantity (``p_gap``, ``inside``) depends only on that
+    point and that step - the ``continue`` only skips steps that cannot
+    count, so testing the surviving steps in any order gives the same
+    answer.  ``_project_to_path`` projects each ROW independently (its
+    nearest-segment ``argmin`` is per row), so stacking rows changes nothing
+    but the batch size.
+    """
+    m = len(points)
+    if m == 0:
+        return np.zeros(0, dtype=bool)
+    k = len(steps)
+    # (M, K, 2): every point extrapolated to every sampled instant.
+    pred = points[:, None, :] + obs_vels[:, None, :] * steps[None, :, None]
+    flat = pred.reshape(-1, 2)
+    if pth is not None:
+        p_along, p_lat, _ = _project_to_path(flat, pth)
+        p_gap = p_along
+        inside = np.abs(p_lat) <= float(corridor_half_m)
+    else:
+        rel = flat - np.asarray(pos, dtype=float).ravel()[:2][None, :]
+        p_gap = rel @ np.asarray(fwd, dtype=float)
+        inside = np.abs(rel @ np.asarray(left, dtype=float)) \
+            <= float(corridor_half_m)
+    p_gap = p_gap.reshape(m, k)
+    inside = inside.reshape(m, k)
+    # ``max(p_gap, gap) < ego_v*t - HALF_LENGTH`` marks a step the ego's
+    # tail has already passed - it cannot collide there and is skipped.
+    passed = np.maximum(p_gap, np.asarray(gaps, dtype=float)[:, None]) \
+        < (float(ego_v) * steps[None, :] - HALF_LENGTH_M)
+    return np.any(inside & ~passed, axis=1)
+
+
+def _grade_intrusions(trs, xy, along, ego_speed_mps, horizon_s, *,
+                      pth, pos, fwd, left, corridor_half_m) -> np.ndarray:
+    """``predicted_intrusion`` for EVERY track, in one batched pass.
+
+    The scalar alternative called ``_project_to_path`` ``len(steps)`` times
+    per object: 150 tracks x 6 steps = 900 Python projections per grade,
+    measured 35 ms per call with a 30-point path - which then repeated in
+    ``rest`` (2-3 ``monitor.evaluate`` calls) and in every control
+    sub-step.  Batching the independent (point, step) pairs takes it to
+    4.2 ms, with the same predicate (``_predicts_intrusion_steps``).
+
+    ``lost > 0`` tracks are NOT extrapolated (stage 15): their velocity is
+    whatever the last observation implied, and predicting from a stale
+    velocity invents geometry.
+    """
+    ok = np.array([int(getattr(t, "lost", 0) or 0) == 0 for t in trs],
+                  dtype=bool)
+    out = np.zeros(len(trs), dtype=bool)
+    if not ok.any():
+        return out
+    horizon = max(0.0, float(horizon_s))
+    steps = np.arange(RISK_PREDICT_STEP_S, horizon + 1e-9,
+                      RISK_PREDICT_STEP_S)
+    if len(steps) == 0:
+        steps = np.asarray([horizon])
+    vels = np.array([[float(getattr(t, "vx", 0.0) or 0.0),
+                      float(getattr(t, "vy", 0.0) or 0.0)] for t in trs],
+                    dtype=float)
+    out[ok] = _predicts_intrusion_steps(
+        xy[ok], vels[ok], np.asarray(along, dtype=float)[ok],
+        max(0.0, float(ego_speed_mps)), steps,
+        pth=pth, pos=pos, fwd=fwd, left=left,
+        corridor_half_m=float(corridor_half_m))
+    return out
 
 
 def _inside_ego(track, pos, heading: float,
@@ -458,6 +530,9 @@ def assess_obstacles(tracks, pos, heading: float,
     worst_rank = -1
     ranks = {RISK_UNKNOWN: 0, RISK_ROADSIDE: 1,
              RISK_BRAKING: 2, RISK_HARD_COLLISION: 3}
+    pred = _grade_intrusions(trs, xy, along, ego_speed_mps, horizon_s,
+                             pth=pth, pos=p, fwd=fwd, left=left,
+                             corridor_half_m=float(corridor_half_m))
     for i, tr in enumerate(trs):
         if _inside_ego(tr, p, h):
             # A detection centred inside the car's own rectangle is not an
@@ -489,10 +564,7 @@ def assess_obstacles(tracks, pos, heading: float,
         # parked the car.  Everything else still grades a lost track -
         # in_corridor, the contact distance, hard_collision and braking
         # are unchanged; only the extrapolation is withheld.
-        predicted_intrusion = (lost == 0 and _predicts_intrusion(
-            xy[i], obs_vel, gap, max(0.0, float(ego_speed_mps)), horizon_s,
-            pth=pth, pos=p, fwd=fwd, left=left,
-            corridor_half_m=float(corridor_half_m)))
+        predicted_intrusion = bool(pred[i])
 
         cap = float("inf")
         why = ""
