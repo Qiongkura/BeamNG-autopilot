@@ -113,6 +113,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="研究探针（默认关闭）：放置阶段逐 tick 把配对决策、"
                          "拒绝计数、ego 位姿写入 JSONL；只读记录，不参与控制。"
                          "供 scripts/m5_pairing_probe.py 使用")
+    ap.add_argument("--track-trace-out", type=str, default=None,
+                    help="取证通道（默认关闭，只读）：主循环逐 tick 把全部 "
+                         "out.tracks（track_id/x/y/vx/vy/matches/lost/category）"
+                         "与当帧 risk_debug 命中的 track_id 写入 "
+                         "DIR/track_trace.jsonl。与 verdict 完全解耦，不改任何"
+                         "决策；见 T16_STAGE24_STEP2_PREREG_20261128 §2")
+    ap.add_argument("--pair-mask-out", type=str, default=None,
+                    help="取证通道（默认关闭，只读）：对 mode=pair 且 "
+                         "width_m>=4.0 的帧导出 road_mask（npy）+ 候选与"
+                         "配对决策（json），供 annotation 像素真值判定 "
+                         "G-A/G-B；见 T16_STAGE24_STEP2_PREREG_20261128 §3")
     ap.add_argument("--lane-mode", choices=("map", "auto", "sensor"),
                     default="sensor",
                     help="lane-keep reference policy: sensor = perception-led "
