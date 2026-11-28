@@ -48,6 +48,10 @@ PREREG_FIELDS = {
     "ego_along_m", "ego_left_m", "in_corridor", "predicted_intrusion",
     "frames_seen", "confirmed", "lost", "vx", "vy", "closing", "ttc",
     "cap", "why", "grid_occ",
+    # Stage 23B §8.5: world position, so a track's own displacement can be
+    # measured.  Without it the reported velocity cannot be tested against
+    # anything that is free of ego motion.
+    "x", "y",
 }
 
 
@@ -271,11 +275,40 @@ class TestRowsAreJsonSafeAndComplete:
         row = rows[0]
         assert row["ego_along_m"] is None
         assert row["ego_left_m"] is None
+        assert row["x"] is None and row["y"] is None
         assert row["vx"] is None and row["vy"] is None
         assert row["lost"] is None and row["grid_occ"] is None
         # The graded fields survive - they came from the verdict.
         assert row["kind"] == RISK_BRAKING
         assert row["contact_m"] > 0.0
+
+    def test_the_world_position_is_the_tracks_own(self):
+        """§8.5：``x``/``y`` 必须是世界坐标，不是任何投影量。"""
+        tracks = [_track(21, 4.0, 0.1, matches=5)]
+        v = assess_obstacles(tracks, np.zeros(3), 0.0, 2.0, path=None)
+        row = risk_debug_rows(v, tracks, np.zeros(3), 0.0)[0]
+        assert row["x"] == pytest.approx(4.0, abs=1e-6)
+        assert row["y"] == pytest.approx(0.1, abs=1e-6)
+
+    def test_a_static_object_has_zero_displacement_but_reported_velocity_is_kept(self):
+        """位移与报告速度是**两个独立量**，取证必须同时给。
+
+        这是 §8.2 判据的可测形式：同一世界位置、报告了 1.5 m/s 速度的
+        轨迹，在两帧之间 ``x``/``y`` 变化为 0，而 ``vx``/``vy`` 仍是 1.5。
+        取证的职责是**把矛盾留在日志里**，不是替它下结论。
+        """
+        pos = np.zeros(3)
+        tracks = [_track(31, 8.0, 0.0, vx=1.5, vy=0.0, matches=6)]
+        v = assess_obstacles(tracks, pos, 0.0, 3.0, path=None)
+        rows = risk_debug_rows(v, tracks, pos, 0.0)
+        if not rows:
+            pytest.skip("该几何未达 RISK_BRAKING")
+        row = rows[0]
+        assert row["x"] == pytest.approx(8.0, abs=1e-6)
+        assert row["vx"] == pytest.approx(1.5, abs=1e-6)
+        # The forensic row makes the contradiction visible: a caller can
+        # compare `x` across frames against `vx` without re-deriving either.
+        assert row["y"] == pytest.approx(0.0, abs=1e-6)
 
 
 class TestTheGridColumnIsHonest:

@@ -766,6 +766,7 @@ def risk_debug_rows(verdict, tracks, pos, heading: float, *,
             vy = float(getattr(tr, "vy", 0.0) or 0.0)
             lost = int(getattr(tr, "lost", 0) or 0)
         else:
+            wx = wy = None
             ego_along = ego_left = None
             occ = None
             vx = vy = None
@@ -775,6 +776,17 @@ def risk_debug_rows(verdict, tracks, pos, heading: float, *,
             "track_id": int(it.track_id),
             "category": str(it.category),
             "kind": str(it.kind),
+            # World position of the detection.  Without it a track's own
+            # displacement cannot be measured: ``gap``/``lateral`` are path
+            # projections and ``ego_along_m``/``ego_left_m`` are ego-frame,
+            # and BOTH move when the ego moves.  Differencing them across
+            # frames measures "object motion minus ego motion", not the
+            # object's motion - so a static tree beside a moving car looks
+            # like it is sliding backwards.  Stage 23B §8.5 needs the raw
+            # position to test reported velocity against measured
+            # displacement.
+            "x": None if wx is None else round(wx, 3),
+            "y": None if wy is None else round(wy, 3),
             "gap": round(gap, 3),
             "lateral": round(lateral, 3),
             "contact_m": round(_contact_distance_m(
