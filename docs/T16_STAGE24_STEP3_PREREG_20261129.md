@@ -24,12 +24,21 @@
 ## 1. 采集配置（三次，同一配置）
 
 ```
+set BEAMNG_ASYNC_RANGE=1
 .venv/Scripts/python.exe scripts/m5_cq_fsd_drive.py --runtime tech \
-  --cq-model <当前 CQ 模型> --cq-long-side <同上> \
-  --traffic 0 --duration 40 \
+  --map east_coast_usa --teleport -163.23 920.46 168.45 \
+  --goal -310.19 950.49 --seconds 40 --speed 7 --steps 3 \
+  --cam-w 536 --cam-h 403 --lane-mode sensor --strict --no-dqn \
+  --ring front --traffic 0 \
+  --cq-model data/road_perception_models/cq_fast_s42/best.pt --cq-long-side 0 \
   --out logs/stage16/s24s3_verify_r{1,2,3} \
-  --probe-geometry --track-trace-out --pair-mask-out
+  --probe-geometry \
+  --track-trace-out logs/stage16/s24s3_trace_r{1,2,3} \
+  --pair-mask-out   logs/stage16/s24s3_mask_r{1,2,3}
 ```
+
+与 STEP2 run 1 逐字一致，只加 `--out` 与 `--probe-geometry`（STEP2 那次
+用了 `--probe-geometry` 但 `--out` 指向 `s24s3_probe`）。
 
 - 三个 run 之间不重启游戏以外的任何东西；环境变量与 STEP2 run 1 相同
   （`BEAMNG_ASYNC_RANGE=1`）。
