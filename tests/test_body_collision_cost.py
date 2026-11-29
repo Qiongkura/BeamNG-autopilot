@@ -105,14 +105,14 @@ def test_constraints_score_short_forward_candidate_without_unpack_error():
 # ---------------------------------------------------------------------------
 # ``w_body_near``: roadside proximity is a tie-breaker, not a collision.
 #
-# Measured 2026-11-29 (s24s6 r3 i=31): the lane-centre candidate carried
-# ``bad=0`` but ``near=5/11`` and paid 0.5 * 5.0 * (5/11) = 1.1364, i.e.
-# MORE than the whole alignment weight (2.0 * 0.045 = 0.09 for a centred
-# path).  A straight arc(0) that grazed nothing paid 0 and won, so the car
-# stopped tracking the lane and clipped the paint two frames later
-# (r3 i=25/26, road_off 0.988).  The near miss is now worth
-# ``w_body_near = 0.3`` - still enough to separate two otherwise equal
-# candidates, never enough to outvote lane keeping.
+# Measured 2026-11-29 (s24s6 r3 i=31, runtime weights w_lane_align=1.0):
+# the lane-centre candidate carried ``bad=0`` but ``near=5/11`` and paid
+# 0.5 * 5.0 * (5/11) = 1.1364 in body alone - more than its own whole
+# alignment weight (1.0 * 0.00 for a centred path) - so it totalled
+# 1.9623 and lost to a straight arc(0) at 1.0334.  The same frame with
+# the tie-breaker coefficient totals 0.9623 and wins.  The near miss is
+# now worth ``w_body_near = 0.3`` - still enough to separate two
+# otherwise equal candidates, never enough to outvote lane keeping.
 # ---------------------------------------------------------------------------
 
 

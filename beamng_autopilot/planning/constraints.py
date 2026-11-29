@@ -51,16 +51,16 @@ class Constraints:
     body_collision_full_frac: float = 0.25
     # Adjacent-cell proximity (a corner within one cell of an obstacle box)
     # is a TIE-BREAKER, not a collision.  It used to ride at half the
-    # collision weight (0.5 * 5.0 = 2.5) - 2.5x ``w_lane_align`` - so on a
-    # road with ordinary roadside trees / kerbs the CENTRED candidate was
-    # systematically penalised out of first place: measured 2026-11-29
-    # (s24s6 r3 i=31) the lane centre carried ``bad=0`` but ``near=5/11``
-    # and paid 1.1364, losing to a straight arc(0) that paid 0.  The car
-    # then drove the arc, stopped tracking the lane and clipped the paint
-    # (r3 i=25/26, road_off 0.988).  A corner that really lands IN an
-    # obstacle keeps the full ``w_body_collision`` above; only the near
-    # miss is demoted here.  Kept below half of ``w_lane_align`` so lane
-    # keeping always dominates an empty near-miss.
+    # collision weight (0.5 * 5.0 = 2.5) - 2.5x the runtime
+    # ``w_lane_align`` of 1.0 - so on a road with ordinary roadside trees /
+    # kerbs the CENTRED candidate was systematically penalised out of first
+    # place: measured 2026-11-29 (s24s6 r3 i=31, runtime weights) the lane
+    # centre carried ``bad=0`` but ``near=5/11``, paid 1.9623 and lost to a
+    # straight arc(0) at 1.0334.  With the tie-breaker coefficient the same
+    # lane centre pays 0.9623 and wins that frame.  A corner that really
+    # lands IN an obstacle keeps the full ``w_body_collision`` above; only
+    # the near miss is demoted here.  Kept below half of ``w_lane_align``
+    # so lane keeping always dominates an empty near-miss.
     w_body_near: float = 0.3
     w_curvature: float = 1.0
     w_lane_align: float = 2.0
