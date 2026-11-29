@@ -82,12 +82,104 @@ def test_cost_curvature_straight_low_curvy_high() -> None:
     assert cost_curvature(straight) < cost_curvature(curve)
 
 
+def test_cost_curvature_near_duplicate_vertex_is_not_a_hairpin() -> None:
+    """A sampling artefact must not outrank a real bend.
+
+    The reference line is re-anchored at the car, so the first two samples
+    can land a few centimetres apart.  Dividing the turn angle by that
+    short INCOMING edge made an 79 deg kink over 6.5 cm read as 21 rad/m:
+    the measured lane-centre candidate paid 0.700 (w=0.5) on the 2026-11-29
+    probe replay (i=36-38) and 21.45 at i=2, against a genuine hairpin
+    paying far less.  The denominator must be the longer edge.
+    """
+    # 5 m of straight, then a 79 deg turn packed into a 7 cm edge, then
+    # 2 m of straight: geometry that a path sampler, not a road, produces.
+    art = np.array([
+        [0.00, 0.00], [5.00, 0.00], [5.065, 0.00], [5.10, 0.71],
+        [5.20, 1.60], [5.30, 2.50], [5.40, 3.40], [5.50, 4.30],
+    ])
+    # a genuine 90 deg bend with 1 m edges - real curvature
+    real = np.array([
+        [0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0],
+        [3.0, 1.0], [3.0, 2.0], [3.0, 3.0], [3.0, 4.0],
+    ])
+    a = cost_curvature(art)
+    r = cost_curvature(real)
+    # The artefact bend IS geometrically sharp (79 deg over 0.71 m), so it
+    # is legitimately comparable to a real bend - what it must not do is
+    # cost 21 rad/m worth of the 5.0 collision weight.
+    assert a < 1.0, f"artefact vertex still dominates: {a:.3f}"
+    assert a < 4.0 * r, (
+        f"artefact {a:.3f} dwarfs a real bend {r:.3f} "
+        f"(ratio {a / r:.1f}x)")
+
+
+def test_cost_curvature_is_invariant_to_vertex_subsampling() -> None:
+    """Splitting a segment in two must not change the curvature estimate.
+
+    The per-vertex cost is a rate (rad/m), so adding a collinear midpoint
+    adds a zero-angle vertex and leaves the mean unchanged - but only when
+    the angle is divided by a length that does not collapse with the new
+    short edge.
+    """
+    base = np.column_stack([np.linspace(0, 6, 7), np.zeros(7)])
+    densified = np.column_stack([np.linspace(0, 6, 13), np.zeros(13)])
+    assert abs(cost_curvature(base) - cost_curvature(densified)) < 1e-9
+
+
 def test_cost_lane_align_measures_deviation() -> None:
     sc = _scene()
     on_lane = np.column_stack([np.linspace(0, 20, 20), np.zeros(20)])
     off_lane = np.column_stack([np.linspace(0, 20, 20), np.full(20, 3.0)])
     assert cost_lane_align(sc, on_lane) < 0.5
     assert cost_lane_align(sc, off_lane) >= 2.5
+
+
+def test_progress_cost_stops_growing_once_the_path_is_long_enough() -> None:
+    """A long path must not be penalised for being long.
+
+    ``+w_progress * length`` charged the 26 m lane centre 0.204 more than
+    the 6 m arc, which decided frames 36/41/70 on the 2026-11-29 replay.
+    The term is now a shortfall against ``progress_cap_m``, so past the cap
+    it is flat: two paths that both reach the horizon cost the same.
+    """
+    sc = _scene()
+    cons = Constraints(w_collision=0.0, w_curvature=0.0, w_lane_align=0.0,
+                       w_progress=0.01)
+    cap = cons.progress_cap_m
+    short = np.column_stack([np.linspace(0, 6.0, 7), np.zeros(7)])
+    at_cap = np.column_stack([np.linspace(0, cap, 21), np.zeros(21)])
+    longer = np.column_stack([np.linspace(0, cap + 10.0, 31), np.zeros(31)])
+    from beamng_autopilot.planning.trajectory import Candidate
+
+    c_short, _ = cons.score(sc, Candidate(path=short))
+    c_at, _ = cons.score(sc, Candidate(path=at_cap))
+    c_long, _ = cons.score(sc, Candidate(path=longer))
+    # short pays the 14 m it falls short; the two long ones pay nothing
+    assert c_short > c_at, (c_short, c_at)
+    assert abs(c_at - c_long) < 1e-9, (c_at, c_long)
+    assert c_at < 0.05, c_at
+
+
+def test_a_lane_centre_path_is_not_outbid_by_a_shorter_arc() -> None:
+    """The measured failure: 6 m arc cheaper than a 26 m lane centre.
+
+    At i=70 the lane-centre candidate cost 0.0014 before progress against
+    the arc's 0.179, yet the arc won because it was 15.7 m instead of
+    38.3 m.  Short-and-straight must not beat long-and-on-lane.
+    """
+    sc = _scene()
+    sc.grid.origin = (0.0, 0.0)
+    cons = Constraints(w_collision=0.0, w_curvature=0.0, w_lane_align=0.0,
+                       w_progress=0.01)
+    from beamng_autopilot.planning.trajectory import Candidate
+
+    arc = np.column_stack([np.linspace(0, 6.0, 7), np.zeros(7)])
+    lane = np.column_stack([np.linspace(0, 38.0, 39), np.zeros(39)])
+    c_arc, _ = cons.score(sc, Candidate(path=arc))
+    c_lane, _ = cons.score(sc, Candidate(path=lane))
+    assert c_lane <= c_arc, (
+        f"lane centre {c_lane:.4f} still loses to a 6 m arc {c_arc:.4f}")
 
 
 def test_selector_picks_clear_path_over_blocked() -> None:
