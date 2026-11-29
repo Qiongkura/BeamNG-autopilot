@@ -324,18 +324,20 @@ class TestAWriteFailureIsNotFatal:
 
 
 class TestARunEndsWithExplainableCounters:
-    def test_the_stats_are_logged(self, tmp_path, caplog):
-        """A zero-frame run must be explainable from the log alone."""
+    def test_the_stats_are_returned_and_logged(self, tmp_path, caplog):
+        """A zero-frame run must be explainable from the audit file alone."""
         s = _session(pair_mask_out=str(tmp_path / "pm"))
         s._write_pair_mask(_out(pair=_real_pair_debug(3.5)), _state(), 1, 0.0)
         with caplog.at_level("INFO"):
-            s._report_channel_stats()
+            stats = s._report_channel_stats()
+        assert stats["pair_mask"]["narrow"] == 1
+        assert stats["pair_mask"]["written"] == 0
         msgs = " ".join(r.getMessage() for r in caplog.records)
         assert "pair mask channel" in msgs
-        assert "narrow=1" in msgs
 
     def test_a_bare_session_reports_nothing(self, caplog):
         s = _session()
         with caplog.at_level("INFO"):
-            s._report_channel_stats()
+            stats = s._report_channel_stats()
+        assert stats == {}
         assert caplog.records == []

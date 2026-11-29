@@ -1994,27 +1994,26 @@ class FSDriveSession:
         if reason in _st:
             _st[reason] += 1
 
-    def _report_channel_stats(self) -> None:
-        """Log the forensic-channel hit/skip counts once per run.
+    def _report_channel_stats(self) -> dict:
+        """Collect the forensic-channel hit/skip counts for the run record.
 
-        ``logger`` rather than ``print``: the debt ratchet treats the
-        ``prints`` total as a hard gate, and this diagnostic is not worth
-        a debt increase.
+        Returns the dict so ``_finalize_session`` can publish it in the
+        ``.session.json`` audit file.  Returning rather than printing is
+        deliberate: nothing in this entry point configures logging, so an
+        INFO record never reaches the console, and ``prints`` is a hard
+        debt gate.  The audit file is the surface that actually gets read
+        after a run.
         """
+        out: dict = {}
         _pm = getattr(self, "_pair_mask_stats", None)
         if _pm is not None:
-            logger.info("pair mask channel: seen=%d written=%d "
-                        "non_pair=%d no_width=%d narrow=%d "
-                        "mask_missing=%d error=%d",
-                        _pm["seen"], _pm["written"], _pm["non_pair"],
-                        _pm["no_width"], _pm["narrow"],
-                        _pm["mask_missing"], _pm["error"])
+            out["pair_mask"] = dict(_pm)
+            logger.info("pair mask channel: %s", _pm)
         _tt = getattr(self, "_track_trace_stats", None)
         if _tt is not None:
-            logger.info("track trace channel: ticks=%d tracks=%d "
-                        "braking_ids=%d error=%d",
-                        _tt["ticks"], _tt["tracks"], _tt["braking_ids"],
-                        _tt["error"])
+            out["track_trace"] = dict(_tt)
+            logger.info("track trace channel: %s", _tt)
+        return out
 
     def _write_pair_mask(self, out, state, ticks, t0) -> None:
         """Dump road_mask + candidate overlay for wide pairs (STEP2 G).
@@ -6248,11 +6247,13 @@ class FSDriveSession:
                 0.0, time.monotonic() - _drive_monotonic_t)
         _run_record["wall_elapsed_s"] = max(0.0, time.monotonic() - _wall_t0)
         _run_record["telemetry_frames"] = len(hist)
-        # The two forensic channels return silently on every skip.  Report
-        # their totals before the teardown so an empty output directory is
-        # explainable from the log alone (STEP2 left two empty mask dirs
-        # with no way to tell "no frame matched" from "channel never ran").
-        self._report_channel_stats()
+        # The two forensic channels return silently on every skip.  Record
+        # their totals so an empty output directory is explainable from the
+        # audit file alone (STEP2 left two empty mask dirs with no way to
+        # tell "no frame matched" from "channel never ran").
+        _chan = self._report_channel_stats()
+        if _chan:
+            _run_record["forensic_channels"] = _chan
         # input watchdog must always be lifted, even on a crash, so a
         # later attach is not blocked by a stale Lua-frame timer
         try:
