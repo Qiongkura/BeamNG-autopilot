@@ -57,12 +57,14 @@ class PairingResearchPolicy:
     far_thin_allow: bool = False         # H1: 远场 thin+thin 对按几何自洽放行
     thin_near_relax: bool = False        # H2: 细线近场站点计数放宽
     mirror_road_center_ok: bool = False  # H3: 镜像中心与路面中心一致时放行
+    width_near_allow: bool = False       # 试车场：世界宽度只取近场站点
 
     def as_dict(self) -> dict:
         return {
             "far_thin_allow": bool(self.far_thin_allow),
             "thin_near_relax": bool(self.thin_near_relax),
             "mirror_road_center_ok": bool(self.mirror_road_center_ok),
+            "width_near_allow": bool(self.width_near_allow),
         }
 
     def is_default(self) -> bool:
@@ -709,8 +711,14 @@ def _resolve_pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
                                  pos: np.ndarray, fwd: np.ndarray,
                                  station_step: float, max_stations: int,
                                  default_width: float, *,
+                                 near_width: bool = False,
                                  debug: dict | None = None):
-    """Build world-space pair geometry and refine width when valid."""
+    """Build world-space pair geometry and refine width when valid.
+
+    ``near_width`` is the explicit research-policy arm; the legacy
+    ``BEAMNG_PAIR_WIDTH_NEAR=1`` env switch stays supported so existing
+    capture/probe invocations keep their behavior.
+    """
     if not (l.world is not None and r.world is not None
             and len(l.world) >= 2 and len(r.world) >= 2):
         return None, default_width
@@ -721,7 +729,7 @@ def _resolve_pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
     if int(np.sum(vg)) < 3:
         return None, default_width
     dw = np.linalg.norm(lw - rw, axis=1)
-    if os.environ.get("BEAMNG_PAIR_WIDTH_NEAR", "0") == "1":
+    if near_width or os.environ.get("BEAMNG_PAIR_WIDTH_NEAR", "0") == "1":
         _nm = vg & (np.asarray(gs, dtype=float) <= LANE_PAIR_WIDTH_NEAR_M)
         _idx = np.flatnonzero(_nm)
         if len(_idx) < 3:
@@ -917,7 +925,7 @@ def _best_vision_pair(cands: list[_LineCandidate],
                 best_spread = _wspread
                 geom, width = _resolve_pair_world_geometry(
                     l, r, pos, fwd, station_step, max_stations, width,
-                    debug=debug)
+                    near_width=pol.width_near_allow, debug=debug)
                 best = (l, r, stations, valid, width, center, span,
                         avg_conf, score, geom)
     if debug is not None:

@@ -90,6 +90,35 @@ LANE_ROUTE_TURN_MAX_DEG = 25.0
 LANE_ROUTE_TURN_LOOK_M = 12.0
 
 
+# Route arc length (m) below which a REAL route slice carries too little
+# geometry for the side gate to measure against.
+#
+# ``lane_side_offset_m`` samples the lane centre 0.5-20 m ahead and
+# projects each sample onto ``route_ref``.  Once the reference is shorter
+# than those samples, every far sample collapses onto its last vertex: the
+# measured "lateral offset" becomes the distance to that end point and its
+# SIGN follows the residual segment direction.  Measured sweep at the
+# stage-14 frame-48 pose (true lateral +0.409 m):
+#
+#     2 m -> +4.073 | 4 m -> +3.576 | 6 m -> +2.976 | 9 m -> +1.505
+#    11 m -> +0.607 | 13 m -> +0.409 | 16/21/31/41 m -> +0.409
+#
+# 15 m is above that knee with 2 m margin.
+#
+# This is an ABSTENTION limit, never a safety threshold: below it the gate
+# declines to rule, which is the pre-existing "no measurement" contract of
+# ``lane_side_ok`` (``off is None`` -> True).  It cannot widen anything.
+#
+# It lives HERE, next to the gate that uses it, and deliberately not in
+# ``planning.local_route``: the coverage question and the provenance
+# question are separate (see ``select_lane_reference``).  Keeping one
+# copy also means ``lane`` never has to import a threshold back from
+# ``planning``; the pinned layering rule only forbids the other
+# direction (``planning`` must not import ``lane``), so no new
+# dependency edge is added either way.
+MIN_SIDE_GATE_COVER_M = 15.0
+
+
 def _warn(warn, key: str, msg: str) -> None:
     """Emit a one-shot diagnostic through the caller's warner, if any."""
     if warn is None:
@@ -370,8 +399,20 @@ def own_lane_beside_divider(markings, pos, heading, route_ref, grid,
             debug["reason"] = "no_divider_line"
         return None
     _score, world, kind, conf, car_lat, route_lat = best
-    # Order the divider near -> far and build its local right-hand normal.
-    order = np.argsort(np.linalg.norm(world - p[None, :], axis=1))
+    # Order the divider along the TRAVEL direction, never by distance to
+    # the car.  ``world`` is a sensor POINT SET, not a traced polyline: a
+    # 0.13 m wide paint band arrives as rows on either side of the line,
+    # and its dashes arrive as clusters separated by gaps.  Sorting by
+    # ``||pt - car||`` interleaves those two rows (both are equidistant
+    # from a car sitting on the paint), so consecutive vertices jump
+    # across the band and the polyline zig-zags.  ``boundary_lateral``
+    # then returns the along-track distance for a corner that projects
+    # onto one of those cross-band hops, and the off-lane metric reads
+    # metres of "overshoot" from a car that never moved: measured
+    # 2026-11-29, r3 i=64..70 (car stationary at x=-297.0) reported
+    # ``body_lat_left`` 5.9-6.1 m with ``line_lat`` = -0.33 m, flipping
+    # sign between i=67 (-2.92) and i=68 (+5.96).
+    order = np.argsort((world - p[None, :]) @ fwd)
     line = world[order]
     if len(line) < 2:
         return None
@@ -612,8 +653,41 @@ class LaneReference:
         return self.center
 
 
+def _route_has_gate_cover(route_ref) -> bool:
+    """``route_ref`` 的折线弧长够不够侧向门量一次偏移。
+
+    ``False`` 时调用方必须弃权（``side_off = side_limit = None``）。这是
+    **可测性**判据，不是安全阈值，也不是 provenance 判据：
+
+    * provenance（``has_nav_route``）：这条参考是不是真路几何；
+    * 可测性（本函数）：这条几何够不够长到投影不饱和。
+
+    两者可以分离——车开到参考线末端时最后几米仍**是**真路，但
+    ``lane_side_offset_m`` 会饱和（见 ``MIN_SIDE_GATE_COVER_M`` 的实测
+    扫描），此时量出的数不是横向偏移。
+
+    弧长按**折线总长**计算（``sum |Δp|``），阈值 ``>=`` 通过。这个口径与
+    阶段 21 在 ``planning.local_route`` 里的实测扫描一致（那份扫描就是
+    这个阈值的来源），但那个模块现在只回答 provenance，不再持有门槛。
+    参考为 ``None`` 或点数 < 2 时返回 False——没有折线就没有弧长，无从
+    判断"够不够"。
+    """
+    if route_ref is None:
+        return False
+    try:
+        r = np.asarray(route_ref, dtype=float)
+        if r.ndim != 2 or len(r) < 2 or r.shape[1] < 2:
+            return False
+        span = float(np.sum(np.linalg.norm(np.diff(r[:, :2], axis=0),
+                                           axis=1)))
+    except (TypeError, ValueError, IndexError):
+        return False
+    return bool(np.isfinite(span) and span >= float(MIN_SIDE_GATE_COVER_M))
+
+
 def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
-                       lane_mode: str, strict_lane: bool) -> dict:
+                       lane_mode: str, strict_lane: bool,
+                       has_nav_route: bool = True) -> dict:
     """三维门（航向 / 转角 / 侧向）对**一个候选感知车道**的裁决。
 
     2026-10-20 从 ``select_lane_reference`` 里原样搬出来的纯判定：不改任何
@@ -632,6 +706,21 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
 
     靠 hd 头（``lane_heading_ok`` / ``lane_route_turn_ok`` / ``lane_side_ok``）
     的异常照旧抛给调用方：那里有 ``_warn``，换成在这里吞掉会丢诊断。
+
+    ``has_nav_route`` 为 False 时 ``route_ref`` 不是道路中心线（``fsd_stack``
+    用**穿过自车**的直线顶替它），侧向门因此失据、整个跳过；航向与转角门
+    不受影响。默认 True，漏传的调用点行为与加参数前一致。
+
+    **弧长不足同样弃权，而且这是第二个独立条件。** ``has_nav_route`` 只
+    回答"这条参考是不是真路几何"（provenance）；它**不**回答"这条几何
+    够不够量一次侧向偏移"（measurability）。两条真值可以分离：车开到
+    参考线末端时，最后那几米**是**真路（该让 ``map``/``auto`` 继续据此
+    构造地图车道），但太短，``lane_side_offset_m`` 会把远处采样点全部
+    投到末端顶点、让符号随残段方向翻（阶段 14 第 48 帧：伪 +5.934 vs
+    真 +0.409）。用同一个布尔表达两件事，就会在修好短残段的同时把
+    非 strict 模式的地图车道兜底一起关掉——这正是阶段 21 引入的回归
+    （``has_nav_route=False`` 时 map/auto/sensor 三模式的 ``_build_map_lane``
+    全部不产出）。所以这里按弧长单独弃权。
     """
     from beamng_autopilot.planning.arbiter import (
         lane_heading_ok, lane_route_turn_ok, lane_side_ok,
@@ -640,18 +729,36 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
     side_bad = False
     corner_bad = False
     rejected = False
-    try:
-        side_off = lane_side_offset_m(lane_ref, route_ref, pos)
-    except Exception:                                    # noqa: BLE001
-        side_off = None
-    # 侧向门的阈值随模式收紧：strict 要求车道中心至少在路线右侧 0.2 m；
-    # map 模式允许 0.4 m 的来袭侧容差（弯心），auto/sensor 允许 0.5 m。
-    side_limit = (-0.2 if strict_lane
-                  else (-0.4 if lane_mode == "map" else 0.5))
+    side_off = None
+    side_limit = None
+    # 侧向门只在"有真参考系"且"该参考系的几何够量"时参与。两个条件
+    # 独立：provenance（has_nav_route）说参考是不是真路，cover 说它够不够
+    # 长到能支撑一次投影。任一不成立都弃权，侧向门整块跳过。
+    measurable = bool(has_nav_route) and _route_has_gate_cover(route_ref)
+    if measurable:
+        try:
+            side_off = lane_side_offset_m(lane_ref, route_ref, pos)
+        except Exception:                                # noqa: BLE001
+            side_off = None
+        # 侧向门的阈值随模式收紧：strict 要求车道中心至少在路线右侧 0.2 m；
+        # map 模式允许 0.4 m 的来袭侧容差（弯心），auto/sensor 允许 0.5 m。
+        side_limit = (-0.2 if strict_lane
+                      else (-0.4 if lane_mode == "map" else 0.5))
+    # else：无真 nav route，route_ref 是合成直线，不含任何道路中心线信息。
+    # 拿它判左右无依据——与 lane_side_ok 在 off is None 时返回 True 的既有
+    # 契约一致：不做结论，而不是伪造一个 0（2026-11-26 xy6：车压中线时
+    # -0.715 放行、正确居中时 +0.159 判为逆行，即由它造成）。
+    #
+    # 弧长不足时同理：那条残段仍是真路，只是短到 projection 会饱和，
+    # 量出来的数不是横向偏移而是"到末端的距离"。side_limit 也置 None，
+    # 与 has_nav_route=False 时的发布一致："门没有参与"，不是"限值是 0"。
     meta = {
+        # None（不是 0.0）：0.0 会被读成"压在道路中心线上"。
         "lane_side_off_m": (None if side_off is None
                             else round(float(side_off), 3)),
-        "lane_side_limit_m": float(side_limit),
+        # None：这一帧侧向门没有参与，不是"限值是 0"。
+        "lane_side_limit_m": (None if side_limit is None
+                              else float(side_limit)),
         # 配对到底产出了什么：车道宽的配对是"一条车道"，路宽的配对是"整条路"。
         "pair_width_m": (round(float(getattr(lane_frame, "width", 0.0)
                                      or 0.0), 2)
@@ -674,7 +781,8 @@ def _lane_gate_verdict(*, lane_frame, lane_ref, route_ref, pos, heading,
             max_turn_deg=LANE_ROUTE_TURN_MAX_DEG):
         rejected = True
         corner_bad = True
-    elif not lane_side_ok(lane_ref, route_ref, pos, left_max_m=side_limit):
+    elif measurable and not lane_side_ok(
+            lane_ref, route_ref, pos, left_max_m=side_limit):
         rejected = True
         side_bad = True
     reason = ("side" if side_bad
@@ -954,60 +1062,13 @@ def _publishes_hard_boundaries(lane_frame, lane_src_sel, map_lane,
         or (divider is not None and lane_src_sel == SRC_SENSOR))
 
 
-def select_lane_reference(
-    *,
-    lane_frame,
-    pos,
-    heading: float,
-    route_ref=None,
-    has_nav_route: bool = False,
-    map_lane_override=None,
-    grid=None,
-    lane_mode: str = "map",
-    strict_sensor: bool = False,
-    lane_consistency_m: float = 1.5,
-    lane_consistency_sensor_m: float = 2.5,
-    map_lane_width_m: float = LANE_WIDTH_DEFAULT_M,
-    corridor_fallback: bool = False,
-    corridor_max_width_m: float = CORRIDOR_LANE_MAX_WIDTH_M,
-    paved_ref=None,
-    paved_fallback: bool = False,
-    warn=None,
-    prev_ref=None,
-    corridor=None,
-    markings=None,
-    tick_id: int = 0,
-) -> LaneReference:
-    """Decide which lane geometry may steer the car this tick.
+def _seed_sensor_lane(lane_frame) -> tuple:
+    """Seed the sensor centre and (paired only) its hard boundaries.
 
-    Order of trust (strongest first):
-
-    1. a PAIRED sensor lane (vision markings / LiDAR corridor / fusion)
-       that passes the heading, corner and side gates;
-    2. a trusted SINGLE painted boundary, whose missing side is inferred
-       from the painted-line lane-width contract - strict mode's
-       perception-only fallback;
-    3. the PAVED BOUNDARY (``paved_ref``, from the soil-stripped road
-       mask): a road with no usable marking at all.  AGENTS.md
-       「驾驶约束」 fixes the order marking >> pavement edge = guardrail =
-       fence, so this ranks below 1/2 and above every map-based level;
-    4. the map-prior own lane built from the nav route - **legacy
-       non-strict mode only**;
-    5. the BEV drivable-space centre - a whole-road centre used only when
-       there is no nav route at all (probes / unit stubs), never in
-       strict mode.
-
-    Strict mode (``lane_mode == "sensor"`` and ``strict_sensor``) stops at
-    (1)-(3): no map geometry is even built, and a tick with none of them
-    returns ``src = "perception-unavailable"`` with no centre at all, so
-    the caller can only fail closed.
+    2026-11-11 从 ``select_lane_reference`` 原样搬出。A single-edge mirror
+    is not a physical edge the no-cross rule may enforce, so the boundaries
+    are taken only from a REAL two-sided detection.
     """
-    strict_lane = bool(lane_mode == "sensor" and strict_sensor)
-    map_lane = None if strict_lane else map_lane_override
-
-    # Sensor lane seeding: the frame's own centre and (only for a REAL
-    # two-sided detection) its hard boundaries.  A single-edge mirror is
-    # not a physical edge the no-cross rule may enforce.
     sensor_paired = bool(lane_frame is not None
                          and getattr(lane_frame, "paired", False))
     lane_ref = None
@@ -1022,31 +1083,40 @@ def select_lane_reference(
             lane_left = getattr(lane_frame, "left", None)
             lane_right = getattr(lane_frame, "right", None)
             lane_width = float(getattr(lane_frame, "width", 0.0) or 0.0)
+    return sensor_paired, lane_ref, lane_left, lane_right, lane_width
 
-    # Map-prior own-lane fallback: when NO sensor lane could be paired
-    # this frame, derive the ego lane from the nav route - half a lane
-    # width RIGHT of the road centreline (right-hand traffic), with the
-    # centreline as the hard left boundary and the road's right edge as
-    # the hard right boundary.  Without this the planner tracked the road
-    # CENTRE line whenever ``lane_paired=0`` (town runs 2026-08-22:
-    # g8/g10/g12 rode the centre line end to end, and the no-cross rule
-    # had no boundaries to enforce).  The road-graph route starts at the
-    # nearest road node, so it also anchors the car's own lane even when
-    # the ego has drifted off the A* polyline.
-    #
-    # Built whenever a nav route exists: it is both the fallback for a
-    # missing sensor lane AND the override when a sensor lane heads into
-    # a different road at a junction (heading gate below).  A caller may
-    # supply ``map_lane_override`` (real road-edge own-lane window from
-    # map_lane_edges); when absent the synthetic map lane is built.
-    if has_nav_route and map_lane is None and not strict_lane:
-        try:
-            from beamng_autopilot.planning.local_route import map_lane_local
-            map_lane = map_lane_local(route_ref, pos, heading)
-        except Exception as exc:
-            map_lane = None
-            _warn(warn, "map_lane_local", f"map-lane builder failed: {exc}")
 
+def _build_map_lane(route_ref, pos, heading, warn):
+    """Build the map-prior own lane from the nav route, or None.
+
+    2026-11-11 从 ``select_lane_reference`` 原样搬出。The builder lives in
+    ``planning.local_route`` and is imported lazily; a failure must degrade
+    to "no map lane", never to an exception out of the reference selector.
+    """
+    try:
+        from beamng_autopilot.planning.local_route import map_lane_local
+        return map_lane_local(route_ref, pos, heading)
+    except Exception as exc:
+        _warn(warn, "map_lane_local", f"map-lane builder failed: {exc}")
+        return None
+
+
+def _gate_lane_candidate(
+    lane_frame, *, lane_ref, sensor_paired, lane_left, lane_right,
+    lane_width, route_ref, pos, heading, lane_mode: str,
+    strict_lane: bool, map_lane, warn, has_nav_route: bool = True,
+) -> tuple:
+    """Run the heading/corner/side gate; a rejected lane loses ALL geometry.
+
+    2026-11-11 从 ``select_lane_reference`` 原样搬出。Rejecting only the
+    centre would leave a possibly-wrong hard edge in the no-cross rule, so
+    the centre and both boundaries are dropped together.
+
+    ``has_nav_route`` is forwarded to :func:`_lane_gate_verdict`, which
+    skips the side gate when the route is the synthetic straight line
+    ``fsd_stack`` substitutes for a missing nav route.  It defaults to
+    True so any caller that does not know about it keeps the full gate.
+    """
     # Heading gate: a PAIRED sensor lane is only trustworthy when its
     # near-ahead direction agrees with the nav route (or the ego
     # heading).  At a junction the vision/LiDAR pairing can lock onto a
@@ -1072,16 +1142,12 @@ def select_lane_reference(
     lane_rejected = False
     reject_reason = None
     gate_meta: dict = {}
-    # Divider fallback state (strict mode only; declared here so the
-    # boundary/meta assembly below can read it on every path).
-    _divider = None
-    _divider_dbg: dict = {}
     if lane_frame is not None and (map_lane is not None or strict_lane):
         try:
             verdict = _lane_gate_verdict(
                 lane_frame=lane_frame, lane_ref=lane_ref, route_ref=route_ref,
                 pos=pos, heading=heading, lane_mode=lane_mode,
-                strict_lane=strict_lane)
+                strict_lane=strict_lane, has_nav_route=has_nav_route)
             gate_meta = verdict["meta"]
             if verdict["rejected"]:
                 lane_rejected = True
@@ -1095,7 +1161,22 @@ def select_lane_reference(
                 lane_width = 0.0
         except Exception as exc:
             _warn(warn, "lane_gates", f"lane gate checks failed: {exc}")
+    return (lane_rejected, reject_reason, gate_meta, sensor_paired,
+            lane_ref, lane_left, lane_right, lane_width)
 
+
+def _map_prior_reference(
+    map_lane, *, lane_ref, lane_left, lane_right, lane_width,
+    sensor_paired, lane_mode, strict_lane: bool, pos, lane_consistency_m,
+    lane_consistency_sensor_m, map_lane_width_m, warn,
+) -> tuple:
+    """Pick the map-prior own lane (or keep the paired sensor centre).
+
+    2026-11-11 从 ``select_lane_reference`` 原样搬出。``auto`` /
+    ``sensor`` keep the MAP boundaries as the hard guard-rail and let a
+    paired sensor centre lead only when it agrees laterally with the map
+    lane; ``map`` mode never trusts an unpaired whole-road centre.
+    """
     lane_src_sel = ""
     src_published = False
     if map_lane is not None and not strict_lane:
@@ -1157,6 +1238,217 @@ def select_lane_reference(
             # map-prior lane width otherwise.
             lane_width = _lane_width_from_map_edges(
                 ml, mr, default_m=map_lane_width_m, warn=warn)
+    return (lane_ref, lane_left, lane_right, lane_width, lane_src_sel,
+            src_published)
+
+
+def _strict_perception_reference(
+    lane_frame, *, lane_ref, lane_left, lane_right, lane_width,
+    sensor_paired, markings, pos, heading, route_ref, grid,
+    paved_fallback, paved_ref, corridor_fallback, corridor_max_width_m,
+    gate_meta, map_lane, warn,
+) -> tuple:
+    """Perception-only lane selection for strict sensor mode.
+
+    2026-11-11 从 ``select_lane_reference`` 原样搬出。Order: paired sensor
+    lane -> trusted single painted boundary -> painted divider -> observed
+    pavement boundary -> flag-gated corridor fallback.  Everything else
+    fails closed with no centre.  The on-pavement gate can only withdraw.
+    """
+    _divider = None
+    _divider_dbg: dict = {}
+    _single_vision = _trusted_single_paint(
+        lane_frame, lane_ref, sensor_paired=sensor_paired)
+    # Painted-divider fallback: the car stands on (or beside) the road
+    # centreline, so every whole-road read is refused by the side gate
+    # and a strict car could never leave the line it is stuck on.  A
+    # long solid/dashed marking ON the route is the divider; the own
+    # lane is half a lane to its right, and that centre must itself
+    # pass the side gate and land on observed drivable pavement.
+    if not (sensor_paired and lane_ref is not None and len(lane_ref) >= 3) \
+            and not _single_vision:
+        _divider, _divider_dbg = _divider_lane(
+            markings, pos, heading, route_ref, grid,
+            debug=_divider_dbg)
+        if _divider is not None:
+            lane_ref = _divider[0]
+            lane_left = _divider[1]
+            lane_width = float(LANE_WIDTH_DEFAULT_M)
+    # On-pavement gate for EVERY accepted perception lane.  The side
+    # gate answers "which side of the road" but says nothing about
+    # whether the geometry is on the road at all: measured 2026-09-21
+    # a paired vision lane of width 5.24 m was accepted with its
+    # centre 4.22 m right of the road centre - past the right edge of
+    # a ~7 m road - which would have steered the car onto the
+    # shoulder.  The centre must lie where the sensors OBSERVED
+    # drivable surface.  No grid / no observed evidence abstains
+    # (recorded), and the check can only withdraw.
+    _drv_detail: dict = {}
+    _drv_frac, _drv_n = _drivable_fraction(
+        lane_ref, grid, pos=pos, detail=_drv_detail,
+        ignore_obstacle=LANE_PAVEMENT_GATE_NO_OCC)
+    _drv_checked = bool(_drv_n >= 3)
+    if _drv_checked and _drv_frac < DIVIDER_DRIVABLE_MIN_FRAC:
+        _warn(warn, "lane_off_drivable",
+              f"sensor lane centre off observed pavement "
+              f"(frac={_drv_frac:.2f}, n={_drv_n})")
+        sensor_paired = False
+        lane_ref = None
+        lane_left = None
+        lane_right = None
+        lane_width = 0.0
+        gate_meta["lane_drivable"] = {
+            "frac": round(float(_drv_frac), 3), "n": int(_drv_n),
+            "reason": "centre off observed pavement",
+            **_drv_detail}
+        # The revocation must kill the pre-gate booleans too.  Both
+        # single-edge and divider fallbacks below re-publish the SAME
+        # frame's geometry, so leaving them set re-labelled a revoked
+        # candidate as ``sensor`` with an empty centre (plan §2.2-B,
+        # §3.3-2: never restore a source from a cached pre-veto flag).
+        _single_vision = False
+        _divider = None
+    elif lane_ref is not None:
+        gate_meta["lane_drivable"] = {
+            "frac": (round(float(_drv_frac), 3) if _drv_checked else None),
+            "n": int(_drv_n),
+            "reason": ("" if _drv_checked
+                       else "not enough observed samples"),
+            **_drv_detail}
+    if sensor_paired and lane_ref is not None and len(lane_ref) >= 3:
+        lane_src_sel = SRC_SENSOR
+    elif _single_vision:
+        lane_src_sel = SRC_SENSOR
+        lane_left = getattr(lane_frame, "left", None)
+        lane_right = getattr(lane_frame, "right", None)
+        lane_width = float(getattr(lane_frame, "width", 0.0) or 0.0)
+    elif _divider is not None:
+        lane_src_sel = SRC_SENSOR
+        lane_right = None
+    elif _paved_boundary_usable(paved_fallback, paved_ref):
+        # NO usable marking on a road that IS paved: the pavement
+        # boundary is the authority (AGENTS.md「驾驶约束」: 标线 >>
+        # 路面边界 = 护墙 = 围栏).  Its edges are published as the
+        # tick's HARD boundaries, which is what keeps the car on the
+        # pavement ("禁止将车辆驾驶到土和草上").
+        lane_ref, lane_left, lane_right, lane_width = \
+            _paved_geometry(paved_ref)
+        lane_src_sel = SRC_PAVED
+    else:
+        lane_ref = None
+        lane_left = None
+        lane_right = None
+        lane_width = 0.0
+        lane_src_sel = SRC_UNAVAILABLE
+        map_lane = None
+        # Pairing-free PERCEPTION fallback, flag-gated (default OFF):
+        # on a two-lane road the free corridor's right edge + half a
+        # lane IS the ego-lane centre - sensor-derived, never map.
+        # Roads wider than the validated gate abstain, so strict mode
+        # still fails closed exactly where the assumption breaks.
+        if corridor_fallback and grid is not None:
+            _corridor = bev_corridor_lane_center(
+                grid, pos, heading, max_width_m=corridor_max_width_m)
+            if _corridor is not None and len(_corridor) >= 3:
+                lane_ref = _corridor
+                lane_src_sel = SRC_CORRIDOR
+    if lane_src_sel in (SRC_SENSOR, SRC_PAVED):
+        map_lane = None
+    src_published = True
+    return (lane_ref, lane_left, lane_right, lane_width, lane_src_sel,
+            src_published, map_lane, _divider, _divider_dbg)
+
+
+def select_lane_reference(
+    *,
+    lane_frame,
+    pos,
+    heading: float,
+    route_ref=None,
+    has_nav_route: bool = False,
+    map_lane_override=None,
+    grid=None,
+    lane_mode: str = "map",
+    strict_sensor: bool = False,
+    lane_consistency_m: float = 1.5,
+    lane_consistency_sensor_m: float = 2.5,
+    map_lane_width_m: float = LANE_WIDTH_DEFAULT_M,
+    corridor_fallback: bool = False,
+    corridor_max_width_m: float = CORRIDOR_LANE_MAX_WIDTH_M,
+    paved_ref=None,
+    paved_fallback: bool = False,
+    warn=None,
+    prev_ref=None,
+    corridor=None,
+    markings=None,
+    tick_id: int = 0,
+) -> LaneReference:
+    """Decide which lane geometry may steer the car this tick.
+
+    Order of trust (strongest first):
+
+    1. a PAIRED sensor lane (vision markings / LiDAR corridor / fusion)
+       that passes the heading, corner and side gates;
+    2. a trusted SINGLE painted boundary, whose missing side is inferred
+       from the painted-line lane-width contract - strict mode's
+       perception-only fallback;
+    3. the PAVED BOUNDARY (``paved_ref``, from the soil-stripped road
+       mask): a road with no usable marking at all.  AGENTS.md
+       「驾驶约束」 fixes the order marking >> pavement edge = guardrail =
+       fence, so this ranks below 1/2 and above every map-based level;
+    4. the map-prior own lane built from the nav route - **legacy
+       non-strict mode only**;
+    5. the BEV drivable-space centre - a whole-road centre used only when
+       there is no nav route at all (probes / unit stubs), never in
+       strict mode.
+
+    Strict mode (``lane_mode == "sensor"`` and ``strict_sensor``) stops at
+    (1)-(3): no map geometry is even built, and a tick with none of them
+    returns ``src = "perception-unavailable"`` with no centre at all, so
+    the caller can only fail closed.
+    """
+    strict_lane = bool(lane_mode == "sensor" and strict_sensor)
+    map_lane = None if strict_lane else map_lane_override
+
+    (sensor_paired, lane_ref, lane_left, lane_right,
+     lane_width) = _seed_sensor_lane(lane_frame)
+
+    # Map-prior own-lane fallback: when NO sensor lane could be paired
+    # this frame, derive the ego lane from the nav route - half a lane
+    # width RIGHT of the road centreline (right-hand traffic), with the
+    # centreline as the hard left boundary and the road's right edge as
+    # the hard right boundary.  Without this the planner tracked the road
+    # CENTRE line whenever ``lane_paired=0`` (town runs 2026-08-22:
+    # g8/g10/g12 rode the centre line end to end, and the no-cross rule
+    # had no boundaries to enforce).  The road-graph route starts at the
+    # nearest road node, so it also anchors the car's own lane even when
+    # the ego has drifted off the A* polyline.
+    #
+    # Built whenever a nav route exists: it is both the fallback for a
+    # missing sensor lane AND the override when a sensor lane heads into
+    # a different road at a junction (heading gate below).  A caller may
+    # supply ``map_lane_override`` (real road-edge own-lane window from
+    # map_lane_edges); when absent the synthetic map lane is built.
+    if has_nav_route and map_lane is None and not strict_lane:
+        map_lane = _build_map_lane(route_ref, pos, heading, warn)
+
+    (lane_rejected, reject_reason, gate_meta, sensor_paired, lane_ref,
+     lane_left, lane_right, lane_width) = _gate_lane_candidate(
+        lane_frame, lane_ref=lane_ref, sensor_paired=sensor_paired,
+        lane_left=lane_left, lane_right=lane_right, lane_width=lane_width,
+        route_ref=route_ref, pos=pos, heading=heading, lane_mode=lane_mode,
+        has_nav_route=has_nav_route, strict_lane=strict_lane,
+        map_lane=map_lane, warn=warn)
+
+    (lane_ref, lane_left, lane_right, lane_width, lane_src_sel,
+     src_published) = _map_prior_reference(
+        map_lane, lane_ref=lane_ref, lane_left=lane_left,
+        lane_right=lane_right, lane_width=lane_width,
+        sensor_paired=sensor_paired, lane_mode=lane_mode,
+        strict_lane=strict_lane, pos=pos,
+        lane_consistency_m=lane_consistency_m,
+        lane_consistency_sensor_m=lane_consistency_sensor_m,
+        map_lane_width_m=map_lane_width_m, warn=warn)
 
     # FSD realism (strict sensor): the lane-keep reference and hard
     # boundaries must come from PERCEPTION only (docs/fsd_realism.md §4).
@@ -1164,105 +1456,22 @@ def select_lane_reference(
     # boundary is also a perception lane: the missing side is inferred
     # from the painted-line lane-width contract, never from the map.
     # Ambiguous/no-vision reads still stop.
+    # Divider fallback state (strict mode only; declared here so the
+    # boundary/meta assembly below can read it on every path).
+    _divider = None
+    _divider_dbg: dict = {}
     if strict_lane:
-        _single_vision = _trusted_single_paint(
-            lane_frame, lane_ref, sensor_paired=sensor_paired)
-        # Painted-divider fallback: the car stands on (or beside) the road
-        # centreline, so every whole-road read is refused by the side gate
-        # and a strict car could never leave the line it is stuck on.  A
-        # long solid/dashed marking ON the route is the divider; the own
-        # lane is half a lane to its right, and that centre must itself
-        # pass the side gate and land on observed drivable pavement.
-        if not (sensor_paired and lane_ref is not None and len(lane_ref) >= 3) \
-                and not _single_vision:
-            _divider, _divider_dbg = _divider_lane(
-                markings, pos, heading, route_ref, grid,
-                debug=_divider_dbg)
-            if _divider is not None:
-                lane_ref = _divider[0]
-                lane_left = _divider[1]
-                lane_width = float(LANE_WIDTH_DEFAULT_M)
-        # On-pavement gate for EVERY accepted perception lane.  The side
-        # gate answers "which side of the road" but says nothing about
-        # whether the geometry is on the road at all: measured 2026-09-21
-        # a paired vision lane of width 5.24 m was accepted with its
-        # centre 4.22 m right of the road centre - past the right edge of
-        # a ~7 m road - which would have steered the car onto the
-        # shoulder.  The centre must lie where the sensors OBSERVED
-        # drivable surface.  No grid / no observed evidence abstains
-        # (recorded), and the check can only withdraw.
-        _drv_detail: dict = {}
-        _drv_frac, _drv_n = _drivable_fraction(
-            lane_ref, grid, pos=pos, detail=_drv_detail,
-            ignore_obstacle=LANE_PAVEMENT_GATE_NO_OCC)
-        _drv_checked = bool(_drv_n >= 3)
-        if _drv_checked and _drv_frac < DIVIDER_DRIVABLE_MIN_FRAC:
-            _warn(warn, "lane_off_drivable",
-                  f"sensor lane centre off observed pavement "
-                  f"(frac={_drv_frac:.2f}, n={_drv_n})")
-            sensor_paired = False
-            lane_ref = None
-            lane_left = None
-            lane_right = None
-            lane_width = 0.0
-            gate_meta["lane_drivable"] = {
-                "frac": round(float(_drv_frac), 3), "n": int(_drv_n),
-                "reason": "centre off observed pavement",
-                **_drv_detail}
-            # The revocation must kill the pre-gate booleans too.  Both
-            # single-edge and divider fallbacks below re-publish the SAME
-            # frame's geometry, so leaving them set re-labelled a revoked
-            # candidate as ``sensor`` with an empty centre (plan §2.2-B,
-            # §3.3-2: never restore a source from a cached pre-veto flag).
-            _single_vision = False
-            _divider = None
-        elif lane_ref is not None:
-            gate_meta["lane_drivable"] = {
-                "frac": (round(float(_drv_frac), 3) if _drv_checked else None),
-                "n": int(_drv_n),
-                "reason": ("" if _drv_checked
-                           else "not enough observed samples"),
-                **_drv_detail}
-        if sensor_paired and lane_ref is not None and len(lane_ref) >= 3:
-            lane_src_sel = SRC_SENSOR
-        elif _single_vision:
-            lane_src_sel = SRC_SENSOR
-            lane_left = getattr(lane_frame, "left", None)
-            lane_right = getattr(lane_frame, "right", None)
-            lane_width = float(getattr(lane_frame, "width", 0.0) or 0.0)
-        elif _divider is not None:
-            lane_src_sel = SRC_SENSOR
-            lane_right = None
-        elif _paved_boundary_usable(paved_fallback, paved_ref):
-            # NO usable marking on a road that IS paved: the pavement
-            # boundary is the authority (AGENTS.md「驾驶约束」: 标线 >>
-            # 路面边界 = 护墙 = 围栏).  Its edges are published as the
-            # tick's HARD boundaries, which is what keeps the car on the
-            # pavement ("禁止将车辆驾驶到土和草上").
-            lane_ref, lane_left, lane_right, lane_width = \
-                _paved_geometry(paved_ref)
-            lane_src_sel = SRC_PAVED
-        else:
-            lane_ref = None
-            lane_left = None
-            lane_right = None
-            lane_width = 0.0
-            lane_src_sel = SRC_UNAVAILABLE
-            map_lane = None
-            # Pairing-free PERCEPTION fallback, flag-gated (default OFF):
-            # on a two-lane road the free corridor's right edge + half a
-            # lane IS the ego-lane centre - sensor-derived, never map.
-            # Roads wider than the validated gate abstain, so strict mode
-            # still fails closed exactly where the assumption breaks.
-            if corridor_fallback and grid is not None:
-                _corridor = bev_corridor_lane_center(
-                    grid, pos, heading, max_width_m=corridor_max_width_m)
-                if _corridor is not None and len(_corridor) >= 3:
-                    lane_ref = _corridor
-                    lane_src_sel = SRC_CORRIDOR
-        if lane_src_sel in (SRC_SENSOR, SRC_PAVED):
-            map_lane = None
-        src_published = True
+        (lane_ref, lane_left, lane_right, lane_width, lane_src_sel,
+         src_published, map_lane, _divider,
+         _divider_dbg) = _strict_perception_reference(
+            lane_frame, lane_ref=lane_ref, lane_left=lane_left,
+            lane_right=lane_right, lane_width=lane_width,
+            sensor_paired=sensor_paired, markings=markings, pos=pos,
+            heading=heading, route_ref=route_ref, grid=grid,
+            paved_fallback=paved_fallback, paved_ref=paved_ref,
+            corridor_fallback=corridor_fallback,
+            corridor_max_width_m=corridor_max_width_m,
+            gate_meta=gate_meta, map_lane=map_lane, warn=warn)
 
     # BEV drivable-space fallback when there is NO nav route to derive a
     # map-prior own lane from (standalone probes / unit stubs): the
@@ -1302,17 +1511,11 @@ def select_lane_reference(
         lane_width = 0.0
         map_lane = None
     ref_out = LaneReference(
-        center=center,
-        left=lane_left,
-        right=lane_right,
-        width=float(lane_width),
-        src=lane_src_sel,
-        src_published=src_published,
-        map_lane=map_lane,
-        rejected=lane_rejected,
-        reject_reason=reject_reason,
-        strict=strict_lane,
-        boundaries=boundaries,
+        center=center, left=lane_left, right=lane_right,
+        width=float(lane_width), src=lane_src_sel,
+        src_published=src_published, map_lane=map_lane,
+        rejected=lane_rejected, reject_reason=reject_reason,
+        strict=strict_lane, boundaries=boundaries,
         frame_used=bool(lane_frame is not None),
         # Evidence provenance, read from the frame that was actually
         # accepted (plan §3.3-6): ``paired`` alone is not enough - the
