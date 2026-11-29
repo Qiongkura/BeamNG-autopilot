@@ -90,20 +90,18 @@ class SemanticHead:
             self.lane_detector = LaneDetector()
         return self.lane_detector
 
-    def run(self, ctx: FrameContext) -> TaskOutput:
-        started = time.perf_counter()
-        out = TaskOutput()
-        stage_ms = {name: None for name in (
-            "prediction", "yellow", "probability_gate", "evidence",
-            "markings", "classification", "total")}
-        out.meta["semantic_ms"] = stage_ms
+    def _predict_masks(self, ctx, out, stage_ms) -> tuple:
+        """Run the segmenter and return (road, line, probs, ok, model).
+
+        A missing model / inference error degrades to "no line pixels",
+        which is the same state the planner treats as "no sensor lane".
+        """
         h, w = ctx.frame_rgb.shape[:2]
         road = np.ones((h, w), dtype=bool)
         line = np.zeros((h, w), dtype=bool)
-        markings: list = []
-        prediction_ok = False
-        _prob_maps = None
         seg = None
+        _prob_maps = None
+        prediction_ok = False
         _road_timing_before = _line_timing_before = None
         _line_ran = False
         stage_t = time.perf_counter()
@@ -146,6 +144,10 @@ class SemanticHead:
                         "preprocess", "inference_decode", "postprocess",
                         "probabilities", "total")}
             out.meta["segmentation_ms"] = details
+        return road, line, _prob_maps, prediction_ok, seg
+
+    def _fuse_yellow(self, ctx, out, line, prediction_ok, stage_ms) -> tuple:
+        """Union the HSV yellow prior into the learned line mask."""
         raw_line = line
         out.meta["line_pixels_raw"] = int(np.count_nonzero(raw_line))
         # US yellow centre paint: UNet is white-line biased; union the HSV
@@ -167,7 +169,12 @@ class SemanticHead:
                 stage_ms["yellow"] = (time.perf_counter() - stage_t) * 1000.0
         out.meta["line_pixels_yellow"] = int(
             np.count_nonzero(line) - np.count_nonzero(raw_line))
-        if _prob_maps is not None:
+        return line, raw_line, _yellow_prior
+
+    def _gate_probabilities(self, ctx, out, line, prob_maps, yellow_prior,
+                            stage_ms) -> np.ndarray:
+        """Apply the flat / zoned probability gate to the line mask."""
+        if prob_maps is not None:
             stage_t = time.perf_counter()
             # Dual probability gate (plan E1) - or its per-zone form (plan
             # E2) when that switch is on.  Either way a line pixel must
@@ -190,7 +197,7 @@ class SemanticHead:
                             _support = None
                     from ..seg_zones import gate_masks_zoned
                     _road_g, _line_g, _zstats = gate_masks_zoned(
-                        _prob_maps, extra_line=_yellow_prior,
+                        prob_maps, extra_line=yellow_prior,
                         history_support=_support)
                     line = line & _line_g
                     out.meta["seg_gate_zones"] = _zstats.digest()
@@ -198,7 +205,7 @@ class SemanticHead:
                 else:
                     from ..seg_probs import gate_masks
                     _road_g, _line_g, _gate_stats = gate_masks(
-                        _prob_maps, extra_line=_yellow_prior)
+                        prob_maps, extra_line=yellow_prior)
                     line = line & _line_g
                     out.meta["seg_gate"] = _gate_stats.digest()
                     out.meta["seg_gate_mode"] = "flat"
@@ -207,6 +214,11 @@ class SemanticHead:
             finally:
                 stage_ms["probability_gate"] = (
                     time.perf_counter() - stage_t) * 1000.0
+        return line
+
+    def _fuse_evidence(self, ctx, out, line, yellow_prior, prediction_ok,
+                       stage_ms) -> np.ndarray:
+        """Fuse temporal evidence into the line mask (front camera only)."""
         if prediction_ok and self.enable_evidence and ctx.role == "front_main":
             stage_t = time.perf_counter()
             try:
@@ -236,7 +248,7 @@ class SemanticHead:
                         source_id=str(getattr(ctx, "role", "") or "unknown"),
                         source_seq=getattr(ctx, "seq", None),
                         capture_t=getattr(ctx, "timestamp", None),
-                        yellow_mask=_yellow_prior)
+                        yellow_mask=yellow_prior)
                     out.meta["line_evidence"] = dict(_ev_info)
                 else:
                     line = self._evidence.fuse(
@@ -248,12 +260,12 @@ class SemanticHead:
                 out.meta.setdefault("line_errors", {})["evidence"] = str(exc)
             finally:
                 stage_ms["evidence"] = (time.perf_counter() - stage_t) * 1000.0
-        out.meta["line_pixels_added"] = int(np.count_nonzero(line & ~raw_line))
-        out.masks["road"] = road
-        out.masks["line"] = line
-        out.masks["offroad"] = ~road
-        # Lane markings in world space (only meaningful on the front
-        # camera; other roles leave this empty).
+        return line
+
+    def _detect_markings(self, ctx, out, seg, line, road,
+                         prediction_ok, stage_ms) -> list:
+        """Extract world-space lane markings (learned mask + classic CV)."""
+        markings: list = []
         if ctx.role == "front_main":
             stage_t = time.perf_counter()
             if prediction_ok:
@@ -340,6 +352,10 @@ class SemanticHead:
                 except Exception:
                     markings = []
             stage_ms["markings"] = (time.perf_counter() - stage_t) * 1000.0
+        return markings
+
+    def _classify_markings(self, ctx, out, markings, road, stage_ms) -> list:
+        """Label marking classes and drop roadside artifacts."""
         if MARK_CLASS_ENABLED and markings:
             stage_t = time.perf_counter()
             # Plan E5: refine every candidate's class and keep the classes
@@ -406,11 +422,10 @@ class SemanticHead:
             finally:
                 stage_ms["classification"] = (
                     time.perf_counter() - stage_t) * 1000.0
-        # 候选集的**最后一步**：v7 同侧近邻合并的**补齐**（默认关，单因子开关）。
-        # 实测（2026-10-04）：生产合并跑在 detect_lines 里，而黄臂补候选/经典回退
-        # 发生在那之后——最终候选集里仍剩 36 对同侧 |Δlat| < 1.0 m 的重复
-        # （半径 1.0 本就该并掉）。开关 BEAMNG_LINE_MERGE_FINAL=1 时在最终集合上
-        # 再跑一次同一个合并（同一半径、同一参考无关规则），默认 "0" = 现行为。
+        return markings
+
+    def _finalize_markings(self, ctx, out, markings) -> list:
+        """Optional final merge + lateral scope over the finished candidates."""
         from .. import line_scope
         if line_scope.merge_final_enabled() and markings:
             try:
@@ -437,6 +452,33 @@ class SemanticHead:
         except Exception as _lse:                             # noqa: BLE001
             out.meta.setdefault("line_errors", {})[
                 "lat_scope"] = str(_lse)
+        return markings
+
+    def run(self, ctx: FrameContext) -> TaskOutput:
+        started = time.perf_counter()
+        out = TaskOutput()
+        stage_ms = {name: None for name in (
+            "prediction", "yellow", "probability_gate", "evidence",
+            "markings", "classification", "total")}
+        out.meta["semantic_ms"] = stage_ms
+        road, line, prob_maps, prediction_ok, seg = self._predict_masks(
+            ctx, out, stage_ms)
+        line, raw_line, yellow_prior = self._fuse_yellow(
+            ctx, out, line, prediction_ok, stage_ms)
+        line = self._gate_probabilities(
+            ctx, out, line, prob_maps, yellow_prior, stage_ms)
+        line = self._fuse_evidence(
+            ctx, out, line, yellow_prior, prediction_ok, stage_ms)
+        out.meta["line_pixels_added"] = int(
+            np.count_nonzero(line & ~raw_line))
+        out.masks["road"] = road
+        out.masks["line"] = line
+        out.masks["offroad"] = ~road
+        markings = self._detect_markings(
+            ctx, out, seg, line, road, prediction_ok, stage_ms)
+        markings = self._classify_markings(
+            ctx, out, markings, road, stage_ms)
+        markings = self._finalize_markings(ctx, out, markings)
         out.meta["markings"] = markings
         stage_ms["total"] = (time.perf_counter() - started) * 1000.0
         return out

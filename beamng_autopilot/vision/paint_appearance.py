@@ -35,26 +35,49 @@ LINE_YELLOW_B_MAX = 130
 LINE_YELLOW_RB_MIN = 90
 #: 黄漆：|r-g| 上限（排除橙色/棕色）
 LINE_YELLOW_RG_MAX_DIFF = 45
+#: 低光相对判据（预注册 T16_APPEARANCE_GATE_LOWLIGHT_PREREG）：漆线亮度
+#: 相对**路面亮度中位**的倍数下限。绝对下限 185 是白天标定的，低光下真值
+#: 漆线 mx p50 只有 107–122（夜间/黄昏/黎明），绝对判据通过率 0.000。
+#: k=1.20 由 S8 扫描选定（低光召回仍 ≥0.95 的最大 k）。
+LINE_REL_K = 1.20
+#: 参考亮度下限：路面掩码几乎不存在/全黑时相对判据没有比较基准，不启用。
+LINE_REL_MIN_REF = 20.0
 
 
-def paint_like_mask(rgb) -> np.ndarray:
+def _white_struct(mx, mn, r, b) -> np.ndarray:
+    """白/暖白的结构条件（与亮度无关）：近中性或明显偏暖。"""
+    return ((mx - mn) <= LINE_WHITE_CHROMA) | ((r - b) >= LINE_WARM_WHITE_RB)
+
+
+def _rel_white(mx, mn, r, b, reference_mx, rel_k) -> np.ndarray:
+    """低光相对判据：比**路面亮度中位**亮 ``rel_k`` 倍就算漆（结构同上）。
+
+    参考亮度缺失/低于 ``LINE_REL_MIN_REF`` 时不启用（无比较基准）。
+    """
+    if reference_mx is None or float(reference_mx) < LINE_REL_MIN_REF:
+        return np.zeros_like(mx, dtype=bool)
+    return ((mx >= float(rel_k) * float(reference_mx))
+            & _white_struct(mx, mn, r, b))
+
+
+def paint_like_mask(rgb, *, reference_mx: float | None = None,
+                    rel_k: float = LINE_REL_K) -> np.ndarray:
     """``HxWx3`` 图像 -> 漆面外观布尔掩码（白 / 暖白 / 黄）。
 
-    只读 RGB；不做遮挡/深度判断（那是调用方的事）。形状不对时抛
-    ``ValueError``——不静默返回全 False（那会把门变成"全删"）。
+    只读 RGB；形状不对时抛 ``ValueError``。``reference_mx``（路面亮度中位）
+    给定时额外启用低光相对判据（见 ``LINE_REL_K``）；缺省 = 只有绝对判据。
+    黄漆不参与相对判据：低光黄线没有可校准的证据（预注册 §2）。
     """
     a = np.asarray(rgb)
     if a.ndim != 3 or a.shape[2] < 3 or a.size == 0:
         raise ValueError("rgb must be a nonempty HxWx3 image")
     win = a[:, :, :3].astype(np.int16)
-    mx = win.max(axis=2)
-    mn = win.min(axis=2)
+    mx, mn = win.max(axis=2), win.min(axis=2)
     r, g, b = win[:, :, 0], win[:, :, 1], win[:, :, 2]
     white = ((mx >= LINE_WHITE_MIN)
-             & (((mx - mn) <= LINE_WHITE_CHROMA)
-                | ((r - b) >= LINE_WARM_WHITE_RB)))
+             | _rel_white(mx, mn, r, b, reference_mx, rel_k))
     yellow = ((r >= LINE_YELLOW_RG_MIN) & (g >= LINE_YELLOW_RG_MIN)
               & (b <= LINE_YELLOW_B_MAX)
               & (np.abs(r - g) <= LINE_YELLOW_RG_MAX_DIFF)
               & ((r - b) >= LINE_YELLOW_RB_MIN))
-    return white | yellow
+    return (white & _white_struct(mx, mn, r, b)) | yellow
