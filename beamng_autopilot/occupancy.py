@@ -247,30 +247,10 @@ class OccupancyGrid:
                 self.occupancy[rs, cs], 0.9)
             self.height[rs, cs] = float(z)
             return
-        x0, x1 = wx - hw, wx + hw
-        y0, y1 = wy - hh, wy + hh
-        ch, sh = math.cos(self.heading), math.sin(self.heading)
-        samples = []
-        for wx_c in (x0, (x0 + x1) / 2.0, x1):
-            for wy_c in (y0, (y0 + y1) / 2.0, y1):
-                dx = wx_c - self.origin[0]
-                dy = wy_c - self.origin[1]
-                ex = dx * ch + dy * sh
-                ey = -dx * sh + dy * ch
-                # clamp ego coords into the grid, then quantise directly
-                ex = min(max(ex, -self.extent + 1e-6),
-                         self.extent - 1e-6)
-                ey = min(max(ey, -self.extent + 1e-6),
-                         self.extent - 1e-6)
-                cell = self.ego_to_cell(ex, ey)
-                if cell is not None:
-                    samples.append(cell)
-        if not samples:
+        box = self._clipped_box_rows_cols(wx, wy, hw, hh)
+        if box is None:
             return
-        rs = [c[0] for c in samples]
-        cs = [c[1] for c in samples]
-        r0, r1 = max(0, min(rs)), min(self.n_rows - 1, max(rs))
-        c0, c1 = max(0, min(cs)), min(self.n_cols - 1, max(cs))
+        r0, r1, c0, c1 = box
         self.obstacle[r0:r1 + 1, c0:c1 + 1] = 1
         self.occupancy[r0:r1 + 1, c0:c1 + 1] = np.maximum(
             self.occupancy[r0:r1 + 1, c0:c1 + 1], 0.9)
@@ -286,6 +266,75 @@ class OccupancyGrid:
         self.height[r0:r1 + 1, c0:c1 + 1] = float(z)
 
     # ------------------------------------------------------------------
+    def _clipped_box_rows_cols(self, wx, wy, hw, hh):
+        """Row/col span an axis-aligned world box floods, or ``None``.
+
+        The ego-frame AABB is clipped to ``+/-extent`` before it is
+        quantised, so a box that reaches past the BEV still covers
+        everything it really occupies inside it.  Clipping the BOUNDS is
+        exactly equivalent to clipping each of the nine samples and taking
+        their cell bounding box (min/max commute with a monotonic clamp);
+        the original code clamped the samples one by one and got the same
+        answer for any box with an in-grid part.
+
+        What the original code also did - and must not - was clamp a box
+        with NO in-grid part, which dropped it on row 0 / column N-1.  See
+        :meth:`_box_entirely_outside` for the measured consequence.
+        """
+        x0, x1 = wx - hw, wx + hw
+        y0, y1 = wy - hh, wy + hh
+        ch, sh = math.cos(self.heading), math.sin(self.heading)
+        exs: list[float] = []
+        eys: list[float] = []
+        for wx_c in (x0, (x0 + x1) / 2.0, x1):
+            for wy_c in (y0, (y0 + y1) / 2.0, y1):
+                dx, dy = wx_c - self.origin[0], wy_c - self.origin[1]
+                exs.append(dx * ch + dy * sh)
+                eys.append(-dx * sh + dy * ch)
+        if self._box_entirely_outside(exs, eys):
+            return None
+        lim = self.extent - 1e-6
+        ex_lo, ex_hi = (min(max(min(exs), -lim), lim),
+                        min(max(max(exs), -lim), lim))
+        ey_lo, ey_hi = (min(max(min(eys), -lim), lim),
+                        min(max(max(eys), -lim), lim))
+        cells = [self.ego_to_cell(_ex, _ey)
+                 for _ex in (ex_lo, ex_hi) for _ey in (ey_lo, ey_hi)]
+        cells = [c for c in cells if c is not None]
+        if not cells:
+            return None
+        rs = [c[0] for c in cells]
+        cs = [c[1] for c in cells]
+        return (max(0, min(rs)), min(self.n_rows - 1, max(rs)),
+                max(0, min(cs)), min(self.n_cols - 1, max(cs)))
+
+    def _box_entirely_outside(self, exs, eys) -> bool:
+        """True when a footprint's ego-frame AABB misses the grid entirely.
+
+        The non-rotated branch of :meth:`mark_obstacle_region` clamps the
+        footprint into ``+/-extent`` before quantising, so that a box
+        reaching past the BEV still covers what it really occupies
+        inside.  On its own that clamp has no notion of "outside": an
+        object wholly beyond the BEV also got clamped, landing on row 0 /
+        column N-1 instead of being dropped.  Over a tick the far field
+        built a fake wall along the grid edge - on the 2026-11-29 probe
+        run 63.6% of row 0 read "occupied" against 34.0% in the interior,
+        and a box at 20-25 m stamped three edge cells (``row0=0.15`` for
+        a single box, ``row0=0.47`` for a tree-field sweep).
+
+        That fake wall is not cosmetic: the planner's body-collision cost
+        puts a pose inside it at 0.95 of a 5.0 collision weight, so a
+        lane-following candidate (26 m long) lost to a 6 m straight arc
+        and the car drifted while the commanded steering sat at exactly
+        0.0 - the "left drift, recentre, left drift" the driver reported.
+
+        Only a box with a genuinely in-grid part may reach the clamp, so
+        the straddling case keeps the half inside.  Strict comparison on
+        purpose: a box touching the boundary exactly is still inside.
+        """
+        return (max(exs) <= -self.extent or min(exs) >= self.extent
+                or max(eys) <= -self.extent or min(eys) >= self.extent)
+
     def query_path_cost(self, path_xy) -> float:
         """Sum of occupancy along a world-space path (mean cell occupancy).
 
