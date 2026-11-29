@@ -37,7 +37,54 @@ def local_route(pos, heading, nav_route, ahead_m: float = AHEAD_M,
     reference starts at (or within ~2 m of) the ego and extends roughly
     ``ahead_m`` along the route.  Falls back to a straight line ahead
     without a usable route.
+
+    Thin wrapper over :func:`local_route_with_flag`; this signature is
+    kept because three existing call sites (``m4_train_dqn``,
+    ``m5_lateral_scene_probe``, ``fsd_drive``'s pre-warm loop) only want
+    the geometry.
     """
+    return local_route_with_flag(pos, heading, nav_route,
+                                 ahead_m=ahead_m, back_m=back_m)[0]
+
+
+def local_route_with_flag(pos, heading, nav_route, ahead_m: float = AHEAD_M,
+                          back_m: float = BACK_M,
+                          ) -> tuple[np.ndarray, bool]:
+    """Return ``(window, is_real_route)``.
+
+    ``is_real_route`` answers ONE question, **provenance**: was the
+    returned window cut out of a real supplied route, or is it the
+    synthetic straight line ``local_route`` fabricates through the ego
+    when there is no usable ``nav_route`` at all?  It is False only in
+    that second case.
+
+    It deliberately does NOT answer "is this window long enough for the
+    lane side gate to measure against".  That is a separate question
+    (measurability) with a separate owner: ``lane.reference`` owns the
+    gate, so it owns the abstention limit too
+    (``lane.reference.MIN_SIDE_GATE_COVER_M``, with the measured sweep
+    recorded there).  Conflating the two is what stage 21 got wrong: the
+    car reaching the end of its reference produces a REAL but short
+    slice, and folding the arc-length test in here set
+    ``route_is_real=False``, which silently stopped ``map``/``auto``
+    modes from building their map-prior lane for the last 15 m - the one
+    lateral reference still available there.
+
+    Signature note: this function used to take a ``min_cover_m`` keyword.
+    It is gone on purpose, not renamed - a caller that wants the old
+    combined verdict would have to re-add a threshold parameter, which
+    the stage-22 pre-registration explicitly forbids.
+    """
+    seg, synthetic = _window_route(pos, heading, nav_route,
+                                   ahead_m=ahead_m, back_m=back_m)
+    if synthetic or len(seg) < 2:
+        return seg, False
+    return seg, True
+
+
+def _window_route(pos, heading, nav_route, ahead_m: float, back_m: float,
+                  ) -> tuple[np.ndarray, bool]:
+    """``(window, synthetic)`` - the original ``local_route`` body."""
     pos = np.asarray(pos[:2], dtype=float)
     fwd = np.array([float(np.cos(heading)), float(np.sin(heading))])
     r = np.asarray(nav_route[:, :2], dtype=float) \
@@ -89,10 +136,10 @@ def local_route(pos, heading, nav_route, ahead_m: float = AHEAD_M,
                     seg = np.vstack([pos, seg])
                 ahead = np.dot(seg - pos, fwd)
                 if len(seg) >= 4 or int((ahead > 1.0).sum()) >= 2:
-                    return seg
+                    return seg, False
     xs = np.linspace(0, ahead_m, 25)
     return np.column_stack([pos[0] + xs * np.cos(heading),
-                            pos[1] + xs * np.sin(heading)])
+                            pos[1] + xs * np.sin(heading)]), True
 
 
 LANE_WIDTH_DEFAULT_M = 3.5   # own-lane width used for the map prior
