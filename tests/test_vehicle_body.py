@@ -179,3 +179,66 @@ def test_constraints_body_gate_matches_vertex_only_on_straight_lane():
     path = np.array([[0.0, 0.0], [5.0, 0.0], [10.0, 0.0]])
     assert constraints.body_pose_crosses_lane(scene, (0.0, 0.0), 0.0) is False
     assert constraints.body_lane_cross_dist_m(scene, path) == 0.0
+
+
+#: A divider as the SENSOR delivered it (STEP4 r3 i=68, 2026-11-29):
+#: 24 of that frame's 62 vertices in delivery order, in the car frame.
+#: It is a POINT SET, so consecutive stations wander backwards.
+_SENSOR_DIVIDER = np.array([
+    (0.0000, -0.0658), (-0.0167, -0.0177), (-0.0277, 0.0140),
+    (0.0871, -0.0283), (0.0396, 0.0731), (0.1331, -0.0084),
+    (0.1769, -0.0019), (0.2128, -0.0375), (0.2251, -0.0496),
+    (0.1921, 0.1020), (0.2850, -0.0413), (0.3343, -0.0201),
+    (0.3856, 0.0019), (0.4378, 0.0890), (1.3920, -0.0622),
+    (1.5545, -0.0588), (1.6645, 0.1558), (1.8357, 0.1563),
+    (2.0221, 0.1569), (4.8849, 0.0722), (5.7240, 0.0792),
+    (6.4005, 0.0849), (7.6579, 0.0955), (8.7517, -0.0502),
+], dtype=float)
+
+
+def test_vertex_slack_never_covers_a_point_past_the_endpoint():
+    """The interior-vertex slack must not fire for a far-away point.
+
+    ``boundary_lateral`` projects onto each segment with an UNCLIPPED
+    parameter ``t``; ``tc = clip(t)`` is only used for the distance.  The
+    slack that re-enables coverage at an interior vertex (so a path
+    cutting the line at a bend is still punished) originally tested the
+    unclipped value, so ``t >= 0.98`` held for ``t = 32`` too - a corner
+    tens of metres past the end of the line.
+
+    Measured 2026-11-29 (STEP4 r3 i=68): a rear-right corner landed on a
+    segment whose extension ran 32x its own length past the endpoint and
+    was reported ``covered`` with lat=-6.547.  ``_perception_off_road_m``
+    turns that into ``road_off`` and ``body_lat_left``, which is how eight
+    frames reported the car 6 m off lane while it was stationary on
+    pavement (``painted_body_cross`` = 0 in all of them).
+    """
+    pos = np.zeros(2)
+    fwd = np.array([1.0, 0.0])
+    lft = np.array([0.0, 1.0])
+    corners = [2.2 * fwd + 0.9 * lft, 2.2 * fwd - 0.9 * lft,
+               -2.2 * fwd + 0.9 * lft, -2.2 * fwd - 0.9 * lft]
+    worst = 0.0
+    for c in corners:
+        lat, covered = vehicle_body.boundary_lateral(
+            float(c[0]), float(c[1]), _SENSOR_DIVIDER, fwd)
+        if covered:
+            worst = max(worst, abs(float(lat)))
+    # The car is beside the paint, not on it: a covered reading can only
+    # be within the body's own half-diagonal.
+    assert worst < 1.5, (
+        f"a corner reported {worst:.2f} m of covered lateral offset - "
+        f"the sensor polyline's far segments were treated as covering")
+
+
+def test_vertex_slack_still_covers_a_projection_on_a_bend():
+    """The slack must survive for what it was written for.
+
+    A path cutting the line exactly at an interior vertex has to be
+    punished, so a projection landing ON that vertex stays covered.
+    """
+    poly = np.array([[0.0, 2.0], [10.0, 2.0], [10.5, 3.5],
+                     [20.0, 3.5]])
+    lat, covered = vehicle_body.boundary_lateral(10.0, 2.0, poly, None)
+    assert covered is True, "interior vertex lost its coverage"
+    assert abs(lat) < 0.1

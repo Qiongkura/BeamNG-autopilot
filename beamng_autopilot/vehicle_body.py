@@ -113,9 +113,15 @@ def boundary_lateral(wx, wy, ref, fwd):
         # crossing exactly at that bend must be caught too - otherwise
         # a path that cuts the line at a corner is not punished
         # (cross_right vertex repro 2026-08-22).
-        if best_t <= 0.02 and best_k > 0:
+        #
+        # ``best_t`` is the UNCLIPPED projection parameter: far past an
+        # endpoint it is tens or hundreds, so a bare ``>= 0.98`` granted
+        # "covered" to a corner 6.5 m off the paint (STEP4 r3 i=68,
+        # 2026-11-29: lat=-6.547, covered=True).  The slack is for a
+        # projection landing ON a vertex - bind it on both sides.
+        if 0.0 <= best_t <= 0.02 and best_k > 0:
             covered = True
-        elif best_t >= 0.98 and best_k < len(pts) - 2:
+        elif 0.98 <= best_t <= 1.0 and best_k < len(pts) - 2:
             covered = True
     # No fwd-based sign flip: the boundary polylines are stored in
     # their own travel direction (map prior near->far, sensor lanes
