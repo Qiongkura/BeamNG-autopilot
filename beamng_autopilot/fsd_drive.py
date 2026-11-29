@@ -1917,7 +1917,7 @@ class FSDriveSession:
         """
         _tt_dir = getattr(getattr(self, "args", None),
                           "track_trace_out", None)
-        if not _tt_dir or out is None:
+        if not _tt_dir or str(_tt_dir) == "None" or out is None:
             return
         try:
             _tf = getattr(self, "_track_trace_file", None)
@@ -1961,29 +1961,93 @@ class FSDriveSession:
             _tf.write(json.dumps(_tt_rec, ensure_ascii=False,
                                  default=str) + "\n")
             _tf.flush()
+            _tst = getattr(self, "_track_trace_stats", None)
+            if _tst is None:
+                _tst = {"ticks": 0, "tracks": 0, "braking_ids": 0,
+                        "error": 0}
+                self._track_trace_stats = _tst
+            _tst["ticks"] += 1
+            _tst["tracks"] += len(_tracks)
+            _tst["braking_ids"] += len(_braking)
         except (OSError, ValueError, TypeError, AttributeError) as _tte:
+            _tst = getattr(self, "_track_trace_stats", None)
+            if _tst is not None:
+                _tst["error"] += 1
             if not globals().get("_TRACK_TRACE_WARNED"):
                 logger.warning("track trace write failed: %s: %s",
                                type(_tte).__name__, _tte)
                 globals()["_TRACK_TRACE_WARNED"] = True
 
+    def _pair_mask_note(self, reason: str) -> None:
+        """Count one skip/write outcome so a zero-frame run is diagnosable.
+
+        STEP2 §3 produced two empty mask directories and the log could not
+        tell "no frame matched" from "the channel never ran": the writer
+        returned silently in five different places.  The counters are
+        printed once by ``_report_channel_stats`` at the end of the run.
+        """
+        _st = getattr(self, "_pair_mask_stats", None)
+        if _st is None:
+            _st = {"seen": 0, "non_pair": 0, "no_width": 0, "narrow": 0,
+                   "written": 0, "mask_missing": 0, "error": 0}
+            self._pair_mask_stats = _st
+        if reason in _st:
+            _st[reason] += 1
+
+    def _report_channel_stats(self) -> None:
+        """Log the forensic-channel hit/skip counts once per run.
+
+        ``logger`` rather than ``print``: the debt ratchet treats the
+        ``prints`` total as a hard gate, and this diagnostic is not worth
+        a debt increase.
+        """
+        _pm = getattr(self, "_pair_mask_stats", None)
+        if _pm is not None:
+            logger.info("pair mask channel: seen=%d written=%d "
+                        "non_pair=%d no_width=%d narrow=%d "
+                        "mask_missing=%d error=%d",
+                        _pm["seen"], _pm["written"], _pm["non_pair"],
+                        _pm["no_width"], _pm["narrow"],
+                        _pm["mask_missing"], _pm["error"])
+        _tt = getattr(self, "_track_trace_stats", None)
+        if _tt is not None:
+            logger.info("track trace channel: ticks=%d tracks=%d "
+                        "braking_ids=%d error=%d",
+                        _tt["ticks"], _tt["tracks"], _tt["braking_ids"],
+                        _tt["error"])
+
     def _write_pair_mask(self, out, state, ticks, t0) -> None:
         """Dump road_mask + candidate overlay for wide pairs (STEP2 G).
 
         ``T16_STAGE24_STEP2_PREREG_20261128.md`` §3.  Only frames with
-        ``mode == "pair"`` and ``width_m >= 4.0`` are written: those are
+        ``mode == "pair"`` and a pair width >= 4.0 are written: those are
         the ones G-A/G-B must adjudicate against the Tech annotation
         ground truth.  Read-only; default off (``--pair-mask-out``).
+
+        The width comes from ``lane_pair_debug["width"]`` (``pairing.py``
+        writes that key, rounded to 2 dp) with ``result.width_m`` as the
+        fallback (``fsd_stack`` publishes the same ``LaneFrame.width`` to
+        3 dp there).  Hard-coding ``width_m`` at the top level read
+        ``None`` on every frame of both STEP2 runs and silently produced
+        two empty directories.
         """
         _pm_dir = getattr(getattr(self, "args", None), "pair_mask_out", None)
-        if not _pm_dir or out is None:
+        if not _pm_dir or str(_pm_dir) == "None" or out is None:
             return
         try:
+            self._pair_mask_note("seen")
             _dbg = out.meta.get("lane_pair_debug") or {}
             if _dbg.get("mode") != "pair":
+                self._pair_mask_note("non_pair")
                 return
-            _w = _dbg.get("width_m")
-            if _w is None or float(_w) < 4.0:
+            _w = _dbg.get("width")
+            if _w is None:
+                _w = (_dbg.get("result") or {}).get("width_m")
+            if _w is None:
+                self._pair_mask_note("no_width")
+                return
+            if float(_w) < 4.0:
+                self._pair_mask_note("narrow")
                 return
             os.makedirs(str(_pm_dir), exist_ok=True)
             _stem = f"{int(ticks):06d}"
@@ -1996,6 +2060,8 @@ class FSDriveSession:
                      if _sem is not None else None)
             _mask_shape = (list(np.shape(_mask)) if _mask is not None
                            else None)
+            if _mask is None:
+                self._pair_mask_note("mask_missing")
             if _mask is not None:
                 try:
                     np.save(str(_pm_dir) + "/" + _stem + "_line.npy",
@@ -2010,14 +2076,23 @@ class FSDriveSession:
                 "pos": [round(float(_x), 3) for _x in state.pos],
                 "heading": round(float(state.heading), 4),
                 "line_mask_shape": _mask_shape,
+                # ``width`` is the top-level key ``pairing.py`` publishes;
+                # keep ``width_m`` as an alias so a reader written against
+                # the old (wrong) name still resolves, and so the two can
+                # be compared rather than assumed equal.
                 "pair": {k: _dbg.get(k) for k in
-                         ("mode", "width_m", "center0", "pair_width_near_m",
-                          "pair_width_spread", "cands", "result")},
+                         ("mode", "width", "center0", "pair_width_near_m",
+                          "pair_width_near_n", "pair_width_spread",
+                          "cands", "left_med", "right_med", "span",
+                          "result")},
+                "pair_width_m": (None if _w is None else round(float(_w), 3)),
             }
             with open(str(_pm_dir) + "/" + _stem + "_pair.json", "w",
                       encoding="utf-8") as _pf:
                 json.dump(_rec, _pf, ensure_ascii=False, default=str)
+            self._pair_mask_note("written")
         except (OSError, ValueError, TypeError, AttributeError) as _pme:
+            self._pair_mask_note("error")
             if not globals().get("_PAIR_MASK_WARNED"):
                 logger.warning("pair mask write failed: %s: %s",
                                type(_pme).__name__, _pme)
@@ -6173,6 +6248,11 @@ class FSDriveSession:
                 0.0, time.monotonic() - _drive_monotonic_t)
         _run_record["wall_elapsed_s"] = max(0.0, time.monotonic() - _wall_t0)
         _run_record["telemetry_frames"] = len(hist)
+        # The two forensic channels return silently on every skip.  Report
+        # their totals before the teardown so an empty output directory is
+        # explainable from the log alone (STEP2 left two empty mask dirs
+        # with no way to tell "no frame matched" from "channel never ran").
+        self._report_channel_stats()
         # input watchdog must always be lifted, even on a crash, so a
         # later attach is not blocked by a stale Lua-frame timer
         try:
