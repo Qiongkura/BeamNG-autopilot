@@ -637,3 +637,70 @@ def test_an_in_corridor_stopping_bound_is_unchanged() -> None:
                            RISK_BRAKE_DECEL_MPS2, RISK_STOP_MARGIN_M,
                            RISK_REACTION_S)
     assert item.target_speed_cap == pytest.approx(expect, abs=1e-9)
+
+
+# --- ...and so is the TTC branch that precedes it ------------------------
+# The ``closing, ttc`` branch is reached BEFORE the stopping-distance one
+# and computes both ``ttc`` and its cap from ``gap``.  On the same probe run
+# 11 of the 12 binding gradings (``min(cap) < speed``, i.e. the cap really
+# did slow the car) came through here, all on tracks 3.2-6.0 m outside the
+# corridor: a tree 4.9 m to the side read as "1.84 s to impact" when the
+# real clearance gave 2.32 s.
+
+def _ttc_item(distance: float, lateral: float, ego: float,
+              vy: float = 0.0):
+    """Grade one track and return the single item.
+
+    ``vy`` is the track's own +y velocity.  With the ego on +x and the track
+    at negative y, a positive ``vy`` moves it TOWARD the corridor, which is
+    what ``predicted_intrusion`` needs; the closing rate is then
+    ``-(rel_vel . tan) = ego`` (the track does not move along x).
+    """
+    return assess_obstacles(
+        [_track(distance, -lateral, vy=vy)],
+        (0.0, 0.0), 0.0, ego, path=_straight()).items[0]
+
+
+def test_the_ttc_branch_uses_the_corridor_distance() -> None:
+    """Outside the corridor the TTC branch reads ``contact_m``, not ``gap``.
+
+    Reproduces r3 i=53 (gap 4.89, lateral -5.38, closing 2.66): with ``gap``
+    the recorded cap is 2.80 m/s, with the corridor distance 3.78 m/s.
+    """
+    from beamng_autopilot.obstacle_risk import (
+        CORRIDOR_HALF_WIDTH_M, RISK_BRAKE_DECEL_MPS2,
+        RISK_REACTION_S, RISK_STOP_MARGIN_M,
+    )
+    gap, lateral, closing = 4.895, 5.381, 2.663
+    item = _ttc_item(gap, lateral, closing, vy=2.0)
+    assert item.why.startswith("closing, ttc")
+    assert item.in_corridor is False
+    assert item.predicted_intrusion is True
+    contact = math.hypot(gap, lateral - CORRIDOR_HALF_WIDTH_M)
+    assert item.ttc_s == pytest.approx(contact / closing, abs=1e-9)
+    expect = ttc_speed_cap(contact, closing, RISK_BRAKE_DECEL_MPS2,
+                           RISK_STOP_MARGIN_M, RISK_REACTION_S)
+    assert item.target_speed_cap == pytest.approx(expect, abs=1e-9)
+    # strictly LOOSER than the along-path projection it used to read
+    along = ttc_speed_cap(gap, closing, RISK_BRAKE_DECEL_MPS2,
+                          RISK_STOP_MARGIN_M, RISK_REACTION_S)
+    assert item.target_speed_cap > along
+
+
+def test_an_in_corridor_ttc_branch_is_unchanged() -> None:
+    """Inside the corridor ``contact_m == |gap|``, so ttc and cap are exact.
+
+    The safety side of the same change: an object already in the driven
+    corridor must grade exactly as before - no loosening.
+    """
+    from beamng_autopilot.obstacle_risk import (
+        RISK_BRAKE_DECEL_MPS2, RISK_REACTION_S, RISK_STOP_MARGIN_M,
+    )
+    gap, lateral, closing = 12.0, 0.5, 4.0
+    item = _ttc_item(gap, lateral, closing)
+    assert item.in_corridor is True
+    assert item.why.startswith("closing, ttc")
+    assert item.ttc_s == pytest.approx(gap / closing, abs=1e-12)
+    expect = ttc_speed_cap(gap, closing, RISK_BRAKE_DECEL_MPS2,
+                           RISK_STOP_MARGIN_M, RISK_REACTION_S)
+    assert item.target_speed_cap == pytest.approx(expect, abs=1e-12)

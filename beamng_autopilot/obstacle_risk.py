@@ -547,7 +547,11 @@ def assess_obstacles(tracks, pos, heading: float,
                             float(getattr(tr, "vy", 0.0) or 0.0)])
         rel_vel = obs_vel - ego_vel
         closing = float(-(rel_vel @ tan[i]))
-        ttc = (gap / closing) if closing > RISK_MIN_CLOSING_MPS else None
+        # Corridor distance, not the along-path projection (see the band
+        # below); the TTC branch uses the SAME unit, and in-corridor it is
+        # |gap| bit-for-bit, so only tracks outside can read differently.
+        contact_m = _contact_distance_m(gap, lateral, corridor_half_m)
+        ttc = (contact_m / closing) if closing > RISK_MIN_CLOSING_MPS else None
         frames_seen = int(getattr(tr, "matches", 1) or 1)
         lost = int(getattr(tr, "lost", 0) or 0)
         confirmed = frames_seen >= int(min_confirm_frames) and lost == 0
@@ -573,10 +577,6 @@ def assess_obstacles(tracks, pos, heading: float,
         # "已经无法在剩余距离内刹停" is an explicit no-wait case.
         stop_gap_m = stop_distance_m(ego_speed_mps, decel_mps2) + margin_m
         treat_in_corridor = bool(in_corridor or predicted_intrusion)
-        # Distance to the swept corridor, not the along-path projection:
-        # the contact band is a distance and the two only coincide on the
-        # centreline (see _contact_distance_m).
-        contact_m = _contact_distance_m(gap, lateral, corridor_half_m)
         if not in_corridor and not predicted_intrusion:
             # Corridor gate FIRST, before even the contact band: a tree,
             # kerb or parked car BESIDE the lane is a lane bound, and a
@@ -625,7 +625,7 @@ def assess_obstacles(tracks, pos, heading: float,
         elif closing > RISK_MIN_CLOSING_MPS and ttc is not None \
                 and ttc <= float(ttc_brake_s):
             kind = RISK_BRAKING
-            cap = ttc_speed_cap(gap, closing, decel_mps2, margin_m,
+            cap = ttc_speed_cap(contact_m, closing, decel_mps2, margin_m,
                                 reaction_s)
             why = f"closing, ttc {ttc:.2f}s"
         elif treat_in_corridor:
