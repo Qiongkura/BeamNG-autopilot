@@ -399,8 +399,20 @@ def own_lane_beside_divider(markings, pos, heading, route_ref, grid,
             debug["reason"] = "no_divider_line"
         return None
     _score, world, kind, conf, car_lat, route_lat = best
-    # Order the divider near -> far and build its local right-hand normal.
-    order = np.argsort(np.linalg.norm(world - p[None, :], axis=1))
+    # Order the divider along the TRAVEL direction, never by distance to
+    # the car.  ``world`` is a sensor POINT SET, not a traced polyline: a
+    # 0.13 m wide paint band arrives as rows on either side of the line,
+    # and its dashes arrive as clusters separated by gaps.  Sorting by
+    # ``||pt - car||`` interleaves those two rows (both are equidistant
+    # from a car sitting on the paint), so consecutive vertices jump
+    # across the band and the polyline zig-zags.  ``boundary_lateral``
+    # then returns the along-track distance for a corner that projects
+    # onto one of those cross-band hops, and the off-lane metric reads
+    # metres of "overshoot" from a car that never moved: measured
+    # 2026-11-29, r3 i=64..70 (car stationary at x=-297.0) reported
+    # ``body_lat_left`` 5.9-6.1 m with ``line_lat`` = -0.33 m, flipping
+    # sign between i=67 (-2.92) and i=68 (+5.96).
+    order = np.argsort((world - p[None, :]) @ fwd)
     line = world[order]
     if len(line) < 2:
         return None
