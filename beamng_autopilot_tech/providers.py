@@ -575,13 +575,19 @@ class TechCameraRingProvider(CameraProvider):
 
     def __init__(self, conn, width: int = 1076, height: int = 806,
                  roles: tuple[str, ...] | None = None,
-                 annotations: bool = False) -> None:
+                 annotations: bool = False,
+                 mounts: tuple[CameraMount, ...] | None = None,
+                 cam_dx_off: float = 0.0) -> None:
         check_graphics_quality(conn.user_dir)
         from beamngpy.sensors import Camera
 
         self.conn = conn
         self.width = int(width)
         self.height = int(height)
+        # Calibration Stage 3M shared lateral mount offset, applied to every
+        # ring model.  Default 0.0 = the nominal mount, i.e. unchanged
+        # geometry; see ``CameraMount.camera_model`` for the measurement.
+        self.cam_dx_off = float(cam_dx_off)
         # Annotation rendering is off by default: it costs an extra render
         # target per camera and driving never consumes it.  A LABEL
         # COLLECTION pass turns it on for every mount at once, so one
@@ -589,16 +595,22 @@ class TechCameraRingProvider(CameraProvider):
         # (``grab_ring_labels``) - otherwise every camera added to the ring
         # would need its own hand labeling.
         self.annotations = bool(annotations)
+        # ``mounts`` is the calibration escape hatch: the default is the
+        # production eight-mount ring, while a calibration capture may pass
+        # extra high/rolled mounts.  In that mode the requested set is used
+        # verbatim (no implicit front_main), so a calibration-only ring is
+        # possible.
+        available = tuple(CAMERA_RING) if mounts is None else tuple(mounts)
         if roles is None:
-            self._roles = tuple(m.role for m in CAMERA_RING)
+            self._roles = tuple(m.role for m in available)
         else:
             wanted = set(roles)
-            self._roles = tuple(m.role for m in CAMERA_RING
+            self._roles = tuple(m.role for m in available
                                 if m.role in wanted)
-        if FRONT_MAIN not in self._roles:
+        if mounts is None and FRONT_MAIN not in self._roles:
             self._roles = (FRONT_MAIN,) + self._roles
         self._mounts: dict[str, CameraMount] = {
-            m.role: m for m in CAMERA_RING if m.role in self._roles}
+            m.role: m for m in available if m.role in self._roles}
         # Ring warm-up is one-shot: the GPU prepass buffer is re-authored
         # right after sensor creation, so the first polls can be black.
         # Re-doing the throwaway pass on EVERY grab_ring would double the
@@ -607,7 +619,7 @@ class TechCameraRingProvider(CameraProvider):
         self._warmed = False
         with conn.io_lock:
             self.cameras: dict[str, object] = {}
-            for mount in CAMERA_RING:
+            for mount in available:
                 if mount.role not in self._roles:
                     continue
                 name = f"autopilot_ring_{mount.role}_{_PID}"
@@ -652,11 +664,18 @@ class TechCameraRingProvider(CameraProvider):
         raise last_error
 
     def grab(self) -> np.ndarray:
+        if FRONT_MAIN not in self.cameras:
+            raise RuntimeError("front_main is not part of this camera set")
         return self._poll(self.cameras[FRONT_MAIN])
 
     def grab_ring(self) -> dict[str, tuple[np.ndarray, CameraModel]]:
         """Poll the whole ring; ``{role: (rgb, CameraModel)}``."""
-        models = camera_ring_models(self.width, self.height)
+        # Build models from the mounts this provider actually created, not
+        # from the global eight-mount registry: calibration-only views must
+        # come back with their own offset/FOV basis.
+        models = {role: mount.camera_model(self.width, self.height,
+                                           cam_dx_off=self.cam_dx_off)
+                  for role, mount in self._mounts.items()}
         # Warm-up only ONCE per provider (first grab after creation): the
         # GPU prepass buffer is re-authored on a fresh ring and the first
         # polls frequently come back black.  A throwaway pass on every
@@ -717,7 +736,8 @@ class TechCameraRingProvider(CameraProvider):
                      fallback: CameraModel | None = None,
                      rotation=None) -> CameraModel:
         # Front-main model for the legacy single-camera consumers.
-        return camera_ring_models(int(width), int(height))[FRONT_MAIN]
+        return camera_ring_models(int(width), int(height),
+                                  cam_dx_off=self.cam_dx_off)[FRONT_MAIN]
 
     def close(self) -> None:
         with self.conn.io_lock:
