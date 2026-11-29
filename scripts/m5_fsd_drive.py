@@ -99,11 +99,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "（如 192）运行再放大，修复 536 输入下细黄线被像素核"
                          "删除；见 T16_POST_NORM_RESULT_20261104")
     ap.add_argument("--pairing-research", choices=("off", "far_thin",
-                                                   "thin_near"),
+                                                   "thin_near", "width_near"),
                     default="off",
                     help="研究臂开关（默认 off = 现行行为）：far_thin 放行"
-                         "几何自洽的远场薄线对；thin_near 放宽薄线近场计数。"
-                         "仅用于预注册实验，不改变默认门限")
+                         "几何自洽的远场薄线对；thin_near 放宽薄线近场计数；"
+                         "width_near 世界宽度只取近场站点（等价 "
+                         "BEAMNG_PAIR_WIDTH_NEAR=1）。仅用于预注册实验，"
+                         "不改变默认门限")
     ap.add_argument("--pairing-probe-frames-dir", type=str, default=None,
                     help="回放诊断（默认关闭）：放置阶段逐 tick 保存 live 帧"
                          "+位姿+相机模型到该目录（npz），供离线 detect_lines 回放")
@@ -111,6 +113,17 @@ def build_parser() -> argparse.ArgumentParser:
                     help="研究探针（默认关闭）：放置阶段逐 tick 把配对决策、"
                          "拒绝计数、ego 位姿写入 JSONL；只读记录，不参与控制。"
                          "供 scripts/m5_pairing_probe.py 使用")
+    ap.add_argument("--track-trace-out", type=str, default=None,
+                    help="取证通道（默认关闭，只读）：主循环逐 tick 把全部 "
+                         "out.tracks（track_id/x/y/vx/vy/matches/lost/category）"
+                         "与当帧 risk_debug 命中的 track_id 写入 "
+                         "DIR/track_trace.jsonl。与 verdict 完全解耦，不改任何"
+                         "决策；见 T16_STAGE24_STEP2_PREREG_20261128 §2")
+    ap.add_argument("--pair-mask-out", type=str, default=None,
+                    help="取证通道（默认关闭，只读）：对 mode=pair 且 "
+                         "width_m>=4.0 的帧导出 road_mask（npy）+ 候选与"
+                         "配对决策（json），供 annotation 像素真值判定 "
+                         "G-A/G-B；见 T16_STAGE24_STEP2_PREREG_20261128 §3")
     ap.add_argument("--lane-mode", choices=("map", "auto", "sensor"),
                     default="sensor",
                     help="lane-keep reference policy: sensor = perception-led "
@@ -149,6 +162,18 @@ def build_parser() -> argparse.ArgumentParser:
                          "guardrail, because the road mask classifies the "
                          "gravel shoulder as pavement.  Needs a trustworthy "
                          "pavement edge (fine-tuned model) + live A/B.")
+    ap.add_argument("--cam-dx-off", type=float, default=0.0,
+                    help="OPT-IN, comparison only: shift every front camera "
+                         "model along vehicle-right by this many metres.  "
+                         "Calibration Stage 3M measured -0.327857 m for the "
+                         "shared mount offset, but the live path never "
+                         "applied it; back-projecting paint with the "
+                         "nominal mount put the right line 0.166 m off while "
+                         "the left stayed at 0.000.  Default 0.0 = the "
+                         "shipped geometry, unchanged.  Applying it moves "
+                         "EVERY lateral measurement (pairing width, "
+                         "body_cross, line crossing), so it stays a "
+                         "measurement lever, not a default.")
     ap.add_argument("--e2e-model", type=str, default=None,
                     help="trained E2ENetTorch checkpoint to rank as the "
                          "neural planning candidate (default: "

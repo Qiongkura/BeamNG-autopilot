@@ -1,18 +1,17 @@
 # -*- coding: utf-8 -*-
-"""试车场采集帧导出：渲染漆色组件标签 + A1 门禁（预注册修订案 A1 §2–§3）。
+"""试车场采集帧导出：渲染漆色组件标签及当前实现的门禁。
 
-**A1 定论（2026-11-07）**：右线 decal 渲染存在固定 -0.85m 横向标定偏移
-（向路外），渲染严格跟随节点；左线无偏移。证据与标定记录见
-``docs/T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md`` §A1 结果节。
-据此本工具按修订案重写：
+右线归因的当前裁决为 UNKNOWN（见
+``docs/T16_PROVING_RIGHTLINE_ATTRIB_20261106.md`` 顶部更正）。以下是
+现有实验性实现，并非已验证的训练准入口径；输出保持 pilot / 不可训练：
 
 1. 几何**绑定** ``probe.built.json`` 的实际节点（不重算；§6.2-5 修复）；
 2. 线标签 = **渲染漆色连通域**（paint_mask 连通域按最近投影线分配到
    left/right，宽 2–25px、纵向跨度 ≥10m 的组件才入标签）；
-3. 门禁（A1 §3，冻结）：每侧组件纵向跨度 ≥10m、宽度 2–25px、组件中位
+3. 当前实现的门禁：每侧组件纵向跨度 ≥10m、宽度 2–25px、组件中位
    横向偏移 vs 节点 ≤1.0m（记录实测偏移）；真值点近场（5–25m）落入
-   1.0m 走廊比例 ≥0.8；原像素残差门（coverage/med/max）只对左线保留，
-   右线按 -0.85m 标定豁免；
+   1.0m 走廊比例 ≥0.8；左线 coverage 保留，现行实现以米制折算残差
+   判定（与原预注册像素门不一致，协议状态待核）；右线按标定豁免；
 4. 产物带**溯源哈希**（built/capture/逐帧源 npz 的 SHA-256）；重复导出
    不覆盖——旧产物移入 ``stale/``，quarantine 证据永不删除；
 5. 池状态标 ``pilot``、``training_qualified=false``：入池 ≠ 可训练，
@@ -30,6 +29,7 @@ import importlib.util
 import json
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -43,6 +43,18 @@ if str(ROOT) not in sys.path:
 CAP_DIR = ROOT / "logs" / "m5_seg" / "proving_capture"
 POOL_DIR = ROOT / "logs" / "m5_seg" / "proving_pool"
 SITES_DIR = ROOT / "logs" / "m5_seg" / "proving_sites"
+
+#: 采集站点（与 ``m5_proving_capture.SITES`` 保持一致）。
+#: 本模块是底层库，不 import 采集脚本（避免循环依赖），故在此单列；
+#: v2 扩量新增 S4-S9（预注册修订 T16_PROVING_CAPTURE_PREREG_V2_20261108）。
+KNOWN_SITES = ("S1", "S2", "S3", "P", "S4", "S5", "S6", "S7", "S8", "S9")
+
+#: 站点 → 预注册分区（P 是唯一 holdout，其余 train）。
+#: 早期 capture.json 没有 split 字段（只写进 attempt 清单），导出侧会得到
+#: ``split=None``，池子就无法按预注册分区消费。缺失时按站点恢复，
+#: 未知站点仍为 None（fail-closed，不猜）。
+SITE_SPLIT = {name: ("holdout" if name == "P" else "train")
+              for name in KNOWN_SITES}
 
 LINE_WIDTH_M = 0.15
 LINE_SPAN_M = 34.0
@@ -60,11 +72,15 @@ COMPONENT_SPAN_MIN_M = 10.0     # 每侧组件纵向（深度带内）跨度
 COMPONENT_OFFSET_MAX_M = 1.0    # 组件中位横向偏移 vs 节点（记录实测值）
 CORRIDOR_M = 1.0                # 真值点走廊半宽（容纳 -0.85m 标定偏移）
 CORRIDOR_MIN_RATIO = 0.8        # 近场真值点落入走廊的比例门
-# 左线残差门（预注册 §3.3-2）。像素口径与距离强耦合（实测同一 0.06m
-# 姿态误差：5m 处 8.4px、23m 处 0.1px），故判据用世界横向误差：原像素门
-# 在可核对带远端（25m）的等价量——1px@25m≈0.079m、2px@25m≈0.158m，
-# 取整 0.08/0.16m。像素值仍记录进 metrics 供审计，但不参与判定。
+# 现行左线残差实现：像素距离按 depth/fx 折算后用米制阈值判定。
+# 原预注册明确规定 1/2px，A1 保留左线像素门；替换成米制门的正式批准
+# 尚未在仓库中找到。两者并不等价，像素值目前只作为诊断记录。
 LEFT_COVERAGE_MIN = 0.80
+#: Stage 4b（T16_RESIDUAL_PROTOCOL_STAGE4B_PREREG_20261114）：标定相机 +
+#: 渲染位置参照的左线门（delta 为渲染偏移常数，左正；右线只记录）。
+STAGE4B_PROTOCOL = "stage4b"
+STAGE4B_DELTA_LEFT_M = 0.1
+STAGE4B_DELTA_RIGHT_M = -0.3
 LEFT_RESIDUAL_MED_MAX_PX = 1.0      # 诊断记录（不判）
 LEFT_RESIDUAL_MAX_PX = 2.0          # 诊断记录（不判）
 LEFT_RESIDUAL_MED_MAX_M = 0.080
@@ -385,10 +401,19 @@ def _component_scan(cam, pos, heading, line, pixels, *,
         # 2026-11-08 实测 IndexError: index 105 out of bounds for size 7——
         # 近处链点被 _project 判为 depth<=0.1 时进入退化分支即崩）
         p90 = float(np.percentile(dists, 90))
+        # **可核对带内的 p90（2026-11-08）**：整组件 p90 由近场主导——
+        # 一条从 3m 延伸到 25m 的线，近端线宽 40+px 把 p90 拉到 85–95px，
+        # 直接撞 25px 厚度门（S3 旧 12 格全灭的次因）。只在
+        # CHECK_MIN_M..CHECK_MAX_M 内取 p90，测的才是标签要覆盖的宽度。
+        px_depth = np.asarray(depth[j], float)
+        band = (px_depth >= CHECK_MIN_M) & (px_depth <= CHECK_MAX_M)
+        p90_band = (float(np.percentile(dists[band], 90))
+                    if int(band.sum()) >= 40 else None)
         if best is None or med < best["median_dist_px"]:
             best = {"delta_m": round(float(delta), 3),
                     "median_dist_px": med,
                     "dist_p90_px": p90,
+                    "dist_p90_band_px": p90_band,
                     "depths": depth[j]}
     return best if best is not None else {"delta_m": None,
                                           "median_dist_px": None,
@@ -428,6 +453,12 @@ def _assign_paint_components(paint: np.ndarray, cam, pos, heading,
         # 宽条带测成一半宽（31px 条带被测成 16px 而漏过 25px 门）
         thickness_px = 2.0 * float(best.get("dist_p90_px")
                                    or best["median_dist_px"])
+        # 带内厚度：只在可核对距离带取 p90（见 _component_scan 注释）。
+        # 带内样本不足时退回整组件值，并记 band=False 供审计。
+        _band_p90 = best.get("dist_p90_band_px")
+        band_ok = _band_p90 is not None
+        thickness_band_px = (2.0 * float(_band_p90) if band_ok
+                             else thickness_px)
         depths = best["depths"]
         span_m = (float(np.max(depths) - np.min(depths))
                   if depths is not None and len(depths) else 0.0)
@@ -435,12 +466,19 @@ def _assign_paint_components(paint: np.ndarray, cam, pos, heading,
                            "delta_m": best["delta_m"],
                            "median_dist_px": best["median_dist_px"],
                            "thickness_px": thickness_px,
+                           "thickness_band_px": thickness_band_px,
+                           "thickness_band_measured": band_ok,
                            "span_m": span_m})
     return {"components": components, "unassigned": unassigned}
 
 
-def label_and_gate_frame(rgb, cam, pos, heading, geom) -> dict:
-    """A1 §2 标签 + §3 门禁。返回 line/road 掩码、reasons 与指标。"""
+def label_and_gate_frame(rgb, cam, pos, heading, geom,
+                         *, delta_reference: float = 0.0) -> dict:
+    """A1 §2 标签 + §3 门禁。返回 line/road 掩码、reasons 与指标。
+
+    ``delta_reference``：Stage 4b 渲染位置参照（米，左正）——左线
+    真值点沿链法线平移该量后计残差/coverage；0 = 声明几何（原口径）。
+    """
     h, w = rgb.shape[:2]
     line = np.zeros((h, w), np.uint8)
     paint = paint_mask(rgb)
@@ -456,8 +494,11 @@ def label_and_gate_frame(rgb, cam, pos, heading, geom) -> dict:
     # 每侧：厚度门内组件入标签；跨度门与偏移门（A1 §3）
     for role in ("left", "right"):
         comps = [c for c in assign["components"] if c["role"] == role]
+        # 厚度判据用**带内**值（只在可核对距离带取 p90）：整组件 p90 被
+        # 近场宽线主导，一条 3–25m 的线会测出 85–95px 而撞 25px 门。
+        # 带内样本不足的组件退回整组件值（thickness_band_measured=False）。
         good = [c for c in comps
-                if COMPONENT_THICKNESS_MIN_PX <= c["thickness_px"]
+                if COMPONENT_THICKNESS_MIN_PX <= c["thickness_band_px"]
                 <= COMPONENT_THICKNESS_MAX_PX]
         rejected_thick = len(comps) - len(good)
         if (not good
@@ -514,19 +555,8 @@ def label_and_gate_frame(rgb, cam, pos, heading, geom) -> dict:
     if corridor_total == 0 or ratio < CORRIDOR_MIN_RATIO:
         reasons.append(f"corridor={ratio:.3f}")
 
-    # 左线残差门（预注册 §3.3-2："投影残差中位 ≤1px、最大 ≤2px"）。
-    #
-    # **口径（2026-11-08 修订，只澄清不放松）**：预注册没写像素还是世界，
-    # 而像素口径与距离强耦合——同一 0.06m 的采集姿态误差，在 5m 处是
-    # 8.4px、在 23m 处是 0.1px（实测 40 格 310 点：5-6m med=8.42px，
-    # 20-25m med=0.78px）。若按像素判，等于"只接受远距点"，而远距点正是
-    # 线宽 <2px 最难核对的位置——判据自相矛盾。
-    #
-    # 因此判据改为**世界横向误差**（px × depth / fx，与距离无关），阈值
-    # 取原像素门在"可核对距离带远端"的等价量：1px@25m = 0.079m、
-    # 2px@25m = 0.158m。同时保留像素门作为**近距附加**约束（≤2×原门），
-    # 两条都过才算通过——净效果是比原门更严（远距仍按 1/2px，近距不再
-    # 因透视放大误杀，但世界误差不得超过 0.08/0.16m）。
+    # 当前实现以像素最近距离 × depth / fx 的米制折算值判残差，
+    # 原预注册/A1 的左线像素门并未在此执行；协议差异待核。
     fx = float(cam.fx)
     left_g = next(g for g in geom if g["role"] == "left")
     left_cov_pts = 0
@@ -535,6 +565,10 @@ def label_and_gate_frame(rgb, cam, pos, heading, geom) -> dict:
     left_res_world = []
     for pt in left_g["truth_points"]:
         world = np.asarray(pt["world"], float)
+        if delta_reference:
+            world = world + np.concatenate([
+                np.asarray(left_g["normal"][:2], float)
+                * float(delta_reference), [0.0]])
         depth = float(np.linalg.norm(world[:2] - pos2))
         if not (CHECK_MIN_M <= depth <= CHECK_MAX_M):
             continue
@@ -566,14 +600,12 @@ def label_and_gate_frame(rgb, cam, pos, heading, geom) -> dict:
     metrics["left_residual_max_m"] = round(mx_w, 4)
     if left_cov_pts == 0 or coverage < LEFT_COVERAGE_MIN:
         reasons.append(f"left_coverage={coverage:.3f}")
-    # 世界口径（主判据，与距离无关）
+    # 米制折算口径（当前实现的判据）
     if med_w > LEFT_RESIDUAL_MED_MAX_M:
         reasons.append(f"left_residual_med_m={med_w:.3f}")
     if mx_w > LEFT_RESIDUAL_MAX_M:
         reasons.append(f"left_residual_max_m={mx_w:.3f}")
-    # 像素口径只作诊断记录，不参与判定：它随距离放大（5m 处 8.4px 与
-    # 23m 处 0.1px 是同一个 0.06m 姿态误差），拿来判等于只接受远距点，
-    # 与"远距线宽 <2px 最难核对"自相矛盾。世界口径才是与距离无关的真判据。
+    # 像素残差只作诊断记录，不参与当前实现的判定。
     metrics["unassigned_components"] = assign["unassigned"]
 
     return {"ok": not reasons, "reasons": reasons, "line": line,
@@ -619,8 +651,98 @@ def resolve_attempt_frames(src: Path) -> tuple[Path, dict | None]:
         f"也没有旧布局 probe.frames")
 
 
+def validate_attempt_binding(site: str, cell: str, cap: dict,
+                             frames_dir: Path, built_file: Path,
+                             attempt_rec: dict | None) -> str:
+    """Reject contradictory modern evidence; legacy provenance stays unknown."""
+    if cap.get("site") != site or cap.get("cell") != cell:
+        raise ValueError("capture identity mismatch")
+    if attempt_rec is None:
+        if cap.get("attempt") is not None:
+            raise ValueError("capture attempt unavailable; legacy fallback refused")
+        return "legacy_unverified"
+    attempt = frames_dir.parent
+    if cap.get("status") != "ok" or cap.get("attempt") != attempt.name:
+        raise ValueError("capture attempt mismatch or invalid status")
+    if built_file.resolve() != (attempt / "probe.built.json").resolve():
+        raise ValueError("built attempt mismatch")
+    manifest = json.loads((attempt / "attempt_manifest.json").read_text(
+        encoding="utf-8"))
+    if (manifest.get("site") != site or manifest.get("cell") != cell
+            or manifest.get("tod") != cap.get("tod")
+            or manifest.get("weather_preset") != cap.get("weather_preset")):
+        raise ValueError("attempt identity or request mismatch")
+    env = cap.get("env")
+    if (not isinstance(cap.get("tod"), str) or not cap.get("tod")
+            or not isinstance(env, dict) or env.get("valid") is not True
+            or env.get("tod_matches") is not True
+            or env.get("weather_matches") is not True
+            or env.get("tod_requested") != cap.get("tod")
+            or env.get("weather_requested") != cap.get("weather_preset")
+            or attempt_rec.get("environment") != env):
+        raise ValueError("attempt environment mismatch or invalid")
+    return "identity_and_environment_consistent"
+
+
+def verify_attempt_frames(frames_dir: Path, attempt_rec: dict | None) -> dict:
+    """Recheck capture's manifest before writing; legacy remains unverified."""
+    if attempt_rec is None:
+        return {"status": "legacy_unverified"}
+    report_path = frames_dir.parent / "probe.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        entries = report["kinematic"]["files"]
+        from scripts.m5_proving_capture import verify_frame_manifest
+        result = verify_frame_manifest(frames_dir, entries)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise ValueError("frame manifest unavailable or invalid") from exc
+    if result.get("valid") is not True:
+        raise ValueError(f"frame manifest invalid: {result.get('errors')}")
+    return {"status": "verified", "declared_count": result["declared_count"],
+            "probe_sha256": _sha256_file(report_path)}
+
+
+def _stage4b_gate_cam(cam, pos, heading, frozen_params):
+    """把池帧的声明相机适配到冻结标定相机的门接口（Stage 4b）。
+
+    池帧的 ``cam`` 是 CameraModel（offset/fwd_local/up_local/fov_deg）；
+    冻结相机投影走标定工程的 ``project(rec, view, params, pts)``
+    （含 gz_off/cam_dx_off 与逐视角 fx/cx）。
+    """
+    import m5_calibration_multiview_fit as _fit
+
+    rec = {"pos": np.asarray(pos, float), "heading": float(heading),
+           "role": "front_main",
+           "mount_offset": np.asarray(cam.offset, float),
+           "mount_fwd": np.asarray(cam.fwd_local, float),
+           "mount_up": np.asarray(cam.up_local, float),
+           "fov_deg": float(cam.fov_deg)}
+    view = _fit.declared_view(rec)
+    width = int(getattr(cam, "width", 0)) or 536
+    height = int(getattr(cam, "height", 0)) or 403
+
+    class _Gate:
+        def __init__(self, rec_, view_, params_, w, h):
+            self._rec = rec_
+            self._view = view_
+            self._params = dict(params_)
+            self.width = w
+            self.height = h
+
+        @property
+        def fx(self) -> float:
+            return float(self._params["fx_front_main"])
+
+        def project(self, pts, pos_, heading_):
+            return _fit.project(self._rec, self._view, self._params, pts)
+
+    return _Gate(rec, view, frozen_params, width, height)
+
+
 def export_cell(site: str, cell: str, built_path: str, *,
-                target_frames: int = 30, force: bool = False) -> int:
+                target_frames: int = 30, force: bool = False,
+                gate_protocol: str = "declared",
+                frozen_params: dict | None = None) -> int:
     """按 A1 门禁把一个采集格导出入池（pilot 状态）。
 
     几何必须显式给 ``--built``（probe.built.json；noon_rain 等早期格
@@ -639,21 +761,27 @@ def export_cell(site: str, cell: str, built_path: str, *,
     geom = geometry_from_built(built_lines)
 
     frames_dir, attempt_rec = resolve_attempt_frames(src)
+    binding_status = validate_attempt_binding(
+        site, cell, cap, frames_dir, built_file, attempt_rec)
+    frame_check = verify_attempt_frames(frames_dir, attempt_rec)
     frames = sorted(frames_dir.glob("frame_*.npz"))
     if not frames:
         raise SystemExit(f"无帧文件 {frames_dir}")
 
     out_dir = POOL_DIR / site / cell
-    q_dir = out_dir / "quarantine"
+    q_root = out_dir / "quarantine"
     manifest_path = out_dir / "manifest.json"
     if manifest_path.exists() and not force:
         raise SystemExit(f"{manifest_path} 已存在；重导出请加 --force "
                          f"（旧产物会移入 stale/，quarantine 保留）")
     out_dir.mkdir(parents=True, exist_ok=True)
-    q_dir.mkdir(exist_ok=True)
+    q_root.mkdir(exist_ok=True)
+    q_dir = Path(tempfile.mkdtemp(prefix="export_", dir=str(q_root)))
     if force and manifest_path.exists():
-        stale = out_dir / "stale" / time.strftime("%Y%m%d_%H%M%S")
-        stale.mkdir(parents=True, exist_ok=True)
+        stale_root = out_dir / "stale"
+        stale_root.mkdir(exist_ok=True)
+        stale = Path(tempfile.mkdtemp(
+            prefix=time.strftime("%Y%m%d_%H%M%S_"), dir=str(stale_root)))
         for old in sorted(out_dir.glob("*.npz")) + [manifest_path]:
             shutil.move(str(old), str(stale / old.name))
 
@@ -678,10 +806,19 @@ def export_cell(site: str, cell: str, built_path: str, *,
                                  "reasons": [f"pose_repeat({d_xy:.2f}m,"
                                              f"{d_h:.3f}rad)"]})
                 continue
-        g = label_and_gate_frame(rgb, cam, pos, heading, geom)
+        if gate_protocol == STAGE4B_PROTOCOL:
+            if not frozen_params:
+                raise SystemExit("stage4b 门需要 --frozen-params")
+            cam_gate = _stage4b_gate_cam(cam, pos, heading, frozen_params)
+            g = label_and_gate_frame(rgb, cam_gate, pos, heading, geom,
+                                     delta_reference=STAGE4B_DELTA_LEFT_M)
+        else:
+            g = label_and_gate_frame(rgb, cam, pos, heading, geom)
         if not g["ok"]:
             rejected.append({"file": fp.name, "reasons": g["reasons"],
-                             "metrics": g["metrics"]})
+                             "metrics": g["metrics"],
+                             "quarantine_file": (q_dir / fp.name).relative_to(
+                                 out_dir).as_posix()})
             np.savez_compressed(q_dir / fp.name,
                                 rgb=rgb, line=g["line"], road=g["road"])
             continue
@@ -700,13 +837,15 @@ def export_cell(site: str, cell: str, built_path: str, *,
         kept.append({"file": dst.name,
                      "sha256": _sha256_file(dst),
                      "source_npz": fp.name,
+                     "source_npz_sha256": _sha256_file(fp),
                      "source_npz_sha1": hashlib.sha1(rgb.tobytes()).hexdigest(),
+                     "source_npz_sha1_scope": "rgb_bytes_only_legacy",
                      "metrics": g["metrics"]})
 
     manifest = {
         "schema": "proving_pool_v2",
         "site": site, "cell": cell,
-        "split": cap.get("split"),
+        "split": cap.get("split") or SITE_SPLIT.get(site),
         "pool_status": "pilot",
         "training_qualified": False,
         "qualification_note": "pool consumption gated by T16 §6.2 repairs "
@@ -717,6 +856,8 @@ def export_cell(site: str, cell: str, built_path: str, *,
                            "sha256": _sha256_file(capture_path),
                            "env": cap.get("env"),
                            "env_independently_verified": False},
+        "source_binding_status": binding_status,
+        "frame_manifest_reverification": frame_check,
         "frames_source": {"path": str(frames_dir),
                           "attempt": attempt_rec.get("status") if attempt_rec
                           else "legacy",
@@ -735,11 +876,22 @@ def export_cell(site: str, cell: str, built_path: str, *,
             "corridor_m": CORRIDOR_M,
             "corridor_min_ratio": CORRIDOR_MIN_RATIO,
             "left_coverage_min": LEFT_COVERAGE_MIN,
-            "left_residual_med_max_px": LEFT_RESIDUAL_MED_MAX_PX,
-            "left_residual_max_px": LEFT_RESIDUAL_MAX_PX,
+            "left_residual_med_max_m": LEFT_RESIDUAL_MED_MAX_M,
+            "left_residual_max_m": LEFT_RESIDUAL_MAX_M,
+            "left_residual_method": "pixel_distance_times_depth_over_fx",
+            "left_residual_pixel_thresholds_diagnostic_only": {
+                "median_px": LEFT_RESIDUAL_MED_MAX_PX,
+                "max_px": LEFT_RESIDUAL_MAX_PX,
+            },
+            "left_residual_protocol_status": "pixel_to_metric_approval_unverified",
             "right_line_render_offset_m": -0.85,
+            "gate_protocol": gate_protocol,
+            "stage4b": ({"delta_left_m": STAGE4B_DELTA_LEFT_M,
+                         "delta_right_m": STAGE4B_DELTA_RIGHT_M,
+                         "frozen_params": frozen_params}
+                        if gate_protocol == STAGE4B_PROTOCOL else None),
         },
-        "frames": kept, "rejections": rejected[:200],
+        "frames": kept, "rejections": rejected,
     }
     manifest_path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -752,17 +904,27 @@ def export_cell(site: str, cell: str, built_path: str, *,
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--site", required=True, choices=("S1", "S2", "S3", "P"))
+    ap.add_argument("--site", required=True, choices=KNOWN_SITES)
     ap.add_argument("--cell", required=True)
     ap.add_argument("--built", required=True,
                     help="probe.built.json 路径（几何真值源，不重算）")
     ap.add_argument("--target-frames", type=int, default=30)
     ap.add_argument("--force", action="store_true",
                     help="允许重导出：旧 npz/manifest 移入 stale/（quarantine 保留）")
+    ap.add_argument("--gate-protocol", choices=("declared", STAGE4B_PROTOCOL),
+                    default="declared",
+                    help="Stage 4b：stage4b = 冻结标定相机 + 渲染位置参照")
+    ap.add_argument("--frozen-params", default=None,
+                    help="stage4b 门参数 JSON（Stage 3p 判定输出）")
     args = ap.parse_args()
+    frozen = (json.loads(Path(args.frozen_params).read_text(
+        encoding="utf-8"))["full_fit"]["params"]
+        if args.gate_protocol == STAGE4B_PROTOCOL else None)
     return export_cell(args.site, args.cell, args.built,
                        target_frames=int(args.target_frames),
-                       force=bool(args.force))
+                       force=bool(args.force),
+                       gate_protocol=str(args.gate_protocol),
+                       frozen_params=frozen)
 
 
 if __name__ == "__main__":

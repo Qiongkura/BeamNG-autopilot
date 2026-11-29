@@ -268,11 +268,41 @@ SCENES: dict[str, dict] = {
     # 纯 GridMap 浅色地面 + BEAMNG_CV_WHITE=0 反而给出两条 30m+ solid、
     # 12/12 双侧 pair。`pave_width_m` 仍保留为可选（默认不设），但默认
     # 试车场不铺装；需要时由场景规格显式打开。
-    "proving_lane": {"lines": [("white", +1, "left"), ("yellow", -1, "right")]},
+    # line_width_m：实测渲染宽度（2026-11-08）。line_yellow_double 在
+    # 0.15m 声明下渲染出 0.225m 实心条带（2181 样本，5-20m 反投影，
+    # med=0.2248 / p25=0.178 / p75=0.244）。
+    #
+    # **作用范围（实测核实，勿再误推）**：宽度只喂 `geometry_from_built`
+    # 的 rails —— 即 `road` 掩码（车道多边形）和真值点走廊。它**不影响**
+    # `line` 掩码：导出侧 `line[component_pixels] = 2` 直接把检测到的漆
+    # 像素写进标签，与声明宽度无关（同帧实测 0.15 vs 0.225：line 掩码
+    # 3210px 完全相同，road 掩码 67675 → 68344px，+1%）。
+    #
+    # 因此这里是**场景规格适配**（让 road 掩码与真实铺装宽度一致），
+    # 不是"修标签保真"。真正的标签保真缺陷是渲染横向偏移（见
+    # docs/T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md 2026-11-08 节）。
+    "proving_lane": {"lines": [("white", +1, "left"), ("yellow", -1, "right")],
+                     "line_width_m": 0.225},
     # 仅左线的试车场变体（预注册 A1 对照实验①）：几何/约定与 proving_lane
     # 完全一致，但不生成右线——用于判定两线场景里右线位置的橙色是否真的
     # 由右线节点生成。诊断用途，不进认证/训练池。
-    "proving_lane_left": {"lines": [("white", +1, "left")]},
+    "proving_lane_left": {"lines": [("white", +1, "left")],
+                          "line_width_m": 0.225},
+    # 仅右线的试车场变体（2026-11-12 P2 live 对象分离对照）：与
+    # proving_lane_left 完全对称，只生成右线；用于判定右线偏移是否是
+    # 单线自身属性。诊断用途，不进认证/训练池。
+    "proving_lane_right": {"lines": [("yellow", -1, "right")],
+                           "line_width_m": 0.225},
+    # 两线隔离实验（2026-11-08）：单线场景左线偏移精确为 0、双线 -0.158m，
+    # 指向"两条 DecalRoad 被引擎当成同一条路的两侧边界"。此变体保持双线
+    # 几何/材质/宽度完全不变，只把 drivability 与 render_priority 拉开——
+    # 若偏移消失，则根因确认且修法可用（仍是双线配对场景，不改预注册）。
+    # 诊断用途，不进认证/训练池。
+    "proving_lane_iso": {"lines": [("white", +1, "left"),
+                                   ("yellow", -1, "right")],
+                         "line_width_m": 0.225,
+                         "drivability_by_role": {"left": 1, "right": 2},
+                         "priority_by_role": {"left": 20, "right": 60}},
     "known_no_line": {"lines": []},
     "occluded_line": {"lines": [("white", +1, "left")], "occluder": True},
     "slope_curve": {"lines": [("white", +1, "left"), ("yellow", -1, "right")]},
@@ -724,7 +754,71 @@ def right_lane_lats(half_width_m: float,
     return left_lat, right_lat
 
 
-def _line_nodes(site: dict, lat_m: float, *, span_m: float = 34.0,
+def _sample_ground_profile(conn, site: dict, *, span_m: float = 52.0,
+                           step_m: float = 2.0) -> dict:
+    """沿站点中心线采样地面高度，写入 ``site["z_profile"]``。
+
+    **为什么需要**（2026-11-08 实测）：S3 站点 (500,900) 处地形有 2.87 m
+    起伏（峰值在 s≈10m），而 ``proving_lane`` 的站点规格没有 z_profile，
+    ``_z_at`` 退回恒定 ``mid[2]=100``——贴花被拉成一张平面，土丘把它整段
+    埋掉。后果是近场真值残差 0.49 m、中距 2.28 m，12 格 324 帧全废（占
+    矩阵 30%）。这不是门的问题，是"真值线不在路面上"。
+
+    采样失败（cast ray 返回 nil / 无连接）时**不写** z_profile，保持原
+    行为并记录 `ground_profile.status="unknown"`——UNKNOWN 不当作平地。
+    """
+    mid = np.asarray(site["mid"], dtype=float)
+    if mid.size < 3:
+        site["ground_profile"] = {"status": "unknown", "why": "mid.z missing"}
+        return site
+    d = _unit(site["dir"])
+    prof: list[list[float]] = []
+    failed = 0
+    s = 0.0
+    while s <= span_m:
+        x = float(mid[0] + d[0] * s)
+        y = float(mid[1] + d[1] * s)
+        try:
+            gz = conn.ground_z_at(x, y)
+        except Exception:  # noqa: BLE001
+            gz = None
+        if gz is None or not np.isfinite(float(gz)):
+            failed += 1
+        else:
+            prof.append([round(s, 3), float(gz)])
+        s += step_m
+    if not prof:
+        site["ground_profile"] = {"status": "unknown",
+                                  "why": "no finite ground sample",
+                                  "samples_failed": failed}
+        return site
+    site["z_profile"] = prof
+    zs = [p[1] for p in prof]
+    site["ground_profile"] = {
+        "status": "measured", "samples": len(prof),
+        "samples_failed": failed, "span_m": span_m, "step_m": step_m,
+        "z_min": round(min(zs), 3), "z_max": round(max(zs), 3),
+        "z_span_m": round(max(zs) - min(zs), 3),
+    }
+    return site
+
+
+#: 线节点链的**世界延伸**（自站点 mid 起算的里程上界）。
+#:
+#: 2026-11-08 根因修正：原值 34.0 与采集里程（s=4..30）几乎等长，导致
+#: 末站 ego 已站在线的末端——末几帧可见跨度只剩 1–6 m，直接撞
+#: ``COMPONENT_SPAN_MIN_M=10`` 门。实测 S3/noon_clear 逐帧最大可见深度
+#: 精确等于 ``34 - s``（30.04 → 29.03 → …），kept=15 与
+#: "s<=18 才够 10 m" 逐帧吻合。**这是全池最大的单一拒帧来源**
+#: （``*_component_span_or_missing`` 887/1080 帧）。
+#:
+#: 取 50.0：末站 s=30 时前方仍有 20 m 线，扣掉近场截断（左 4.1 m、
+#: 右 5.8 m）后跨度 14–16 m，稳过 10 m 门。地形剖面按 ``_z_at`` 外推
+#: （超出剖面取末值），平地站点不受影响。
+LINE_NODE_SPAN_M = 50.0
+
+
+def _line_nodes(site: dict, lat_m: float, *, span_m: float = LINE_NODE_SPAN_M,
                 step_m: float = 1.0) -> list[list[float]]:
     """一条线/铺装的节点链：沿站点方向按 ``step_m`` 前推，横向 ``lat_m``，
     z 取该里程处的**路面高程**（坡道上必须跟着爬，否则真值点飘出路面）。"""
@@ -778,11 +872,17 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                    scene_types: list[str],
                    scene_names: list[str],
                    line_convention: str | None = None,
-                   edge_margin_m: float = 0.6):
+                   edge_margin_m: float = 0.6,
+                   line_span_m: float | None = None,
+                   cal_target: dict | None = None):
     """把全部站点生成进**一个** Scenario（一次加载；扩量后站点分布在多条路段）。
 
     ``scene_types`` 是五类规格的键（决定生成什么），``scene_names`` 是每条站点的
     唯一名（报告/凭证的键）——扩量后同一类场景会在不同路段重复出现。
+
+    ``line_span_m`` 覆盖贴花的纵向延伸（默认 ``LINE_NODE_SPAN_M``）。闭环
+    验收要看持续巡航时，46 m 的线在 7 m/s 下 6.6 s 就走完了，所以这个值
+    要跟着目标的"跑多久"一起放大。
     """
     from beamngpy import Scenario, Vehicle
     from beamngpy.scenario.road import Road
@@ -790,19 +890,29 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
     from beamngpy.misc.quat import angle_to_quat
 
     _lc = line_convention or LINE_CONVENTION
+    _span = float(line_span_m or LINE_NODE_SPAN_M)
     scen = Scenario(str(map_name), "m5_controlled_scenes")
     site_of = {name: sites[k] for k, name in enumerate(scene_names)}
     record: dict = {"sites": {}, "line_instances": [], "vehicles": {}}
     occ_site = next((sites[k] for k, t in enumerate(scene_types)
                      if t == "occluded_line"), None)
 
+    # 没有 z_profile 的站点先沿中心线采地面高程（2026-11-08：S3 地形起伏
+    # 2.87m 而建线 z 写死 100.0，贴花被土丘埋掉，12 格 324 帧全废）。
+    # 已有 z_profile 的站点（road network 规划出来的）不动——它们的高程
+    # 来自真实路网，比 cast ray 更权威。
+    for _site in sites:
+        if not (_site.get("z_profile") or []):
+            _sample_ground_profile(conn, _site)
+
     def _add_road(material: str, rid: str, nodes: list, width: float,
-                  priority: int) -> None:
+                  priority: int, drivability: int = 1) -> None:
         # interpolate=False：贴花按节点间的**直线段**渲染。实测踩到——用
         # Catmull-Rom 插值时渲染线在节点之间鼓出，与"节点连线"的真值点错开
         # 2 px 以上，判定全成 PROJECTION_MISMATCH。关掉插值后定义与渲染一致。
         road = Road(material=material, rid=rid, interpolate=False,
-                    default_width=float(width), render_priority=int(priority))
+                    default_width=float(width), render_priority=int(priority),
+                    drivability=int(drivability))
         road.add_nodes(*[tuple(n) for n in nodes])
         scen.add_road(road)
 
@@ -813,6 +923,17 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                "mid": site["mid"], "dir": site["dir"],
                "half_width_m": site["half_width_m"],
                "slope_pct": site["slope_pct"], "curve_deg": site["curve_deg"],
+               # 生成时用的线位约定**必须**随场景落盘：消费侧
+               # （``fsd_drive._setup_scenario_and_env``）会按这份 JSON 重建
+               # 场景，过去它默认 ``right_lane``，而生成侧用的是
+               # ``symmetric``（±1.8 m），于是重载后的线位与 ego 一起平移
+               # 了 −3.100 m —— 拿 JSON 里的 ``mid`` 当车道中心核对运行结果，
+               # 会得出一个不存在的 3.1 m 偏差（2026-11-25 实测踩到）。
+               "line_convention": str(_lc),
+               # 贴花纵向延伸同样要落盘：重载时用默认 50 m 会把一条为
+               # 持续巡航生成的长线剪短，闭环会提前
+               # scenario_reference_exhausted。
+               "line_span_m": float(_span),
                "line_generated": bool(spec["lines"]),
                "line_texture_embedded": False,
                "materials": {}, "lines": [], "gravel": None}
@@ -846,7 +967,7 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
         # 地图自带路面上"的历史行为不变。
         if spec.get("pave_width_m"):
             _pw = float(spec["pave_width_m"])
-            _pnodes = _line_nodes(site, 0.0)
+            _pnodes = _line_nodes(site, 0.0, span_m=_span)
             _prid = f"m5_pave_{name}"
             _add_road(MAT_PAVE, _prid, _pnodes, _pw, 10 + k)
             rec["pavement"] = {"id": _prid, "material": MAT_PAVE,
@@ -890,7 +1011,7 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                           min(float(site["half_width_m"]) - 0.3, lat))
             else:
                 lat = sign * LAT_LANE_HALF
-            nodes = _line_nodes(site, lat)
+            nodes = _line_nodes(site, lat, span_m=_span)
             if _lz:
                 # 线贴花抬到铺装之上（默认 0）：与铺装 decal 共面会 z-fighting，
                 # 画面里线被切成规则/不规则的虚线（2026-11-04 实测），候选
@@ -898,10 +1019,19 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                 nodes = [[float(x), float(y), float(z) + _lz]
                          for x, y, z in nodes]
             rid = f"m5_line_{name}_{role}"
-            _add_road(_MAT[kind], rid, nodes, LINE_WIDTH_M, 30 + k)
+            # 场景级线宽优先（实测渲染宽度）；未声明则用地图档案/合同宽度
+            _lw = float(spec.get("line_width_m") or LINE_WIDTH_M)
+            # drivability / render_priority 可按角色覆盖（2026-11-08）：
+            # 单线场景左线偏移精确为 0、双线场景 -0.158m，指向"两条
+            # DecalRoad 被引擎当成同一条路的两侧边界"。这两个属性是
+            # 唯一还没试过的区分维度。
+            _drv = int((spec.get("drivability_by_role") or {}).get(role, 1))
+            _pri = int((spec.get("priority_by_role") or {}).get(role, 30 + k))
+            _add_road(_MAT[kind], rid, nodes, _lw, _pri, _drv)
             rec["materials"][rid] = _MAT[kind]
             inst = {"id": rid, "role": role, "material": _MAT[kind],
-                    "width_m": LINE_WIDTH_M, "lateral_m": round(lat, 3),
+                    "width_m": _lw, "lateral_m": round(lat, 3),
+                    "drivability": _drv, "render_priority": _pri,
                     "nodes": nodes, "truth_points": _line_truth(nodes, role)}
             if _lc in ("devdist", "pairfar"):
                 # 声明线位 vs 实际线位：窄路上远线被夹回近线带时必须可见
@@ -911,7 +1041,7 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
             rec["lines"].append(inst)
             record["line_instances"].append({"scene": name, **inst})
         if spec.get("gravel"):
-            nodes = _line_nodes(site, +(site["half_width_m"] + 1.6))
+            nodes = _line_nodes(site, +(site["half_width_m"] + 1.6), span_m=_span)
             rid = f"m5_gravel_{name}"
             _add_road(MAT_GRAVEL, rid, nodes, GRAVEL_WIDTH_M, 20 + k)
             rec["materials"][rid] = MAT_GRAVEL
@@ -938,6 +1068,75 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
         (0.0, 0.0, yaw_deg)), cling=True)
     record["vehicles"]["ego"] = {"pos": ego_pos, "yaw_deg": yaw_deg,
                                  "lane_lat_m": round(ego_lat, 3)}
+
+    # Stage 3 标定目标：车辆目标（Stage 3a）或静态蓝色靶面（Stage 3b）。
+    # 车辆目标由采集侧逐帧 Vehicle.get_bbox() 读回；靶面由内置容器
+    # 网格的已知 AABB 给出完整 3D bbox，不用车型尺寸表。
+    if cal_target:
+        from m5_vertical_target import (PANEL_ASSETS, DEFAULT_PANEL_ASSET,
+                                        panel_corners, panel_pose)
+        station = float(cal_target.get("station_m", 35.0))
+        lateral = float(cal_target.get("lateral_m", 0.0))
+        kind = str(cal_target.get("kind") or "vehicle")
+        yaw_off = float(cal_target.get("yaw_deg", 0.0))
+        if kind == "panel":
+            asset_name = str(cal_target.get("asset") or DEFAULT_PANEL_ASSET)
+            if asset_name not in PANEL_ASSETS:
+                raise KeyError(f"unknown panel asset: {asset_name}")
+            tpos, tyaw = panel_pose(
+                site0["mid"], site0["dir"], station, lateral,
+                _z_at(site0, station), yaw_off, asset_name)
+            spec = PANEL_ASSETS[asset_name]
+            panel_scale = tuple(float(v) for v in
+                                (spec.get("scale") or (1.0, 1.0, 1.0)))
+            opts = {"shapeName": spec["shape"]}
+            if spec.get("instance_color"):
+                opts["instanceColor"] = str(spec["instance_color"])
+            if spec.get("use_instance_render_data"):
+                opts["useInstanceRenderData"] = True
+            # Stage 3i: some assets apply the instance color after the
+            # scenario is loaded.  Creation-time instance options make a
+            # TSStatic disappear (Stage 3h), so keep them separate.
+            post = {}
+            if spec.get("instance_color_post"):
+                post["instance_color"] = str(spec["instance_color_post"])
+            if spec.get("use_instance_render_data_post"):
+                post["use_instance_render_data"] = True
+            oid = "cal_target"
+            scen.add_object(ScenarioObject(
+                oid, oid, "TSStatic",
+                pos=tuple(float(v) for v in tpos),
+                scale=panel_scale,
+                rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
+                **opts))
+            corners = panel_corners(tpos, tyaw, asset_name)
+            record["vehicles"]["cal_target"] = {
+                "kind": "panel", "pos": [float(v) for v in tpos],
+                "yaw_deg": float(tyaw), "station_m": station,
+                "lateral_m": lateral, "asset": asset_name,
+                "scale": list(panel_scale),
+                "instance_color": spec.get("instance_color"),
+                "post_load": post or None,
+                "corners": corners.tolist(),
+            }
+        else:
+            model = str(cal_target.get("model") or "pickup")
+            color = str(cal_target.get("color") or "Blue")
+            d0 = _unit(site0["dir"])
+            left0 = np.array([-d0[1], d0[0]])
+            tpos = np.asarray(site0["mid"], float) + d0 * station \
+                + np.array([left0[0], left0[1], 0.0]) * lateral
+            tpos[2] = _z_at(site0, station)
+            tyaw = yaw_deg + yaw_off
+            target = Vehicle("cal_target", model=model, color=color)
+            scen.add_vehicle(target, pos=tuple(float(v) for v in tpos),
+                             rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
+                             cling=True)
+            record["vehicles"]["cal_target"] = {
+                "kind": "vehicle", "pos": [float(v) for v in tpos],
+                "yaw_deg": float(tyaw), "station_m": station,
+                "lateral_m": lateral, "model": model, "color": color,
+            }
 
     # 遮挡车：只在第一个 occluded_line 站点前方（真车模型，真实遮挡）
     if occ_site is not None:
@@ -997,6 +1196,29 @@ def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
                     "lateral_m": round(lat, 3), "station_m": round(s, 2),
                     "pos": [float(p[0]), float(p[1]), float(z)]})
     return scen, record
+
+
+def panel_post_load_lua(record: dict) -> str | None:
+    """Lua chunk applying the shipped instance color after scenario load.
+
+    Stage 3h showed that passing ``instanceColor``/``useInstanceRenderData``
+    as TSStatic creation options makes even a known-visible object vanish.
+    The game's own asset browser instead sets the property and calls
+    ``setField('instanceColor', 0, ...)`` after creation.
+    """
+    target = ((record.get("vehicles") or {}).get("cal_target") or {})
+    post = target.get("post_load") or {}
+    color = str(post.get("instance_color") or "").strip()
+    if not color:
+        return None
+    use = "true" if post.get("use_instance_render_data") else "false"
+    return (
+        "local o = scenetree.findObject('cal_target')\n"
+        "if o == nil then return 'missing' end\n"
+        f"o.useInstanceRenderData = {use}\n"
+        f"o:setField('instanceColor', 0, '{color}')\n"
+        "return 'ok'\n"
+    )
 
 
 def ndc_depth_to_meters(depth_ndc, *, near: float, far: float) -> np.ndarray:
@@ -1526,6 +1748,10 @@ def main() -> int:
                     help="跳过前 K 个合格锚点（R3 要用**没进过训练/开发集**的"
                          "新路段；pick_anchors 是确定性的，不跳过就会重复采同一批）")
     ap.add_argument("--spacing-m", type=float, default=SITE_SPACING_M)
+    ap.add_argument("--line-span-m", type=float, default=None,
+                    help="贴花纵向延伸（米，自站点 mid 起算）。默认 "
+                         f"{LINE_NODE_SPAN_M:.0f}：46 m 的线在 7 m/s 下 "
+                         "6.6 s 就走完，闭环持续巡航验收要把它放大")
     args = ap.parse_args()
 
     global LINE_CONVENTION
@@ -1625,7 +1851,8 @@ def main() -> int:
             # 每站一个 Scenario（2 条线）——探针实测该结构全跨渲染
             scen_k, rec_k = build_scenario(
                 conn, [site], map_name=str(args.map),
-                scene_types=[scene_types[k]], scene_names=[name])
+                scene_types=[scene_types[k]], scene_names=[name],
+                line_span_m=args.line_span_m)
             with conn.io_lock:
                 scen_k.make(conn.bng)
                 conn.bng.scenario.load(scen_k)
@@ -1655,7 +1882,8 @@ def main() -> int:
                     _align_sites_to_ground(conn, [site], str(args.map))
                     scen_k, rec_k = build_scenario(
                         conn, [site], map_name=str(args.map),
-                        scene_types=[scene_types[k]], scene_names=[name])
+                        scene_types=[scene_types[k]], scene_names=[name],
+                        line_span_m=args.line_span_m)
                     with conn.io_lock:
                         scen_k.make(conn.bng)
                         conn.bng.scenario.load(scen_k)

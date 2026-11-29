@@ -446,6 +446,70 @@ def _apply_environment(conn, tod: str | None, weather: str | None,
     return rec
 
 
+def _apply_panel_post_load(conn, collector, rec: dict) -> dict:
+    """Apply the shipped instance color after scenario load (Stage 3i).
+
+    Stage 3h showed creation-time ``instanceColor`` makes a TSStatic vanish;
+    this follows the game's own ``useInstanceRenderData`` + ``setField``
+    sequence.  A missing object or Lua error is recorded, never reported as
+    success.
+    """
+    try:
+        chunk = collector.panel_post_load_lua(rec)
+    except AttributeError:
+        return {"applied": False, "reason": "collector_without_post_load"}
+    if not chunk:
+        return {"applied": False, "reason": "no_post_load_color"}
+    from beamngpy.logging import BNGError
+    try:
+        with conn.io_lock:
+            resp = conn.bng.control.queue_lua_command(chunk, response=True)
+        return {"applied": True, "response": resp}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError,
+            AttributeError, BNGError) as exc:
+        return {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def target_materials_lua(path: str, material: str) -> str:
+    """Lua chunk that registers a mod material before the scene loads it.
+
+    ``loadDirRec("art/")`` runs before zip mods are mounted, so a mod's
+    ``main.materials.json`` is present in the VFS but not registered; the
+    COLLADA importer then reports ``NO-MATERIAL`` and falls back to the
+    DAE's diffuse color.  Loading it explicitly here runs before the
+    scenario's TSStatic import.
+    """
+    return (
+        "local ok, res = pcall(loadJsonMaterialsFile, "
+        f"{json.dumps(str(path))})\n"
+        "if not ok then return 'load_error:' .. tostring(res) end\n"
+        "if res == false then return 'load_failed' end\n"
+        "if scenetree.findObject(" + json.dumps(str(material)) + ") == nil then\n"
+        "  return 'missing'\n"
+        "end\n"
+        "return 'ok'\n"
+    )
+
+
+def _apply_target_materials(conn, args) -> dict:
+    path = getattr(args, "calibration_target_materials", None)
+    if not path:
+        return {"required": False}
+    name = str(getattr(args, "calibration_target_material", None) or "")
+    from beamngpy.logging import BNGError
+    try:
+        with conn.io_lock:
+            resp = conn.bng.control.queue_lua_command(
+                target_materials_lua(str(path), name), response=True)
+        return {"required": True, "applied": str(resp) == "ok",
+                "response": resp, "path": str(path), "material": name}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError,
+            AttributeError, BNGError) as exc:
+        return {"required": True, "applied": False,
+                "error": f"{type(exc).__name__}: {exc}",
+                "path": str(path), "material": name}
+
+
 def collect(args) -> int:
     if getattr(args, "kinematic_capture", False):
         # 运动学采集由编排侧（m5_proving_capture）门禁调用：引擎状态预检、
@@ -492,7 +556,10 @@ def collect(args) -> int:
             {"schema": "pairing-probe-v2", "phase": "started",
              "engine_pid": engine_pid, "scene": str(args.scene)},
             ensure_ascii=False), encoding="utf-8")
+        _materials_load = _apply_target_materials(conn, args)
         conn.load_scenario()
+        _cal_target = None
+        _post_load = {"applied": False, "reason": "no_scenario"}
         if not args.no_scenario:
             collector = _load_collector()
             # 关键：按地图切换材质档案（采集器在入口做；探针此前漏了，
@@ -508,11 +575,22 @@ def collect(args) -> int:
                   f"yellow={_profile.get('yellow')} "
                   f"width={_profile.get('line_width')}", flush=True)
             site = _site_from_scene(scene_doc)
+            _cal_target = ({
+                "id": "cal_target",
+                "kind": str(args.calibration_target_kind),
+                "station_m": float(args.calibration_target_station),
+                "lateral_m": float(args.calibration_target_lateral),
+                "yaw_deg": float(args.calibration_target_yaw),
+                "model": str(args.calibration_target_model),
+                "color": str(args.calibration_target_color),
+                "asset": str(args.calibration_target_asset),
+            } if getattr(args, "calibration_target", False) else None)
             scen, _rec = collector.build_scenario(
                 conn, [site], map_name=args.map,
                 scene_types=[str(args.scene_type)], scene_names=[scene_name],
                 line_convention=str(args.line_convention),
-                edge_margin_m=float(args.edge_margin_m))
+                edge_margin_m=float(args.edge_margin_m),
+                cal_target=_cal_target)
             _built_lines = (_rec.get("sites", {}).get(scene_name, {})
                             .get("lines") or [])
             try:
@@ -537,6 +615,7 @@ def collect(args) -> int:
                 conn.bng.scenario.start()
             time.sleep(2.0)
             conn.attach_vehicle(already_open=True)
+            _post_load = _apply_panel_post_load(conn, collector, _rec)
             # GROUND_ALIGN（与采集器一致）：east/west 的地图路面 z 与 roadnet
             # 的中间 z 可差数十米；不对齐会让贴花埋在真实地面下（live 帧在
             # GT 位置只有沥青灰），ego 却被 ensure_above_ground 抬起。
@@ -558,17 +637,74 @@ def collect(args) -> int:
                         scene_types=[str(args.scene_type)],
                         scene_names=[scene_name],
                         line_convention=str(args.line_convention),
-                        edge_margin_m=float(args.edge_margin_m))
+                        edge_margin_m=float(args.edge_margin_m),
+                        cal_target=_cal_target)
                     with conn.io_lock:
                         scen.make(conn.bng)
                         conn.bng.scenario.load(scen)
                         conn.bng.scenario.start()
                     time.sleep(2.0)
                     conn.attach_vehicle(already_open=True)
+                    _post_load = _apply_panel_post_load(conn, collector, _rec)
                     _ga["applied"] = True
             print(f"[pairing-probe] scenario loaded: {scen.name} "
                   f"(lines={len(site and scene_doc['scene'].get('lines') or [])}) "
                   f"ground_align={_ga}", flush=True)
+        if getattr(args, "calibration_capture", False):
+            # 独立物理标定：同一姿态同时抓多个视角（不同 vfov/高度），
+            # 用同一批已知线节点检验 fx/gz 是否可识别。门禁/清理/清单
+            # 由 scripts/m5_calibration_capture.py 编排，本分支只负责
+            # 环境读回、逐姿态取帧与逐帧清单。
+            _env = _apply_environment(conn, args.tod, args.weather_preset)
+            if not _env["valid"]:
+                print(f"[pairing-probe] BLOCKED: environment readback invalid {_env}",
+                      file=sys.stderr)
+                out.write_text(json.dumps({"schema": "pairing-probe-v2",
+                                           "environment": _env,
+                                           "engine_pid": engine_pid},
+                                          ensure_ascii=False),
+                               encoding="utf-8")
+                return 3
+            _kdir = out.with_suffix(".frames")
+            _k = calibration_capture(
+                conn, scene_doc, _kdir,
+                stations=tuple(float(v) for v in
+                               str(args.calibration_stations).split(",")),
+                laterals=tuple(float(v) for v in
+                               str(args.calibration_laterals).split(",")),
+                yaws=tuple(float(v) for v in
+                           str(args.calibration_yaws).split(",")),
+                roles=tuple(str(v) for v in
+                            str(args.calibration_roles).split(",")),
+                frames_per_pose=int(args.calibration_frames_per_pose),
+                settle_s=float(args.calibration_settle_s),
+                target=_cal_target)
+            print(f"[pairing-probe] calibration capture: {_k['saved']} frames",
+                  flush=True)
+            report = {
+                "schema": "pairing-probe-v2",
+                "scene": str(args.scene),
+                "map": args.map,
+                "scenario_mode": True,
+                "calibration": _k,
+                "calibration_target": _cal_target,
+                "calibration_target_materials": _materials_load,
+                "calibration_target_post_load": _post_load,
+                "environment": _env,
+                "engine_pid": engine_pid,
+                "tod": args.tod,
+                "weather_preset": args.weather_preset,
+                "frames": int(_k.get("saved", 0)),
+            }
+            out.write_text(json.dumps(report, ensure_ascii=False, indent=1),
+                           encoding="utf-8")
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
         if getattr(args, "kinematic_capture", False):
             # 运动学步进采集：不启动 fsd_drive，与模型能力完全解耦。
             # 环境读回（tod 请求 vs 引擎读回 + 引擎侧天气状态）失败即失败，
@@ -645,12 +781,15 @@ def collect(args) -> int:
         print(f"[pairing-probe] scene={Path(args.scene).name} "
               f"scenario_mode={not args.no_scenario} frames<={args.frames}",
               flush=True)
-        log = subprocess.run(cmd, cwd=str(ROOT), capture_output=True,
-                             text=True, encoding="utf-8", errors="replace",
-                             timeout=wall_s + 180, env=env)
-        (out.with_suffix(".run.log")).write_text(
-            (log.stdout or "") + "\n--- stderr ---\n" + (log.stderr or ""),
-            encoding="utf-8")
+        # 不能 capture_output：BeamNG 会继承 drive 的 stdout 句柄，drive
+        # 退出后管道仍被引擎握着，subprocess.run 会等到 timeout（2026-11-12
+        # 实测 noon_clear 卡满 309.6s）。直接写 .run.log，按进程结束返回。
+        with open(out.with_suffix(".run.log"), "w", encoding="utf-8",
+                  errors="replace") as _run_log:
+            subprocess.run(cmd, cwd=str(ROOT), stdout=_run_log,
+                           stderr=subprocess.STDOUT, text=True,
+                           encoding="utf-8", errors="replace",
+                           timeout=wall_s + 180, env=env)
     finally:
         try:
             conn.close()
@@ -694,7 +833,12 @@ def collect(args) -> int:
           f"cert_both={s['cert_line_recall']['both_hit_rate']} "
           f"rejects={s['rejects']}", flush=True)
     print(f"[pairing-probe] -> {out}", flush=True)
-    return 0
+    # 报告已落盘；beamngpy/相机的非守护线程会让解释器卡在退出阶段，
+    # 编排侧会误判超时（2026-11-12 实测：报告 10:13 写完，进程拖到
+    # 480s 硬超时）。与 kinematic 分支一样强制退出。
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
 
 
 def analyze(args) -> int:
@@ -718,6 +862,189 @@ def analyze(args) -> int:
 
 
 _KINEMATIC_ENABLED = True  # 归属/环境/帧清单闭环由编排侧门禁（m5_proving_capture）强制
+
+
+def calibration_poses(stations: tuple[float, ...],
+                      laterals: tuple[float, ...],
+                      yaws: tuple[float, ...]) -> list[dict]:
+    """显式标定位姿：先按站点取中心线，再在 18 m 处取横向×yaw 网格。"""
+    poses: list[dict] = []
+    seen: set[tuple[float, float, float]] = set()
+    for s_m in stations:
+        key = (round(float(s_m), 3), 0.0, 0.0)
+        if key not in seen:
+            seen.add(key)
+            poses.append({"station_m": float(s_m), "lateral_m": 0.0,
+                          "yaw_deg": 0.0})
+    for lat in laterals:
+        for dyaw in yaws:
+            key = (18.0, round(float(lat), 3), round(float(dyaw), 3))
+            if key not in seen:
+                seen.add(key)
+                poses.append({"station_m": 18.0,
+                              "lateral_m": float(lat),
+                              "yaw_deg": float(dyaw)})
+    return poses
+
+
+def calibration_capture(conn, scene_doc: dict, out_dir: Path, *,
+                        stations: tuple[float, ...] = (10.0, 14.0, 18.0, 26.0),
+                        laterals: tuple[float, ...] = (-2.0, 0.0, 2.0),
+                        yaws: tuple[float, ...] = (-6.0, 0.0, 6.0),
+                        roles: tuple[str, ...] = (
+                            "front_main", "front_narrow", "front_fisheye"),
+                        frames_per_pose: int = 2,
+                        settle_s: float = 0.6,
+                        target: dict | None = None) -> dict:
+    """同一姿态抓多个视角，用于独立相机-渲染标定（只读诊断）。
+
+    与 ``kinematic_capture`` 的区别：位姿是**显式设计**的（站点 × 横向
+    × yaw），每个姿态同时抓多个 vfov 的视角，帧里保存视角的局部安装
+    参数。不跑模型、不写池；编排侧负责 attempt/清单/清理。
+    """
+    import time as _time
+    import numpy as _np
+    from beamng_autopilot.vision.ring import CALIBRATION_RING, CAMERA_RING
+    from beamng_autopilot_tech.providers import TechCameraRingProvider
+
+    values = (tuple(stations) + tuple(laterals) + tuple(yaws)
+              + (float(frames_per_pose), float(settle_s)))
+    if (not values or not all(_np.isfinite(float(v)) for v in values)
+            or float(frames_per_pose) < 1
+            or int(frames_per_pose) != float(frames_per_pose)
+            or float(settle_s) < 0):
+        raise ValueError("invalid calibration capture parameters")
+    if not roles:
+        raise ValueError("calibration capture requires at least one role")
+    mounts = {m.role: m for m in CAMERA_RING + CALIBRATION_RING}
+    mount_set = tuple(CAMERA_RING + CALIBRATION_RING)
+    unknown = [r for r in roles if r not in mounts]
+    if unknown:
+        raise ValueError(f"unknown calibration roles: {unknown}")
+
+    target_veh = None
+    target_panel = bool(target and str(target.get("kind") or "vehicle")
+                        == "panel")
+    if target and not target_panel:
+        from m5_vertical_target import bbox_array, bbox_depth
+        tid = str(target.get("id") or "cal_target")
+        deadline = _time.time() + 10.0
+        while target_veh is None and _time.time() < deadline:
+            vehicles = conn.bng.get_current_vehicles()
+            target_veh = vehicles.get(tid)
+            if target_veh is None:
+                _time.sleep(0.5)
+        if target_veh is None:
+            raise RuntimeError(f"calibration target not in scenario: {tid}")
+        target_veh.connect(conn.bng)
+
+    sc = scene_doc["scene"]
+    mid = _np.asarray(sc["mid"], dtype=float)
+    d = _np.asarray(sc["dir"], dtype=float)[:2]
+    if (mid.shape != (3,) or d.shape != (2,) or not _np.isfinite(mid).all()
+            or not _np.isfinite(d).all() or float(_np.linalg.norm(d)) <= 1e-9):
+        raise ValueError("invalid calibration scene geometry")
+    d = d / float(_np.linalg.norm(d))
+    left = _np.array([-d[1], d[0]])
+    yaw0 = float(_np.degrees(_np.arctan2(d[1], d[0])))
+
+    target_corners = None
+    if target_panel:
+        from m5_vertical_target import (DEFAULT_PANEL_ASSET, bbox_depth,
+                                        panel_corners, panel_pose)
+        from m5_controlled_scenes import _z_at
+        asset = str(target.get("asset") or DEFAULT_PANEL_ASSET)
+        tpos, tyaw = panel_pose(
+            sc["mid"], sc["dir"],
+            float(target.get("station_m", 35.0)),
+            float(target.get("lateral_m", 0.0)),
+            _z_at(sc, float(target.get("station_m", 35.0))),
+            float(target.get("yaw_deg", 0.0)), asset)
+        target_corners = panel_corners(tpos, tyaw, asset)
+
+    poses = calibration_poses(stations, laterals, yaws)
+
+    ring = TechCameraRingProvider(conn, width=536, height=403,
+                                  roles=tuple(roles), mounts=mount_set)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    files: list[dict] = []
+    saved = 0
+    for pi, pose in enumerate(poses):
+        p = mid.copy()
+        p[:2] = (mid[:2] + d * pose["station_m"]
+                 + left * pose["lateral_m"])
+        heading_deg = float(yaw0 + pose["yaw_deg"])
+        ok = conn.safe_teleport(float(p[0]), float(p[1]),
+                                heading_deg=heading_deg, settle=8)
+        if not ok:
+            continue
+        _time.sleep(float(settle_s))
+        prev = None
+        for _w in range(_SETTLE_MAX_POLLS):
+            st = conn.get_state()
+            cur = _np.asarray(st.pos, dtype=float)
+            if prev is not None and float(_np.linalg.norm(cur - prev)) < 1e-3:
+                break
+            prev = cur
+            _time.sleep(_SETTLE_POLL_S)
+        for k in range(int(frames_per_pose)):
+            snap = ring.grab_ring()
+            st = conn.get_state()
+            tbbox = None
+            tdepth = 0.0
+            if target_veh is not None:
+                try:
+                    tbbox = bbox_array(target_veh.get_bbox())
+                    tdepth = bbox_depth(st.pos, tbbox)
+                except Exception:  # noqa: BLE001
+                    tbbox = None
+            elif target_corners is not None:
+                tbbox = target_corners
+                tdepth = bbox_depth(st.pos, tbbox)
+            for role in roles:
+                item = snap.get(role)
+                if item is None:
+                    continue
+                frame, _cam = item
+                mount = mounts[role]
+                path = out_dir / f"frame_{pi:03d}_{role}_{k:02d}.npz"
+                _np.savez_compressed(
+                    path,
+                    frame=_np.asarray(frame, dtype=_np.uint8),
+                    pos=_np.asarray(st.pos, dtype=float),
+                    heading=float(st.heading),
+                    role=role,
+                    mount_offset=_np.asarray(mount.offset, dtype=float),
+                    mount_fwd=_np.asarray(mount.fwd_local, dtype=float),
+                    mount_up=_np.asarray(mount.up_local, dtype=float),
+                    fov_deg=float(mount.fov_deg),
+                    pose_station_m=float(pose["station_m"]),
+                    pose_lateral_m=float(pose["lateral_m"]),
+                    pose_yaw_deg=float(pose["yaw_deg"]),
+                    target_present=_np.array(tbbox is not None),
+                    target_bbox=(_np.zeros((8, 3), float) if tbbox is None
+                                 else tbbox),
+                    target_depth_m=float(tdepth),
+                    target_id=_np.array(
+                        str(target.get("id") or "cal_target")
+                        if target else ""),
+                    t=float(_time.time()))
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                files.append({"file": path.name, "sha256": digest,
+                              "pose_index": pi, "role": role,
+                              "frame_in_pose": k,
+                              "target_present": tbbox is not None,
+                              "pos": [float(v) for v in st.pos],
+                              "heading": float(st.heading)})
+                saved += 1
+    try:
+        ring.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return {"saved": saved, "poses": poses, "roles": list(roles),
+            "frames_per_pose": int(frames_per_pose),
+            "settle_s": float(settle_s), "files": files,
+            "target": target}
 
 
 def kinematic_capture(conn, scene_doc: dict, out_dir: Path, *,
@@ -898,6 +1225,43 @@ def main() -> int:
                     help="每站偏航抖动幅度（度，正负对称）")
     ap.add_argument("--kinematic-settle-s", type=float, default=0.6,
                     help="每站传送后静置时间（秒）")
+    ap.add_argument("--calibration-capture", action="store_true",
+                    help="独立相机标定：同一姿态抓多个 vfov 视角")
+    ap.add_argument("--calibration-stations", default="10,14,18,26",
+                    help="标定站点（逗号分隔，米）")
+    ap.add_argument("--calibration-laterals", default="-2,0,2",
+                    help="标定横向偏移（逗号分隔，米）")
+    ap.add_argument("--calibration-yaws", default="-6,0,6",
+                    help="标定 yaw 偏移（逗号分隔，度）")
+    ap.add_argument("--calibration-roles",
+                    default="front_main,front_narrow,front_fisheye",
+                    help="标定视角（逗号分隔）")
+    ap.add_argument("--calibration-frames-per-pose", type=int, default=2,
+                    help="每个姿态每视角抓帧数")
+    ap.add_argument("--calibration-settle-s", type=float, default=0.6,
+                    help="标定姿态传送后静置时间（秒）")
+    ap.add_argument("--calibration-target", action="store_true",
+                    help="Stage 3：生成标定目标并逐帧记录 bbox")
+    ap.add_argument("--calibration-target-kind", default="vehicle",
+                    choices=("vehicle", "panel"),
+                    help="目标类型：车辆或静态蓝色靶面")
+    ap.add_argument("--calibration-target-asset",
+                    default="modular_01_blue",
+                    help="静态靶面资产名（Stage 3b）")
+    ap.add_argument("--calibration-target-station", type=float, default=35.0,
+                    help="目标沿道路的站点（米）")
+    ap.add_argument("--calibration-target-lateral", type=float, default=0.0,
+                    help="目标车横向偏移（米，左正）")
+    ap.add_argument("--calibration-target-yaw", type=float, default=0.0,
+                    help="静态靶面额外 yaw（度；Stage 3d 用 -90）")
+    ap.add_argument("--calibration-target-model", default="pickup",
+                    help="目标车模型（默认 pickup）")
+    ap.add_argument("--calibration-target-color", default="Blue",
+                    help="目标车颜色（默认 Blue）")
+    ap.add_argument("--calibration-target-materials", default=None,
+                    help="靶面 mod 的 VFS materials.json（加载后显式注册）")
+    ap.add_argument("--calibration-target-material", default=None,
+                    help="显式注册后应存在的材质名")
     ap.add_argument("--goal", nargs=2, type=float, default=None,
                     metavar=("X", "Y"))
     args = ap.parse_args()
