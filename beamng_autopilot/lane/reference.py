@@ -307,7 +307,7 @@ DIVIDER_MAX_CENTRE_OFFSET_M = 2.6
 # Fraction of sampled centre points that must land on drivable, observed
 # pavement before the shift may steer the car.
 DIVIDER_DRIVABLE_MIN_FRAC = 0.6
-# --- 铺装门只回答"在不在观测到的可行驶面上"（单因子开关，默认关）---------
+# --- 铺装门只回答"在不在观测到的可行驶面上"（单因子开关，**默认开**）-------
 # 实测 2026-10-06（2 次 town、415 settled 帧）：被该门撤销的 202/202 帧**全部**由
 # obstacle 合取项触发，n_off_mask（观测到但不在可行驶掩码上）中位 0——即没有一帧是
 # 因为"中心不在可行驶面上"被撤销的。而 obstacle 层是 BEV 头的预测
@@ -316,8 +316,15 @@ DIVIDER_DRIVABLE_MIN_FRAC = 0.6
 # （119-175 帧/次）→ 无路径 → 停车，正是路径可用率只有 ~20-35% 的直接机制。
 # 打开后：车道接受只按可行驶掩码判定；obstacle 证据保留在诊断里，且所有**路径级**
 # 检查（path_blocked/占位、车体扫掠、风险层）一字不动。
+#
+# 2026-11-29（阶段 25）默认值从 "0" 改为 "1"：s24s9 三次停死的 101 个撤销帧
+# **全部**由 obstacle 合取项触发，而其中 4 帧 n_off_mask == 0（中心完全在铺装上，
+# 纯粹是 BEV 预测误报：r2 i=8 是 7/7 采样点）。把"路上有障碍预测"当成"道路不存在"
+# 是语义错误——车道上真有静止车时，正确行为是保留车道几何、由规划/风控层刹车或
+# 绕行，而不是把车道参考抹掉。保留 `=0` 可一键 A/B 复现旧行为。
+# 判据见 docs/T16_STAGE25_PREREG_20261129.md V-25-1 / V-25-2。
 LANE_PAVEMENT_GATE_NO_OCC = os.environ.get(
-    "BEAMNG_LANE_PAVEMENT_GATE_NO_OCC", "0") != "0"
+    "BEAMNG_LANE_PAVEMENT_GATE_NO_OCC", "1") != "0"
 
 
 def own_lane_beside_divider(markings, pos, heading, route_ref, grid,
@@ -436,7 +443,8 @@ def own_lane_beside_divider(markings, pos, heading, route_ref, grid,
             debug["reason"] = ("side_unmeasurable" if side is None
                                else f"centre_not_right_of_route({side:.2f})")
         return None
-    frac, n_obs = _drivable_fraction(center, grid)
+    frac, n_obs = _drivable_fraction(center, grid,
+                                     ignore_obstacle=LANE_PAVEMENT_GATE_NO_OCC)
     if n_obs < 3 or frac < DIVIDER_DRIVABLE_MIN_FRAC:
         if debug is not None:
             debug["reason"] = (f"centre_off_drivable(obs={n_obs},"
@@ -854,14 +862,36 @@ def _trusted_single_paint(lane_frame, lane_ref, *, sensor_paired: bool) -> bool:
     了远距、错侧与未知标线，所以这里只回答"这条单边够不够格"：
 
     * 必须来自 **vision**（LiDAR 单边推不出车道）；
-    * 不能是已配对的车道（配对有自己的路径）；
+    * 不能是**双侧实测**的车道（那种有自己的路径）；
     * 明确画线类型（solid/dashed/thin）门槛 0.35——短视场里保住 strict 控制；
       其余类型仍要 0.50；
     * 必须有至少 3 个点的中心折线可推。
 
+    **"已配对"不等于"双侧实测"**（2026-11-29，阶段 25）。``LaneFrame`` 在
+    只看到一条实线、另一侧按车道宽先验镜像时仍然把 ``paired`` 置 True（它的
+    本车道几何是可信的），但 ``inferred`` 也置 True。下游若只看 ``paired``
+    就会把这种"推断车道"当成双侧实测，于是这里直接 return False——单侧降级
+    被自己挡死，只剩配对几何一条路；而那条几何一旦被可行驶门拒掉，整条 lane
+    就没有任何来源了（s24s9 三次停死的叠加机制，见
+    ``docs/T16_STAGE25_PREREG_20261129.md`` §1.3-1.4）。
+
+    ``LaneFrame.two_sided_measured`` 正是为这个语义准备的属性，它自己的
+    docstring 写着"Consumers that hand out steering authority must read this,
+    not ``paired`` alone"。所以这里按**双侧实测**判，而不是按 ``paired``。
+    ``sensor_paired`` 参数保留原意（调用方传来的 ``paired``），只在这里
+    重新解释，避免改动 ``_seed_sensor_lane`` 的 10+ 个下游消费点。
+
     返回 False 时调用方不得从缓存里"复活"单边（见 ``_single_vision`` 的撤销）。
     """
-    if lane_frame is None or sensor_paired:
+    if lane_frame is None:
+        return False
+    # 双侧实测的车道有自己的路径，不走单边降级。``paired`` 单独不够：
+    # 推断车道也是 paired=True（见 docstring）。
+    _two_sided = getattr(lane_frame, "two_sided_measured", None)
+    if _two_sided is None:
+        # 没有该属性的 stub（测试替身 / 旧对象）：退回调用方的判断。
+        _two_sided = bool(sensor_paired)
+    if _two_sided:
         return False
     sources = tuple(getattr(lane_frame, "sources", ()) or ())
     if "vision" not in sources:
