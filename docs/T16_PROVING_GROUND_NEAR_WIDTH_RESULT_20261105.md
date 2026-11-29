@@ -37,6 +37,12 @@ true 0 / ambiguous 11。驾驶放置虽能过，但车道宽度/中心不可信�
 - 默认关闭，生产路径逐字节不变；单测 `tests/test_pair_width_near.py`
   钉住"近场平行、远场外漂"线对的开/关差异与粗步长回退。
 
+**2026-11-12 工程化**：该开关已提升为显式研究策略字段
+`PairingResearchPolicy.width_near_allow`（默认 False），`as_dict()` 会
+把它写进 policy provenance；也可用 `--pairing-research width_near`
+开启。`BEAMNG_PAIR_WIDTH_NEAR=1` 仍作为兼容入口保留。默认值、生产路径
+与实验脚本行为均未改变。
+
 ## 复测（live）
 
 配置：`proving_lane`（无铺装）、材质 `line_yellow_double`、
