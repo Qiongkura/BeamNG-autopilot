@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import math
 import os
 import sys
@@ -37,6 +38,24 @@ from beamng_autopilot.control.drive_mode import (
 )
 from beamng_autopilot.control.steering import SteeringShaper
 from beamng_autopilot.control.substep import ControlSubstep
+from beamng_autopilot.drive.control import (
+    _final_stop_controls, final_target_speed,
+)
+
+logger = logging.getLogger(__name__)
+from beamng_autopilot.drive.geometry import (
+    _climb_clearance_ok, _path_curvature_ff, _path_errors_steer_frame,
+    _path_radius_m, _ref_bearing, _snap_heading, _trim_backtrack,
+)
+from beamng_autopilot.drive.scene import (
+    _save_probe_frame, _scenario_road_reference,
+    scenario_extent_geometry, scenario_reference_exhausted,
+)
+from beamng_autopilot.drive.telemetry import (
+    _perception_age_s, _sensor_snapshot_age,
+    build_fsd_shadow_provenance, consumed_from_head_sched,
+    substep_digest, vis_should_write, watchdog_verdict,
+)
 from beamng_autopilot.obstacle_risk import assess_obstacles
 from beamng_autopilot import fsd_stack as fsd_stack_mod
 from beamng_autopilot.fsd_stack import (
@@ -74,10 +93,10 @@ from beamng_autopilot.planning.longitudinal import (
     LongitudinalPlanner,
 )
 from beamng_autopilot.planning.local_route import (
-    map_lane_edges, _project_arc, _route_turn_deg,
+    map_lane_edges, local_route_with_flag, _project_arc, _route_turn_deg,
 )
-from beamng_autopilot.planning.speed_profile import \
-    MIN_SPEED as _PROF_MIN_SPEED, \
+from beamng_autopilot.planning.speed_profile import\
+    MIN_SPEED as _PROF_MIN_SPEED,\
     speed_profile_for_path as _spf_raw
 from beamng_autopilot.recording import (
     FMAP_CHANNELS,
@@ -251,6 +270,9 @@ DRIVE_MODES_ENABLED = (
 # keeps a real hysteresis but halves the band to +/-0.45 m/s.
 SPEED_DEADBAND_MPS = 0.2        # SpeedController coast deadband
 SPEED_HYST_MPS = 0.25           # SpeedController brake/throttle hysteresis
+# Crawl ceiling when the tick has NO reference line at all (neither a nav
+# route nor a scenario road reference).  See ``_no_route_crawl_cap_mps``.
+NO_ROUTE_CRAWL_MPS = 1.0
 # Plan-speed brake governor hysteresis: enter at +1.0 m/s overshoot,
 # release once back within +0.5 m/s, and brake gently (0.25) instead of
 # 1.0 - BeamNG's brake is highly nonlinear and even 0.4-0.7 stands the
@@ -387,73 +409,20 @@ BEND_GOV_MIN_TURN_DEG = 40.0
 PLAN_DOWN_RATE_MPS2 = 2.0
 PLAN_UP_RATE_MPS2 = 1.0
 
+# Painted-body-cross qualifier (T16 stage 12): a marking only gets to say
+# "the body is over the line" through a segment that runs ALONG travel.
+# The near end of a back-projected line is a lateral smear of the bottom
+# pixel row, and against it the longitudinal gap reads as a lateral
+# overshoot (xy6: 32/32 triggers hit a segment at |cos| 0.05-0.38 while the
+# line sat 3.55 m ahead of the nose).  0.5 = within 60 deg of travel; the
+# 0.3-0.7 sweep gives the identical answer on both xy6 arms, so this sits on
+# a plateau and is not a fitted value.  Does NOT relax the existing gates.
+PAINTED_SEG_ALONG_COS = 0.5
+PAINTED_BODY_SEARCH_M = 25.0
+PAINTED_BODY_MIN_POINTS = 4
+PAINTED_BODY_LEFT_MLAT = 0.1
+PAINTED_BODY_CROSS_CLAT = 0.05
 
-
-def _trim_backtrack(route):
-    """Drop a terminal backtracking tail from a road-graph route.
-
-    When the goal is NOT on the road network, ``route_with_edges`` appends
-    a straight segment from the last road node to the off-road goal - the
-    route doubles back against the road direction and the final ~2 m of
-    centreline / edge data point the wrong way (the end-zone reference
-    then aimed left and the car parked 1.4-1.7 m off the lane centre,
-    opt35-38).  The end-zone reference must only use the real road part,
-    so cut the route at the first terminal direction reversal.
-    """
-    r = np.asarray(route[:, :2], dtype=float)
-    n = len(r)
-    if n < 6:
-        return r
-    seg = np.diff(r, axis=0)
-    ang = np.arctan2(seg[:, 1], seg[:, 0])
-    for k in range(n - 3, 2, -1):
-        a = ang[max(0, k - 4):k]
-        b = ang[k:k + 2]
-        if len(a) and len(b):
-            da = np.arctan2(np.sin(a - b[0]), np.cos(a - b[0]))
-            if float(np.median(np.abs(da))) > 2.0:
-                return r[:k]
-    return r
-
-
-def _save_probe_frame(out, pos, heading, path, t) -> None:
-    """按探针 npz 格式保存一帧 live 画面（采集/诊断；失败不阻断驾驶）。"""
-    if out is None or getattr(out, "frame", None) is None:
-        return
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            path, frame=np.asarray(out.frame, dtype=np.uint8),
-            pos=np.asarray(pos, dtype=float), heading=float(heading),
-            cam=np.array([out.cam], dtype=object), t=float(t))
-    except (OSError, ValueError, TypeError):
-        return
-
-
-def _scenario_road_reference(scenario_json, pos, *, back_m: float = 10.0,
-                             ahead_m: float = 80.0):
-    """试车场参考线：场景 JSON 声明的道路中线（局部窗口）。
-
-    只作 ``route_ref``，不设 ``nav_route``：snap 会把自车从车道中心拉回
-    道路中心。没有它时 stack 用"过自车的直线"当路线，strict 侧向门要求
-    本车道中心在参考线右侧 ≥0.2m，必然拒绝（2026-11-05 试车场 reject=side
-    根因）。返回 None 表示场景文件不可用/方向退化。
-    """
-    try:
-        doc = json.loads(Path(scenario_json).read_text(encoding="utf-8"))
-        sc = doc["scene"]
-        mid = np.asarray(sc["mid"][:2], dtype=float)
-        d = np.asarray(sc["dir"][:2], dtype=float)
-        n = float(np.linalg.norm(d))
-        if n <= 1e-9:
-            return None
-        d = d / n
-        p0 = np.asarray(pos[:2], dtype=float)
-        s0 = float((p0 - mid) @ d)
-        ss = np.arange(s0 - float(back_m), s0 + float(ahead_m), 1.0)
-        return mid[None, :] + ss[:, None] * d[None, :]
-    except (OSError, ValueError, TypeError, KeyError):
-        return None
 
 
 
@@ -494,59 +463,85 @@ def _painted_line_lat(out, pos, heading, marks=None):
         return None
 
 
-def _path_errors_steer_frame(path, pos, heading: float):
-    """(lateral_error_m, heading_error_rad) in the STEER-feedback frame.
+def _nearest_seg_along_cos(mw, point, fwd) -> float:
+    """``|cos|`` between the polyline segment nearest ``point`` and ``fwd``.
 
-    Both are expressed as what the wheel should do: positive = steer
-    right.  Lateral is positive when the ego sits left of the path;
-    heading is positive when the nose must turn right (BeamNG heading
-    decreases when steering right, so ``heading - path_dir`` already has
-    that sign).  Measured against the trajectory the planner published -
-    never a map line or an offset constant.
+    Mirrors ``boundary_lateral``'s own nearest-segment scan (same ``t``
+    clamp, same distance, first-minimum wins) so the answer describes the
+    exact segment that produced the lateral sign.
     """
-    if path is None:
-        return 0.0, 0.0
-    pth = np.asarray(path, dtype=float)[:, :2]
-    if len(pth) < 2:
-        return 0.0, 0.0
-    p = np.asarray(pos, dtype=float)[:2]
-    a, b = pth[:-1], pth[1:]
-    ab = b - a
-    l2 = np.maximum((ab * ab).sum(axis=1), 1e-12)
-    t = np.clip(((p[None, :] - a) * ab).sum(axis=1) / l2, 0.0, 1.0)
-    proj = a + t[:, None] * ab
-    d = np.linalg.norm(proj - p[None, :], axis=1)
-    j = int(np.argmin(d))
-    seg = ab[j]
-    length = float(np.linalg.norm(seg))
-    if length < 1e-9:
-        return 0.0, 0.0
-    u = seg / length
-    off = p - proj[j]
-    # cross(u, off) > 0  <=>  the ego is LEFT of the path direction
-    lat = float(u[0] * off[1] - u[1] * off[0])
-    head = (float(heading) - float(math.atan2(u[1], u[0])) + math.pi)         % (2.0 * math.pi) - math.pi
-    return lat, head
+    pts = np.asarray(mw, dtype=float)[:, :2]
+    best, best_k = float("inf"), None
+    for k in range(len(pts) - 1):
+        ax, ay = pts[k]
+        bx, by = pts[k + 1]
+        abx, aby = bx - ax, by - ay
+        l2 = abx * abx + aby * aby
+        if l2 < 1e-12:
+            continue
+        t = float(((point[0] - ax) * abx + (point[1] - ay) * aby) / l2)
+        tc = min(1.0, max(0.0, t))
+        d = math.hypot(point[0] - (ax + tc * abx), point[1] - (ay + tc * aby))
+        if d < best:
+            best, best_k = d, k
+    if best_k is None:
+        return 0.0
+    seg = pts[best_k + 1] - pts[best_k]
+    n = float(np.linalg.norm(seg))
+    if n < 1e-12:
+        return 0.0
+    return abs(float(seg @ np.asarray(fwd, dtype=float)) / n)
 
 
-def _ref_bearing(ref, pos, min_m: float = 1.5, max_m: float = 20.0):
-    """Bearing (deg) of the near-ahead part of a reference polyline."""
-    if ref is None or len(ref) < 2:
-        return None
-    r = np.asarray(ref[:, :2], dtype=float)
-    p = np.asarray(pos[:2], dtype=float)
-    d = np.linalg.norm(r - p, axis=1)
-    sel = np.flatnonzero((d >= min_m) & (d <= max_m))
-    if len(sel) < 2:
-        sel = np.flatnonzero(d >= min_m)
-    if len(sel) < 2:
-        return None
-    i, j = int(sel[0]), int(sel[-1])
-    v = r[j] - r[i]
-    L = float(np.linalg.norm(v))
-    if L < 1e-9:
-        return None
-    return round(float(math.degrees(math.atan2(v[1], v[0]))), 1)
+def _painted_body_cross(marks, pos, heading) -> bool:
+    """Whether the ego body sits ACROSS a painted line the sensor can see.
+
+    ``boundary_lateral`` reports which side of a *segment* a corner lies on,
+    and its sign magnitude is that corner's distance to the segment.  That
+    is only a crossing when the segment actually runs along the road: the
+    back-projection lays the bottom-row pixels of one depth shell out
+    laterally, so the near end of every perceived line carries a few
+    segments almost perpendicular to travel (measured |cos| 0.05-0.38 over
+    the xy6 episode).  Against such a segment the longitudinal gap between
+    the corner and the line reads as a huge lateral overshoot - the car
+    was flagged as crossing a line 3.55 m ahead of its own nose.
+
+    So a hit only counts on a segment that runs along travel.  Everything
+    else here keeps the established thresholds untouched: this ADDS a
+    qualifier, it never loosens the 0.05 m overshoot or the left-side
+    requirement.
+    """
+    marks = marks or []
+    p2 = np.asarray(pos[:2], dtype=float)
+    fwd = np.array([math.cos(heading), math.sin(heading)])
+    left = np.array([-fwd[1], fwd[0]])
+    corners = footprint_corners(p2, float(heading))
+    for mk in marks:
+        world = getattr(mk, "world", None)
+        if world is None:
+            continue
+        mw = np.asarray(world, dtype=float)
+        if mw.ndim != 2 or mw.shape[1] < 2:
+            continue
+        mw = mw[:, :2]
+        near = mw[np.linalg.norm(mw - p2, axis=1) < PAINTED_BODY_SEARCH_M]
+        if len(near) < PAINTED_BODY_MIN_POINTS:
+            continue
+        # A marking visibly left of the ego is the centre/left boundary
+        # under right-hand traffic.  Do not treat a right-edge marking as
+        # a centreline.
+        if float(np.mean((near - p2) @ left)) <= PAINTED_BODY_LEFT_MLAT:
+            continue
+        for corner in corners:
+            clat, cov = _boundary_lateral(
+                float(corner[0]), float(corner[1]), mw, fwd)
+            if not (cov and clat > PAINTED_BODY_CROSS_CLAT):
+                continue
+            if _nearest_seg_along_cos(mw, corner, fwd) >= PAINTED_SEG_ALONG_COS:
+                return True
+            # Segment runs across travel: not a lane line, its distance is
+            # longitudinal.  Keep looking at the other corners.
+    return False
 
 
 def _perception_off_road_m(out, pos, heading) -> float:
@@ -599,27 +594,6 @@ def _perception_off_road_m(out, pos, heading) -> float:
     return float(worst)
 
 
-def _perception_age_s(out, keys) -> float | None:
-    """Oldest age (s) among the named freshness keys, or None if unknown.
-
-    The forward-clearance layer is derived from FUSED perception, so its
-    reading is only as fresh as the oldest modality that feeds it: a grid
-    path clearance built from a 60 s old LiDAR sweep is not fresh
-    clearance just because the BEV was rebuilt this tick.  ``None`` means
-    the age is unknown - the clearance guard treats that as "no usable
-    evidence", never as fresh.
-    """
-    fresh = (getattr(out, "meta", None) or {}).get("snapshot") or {}
-    fresh = fresh.get("freshness") or {}
-    ages = []
-    for k in keys:
-        v = fresh.get(k)
-        if v is None:
-            return None
-        ages.append(float(v))
-    return max(ages) if ages else None
-
-
 # Travel-direction sources that count as PERCEPTION in the end zone
 # ("painted" = semantic line direction, "sensor_lane" = paired LiDAR /
 # camera lane centreline).  "route" is only ever a plain orientation
@@ -663,13 +637,6 @@ def _needs_hard_pedal(*, has_path: bool, force_stop: bool, stuck: bool,
     return bool(force_stop or stuck or climb or reverse_active or reversing
                 or (rem_end is not None and rem_end < END_STOP_M)
                 or not has_path)
-
-
-def _climb_clearance_ok(fwd_clear_guarded: float,
-                        min_clear_m: float = 3.0) -> bool:
-    """True when guarded forward clearance exceeds min_clear_m (including +inf)."""
-    c = float(fwd_clear_guarded)
-    return not math.isnan(c) and c > float(min_clear_m)
 
 
 def _counts_as_stuck(*, has_path: bool, force_stop: bool, v: float,
@@ -786,142 +753,6 @@ def _endzone_travel_direction(heading, painted=None, sensor=None,
     return hf, "none"
 
 
-def _path_radius_m(path, pos, heading, near_m: float = 1.5,
-                   horizon_m: float = 20.0):
-    """Smallest curve radius on the near-ahead path, or None.
-
-    Same near-ahead window the curvature feed-forward uses; the radius
-    comes from the standard three-point curvature
-    ``2*|cross| / (n1*n2*(n1+n2))`` between consecutive path segments,
-    which is independent of the sampling step.  ``None`` means "no
-    measurable bend", which the longitudinal planner reads as "no
-    curvature cap" - absent evidence must not invent a penalty.
-    """
-    if path is None:
-        return None
-    p = np.asarray(path, dtype=float)[:, :2]
-    if len(p) < 3:
-        return None
-    pos2 = np.asarray(pos, dtype=float)[:2]
-    d = np.linalg.norm(p - pos2, axis=1)
-    i0 = int(np.argmin(d))
-    fwd = np.array([math.cos(float(heading)), math.sin(float(heading))])
-    arc = np.concatenate(
-        [[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
-    base = float(arc[i0])
-    sel = [j for j in range(i0, len(p) - 1)
-           if float(arc[j]) - base <= horizon_m
-           and float((p[j] - pos2) @ fwd) >= near_m]
-    if len(sel) < 3:
-        return None
-    seg = np.diff(p[sel[0]:sel[-1] + 1], axis=0)
-    n1 = np.linalg.norm(seg, axis=1)
-    n2 = n1[1:]
-    cross = np.abs(seg[:-1, 0] * seg[1:, 1] - seg[:-1, 1] * seg[1:, 0])
-    curv = 2.0 * cross / np.maximum(n1[:-1] * n2 * (n1[:-1] + n2), 1e-9)
-    curv = curv[curv > 1e-6]
-    if len(curv) == 0:
-        return None
-    return float(1.0 / float(np.max(curv)))
-
-
-def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
-                       horizon_m: float = 8.0, wheelbase: float = 2.9,
-                       ratio: float = 0.6, max_ff: float = 0.40) -> float:
-    """Feed-forward steering from the chosen path's near-ahead curvature.
-
-    The ~1.4 s control loop only reacts to the PurePursuit target at the
-    lookahead point, so at 2 m/s the car has already passed the entry of
-    a hairpin before the pursuit asks for the turn (fix37-41 runs: the
-    first -110 -> -24 deg bend was missed every time and the car ran
-    straight past the apex).  A feed-forward term from the path curvature
-    2-10 m ahead starts the turn as soon as the path bends.
-
-    Returns a NORMALIZED steering input (negative = left), scaled by how
-    aligned the ego heading is with the path so a sideways rejoin is not
-    fought.  ``ratio`` is the rad-per-normalized-input steering ratio used
-    by the pursuit conversion below.
-    """
-    if path is None or len(path) < 4:
-        return 0.0
-    p = np.asarray(path[:, :2], dtype=float)
-    pos2 = np.asarray(pos[:2], dtype=float)
-    n = len(p)
-    d = np.linalg.norm(p - pos2, axis=1)
-    i0 = int(np.argmin(d))
-    arc = np.concatenate(
-        [[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
-    base = float(arc[i0])
-    idxs = [i0]
-    for tgt in (near_m, near_m + horizon_m):
-        j = i0
-        while j < n - 1 and float(arc[j]) - base < tgt:
-            j += 1
-        idxs.append(j)
-    i1, i2 = idxs[1], idxs[2]
-    if i2 - i1 < 2:
-        return 0.0
-
-    def _tangent(i: int) -> np.ndarray:
-        a = max(0, i - 1)
-        b = min(n - 1, i + 1)
-        v = p[b] - p[a]
-        L = float(np.linalg.norm(v))
-        return (v / L) if L > 1e-9 else np.array([1.0, 0.0])
-
-    t1 = _tangent(i1)
-    t2 = _tangent(i2)
-    th1 = math.atan2(float(t1[1]), float(t1[0]))
-    th2 = math.atan2(float(t2[1]), float(t2[0]))
-    dth = (th2 - th1 + math.pi) % (2.0 * math.pi) - math.pi
-    ds = max(1e-3, float(arc[i2] - arc[i1]))
-    kappa = dth / ds
-    align = float(np.clip(
-        math.cos(th1 - float(heading)), 0.0, 1.0))
-    ff = -kappa * wheelbase / ratio   # left curve (kappa>0) -> negative input
-    return float(np.clip(ff * (0.3 + 0.7 * align), -max_ff, max_ff))
-
-
-
-def _snap_heading(nav_route, rx: float, ry: float, h_seg: float,
-                  max_diff_deg: float = 45.0,
-                  reference_heading: float | None = None,
-                  reference_max_yaw_deg: float = 60.0) -> float:
-    """Heading the spawn snap should face the car along.
-
-    ``h_seg`` is the bearing of the route's FIRST interpolated segment
-    (nearest vertex -> next vertex).  On a road-graph A* route that first
-    segment can be a graph diagonal - the chain zigzags between nodes
-    before settling onto the road - while the road itself runs a very
-    different way.  The snap therefore faces the car along the route's
-    near-ahead bearing (1.5-20 m window, which averages out the start
-    zigzag) whenever the two disagree by more than ``max_diff_deg``.
-
-    ``reference_heading`` is the current road-aligned heading.  When BOTH
-    the route's first segment and its near-ahead bearing disagree with
-    that road heading, the route is a backwards/U-turn route from this
-    start (2026-09-18: goal (56,869) made the car spawn at 172 deg on a
-    road whose local tangent was -108 deg; it immediately entered the
-    obstacle/guardrail area).  In that case keep the road heading instead
-    of turning the car across the lane.  The caller may then fail closed
-    or choose a forward goal; it must never drive across the road just to
-    satisfy a destination route.
-    """
-    b = polyline_bearing(np.asarray(nav_route, dtype=float)[:, :2],
-                         np.array([rx, ry], dtype=float))
-    if b is None:
-        return (float(reference_heading) if reference_heading is not None
-                else h_seg)
-    if (reference_heading is not None
-            and abs(bearing_diff_deg(b, reference_heading))
-            > float(reference_max_yaw_deg)
-            and abs(bearing_diff_deg(h_seg, reference_heading))
-            > float(reference_max_yaw_deg)):
-        return float(reference_heading)
-    if abs(bearing_diff_deg(b, h_seg)) > max_diff_deg:
-        return b
-    return h_seg
-
 
 def _spawn_traffic(conn, nav_route, n: int,
                    models=("pessima", "etk800", "pickuptd"),
@@ -995,64 +826,6 @@ def _spawn_traffic(conn, nav_route, n: int,
     return placed
 
 
-def _sensor_snapshot_age(out) -> float:
-    """Max age of road-driving modalities used by one FSD tick.
-
-    The canonical snapshot also reports throttled optional heads (object /
-    traffic / topology) and reusable range age.  Those remain visible in
-    snapshot freshness telemetry, but they must not park a fresh semantic
-    lane/BEV stack; range has its own reuse horizon in SafetyMonitor.
-    """
-    if out is None:
-        return float("inf")
-    snapshot = getattr(out, "snapshot", None)
-    if snapshot is not None:
-        # The canonical perception snapshot is the freshness contract.
-        # Legacy tick fields remain only for stubs that predate it.
-        if not bool(getattr(snapshot, "valid", False)):
-            return float("inf")
-        ages: list[float] = []
-        heads = getattr(snapshot, "head_age_s", {}) or {}
-        if heads:
-            semantic_age = heads.get("semantic")
-            if semantic_age is None:
-                return float("inf")
-            ages.append(float(semantic_age))
-        if getattr(snapshot, "bev_age_s", None) is not None:
-            ages.append(float(snapshot.bev_age_s))
-        envelope = getattr(snapshot, "lane_envelope", None)
-        if envelope is not None:
-            lane_age = getattr(envelope, "age_s", None)
-            if lane_age is None:
-                return float("inf")
-            ages.append(float(lane_age))
-        if not ages:
-            return 0.0
-        age = max(ages)
-        return age if math.isfinite(age) else float("inf")
-    meta = getattr(out, "meta", {}) or {}
-    raw_heads = meta.get("head_age_s", {}) or {}
-    ages: list[float] = []
-    if raw_heads:
-        semantic_age = raw_heads.get("semantic")
-        if semantic_age is None:
-            return float("inf")
-        ages.append(float(semantic_age))
-    if meta.get("bev_age_s") is not None:
-        ages.append(float(meta["bev_age_s"]))
-    envelope = getattr(out, "lane_envelope", None)
-    if envelope is not None:
-        lane_age = getattr(envelope, "age_s", None)
-        if lane_age is None:
-            return float("inf")
-        ages.append(float(lane_age))
-    # A tick with no frame and no head outputs has no fresh camera evidence.
-    if getattr(out, "frame", None) is None \
-            and not getattr(out, "head_outputs", None):
-        return float("inf")
-    return max([0.0] + ages)
-
-
 def _snapshot_age_at_send(out, recv_mono: float | None) -> float:
     """Required-modality age advanced to the final-send boundary.
 
@@ -1094,7 +867,7 @@ def _pose_geometry_ok(out, pos, heading: float, pts: np.ndarray,
             if _e is None:
                 continue
             _ea = np.asarray(_e, dtype=float)
-            if _ea.ndim == 2 and _ea.shape[1] >= 2 and len(_ea) >= 3 \
+            if _ea.ndim == 2 and _ea.shape[1] >= 2 and len(_ea) >= 3\
                     and np.isfinite(_ea[:, :2]).all():
                 dir_pts = _ea[:, :2]
                 break
@@ -1107,7 +880,7 @@ def _pose_geometry_ok(out, pos, heading: float, pts: np.ndarray,
             if _e is None:
                 continue
             _ea = np.asarray(_e, dtype=float)
-            if _ea.ndim == 2 and _ea.shape[1] >= 2 and len(_ea) >= 3 \
+            if _ea.ndim == 2 and _ea.shape[1] >= 2 and len(_ea) >= 3\
                     and np.isfinite(_ea[:, :2]).all():
                 _dir_edge = _ea[:, :2]
                 break
@@ -1259,7 +1032,7 @@ def _pose_needs_alignment(out, pos, heading: float,
     pts = pts[:, :2]
     if not np.isfinite(pts).all():
         return False
-    if getattr(out, "lane_left", None) is None \
+    if getattr(out, "lane_left", None) is None\
             and getattr(out, "lane_right", None) is None:
         return False              # no geometry to judge the pose with
     return not _pose_geometry_ok(out, pos, heading, pts, src, dbg=dbg)
@@ -1363,47 +1136,6 @@ def resolve_provenance_env(conn, args) -> tuple[str, str]:
     return map_name, vehicle
 
 
-def consumed_from_head_sched(head_sched, cmd_t):
-    """Per head: which result this command acted on (plan P1, consumer side).
-
-    ``head_sched`` is what fsd_stack published this tick; ``cmd_t`` is when
-    the command left.  The age recorded is the age AT COMMAND TIME - the one
-    that actually mattered - not the age at publish time.
-
-    This is what makes the two failure shapes visible instead of identical:
-
-    * a head that published but never appears here -> published, not consumed;
-    * a head whose ``result_seq`` here trails the published one -> the tick
-      acted on an older version.
-
-    Source age includes inference and publication latency.  Publication age
-    is a separate measurement; neither is known without a published result.
-    """
-    def _age(start):
-        try:
-            elapsed = float(cmd_t) - float(start)
-        except (TypeError, ValueError):
-            return None
-        return (round(elapsed, 3)
-                if math.isfinite(elapsed) and elapsed >= 0.0 else None)
-
-    out_: dict[str, dict] = {}
-    for name, rec in (head_sched or {}).items():
-        if not isinstance(rec, dict):
-            continue
-        published = (rec.get("result_seq") is not None
-                     and rec.get("publish_t") is not None)
-        publish_age = _age(rec.get("publish_t")) if published else None
-        out_[name] = {
-            "result_seq": rec.get("result_seq"),
-            "source_seq": rec.get("source_seq"),
-            "age_s": (_age(rec.get("source_t"))
-                      if publish_age is not None else None),
-            "publish_age_s": publish_age,
-        }
-    return out_
-
-
 # Control watchdog (plan P3).  Default OFF: braking on a missed command
 # is a behaviour change.  The threshold sits well above the measured
 # worst-case command gap (0.801 s at p-max on town_1789890111) so it only
@@ -1444,44 +1176,6 @@ def shift_path_right(path, pos, heading: float, shift_m: float,
     out[:, 0] += right[0] * float(shift_m) * w
     out[:, 1] += right[1] * float(shift_m) * w
     return out
-
-
-def final_target_speed(reference: float, plan_speed: float,
-                       hard_cap: float, *, force_stop: bool = False
-                       ) -> float:
-    """The last word of the speed chain: never above the hard cap.
-
-    Plan P2.3.  ``hard_cap`` is the value the safety monitor and the
-    emergency branches already agreed on (``target`` in the drive loop,
-    which is ``min(verd.target_speed, plan_speed, args.speed)`` and then
-    lowered further).  Everything downstream of it - the longitudinal
-    planner, the ramp, the corner governor - shapes how the car GETS to a
-    speed.  None of them may choose a higher one.
-
-    The long-planner branch used to clamp only against ``plan_speed``, so
-    a comfort-shaped reference above a monitor-imposed cap was published
-    as the target.  That is the "hard constraint raised by a later
-    branch" shape: the monitor said 3.3 m/s and the shaper was free to
-    answer 6.0 because the plan allowed it.
-
-    ``force_stop`` bypasses shaping entirely, as the loop already does.
-    """
-    if force_stop:
-        return 0.0
-    try:
-        hi = float(hard_cap)
-    except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(hi):
-        return 0.0
-    for value in (reference, plan_speed):
-        try:
-            candidate = float(value)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(candidate):
-            hi = min(hi, candidate)
-    return hi
 
 
 def clamp_steer_away_from_road(steer: float, heading: float,
@@ -1527,96 +1221,92 @@ def _ramped_target_speed(previous: float, target: float,
     return final_target_speed(reference, plan_speed, target)
 
 
-def _final_stop_controls(throttle: float, brake: float, steering: float,
-                         parkingbrake: float, *, stop: bool, speed: float
-                         ) -> tuple[float, float, float, float]:
-    """Reassert hard stops after recovery overrides and pedal shaping."""
-    if stop:
-        return 0.0, 1.0, 0.0, (1.0 if speed < 0.6 else parkingbrake)
-    return throttle, brake, steering, parkingbrake
+def _scenario_ref_exhausted(ref, pos, extent_geo) -> bool:
+    """Has the ego run past the end of the scene it is driving in?
 
-
-def vis_should_write(*, on_flag: bool, every: int, control_every: int,
-                      frame: int, flagged: bool) -> str | None:
-    """Which overlay frame (if any) this tick should render.
-
-    ``"flag"`` for a tick that claims a crossing / off-pavement,
-    ``"ctrl"`` for a control sample of unflagged ticks (so false negatives
-    are checkable), ``"tick"`` for the fixed cadence, ``None`` for nothing.
-    Extracted from the drive loop because the naming and the cadence rules
-    are exactly what a truth-audit depends on - and they were wrong once:
-    a filename index is not a telemetry row index.
+    ``extent_geo`` is ``scenario_extent_geometry``'s ``(extent_m, mid, dir)``
+    tuple (or ``None``).  Passing it turns the check from "the 80 m
+    look-ahead window ran out" into "the scene really ended": the window is a
+    fixed snapshot built once at start-up, so a 136 m decal was reported
+    exhausted after 75 m and the car fail-closed to a stop with 61 m of
+    painted lane still ahead (2026-11-25 stage 11).
     """
-    if on_flag:
-        if flagged:
-            return "flag"
-        if control_every > 0 and (frame % control_every) == 0:
-            return "ctrl"
-        return None
-    if every > 0 and (frame % every) == 0:
-        return "tick"
-    return None
+    if not extent_geo:
+        return scenario_reference_exhausted(ref, pos)
+    return scenario_reference_exhausted(
+        ref, pos, scene_end_m=extent_geo[0],
+        scene_mid=extent_geo[1], scene_dir=extent_geo[2])
 
 
-def substep_digest(requested_hz: float, interval_s, executed: int,
-                   skip_reason: str = "") -> dict:
-    """Nominal sub-step rate versus what actually ran (plan P3).
+def _no_route_crawl_cap_mps(nav_route, nav_route_ref) -> float:
+    """Speed ceiling for the "no route at all" guard.
 
-    ``FSD_CONTROL_SUBSTEP_HZ`` is a REQUEST, not an achievement.  The
-    profile measures the achieved control interval at 0.666 s (1.5 Hz)
-    against a nominal 15 Hz, so the two have to be reported separately or
-    the log claims a control rate that never happened.
+    The guard exists because a route-less run has no map prior and used to
+    creep onto the grass (opt13 2026-08-28).  But the tick always builds a
+    reference from ``nav_route if nav_route is not None else
+    nav_route_ref``, so the honest question is "is there ANY reference?",
+    not "is ``nav_route`` set?".
+
+    ``--scenario-json`` runs deliberately leave ``nav_route`` unset so the
+    route snap cannot drag the ego off the lane centre, and supply the
+    scene road reference through ``nav_route_ref`` instead
+    (``_build_route``).  Keying the guard on ``nav_route`` alone capped
+    those runs at 1.0 m/s even with a 60-point scene reference and a live
+    perception lane — the stage-10 closed loop crawled at 1.5 m/s for its
+    whole 40 s for exactly this reason (2026-11-25: ``target=1.0`` plus
+    the 0.45 m/s deadband+hysteresis band parks the pedals at
+    ``thr=0.000 brk=0.078``).
+
+    Returns ``inf`` when a reference exists (no cap), else the crawl
+    ceiling.  It never raises a caller's target — the caller takes the
+    ``min``.
     """
-    try:
-        hz, interval = float(requested_hz), float(interval_s)
-        if not (math.isfinite(hz) and hz >= 0.0
-                and math.isfinite(interval) and interval >= 0.0):
-            raise ValueError("invalid control interval")
-        expected = int(round(hz * interval))
-    except (TypeError, ValueError, OverflowError):
-        return {"expected": None, "executed": int(executed),
-                "shortfall": None, "skip_reason": skip_reason or None,
-                "note": "interval not measured"}
-    done = int(executed)
-    return {"expected": expected, "executed": done,
-            "shortfall": max(0, expected - done),
-            "skip_reason": skip_reason or None}
+    for route in (nav_route, nav_route_ref):
+        try:
+            if route is not None and len(route) >= 2:
+                return float("inf")
+        except TypeError:
+            continue
+    return NO_ROUTE_CRAWL_MPS
 
 
-def watchdog_verdict(now_t, last_cmd_t, max_gap_s: float) -> dict:
-    """Has too long passed since the last command actually went out?
+class ScenarioReferenceError(RuntimeError):
+    """Strict scenario drive cannot start without a scene-derived reference.
 
-    The caller uses a monotonic clock and checks before EVERY send.  This
-    detects a missed deadline when Python resumes; the game-side watchdog
-    remains responsible for braking while Python is blocked.
-
-    It returns a verdict, it does not brake: the caller owns the actuator.
-    ``last_cmd_t`` None means nothing has been sent yet, not "on time".
+    A ``--scenario-json`` build/load failure used to be printed and ignored;
+    the route builder then still synthesised a reference from the JSON and
+    the strict lateral gate trusted a road that was never loaded
+    (TRANSITION_20261107 §6.3).  Raising here makes the caller abort instead.
     """
-    try:
-        gap = None if (now_t is None or last_cmd_t is None) else (
-            float(now_t) - float(last_cmd_t))
-    except (TypeError, ValueError):
-        return {"action": "unknown", "gap_s": None, "due": False,
-                "reason": "unreadable timestamps"}
-    if gap is None:
-        return {"action": "unknown", "gap_s": None, "due": False,
-                "reason": "no command sent yet"}
-    if gap < 0.0:
-        return {"action": "unknown", "gap_s": gap, "due": False,
-                "reason": "time went backwards"}
-    try:
-        bound = float(max_gap_s)
-    except (TypeError, ValueError):
-        bound = float("nan")
-    if not math.isfinite(gap) or not math.isfinite(bound) or bound <= 0.0:
-        return {"action": "unknown", "gap_s": None, "due": False,
-                "reason": "invalid clock or deadline"}
-    due = gap > bound
-    return {"action": "brake" if due else "ok", "gap_s": round(gap, 3),
-            "due": due,
-            "reason": (f"no command for {gap:.3f}s > {bound:.3f}s"
-                       if due else "")}
+
+
+def _strict_sensor_mode(args) -> bool:
+    """The strict gate only applies in sensor lane mode (same rule as run)."""
+    return bool(getattr(args, "strict", False)
+                and str(getattr(args, "lane_mode", "map")) == "sensor")
+
+
+class _SpeedCap(float):
+    """带来源标签的速度上限；``min`` 选中的那一份自己说得出是谁。
+
+    逐帧的 ``target`` 是十几道独立 ``min`` 叠出来的（安全判定、规划速度、
+    DQN、模式策略、航向偏离、无参考线、终点、热身上限、陈旧 tick、路缘
+    急停、清障上限……）。日志过去只打 ``plan_v``（规划速度），所以
+    ``target`` 从 6.0 掉到 1.0 时看不出是谁压的——阶段 11 的 xy6 实跑里
+    车 30 s 只走 4.97 m，排查只能靠读源码反推。
+
+    只做归因、不参与控制：它是 ``float`` 的子类，值就是上限本身，比较、
+    算术、格式化、JSON 序列化全部按原值走。**比较仍然由内建 ``min`` 做**，
+    所以不存在"手写等价物"的风险——NaN 传播、平局取先出现者，都是 ``min``
+    自己的语义。调用点只需把候选值包一层，行数与改动前一致。
+    """
+
+    __slots__ = ("who",)
+
+    def __new__(cls, value, who):
+        obj = float.__new__(cls, value)
+        obj.who = str(who)
+        return obj
 
 
 class _CommandStream:
@@ -1677,39 +1367,6 @@ class _CommandStream:
         }
 
 
-def build_fsd_shadow_provenance(
-    *,
-    runtime: str,
-    map_name: str | None,
-    vehicle: str | None,
-    speed_arg: float,
-    strict: bool,
-    e2e_weights: str | None = None,
-    bc_weights: str | None = None,
-    dqn_weights: str | None = None,
-    dqn_contract: str = "disabled",
-    dqn_contract_warning: str | None = None,
-) -> dict:
-    """Episode provenance for ShadowRecorder.
-
-    Map/vehicle must come from the live connector — never hardcode italy
-    (multi-map experiments mislabeled every east_coast episode).
-    """
-    return {
-        "source": "fsd_drive",
-        "runtime": str(runtime),
-        "map": str(map_name or "unknown"),
-        "vehicle": str(vehicle or "unknown"),
-        "speed_arg": float(speed_arg),
-        "strict": bool(strict),
-        "e2e_weights": e2e_weights,
-        "bc_weights": bc_weights,
-        "dqn_weights": dqn_weights,
-        "dqn_contract": dqn_contract,
-        "dqn_contract_warning": dqn_contract_warning,
-    }
-
-
 class FSDriveSession:
     """Stateful live FSD drive session.
 
@@ -1720,14 +1377,64 @@ class FSDriveSession:
 
     def __init__(self, args) -> None:
         self.args = args
+        # ``(extent_m, mid, dir)`` from the scenario JSON, or None when the
+        # run has no scenario file.  Set by ``_build_route``; the exhaustion
+        # check reads it every tick.
+        self._scenario_extent = None
 
-    def _build_route(self, conn):
+    def _route_window(self, pos, heading, nav_route, nav_route_ref, args):
+        """本帧的局部前向路线 + 它是不是真路几何。
+
+        两件事：
+
+        **1. 场景参考线必须按当帧位姿重锚。** 它是一条**前视窗口**
+        （``_scenario_road_reference(pos, ahead_m=80)``），启动时建一次就
+        冻结在 ``[s0-10, s0+80]``。车开出自己的参考线之后，尾帧的侧向门
+        会拿一条 1.6 m 残段判左右（阶段 14 ``known_line_fixed`` 第 48 帧：
+        ``lane_side_off_m`` 报 +5.934，真值 +0.409，居中正确的车道被判
+        ``side``）。同一个函数、同样的默认值，只是锚点跟着车走。
+
+        builder 返回 None 表示**场景本身**已耗尽（剩余点不足 4），此时
+        保留上一帧参考线——清空 ref 会改变下游行为。
+
+        **2. ``route_is_real`` 回答 provenance，只回答 provenance。** 它
+        是 ``True`` 当且仅当这条窗口切自真路几何；合成直线（没有任何
+        nav route）时为 ``False``，让侧向门从"参考系失据"这一侧弃权。
+
+        它**不**回答"这条窗口够不够长到能测"。那是可测性问题，归侧向门
+        自己的 owner（``lane.reference.MIN_SIDE_GATE_COVER_M``）。阶段 21
+        把弧长判据折进了这个布尔，结果车开到参考线末端时
+        ``route_is_real=False`` 顺带把 ``map``/``auto`` 模式的地图车道兜底
+        一起关掉了——而那 15 m 里它恰恰是唯一还剩的横向参考。
+
+        返回 ``(route_local, route_is_real, nav_route_ref)``——参考线是
+        逐帧演化的状态，必须回传。
+        """
+        if getattr(args, "scenario_json", None) and nav_route is None:
+            _now = None
+            try:
+                _now = _scenario_road_reference(args.scenario_json, pos)
+            except (OSError, ValueError, TypeError, KeyError):
+                _now = None
+            if _now is not None and len(_now) >= 4:
+                nav_route_ref = _now
+        ref = nav_route if nav_route is not None else nav_route_ref
+        route_local, is_real = local_route_with_flag(pos, heading, ref)
+        return route_local, is_real, nav_route_ref
+
+    def _build_route(self, conn, *, scenario_ready: bool = True):
         """Build and ground-snap the navigation route for this session.
 
         This method is an extraction only: it preserves the original
         road-graph/in-game-route fallback and snap order.  It returns the
         navigation centreline plus optional physical edge polylines; the
         caller still owns perception placement and all actuator timing.
+
+        ``scenario_ready`` is the scene build/load verdict from
+        ``_setup_scenario_and_env``.  A strict scenario run refuses to use a
+        reference derived from a scene that never loaded (and refuses to run
+        without any scene reference at all): raising keeps the caller from
+        driving on a reference the strict lateral gate would otherwise trust.
         """
         args = self.args
         # Navigation route: a real stack plans ALONG the destination
@@ -1885,21 +1592,38 @@ class FSDriveSession:
             # strict 的 -0.2m 门必然拒绝——这是原地/起步后 reject=side 的
             # 根因（2026-11-05 逐帧遥测）。
             _ref_msg = None
+            _ref_error = None
             if getattr(args, "scenario_json", None):
-                _ref = _scenario_road_reference(
-                    args.scenario_json, conn.get_state().pos)
-                if _ref is not None and len(_ref) >= 4:
-                    nav_route_ref = _ref
-                    _ref_msg = ("[fsd-drive] scenario road-centre reference: "
-                                f"{len(nav_route_ref)} pts "
-                                "(lane keeps its own centre)")
+                if not scenario_ready:
+                    _ref_msg = ("[fsd-drive] scenario build failed; no road "
+                                "reference (strict: fail-closed)")
+                    _ref_error = "scenario_build_failed"
                 else:
-                    _ref_msg = "[fsd-drive] scenario road reference failed"
+                    _ref = _scenario_road_reference(
+                        args.scenario_json, conn.get_state().pos)
+                    # The scene's own extent, so the exhaustion check can
+                    # tell "the 80 m look-ahead window ran out" from "the
+                    # scene really ended".  Without it a long decal is cut
+                    # short: a 136 m line reported exhausted after 75 m
+                    # (2026-11-25 stage 11).
+                    self._scenario_extent = scenario_extent_geometry(
+                        args.scenario_json)
+                    if _ref is not None and len(_ref) >= 4:
+                        nav_route_ref = _ref
+                        _ref_msg = ("[fsd-drive] scenario road-centre "
+                                    f"reference: {len(nav_route_ref)} pts "
+                                    "(lane keeps its own centre)")
+                    else:
+                        _ref_msg = ("[fsd-drive] scenario road reference "
+                                    "failed (strict: fail-closed)")
+                        _ref_error = "scenario_reference_unavailable"
             if nav_route_ref is None and _ref_msg is None:
                 _ref_msg = ("[fsd-drive] no nav route set; falling back to "
                             "straight-ahead reference")
             if _ref_msg:
                 print(_ref_msg)
+            if _ref_error and _strict_sensor_mode(args):
+                raise ScenarioReferenceError(_ref_error)
 
         return nav_route, nav_route_ref, road_left, road_right
 
@@ -1996,6 +1720,11 @@ class FSDriveSession:
                              or os.environ.get("BEAMNG_PAVED_LANE",
                                                "0") == "1"),
                          cam_w=args.cam_w, cam_h=args.cam_h,
+                         # Calibration Stage 3M shared lateral mount offset.
+                         # OPT-IN (--cam-dx-off, default 0.0): applying it
+                         # moves every lateral measurement, so it stays a
+                         # measurement lever rather than a default.
+                         cam_dx_off=float(getattr(args, "cam_dx_off", 0.0)),
                          temporal=True,
                          # Strict sensor contract: FULL sensor refresh
                          # every tick.  range_every_n=3 reuse at the
@@ -2101,12 +1830,538 @@ class FSDriveSession:
         _arm = str(getattr(args, "pairing_research", "off") or "off")
         stack.pairing_research = PairingResearchPolicy(
             far_thin_allow=(_arm == "far_thin"),
-            thin_near_relax=(_arm == "thin_near"))
+            thin_near_relax=(_arm == "thin_near"),
+            width_near_allow=(_arm == "width_near"))
         if getattr(args, "capture_range_replay", False):
             if stack.mode != "tech" or not args.out:
                 raise ValueError("range replay capture requires Tech and --out")
             stack.range_prov.arm_replay_capture(Path(args.out).parent / "range_replay")
         return rule_planner, stack, e2e_rt, bc_rt, dqn_rt
+
+    def _save_probe_tick(self, out, state, ticks, t0) -> None:
+        """Save one live frame for offline marking replay (read-only).
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。Only runs when the
+        caller already has a frame; failures are warned once and never stop
+        placement.
+        """
+        # 回放诊断（预注册 T16_MARKING_REPLAY）：保存 live 原始帧 + 位姿
+        # + 相机模型，供离线 detect_lines 回放。只读，不影响放置。
+        _pf_dir = getattr(getattr(self, "args", None),
+                          "pairing_probe_frames_dir", None)
+        if _pf_dir and out is not None and out.frame is not None:
+            try:
+                _fp = (Path(str(_pf_dir))
+                       / f"frame_{int(ticks):05d}.npz")
+                _fp.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    _fp,
+                    frame=np.asarray(out.frame, dtype=np.uint8),
+                    pos=np.asarray(state.pos, dtype=float),
+                    heading=float(state.heading),
+                    cam=np.array([out.cam], dtype=object),
+                    t=float(time.time() - t0))
+            except (OSError, ValueError, TypeError) as _pfe:
+                if not globals().get("_PAIR_FRAME_WARNED"):
+                    print(f"[fsd-drive] probe frames save failed: "
+                          f"{type(_pfe).__name__}: {_pfe}", flush=True)
+                    globals()["_PAIR_FRAME_WARNED"] = True
+
+    def _write_pairing_probe(self, out, state, ticks, t0) -> None:
+        """Append one pairing-probe record (research arm, default off).
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。Read-only: it records
+        the pairing decision and rejection counters, never feeds control.
+        """
+        # 配对探针（研究臂，2026-11-04 预注册 T16_LANE_PAIRING_
+        # ROBUSTNESS_PREREG）：逐 tick 只读记录配对决策与拒绝计数，
+        # 不参与控制。默认关闭；路径由 --pairing-probe-out 指定。
+        _pp_out = getattr(getattr(self, "args", None),
+                          "pairing_probe_out", None)
+        if _pp_out and out is not None:
+            try:
+                _ppdbg = out.meta.get("lane_pair_debug") or {}
+                _prec = {
+                    "t": round(time.time() - t0, 3),
+                    "pos": [round(float(x), 3) for x in state.pos],
+                    "heading": round(float(state.heading), 4),
+                    "src": out.meta.get("lane_src_sel"),
+                    "paired": bool(getattr(out, "lane_paired", False)),
+                    "lane_dev_m": out.meta.get("lane_dev_m"),
+                    "pair": _ppdbg,
+                }
+                with open(str(_pp_out), "a",
+                          encoding="utf-8") as _pf:
+                    _pf.write(json.dumps(_prec, ensure_ascii=False, default=str) + "\n")
+            except (OSError, ValueError, TypeError) as _ppe:
+                if not globals().get("_PAIR_PROBE_WARNED"):
+                    print(f"[fsd-drive] pairing probe write failed: "
+                          f"{type(_ppe).__name__}: {_ppe}", flush=True)
+                    globals()["_PAIR_PROBE_WARNED"] = True
+
+    def _write_track_trace(self, out, verd, state, t0) -> None:
+        """Append one full track-trace record (STEP2 F channel, default off).
+
+        ``T16_STAGE24_STEP2_PREREG_20261128.md`` §2.  The point is that
+        ``risk_debug`` only publishes on frames where ``n_braking > 0``,
+        so a roadside return that is graded RISK_BRAKING for one or two
+        ticks can never accumulate the four world-coordinate frames F-T1
+        requires.  This channel records EVERY track of EVERY tick, plus
+        the ids ``risk_debug`` flagged, and is decoupled from the verdict
+        so F-V still holds: nothing here is read by the grade, the cap or
+        the stop decision.
+
+        Read-only.  ``out.tracks`` and ``verd.risk_debug`` are inspected,
+        never mutated; a write failure prints once and is otherwise
+        ignored, exactly like ``_write_pairing_probe``.
+        """
+        _tt_dir = getattr(getattr(self, "args", None),
+                          "track_trace_out", None)
+        if not _tt_dir or str(_tt_dir) == "None" or out is None:
+            return
+        try:
+            _tf = getattr(self, "_track_trace_file", None)
+            if _tf is None:
+                os.makedirs(str(_tt_dir), exist_ok=True)
+                _tf = open(str(_tt_dir) + "/track_trace.jsonl", "a",
+                           encoding="utf-8")
+                self._track_trace_file = _tf
+            _tracks = []
+            for _tr in (getattr(out, "tracks", None) or ()):
+                try:
+                    _tracks.append({
+                        "track_id": int(getattr(_tr, "track_id", -1)),
+                        "x": round(float(getattr(_tr, "x", 0.0) or 0.0), 3),
+                        "y": round(float(getattr(_tr, "y", 0.0) or 0.0), 3),
+                        "vx": round(float(getattr(_tr, "vx", 0.0) or 0.0), 3),
+                        "vy": round(float(getattr(_tr, "vy", 0.0) or 0.0), 3),
+                        "matches": int(getattr(_tr, "matches", 0) or 0),
+                        "lost": int(getattr(_tr, "lost", 0) or 0),
+                        "category": str(getattr(_tr, "category", "")
+                                        or ""),
+                    })
+                except (TypeError, ValueError, AttributeError):
+                    continue
+            # The ids the monitor actually flagged this tick.  Reused from
+            # the existing forensics rows - never recomputed, so this
+            # channel cannot disagree with the published grade.
+            _braking = sorted({
+                int(_r["track_id"])
+                for _r in (getattr(verd, "risk_debug", None) or ())
+                if isinstance(_r, dict) and "track_id" in _r})
+            _tt_rec = {
+                "t": round(time.time() - t0, 3),
+                "ego_speed": round(float(getattr(state, "speed", 0.0)
+                                         or 0.0), 4),
+                "pos": [round(float(_x), 3) for _x in state.pos],
+                "heading": round(float(state.heading), 4),
+                "tracks": _tracks,
+                "braking_ids": _braking,
+            }
+            _tf.write(json.dumps(_tt_rec, ensure_ascii=False,
+                                 default=str) + "\n")
+            _tf.flush()
+            _tst = getattr(self, "_track_trace_stats", None)
+            if _tst is None:
+                _tst = {"ticks": 0, "tracks": 0, "braking_ids": 0,
+                        "error": 0}
+                self._track_trace_stats = _tst
+            _tst["ticks"] += 1
+            _tst["tracks"] += len(_tracks)
+            _tst["braking_ids"] += len(_braking)
+        except (OSError, ValueError, TypeError, AttributeError) as _tte:
+            _tst = getattr(self, "_track_trace_stats", None)
+            if _tst is not None:
+                _tst["error"] += 1
+            if not globals().get("_TRACK_TRACE_WARNED"):
+                logger.warning("track trace write failed: %s: %s",
+                               type(_tte).__name__, _tte)
+                globals()["_TRACK_TRACE_WARNED"] = True
+
+    def _pair_mask_note(self, reason: str) -> None:
+        """Count one skip/write outcome so a zero-frame run is diagnosable.
+
+        STEP2 §3 produced two empty mask directories and the log could not
+        tell "no frame matched" from "the channel never ran": the writer
+        returned silently in five different places.  The counters are
+        printed once by ``_report_channel_stats`` at the end of the run.
+        """
+        _st = getattr(self, "_pair_mask_stats", None)
+        if _st is None:
+            _st = {"seen": 0, "non_pair": 0, "no_width": 0, "narrow": 0,
+                   "written": 0, "mask_missing": 0, "error": 0}
+            self._pair_mask_stats = _st
+        if reason in _st:
+            _st[reason] += 1
+
+    def _report_channel_stats(self) -> dict:
+        """Collect the forensic-channel hit/skip counts for the run record.
+
+        Returns the dict so ``_finalize_session`` can publish it in the
+        ``.session.json`` audit file.  Returning rather than printing is
+        deliberate: nothing in this entry point configures logging, so an
+        INFO record never reaches the console, and ``prints`` is a hard
+        debt gate.  The audit file is the surface that actually gets read
+        after a run.
+        """
+        out: dict = {}
+        _pm = getattr(self, "_pair_mask_stats", None)
+        if _pm is not None:
+            out["pair_mask"] = dict(_pm)
+            logger.info("pair mask channel: %s", _pm)
+        _tt = getattr(self, "_track_trace_stats", None)
+        if _tt is not None:
+            out["track_trace"] = dict(_tt)
+            logger.info("track trace channel: %s", _tt)
+        return out
+
+    def _write_pair_mask(self, out, state, ticks, t0) -> None:
+        """Dump road_mask + candidate overlay for wide pairs (STEP2 G).
+
+        ``T16_STAGE24_STEP2_PREREG_20261128.md`` §3.  Only frames with
+        ``mode == "pair"`` and a pair width >= 4.0 are written: those are
+        the ones G-A/G-B must adjudicate against the Tech annotation
+        ground truth.  Read-only; default off (``--pair-mask-out``).
+
+        The width comes from ``lane_pair_debug["width"]`` (``pairing.py``
+        writes that key, rounded to 2 dp) with ``result.width_m`` as the
+        fallback (``fsd_stack`` publishes the same ``LaneFrame.width`` to
+        3 dp there).  Hard-coding ``width_m`` at the top level read
+        ``None`` on every frame of both STEP2 runs and silently produced
+        two empty directories.
+        """
+        _pm_dir = getattr(getattr(self, "args", None), "pair_mask_out", None)
+        if not _pm_dir or str(_pm_dir) == "None" or out is None:
+            return
+        try:
+            self._pair_mask_note("seen")
+            _dbg = out.meta.get("lane_pair_debug") or {}
+            if _dbg.get("mode") != "pair":
+                self._pair_mask_note("non_pair")
+                return
+            _w = _dbg.get("width")
+            if _w is None:
+                _w = (_dbg.get("result") or {}).get("width_m")
+            if _w is None:
+                self._pair_mask_note("no_width")
+                return
+            if float(_w) < 4.0:
+                self._pair_mask_note("narrow")
+                return
+            os.makedirs(str(_pm_dir), exist_ok=True)
+            _stem = f"{int(ticks):06d}"
+            # The mask itself.  ``out`` carries the semantic head's line
+            # mask under ``head_outputs['semantic'].masks['line']``; a
+            # missing mask is not an error, it is a frame with nothing to
+            # adjudicate and is recorded as such.
+            _sem = (getattr(out, "head_outputs", {}) or {}).get("semantic")
+            _mask = ((getattr(_sem, "masks", {}) or {}).get("line")
+                     if _sem is not None else None)
+            _mask_shape = (list(np.shape(_mask)) if _mask is not None
+                           else None)
+            if _mask is None:
+                self._pair_mask_note("mask_missing")
+            if _mask is not None:
+                try:
+                    np.save(str(_pm_dir) + "/" + _stem + "_line.npy",
+                            np.asarray(_mask, dtype=np.uint8))
+                except (OSError, ValueError, TypeError):
+                    pass
+            # Candidate overlay: the numbers the decision used, so the
+            # adjudication can be done offline without re-running.
+            _rec = {
+                "t": round(time.time() - t0, 3),
+                "ticks": int(ticks),
+                "pos": [round(float(_x), 3) for _x in state.pos],
+                "heading": round(float(state.heading), 4),
+                "line_mask_shape": _mask_shape,
+                # ``width`` is the top-level key ``pairing.py`` publishes;
+                # keep ``width_m`` as an alias so a reader written against
+                # the old (wrong) name still resolves, and so the two can
+                # be compared rather than assumed equal.
+                "pair": {k: _dbg.get(k) for k in
+                         ("mode", "width", "center0", "pair_width_near_m",
+                          "pair_width_near_n", "pair_width_spread",
+                          "cands", "left_med", "right_med", "span",
+                          "result")},
+                "pair_width_m": (None if _w is None else round(float(_w), 3)),
+            }
+            with open(str(_pm_dir) + "/" + _stem + "_pair.json", "w",
+                      encoding="utf-8") as _pf:
+                json.dump(_rec, _pf, ensure_ascii=False, default=str)
+            self._pair_mask_note("written")
+        except (OSError, ValueError, TypeError, AttributeError) as _pme:
+            self._pair_mask_note("error")
+            if not globals().get("_PAIR_MASK_WARNED"):
+                logger.warning("pair mask write failed: %s: %s",
+                               type(_pme).__name__, _pme)
+                globals()["_PAIR_MASK_WARNED"] = True
+
+    def _print_placement_diag(self, out, state, ticks) -> None:
+        """Print the every-20-ticks placement diagnostic line.
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。A diagnostic failure
+        prints its own error and is otherwise ignored.
+        """
+        if ticks % 20 == 0:
+            try:
+                _sem_pw = out.head_outputs.get("semantic")
+                _lm_pw = ((getattr(_sem_pw, "masks", {}) or {})
+                          .get("line")) if _sem_pw is not None else None
+                _mk_pw = painted_line_markings(
+                    _sem_pw, out.cam, state.pos,
+                    float(state.heading),
+                    ground_z=(float(state.pos[2])
+                              - config.EGO_ORIGIN_GROUND_GAP_M),
+                    rgb=out.frame) if _sem_pw is not None\
+                    and out.cam is not None else []
+                _body_pw = body_pose_cross_depth_m(
+                    np.asarray(state.pos, dtype=float),
+                    float(state.heading),
+                    getattr(out, "lane_left", None),
+                    getattr(out, "lane_right", None))
+                _pdbg_pw = out.meta.get("lane_pair_debug") or {}
+                _fdbg_pw = out.meta.get("lane_fusion_debug") or {}
+                # 2026-11-19 诊断：配对为什么零候选。collect_drops/stats
+                # 由 _collect_candidates 已记录（pairing.py:302-321），
+                # 这里只打印，不参与任何控制判定。
+                try:
+                    _mk_meta = list(
+                        (_sem_pw.meta or {}).get("markings") or [])
+                except (TypeError, AttributeError):
+                    _mk_meta = []
+                _drops_pw = dict(_pdbg_pw.get("collect_drops") or {})
+                _drops_top = ",".join(
+                    f"{_k}:{_v}" for _k, _v in
+                    sorted(_drops_pw.items(),
+                           key=lambda _kv: -int(_kv[1]))[:6])
+                _span_by_key: dict = {}
+                for _st in (_pdbg_pw.get("collect_stats") or []):
+                    try:
+                        _k, _sp = str(_st[0]), float(_st[1])
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    _span_by_key[_k] = max(
+                        _span_by_key.get(_k, 0.0), _sp)
+                _span_top = ",".join(
+                    f"{_k}:{_v:.1f}" for _k, _v in
+                    sorted(_span_by_key.items(),
+                           key=lambda _kv: -_kv[1])[:3])
+                # `_reference_meta` flattens `gate_meta` into LaneReference.meta,
+                # so the drivable gate lives directly under `lane_drivable`.
+                _dv_pw = out.meta.get("lane_drivable")
+                print("[fsd-drive] placement diag: "
+                      f"src={out.meta.get('lane_src_sel')} "
+                      f"paired={getattr(out, 'lane_paired', None)} "
+                      f"paired_meta={out.meta.get('lane_paired')} "
+                      f"line_px={int(np.count_nonzero(_lm_pw)) if _lm_pw is not None else 0} "
+                      f"marks={len(_mk_pw or [])} "
+                      f"body_cross={float(_body_pw):.2f} "
+                      f"centered={_sensor_lane_is_centered(out, state.pos, float(state.heading))} "
+                      f"lane_dev={out.meta.get('lane_dev_m')} "
+                      f"pair_mode={_pdbg_pw.get('mode')} "
+                      f"pair_rejects={_pdbg_pw.get('pair_rejects')} "
+                      f"fusion={_fdbg_pw.get('mode')} "
+                      f"mk_meta={len(_mk_meta)} "
+                      f"drops=[{_drops_top}] "
+                      f"rej_maxspan=[{_span_top}] "
+                      # Stage 9: the brake-release path needs this number and
+                      # nothing was printing it. `lane_drivable` can revoke a
+                      # perfectly paired sensor lane in lane/reference.py when
+                      # the centre sits off the observed pavement; without
+                      # `frac`/`n` a refusal is indistinguishable from thin
+                      # LiDAR evidence. Diagnostics only -- never a decision.
+                      f"drivable={_dv_pw}",
+                      flush=True)
+            except Exception as _pde:
+                print(f"[fsd-drive] placement diag failed: {_pde}",
+                      flush=True)
+
+    def _place_ego(self, conn, stack, out, state, ticks) -> bool:
+        """Try one perception-only ego placement; True = already centred.
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。Returns True only
+        when the pose already fits the observed lane (the caller then leaves
+        the warm-up loop); every other path either teleports, holds, or
+        records why it cannot, and returns False.
+        """
+        try:
+            if _sensor_lane_is_centered(
+                    out, state.pos, float(state.heading)):
+                print("[fsd-drive] perception lane placement "
+                      "already centered; no teleport needed")
+                return True
+            _plc_dbg: dict = {}
+            sp_tgt = painted_line_lane_center(
+                out.head_outputs.get("semantic"),
+                out.cam, state.pos,
+                float(state.heading),
+                ground_z=(float(state.pos[2])
+                          - config.EGO_ORIGIN_GROUND_GAP_M),
+                marks=((out.head_outputs.get("semantic")
+                        .meta.get("markings", []))
+                       if out.head_outputs.get("semantic")
+                       is not None else None),
+                rgb=out.frame, debug=_plc_dbg)
+            if ticks % 20 == 0:
+                print(f"[fsd-drive] plc target={sp_tgt} "
+                      f"dbg={_plc_dbg}", flush=True)
+            align_dbg: dict = {}
+            needs = _pose_needs_alignment(
+                out, state.pos,
+                float(state.heading), dbg=align_dbg)
+            nudge = (_alignment_nudge_m(
+                out, state.pos,
+                float(state.heading)) if needs else None)
+            self._apply_alignment(
+                conn, stack, out, state, ticks, sp_tgt, needs, nudge,
+                align_dbg)
+        except Exception as _spe:
+            print(f"[fsd-drive] placement attempt failed: "
+                  f"{_spe}")
+        return False
+
+    def _apply_alignment(self, conn, stack, out, state, ticks, sp_tgt,
+                         needs, nudge, align_dbg) -> None:
+        """Act on the pose-alignment decision: hold, teleport, or wait.
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。Never drives unplaced:
+        every branch either keeps the brake on or teleports onto the
+        boundary-anchored nudge and waits for the paired confirmation frame.
+        """
+        if sp_tgt is not None and not needs:
+            # The pose already fits the observed lane (the
+            # paint cluster reads "already on the perceived
+            # centre" and the geometry agrees): just wait
+            # for the paired confirmation frame.
+            if ticks % 20 == 0:
+                print("[fsd-drive] pose fits the lane "
+                      f"({align_dbg}); holding for the "
+                      "paired confirmation frame",
+                      flush=True)
+        elif needs and nudge is not None:
+            _nd = float(np.hypot(
+                nudge[0] - float(state.pos[0]),
+                nudge[1] - float(state.pos[1])))
+            if _nd < 0.35:
+                if ticks % 20 == 0:
+                    print(f"[fsd-drive] nudge reached "
+                          f"({_nd:.2f} m) geom="
+                          f"{align_dbg}; holding",
+                          flush=True)
+            else:
+                conn.safe_teleport(
+                    nudge[0], nudge[1],
+                    heading_deg=math.degrees(
+                        float(state.heading)))
+                try:
+                    stack.reset_temporal()
+                except Exception:
+                    pass
+                _pw_teleported = True
+                print(f"[fsd-drive] perception lane "
+                      f"alignment -> "
+                      f"({nudge[0]:.1f}, "
+                      f"{nudge[1]:.1f}) d={_nd:.2f} "
+                      f"geom={align_dbg}; "
+                      "awaiting paired-body confirmation",
+                      flush=True)
+        elif needs:
+            # No boundary-anchored nudge available (yaw /
+            # body failure, or both sides inside the band):
+            # hold and wait for a frame where the geometry
+            # and the placement target agree.  Never drive
+            # unplaced.
+            if ticks % 20 == 0:
+                print(f"[fsd-drive] alignment pending "
+                      f"geom={align_dbg}; holding",
+                      flush=True)
+            # Do not release the brake yet.  The next
+            # fresh tick must publish a paired sensor lane
+            # and prove the full body fits inside it.
+        elif ticks % 20 == 0:
+            _canon = ((out.head_outputs.get("semantic")
+                       .meta.get("markings", []))
+                      if out.head_outputs.get("semantic")
+                      is not None else [])
+            _canon_summ = []
+            try:
+                _lf2 = np.array([-math.sin(float(state.heading)),
+                                 math.cos(float(state.heading))])
+                for _m in _canon:
+                    _w2 = np.asarray(_m.world, dtype=float)
+                    if _w2.ndim != 2 or len(_w2) < 2:
+                        continue
+                    _lat2 = float(np.median(
+                        (_w2[:, :2]
+                         - np.asarray(state.pos[:2]))
+                        @ _lf2))
+                    _canon_summ.append(
+                        f"{_m.kind}/{getattr(_m, 'color', '?')}"
+                        f"/{_lat2:+.2f}/n{len(_w2)}")
+            except Exception:
+                pass
+            print("[fsd-drive] painted-line placement "
+                  "unavailable; "
+                  f"src={out.meta.get('lane_src_sel')} "
+                  f"lane_pts={0 if getattr(out, 'lane_ref', None) is None else len(out.lane_ref)} "
+                  f"canon={len(_canon)} "
+                  f"[{'; '.join(_canon_summ[:6])}]; "
+                  "holding brake", flush=True)
+
+    def _prewarm_outcome(self, conn, out, placed, fwd_gear, wall_hit,
+                         t0) -> tuple:
+        """Finish the warm-up: log, honour the deadline, release or abort.
+
+        2026-11-11 从 ``_prewarm_and_place`` 原样搬出。A deadline always wins
+        over collection-mode ``allow_unplaced``; strict sensor mode never
+        returns ``placed=False`` with a success code.
+        """
+        print(f"[fsd-drive] pipeline warm: "
+              f"{time.time() - t0:.1f}s, "
+              f"object_head={bool(out is not None and out.meta.get('object_head'))}, "
+              f"placed={placed}")
+        # Deadline has priority over collection-mode allow_unplaced: a timed-out
+        # placement must never be reclassified as a successful unplaced run.
+        if wall_hit():
+            conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                         parkingbrake=1.0, gear=fwd_gear)
+            return out, False, 3
+        if not placed:
+            strict_sensor = bool(
+                getattr(self.args, "strict", False)
+                and str(getattr(self.args, "lane_mode", "")) == "sensor")
+            if getattr(self.args, "allow_unplaced", False):
+                # Explicit collection mode only: a dataset capture may
+                # start before the lane is visible, but it must never be
+                # mistaken for a valid strict driving run.
+                print("[fsd-drive] lane placement failed - continuing "
+                      "UNPLACED (--allow-unplaced collection mode)")
+                return out, False, 0
+            if strict_sensor:
+                print("[fsd-drive] ABORT: strict sensor lane placement "
+                      "failed - the car will NOT drive unplaced")
+                conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                             parkingbrake=1.0, gear=fwd_gear)
+                conn.step(3)
+                return out, False, 2
+            print("[fsd-drive] ABORT: lane placement failed after "
+                  f"{PLACEMENT_HOLD_S:.0f}s - the car will NOT drive "
+                  "unplaced from the road centre line")
+            conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                         parkingbrake=1.0, gear=fwd_gear)
+            conn.step(3)
+            return out, False, 2
+        if wall_hit():
+            return out, False, 3
+        conn.control(throttle=0.0, brake=0.0, steering=0.0,
+                     parkingbrake=0.0, gear=fwd_gear)
+        conn.step(3)
+        try:
+            wd_heartbeat(conn)
+        except Exception:
+            pass
+        return out, placed, 0
 
     def _prewarm_and_place(self, conn, stack, nav_route, fwd_gear,
                            *, wall_hit=None):
@@ -2131,27 +2386,9 @@ class FSDriveSession:
             _pw_ticks = 0
             _pw_teleported = False
             while True:
-                # 回放诊断（预注册 T16_MARKING_REPLAY）：保存 live 原始帧 + 位姿
-                # + 相机模型，供离线 detect_lines 回放。只读，不影响放置。
-                _pf_dir = getattr(getattr(self, "args", None),
-                                  "pairing_probe_frames_dir", None)
-                if _pf_dir and _pw_out is not None and _pw_out.frame is not None:
-                    try:
-                        _fp = (Path(str(_pf_dir))
-                               / f"frame_{int(_pw_ticks):05d}.npz")
-                        _fp.parent.mkdir(parents=True, exist_ok=True)
-                        np.savez_compressed(
-                            _fp,
-                            frame=np.asarray(_pw_out.frame, dtype=np.uint8),
-                            pos=np.asarray(_pw_state.pos, dtype=float),
-                            heading=float(_pw_state.heading),
-                            cam=np.array([_pw_out.cam], dtype=object),
-                            t=float(time.time() - _pw_t0))
-                    except (OSError, ValueError, TypeError) as _pfe:
-                        if not globals().get("_PAIR_FRAME_WARNED"):
-                            print(f"[fsd-drive] probe frames save failed: "
-                                  f"{type(_pfe).__name__}: {_pfe}", flush=True)
-                            globals()["_PAIR_FRAME_WARNED"] = True
+                if _pw_out is not None:
+                    self._save_probe_tick(
+                        _pw_out, _pw_state, _pw_ticks, _pw_t0)
                 if _wall_hit():
                     print("[fsd-drive] 墙钟上限到达（放置阶段）：未获得放置",
                           flush=True)
@@ -2177,31 +2414,8 @@ class FSDriveSession:
                     # 推理失败，同时不让 AttributeError 之类变成整轮崩溃
                     # （2026-11-05 复核）。
                     _pw_out = None
-                # 配对探针（研究臂，2026-11-04 预注册 T16_LANE_PAIRING_
-                # ROBUSTNESS_PREREG）：逐 tick 只读记录配对决策与拒绝计数，
-                # 不参与控制。默认关闭；路径由 --pairing-probe-out 指定。
-                _pp_out = getattr(getattr(self, "args", None),
-                                  "pairing_probe_out", None)
-                if _pp_out and _pw_out is not None:
-                    try:
-                        _ppdbg = _pw_out.meta.get("lane_pair_debug") or {}
-                        _prec = {
-                            "t": round(time.time() - _pw_t0, 3),
-                            "pos": [round(float(x), 3) for x in _pw_state.pos],
-                            "heading": round(float(_pw_state.heading), 4),
-                            "src": _pw_out.meta.get("lane_src_sel"),
-                            "paired": bool(getattr(_pw_out, "lane_paired", False)),
-                            "lane_dev_m": _pw_out.meta.get("lane_dev_m"),
-                            "pair": _ppdbg,
-                        }
-                        with open(str(_pp_out), "a",
-                                  encoding="utf-8") as _pf:
-                            _pf.write(json.dumps(_prec, ensure_ascii=False, default=str) + "\n")
-                    except (OSError, ValueError, TypeError) as _ppe:
-                        if not globals().get("_PAIR_PROBE_WARNED"):
-                            print(f"[fsd-drive] pairing probe write failed: "
-                                  f"{type(_ppe).__name__}: {_ppe}", flush=True)
-                            globals()["_PAIR_PROBE_WARNED"] = True
+                self._write_pairing_probe(
+                    _pw_out, _pw_state, _pw_ticks, _pw_t0)
                 if _wall_hit():
                     print("[fsd-drive] 墙钟上限到达（放置阶段）：未获得放置",
                           flush=True)
@@ -2211,153 +2425,12 @@ class FSDriveSession:
                     and _pw_out.meta.get("object_head"))
                 if (_pw_out is not None and _pw_out.frame is not None
                         and _pw_ticks >= PLACEMENT_SKIP_TICKS):
-                    if _pw_ticks % 20 == 0:
-                        try:
-                            _sem_pw = _pw_out.head_outputs.get("semantic")
-                            _lm_pw = ((getattr(_sem_pw, "masks", {}) or {})
-                                      .get("line")) if _sem_pw is not None else None
-                            _mk_pw = painted_line_markings(
-                                _sem_pw, _pw_out.cam, _pw_state.pos,
-                                float(_pw_state.heading),
-                                ground_z=(float(_pw_state.pos[2])
-                                          - config.EGO_ORIGIN_GROUND_GAP_M),
-                                rgb=_pw_out.frame) if _sem_pw is not None \
-                                and _pw_out.cam is not None else []
-                            _body_pw = body_pose_cross_depth_m(
-                                np.asarray(_pw_state.pos, dtype=float),
-                                float(_pw_state.heading),
-                                getattr(_pw_out, "lane_left", None),
-                                getattr(_pw_out, "lane_right", None))
-                            _pdbg_pw = _pw_out.meta.get("lane_pair_debug") or {}
-                            _fdbg_pw = _pw_out.meta.get("lane_fusion_debug") or {}
-                            print("[fsd-drive] placement diag: "
-                                  f"src={_pw_out.meta.get('lane_src_sel')} "
-                                  f"paired={getattr(_pw_out, 'lane_paired', None)} "
-                                  f"paired_meta={_pw_out.meta.get('lane_paired')} "
-                                  f"line_px={int(np.count_nonzero(_lm_pw)) if _lm_pw is not None else 0} "
-                                  f"marks={len(_mk_pw or [])} "
-                                  f"body_cross={float(_body_pw):.2f} "
-                                  f"centered={_sensor_lane_is_centered(_pw_out, _pw_state.pos, float(_pw_state.heading))} "
-                                  f"lane_dev={_pw_out.meta.get('lane_dev_m')} "
-                                  f"pair_mode={_pdbg_pw.get('mode')} "
-                                  f"pair_rejects={_pdbg_pw.get('pair_rejects')} "
-                                  f"fusion={_fdbg_pw.get('mode')}",
-                                  flush=True)
-                        except Exception as _pde:
-                            print(f"[fsd-drive] placement diag failed: {_pde}",
-                                  flush=True)
-                    try:
-                        if _sensor_lane_is_centered(
-                                _pw_out, _pw_state.pos,
-                                float(_pw_state.heading)):
-                            _percep_ok = True
-                            print("[fsd-drive] perception lane placement "
-                                  "already centered; no teleport needed")
-                            break
-                        _plc_dbg: dict = {}
-                        _sp_tgt = painted_line_lane_center(
-                            _pw_out.head_outputs.get("semantic"),
-                            _pw_out.cam, _pw_state.pos,
-                            float(_pw_state.heading),
-                            ground_z=(float(_pw_state.pos[2])
-                                      - config.EGO_ORIGIN_GROUND_GAP_M),
-                            marks=((_pw_out.head_outputs.get("semantic")
-                                    .meta.get("markings", []))
-                                   if _pw_out.head_outputs.get("semantic")
-                                   is not None else None),
-                            rgb=_pw_out.frame, debug=_plc_dbg)
-                        if _pw_ticks % 20 == 0:
-                            print(f"[fsd-drive] plc target={_sp_tgt} "
-                                  f"dbg={_plc_dbg}", flush=True)
-                        _align_dbg: dict = {}
-                        _needs = _pose_needs_alignment(
-                            _pw_out, _pw_state.pos,
-                            float(_pw_state.heading), dbg=_align_dbg)
-                        _nudge = (_alignment_nudge_m(
-                            _pw_out, _pw_state.pos,
-                            float(_pw_state.heading)) if _needs else None)
-                        if _sp_tgt is not None and not _needs:
-                            # The pose already fits the observed lane (the
-                            # paint cluster reads "already on the perceived
-                            # centre" and the geometry agrees): just wait
-                            # for the paired confirmation frame.
-                            if _pw_ticks % 20 == 0:
-                                print("[fsd-drive] pose fits the lane "
-                                      f"({_align_dbg}); holding for the "
-                                      "paired confirmation frame",
-                                      flush=True)
-                        elif _needs and _nudge is not None:
-                            _nd = float(np.hypot(
-                                _nudge[0] - float(_pw_state.pos[0]),
-                                _nudge[1] - float(_pw_state.pos[1])))
-                            if _nd < 0.35:
-                                if _pw_ticks % 20 == 0:
-                                    print(f"[fsd-drive] nudge reached "
-                                          f"({_nd:.2f} m) geom="
-                                          f"{_align_dbg}; holding",
-                                          flush=True)
-                            else:
-                                conn.safe_teleport(
-                                    _nudge[0], _nudge[1],
-                                    heading_deg=math.degrees(
-                                        float(_pw_state.heading)))
-                                try:
-                                    stack.reset_temporal()
-                                except Exception:
-                                    pass
-                                _pw_teleported = True
-                                print(f"[fsd-drive] perception lane "
-                                      f"alignment -> "
-                                      f"({_nudge[0]:.1f}, "
-                                      f"{_nudge[1]:.1f}) d={_nd:.2f} "
-                                      f"geom={_align_dbg}; "
-                                      "awaiting paired-body confirmation",
-                                      flush=True)
-                        elif _needs:
-                            # No boundary-anchored nudge available (yaw /
-                            # body failure, or both sides inside the band):
-                            # hold and wait for a frame where the geometry
-                            # and the placement target agree.  Never drive
-                            # unplaced.
-                            if _pw_ticks % 20 == 0:
-                                print(f"[fsd-drive] alignment pending "
-                                      f"geom={_align_dbg}; holding",
-                                      flush=True)
-                            # Do not release the brake yet.  The next
-                            # fresh tick must publish a paired sensor lane
-                            # and prove the full body fits inside it.
-                        elif _pw_ticks % 20 == 0:
-                            _canon = ((_pw_out.head_outputs.get("semantic")
-                                       .meta.get("markings", []))
-                                      if _pw_out.head_outputs.get("semantic")
-                                      is not None else [])
-                            _canon_summ = []
-                            try:
-                                _lf2 = np.array([-math.sin(float(_pw_state.heading)),
-                                                 math.cos(float(_pw_state.heading))])
-                                for _m in _canon:
-                                    _w2 = np.asarray(_m.world, dtype=float)
-                                    if _w2.ndim != 2 or len(_w2) < 2:
-                                        continue
-                                    _lat2 = float(np.median(
-                                        (_w2[:, :2]
-                                         - np.asarray(_pw_state.pos[:2]))
-                                        @ _lf2))
-                                    _canon_summ.append(
-                                        f"{_m.kind}/{getattr(_m, 'color', '?')}"
-                                        f"/{_lat2:+.2f}/n{len(_w2)}")
-                            except Exception:
-                                pass
-                            print("[fsd-drive] painted-line placement "
-                                  "unavailable; "
-                                  f"src={_pw_out.meta.get('lane_src_sel')} "
-                                  f"lane_pts={0 if getattr(_pw_out, 'lane_ref', None) is None else len(_pw_out.lane_ref)} "
-                                  f"canon={len(_canon)} "
-                                  f"[{'; '.join(_canon_summ[:6])}]; "
-                                  "holding brake", flush=True)
-                    except Exception as _spe:
-                        print(f"[fsd-drive] placement attempt failed: "
-                              f"{_spe}")
+                    self._print_placement_diag(
+                        _pw_out, _pw_state, _pw_ticks)
+                    if self._place_ego(
+                            conn, stack, _pw_out, _pw_state, _pw_ticks):
+                        _percep_ok = True
+                        break
                 if _elapsed > PLACEMENT_HOLD_S and _head_live:
                     # Yellow/US paint can appear a few ticks after the
                     # object head is live.  In strict sensor mode a failed
@@ -2378,50 +2451,8 @@ class FSDriveSession:
                         break
                 conn.control(throttle=0.0, brake=1.0, steering=0.0,
                              parkingbrake=1.0, gear=fwd_gear)
-            print(f"[fsd-drive] pipeline warm: "
-                  f"{time.time() - _pw_t0:.1f}s, "
-                  f"object_head={bool(_pw_out is not None and _pw_out.meta.get('object_head'))}, "
-                  f"placed={_percep_ok}")
-            # Deadline has priority over collection-mode allow_unplaced: a timed-out
-            # placement must never be reclassified as a successful unplaced run.
-            if _wall_hit():
-                conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                             parkingbrake=1.0, gear=fwd_gear)
-                return _pw_out, False, 3
-            if not _percep_ok:
-                _strict_sensor = bool(
-                    getattr(self.args, "strict", False)
-                    and str(getattr(self.args, "lane_mode", "")) == "sensor")
-                if getattr(self.args, "allow_unplaced", False):
-                    # Explicit collection mode only: a dataset capture may
-                    # start before the lane is visible, but it must never be
-                    # mistaken for a valid strict driving run.
-                    print("[fsd-drive] lane placement failed - continuing "
-                          "UNPLACED (--allow-unplaced collection mode)")
-                    return _pw_out, False, 0
-                if _strict_sensor:
-                    print("[fsd-drive] ABORT: strict sensor lane placement "
-                          "failed - the car will NOT drive unplaced")
-                    conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                                 parkingbrake=1.0, gear=fwd_gear)
-                    conn.step(3)
-                    return _pw_out, False, 2
-                print("[fsd-drive] ABORT: lane placement failed after "
-                      f"{PLACEMENT_HOLD_S:.0f}s - the car will NOT drive "
-                      "unplaced from the road centre line")
-                conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                             parkingbrake=1.0, gear=fwd_gear)
-                conn.step(3)
-                return _pw_out, False, 2
-            if _wall_hit():
-                return _pw_out, False, 3
-            conn.control(throttle=0.0, brake=0.0, steering=0.0,
-                         parkingbrake=0.0, gear=fwd_gear)
-            conn.step(3)
-            try:
-                wd_heartbeat(conn)
-            except Exception:
-                pass
+            return self._prewarm_outcome(
+                conn, _pw_out, _percep_ok, fwd_gear, _wall_hit, _pw_t0)
         except Exception as _pw_e:
             print(f"[fsd-drive] ABORT: pre-warm/placement failed: {_pw_e}",
                   flush=True)
@@ -2433,9 +2464,18 @@ class FSDriveSession:
             return _pw_out, False, 2
         return _pw_out, _percep_ok, 0
 
-    def _setup_scenario_and_env(self, conn, args, _run_record: dict) -> None:
-        """Apply optional --scenario-json decal scene and TOD/weather preset."""
-        if getattr(args, "scenario_json", None):
+    def _setup_scenario_and_env(self, conn, args, _run_record: dict) -> bool:
+        """Apply optional --scenario-json decal scene and TOD/weather preset.
+
+        Returns whether the requested scenario is usable: ``True`` when no
+        scene was requested or the scene built/loaded, ``False`` when a
+        requested scene failed.  The caller must not let a strict run build
+        its route reference from the JSON in the failed case (§6.3).
+        """
+        _scenario_json = getattr(args, "scenario_json", None)
+        _scenario_loaded = True
+        _scenario_error = None
+        if _scenario_json:
             try:
                 import importlib.util as _ilu
                 _sp = _ilu.spec_from_file_location(
@@ -2461,11 +2501,32 @@ class FSDriveSession:
                     str(args.map or "gridmap_v2"), overrides=_ov or None)
                 _sname = Path(args.scenario_json).stem
                 _scene_type = str(_doc.get("scene_type") or "known_line")
+                # Rebuild with the convention the scene was GENERATED with.
+                # The generator writes it into ``scene.line_convention``;
+                # older files predate that field, and for those the CLI
+                # default still applies.  Getting this wrong silently shifts
+                # every line AND the ego by a constant lateral offset
+                # (symmetric +-1.8 m vs right_lane -1.300/-4.900 = 3.100 m),
+                # which then reads as a mysterious "the car is off the lane"
+                # when the run is checked against the JSON's ``mid``
+                # (2026-11-25 stage 10).
+                _lc_scene = str(_sc.get("line_convention") or "")
+                _lc = _lc_scene or str(getattr(
+                    args, "scenario_line_convention", "right_lane"))
+                if _lc_scene:
+                    _run_record.setdefault("scenario", {})[
+                        "line_convention_source"] = "scene_json"
+                # Same persistence rule for the decal span: a scene built for
+                # a sustained-cruise run carries a long line, and rebuilding
+                # it with the 50 m default would trim it and end the run
+                # early with scenario_reference_exhausted.
+                _span_scene = _sc.get("line_span_m")
                 _scen, _ = _mcs.build_scenario(
                     conn, [_site], map_name=str(args.map or "gridmap_v2"),
                     scene_types=[_scene_type], scene_names=[_sname],
-                    line_convention=str(getattr(
-                        args, "scenario_line_convention", "right_lane")),
+                    line_convention=_lc,
+                    line_span_m=(float(_span_scene)
+                                 if _span_scene is not None else None),
                     edge_margin_m=float(getattr(
                         args, "scenario_edge_margin", 0.6)))
                 with conn.io_lock:
@@ -2482,8 +2543,14 @@ class FSDriveSession:
                       f"{_prof.get('yellow')}", flush=True)
             except (OSError, RuntimeError, ValueError, TypeError,
                     KeyError, ImportError, AttributeError) as _sc_e:
+                _scenario_loaded = False
+                _scenario_error = f"{type(_sc_e).__name__}: {_sc_e}"
                 print(f"[fsd-drive] scenario-json build failed: "
-                           f"{type(_sc_e).__name__}: {_sc_e}", flush=True)
+                           f"{_scenario_error}", flush=True)
+        if _scenario_json:
+            _run_record["scenario"] = {
+                "json": str(_scenario_json), "loaded": _scenario_loaded,
+                "error": _scenario_error}
         if getattr(args, "tod", None) or getattr(args, "weather_preset", None):
             _tod_s = str(getattr(args, "tod", "") or "")
             _wx = str(getattr(args, "weather_preset", "") or "")
@@ -2503,12 +2570,32 @@ class FSDriveSession:
                 except (OSError, RuntimeError, ValueError, TypeError,
                         KeyError, AttributeError):
                     _tod_after = None
+                _wx_checked = False
+                try:
+                    # §6.4: 天气必须有独立于请求回声的引擎侧读回；缺失时
+                    # 记 None（评分侧 fail-closed 判 UNKNOWN），不伪造。
+                    # `nil` 是 clear 的合法引擎状态，但必须与"查询失败"
+                    # 分开记：`weather_readback_ok` 只表示查询本身成功。
+                    _wx_after = str(
+                        conn.bng.control.queue_lua_command(
+                            "return tostring(extensions.core_weather"
+                            ".getCurrentWeatherPreset())", response=True) or "")
+                    if _wx_after in ("", "nil"):
+                        _wx_after = None
+                    _wx_checked = True
+                except (OSError, RuntimeError, ValueError, TypeError,
+                        KeyError, AttributeError):
+                    _wx_after = None
                 _run_record["environment"] = {"tod": _tod_s, "weather_preset": _wx,
                                               "applied": True,
                                               "order": "weather_then_tod",
-                                              "tod_after": _tod_after}
+                                              "tod_after": _tod_after,
+                                              "weather_after": _wx_after,
+                                              "weather_readback_ok": _wx_checked}
                 print(f"[fsd-drive] environment -> tod={_tod_s or '-'} "
-                           f"weather={_wx or '-'} applied_tod={_tod_after or '?'}",
+                           f"weather={_wx or '-'} applied_tod={_tod_after or '?'} "
+                           f"weather_after={_wx_after or '?'} "
+                           f"weather_readback_ok={int(_wx_checked)}",
                            flush=True)
             except Exception as exc:  # noqa: BLE001 — 环境应用失败不静默
                 _run_record["environment"] = {"tod": _tod_s, "weather_preset": _wx,
@@ -2522,6 +2609,7 @@ class FSDriveSession:
             print(f"[fsd-drive] teleport -> "
                   f"({float(st1.pos[0]):.1f}, {float(st1.pos[1]):.1f}, "
                   f"{float(st1.pos[2]):.1f})")
+        return _scenario_loaded
 
     def run(self) -> int:
         args = self.args
@@ -2549,7 +2637,7 @@ class FSDriveSession:
         # BNGDisconnectedError at connect -> UnboundLocalError in finally
         # masked the real error)
         hist: list[dict] = []
-        # `_vis_index` 只在"开启可视化"的分支里赋值，但收尾路径**无条件**引用它：
+        # `vis_index` 只在"开启可视化"的分支里赋值，但收尾路径**无条件**引用它：
         # 非 --vis 的运行一旦走到收尾就 UnboundLocalError（2026-10-05 实测：山道
         # 场景 ABORT 之后就是这个 traceback）——① 盖掉真正的失败原因；
         # ② 收尾中断、游戏进程不被关闭（本机因此积过 9 个 BeamNG 实例，把采集
@@ -2596,12 +2684,40 @@ class FSDriveSession:
                         conn.load_scenario()
                 except Exception:
                     conn.load_scenario()
-            self._setup_scenario_and_env(conn, args, _run_record)
-
-            nav_route, nav_route_ref, road_left, road_right = \
-                self._build_route(conn)
+            _scenario_ready = self._setup_scenario_and_env(
+                conn, args, _run_record)
+            try:
+                nav_route, nav_route_ref, road_left, road_right =\
+                    self._build_route(conn, scenario_ready=_scenario_ready)
+            except ScenarioReferenceError as _ref_exc:
+                _run_record.update(
+                    exit_code=5,
+                    termination="scenario_reference_unavailable",
+                    scenario_reference_error=str(_ref_exc))
+                try:
+                    conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                                 parkingbrake=1.0)
+                    conn.step(5)
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+                return 5
+            # A scenario-derived reference is the ONLY route input in a
+            # strict proving run; once the ego passes the scene's last
+            # generated metre it must stop instead of letting local_route
+            # synthesise a straight line through the car (§6.3).
+            _scenario_ref_required = bool(
+                getattr(args, "scenario_json", None)
+                and nav_route is None and _strict_sensor_mode(args))
             (rule_planner, stack, e2e_rt, bc_rt,
              dqn_rt) = self._setup_runtime(conn, args)
+            # Tell the stack whether any real route exists.  The lane SIDE
+            # gate compares a perceived lane centre against a road
+            # centreline; with no route local_route fabricates a straight
+            # line THROUGH the ego and the gate would measure against that
+            # instead (stage 13: live xy6 passed the crossing state and
+            # rejected the correctly centred one on 20/55 frames).
+            stack.route_is_real = bool(nav_route is not None
+                                       or nav_route_ref is not None)
             # Realistic gearbox locked into a forward gear (D).  A real stack
             # never leaves the car in reverse; keep the D input on every
             # control frame so an impact can never leave the gearbox in R.
@@ -2950,6 +3066,22 @@ class FSDriveSession:
                 st = conn.get_state()
                 pos = np.asarray(st.pos, dtype=float)
                 heading = float(st.heading)
+                if _scenario_ref_required and _scenario_ref_exhausted(
+                        nav_route_ref, pos, self._scenario_extent):
+                    # No new log line: the termination reason goes into the
+                    # session audit and the summary's "done" line (see
+                    # _emit_run_summary), keeping stdout sites unchanged.
+                    _run_record.update(
+                        exit_code=5,
+                        termination="scenario_reference_exhausted")
+                    try:
+                        _commands.send(throttle=0.0, brake=1.0,
+                                       steering=0.0, gear=fwd_gear,
+                                       parkingbrake=1.0)
+                        conn.step(5)
+                    except (OSError, RuntimeError, ValueError, TypeError):
+                        pass
+                    break
                 v = float(st.speed)
                 signed = 0.0
                 if st.vel is not None and st.dir is not None:
@@ -2991,19 +3123,23 @@ class FSDriveSession:
                     yaw_rate = _d / dt
                 last_h = float(heading)
 
-                # one full FSD tick -> best trajectory (planned along the
-                # LOCAL forward route anchored at the ego; the full nav
-                # route tail is a map prior that can cut through a corner
-                # wall when the car drifts (town runs 2026-08-21) - the
-                # local forward route is what the planner may follow.
-                route_local = local_route(pos, heading, nav_route if nav_route is not None else nav_route_ref)
+                # Scenario runs: re-anchor the road reference at THIS pose and
+                # window the forward route.  Both steps are in ``_route_window``
+                # - it documents why a frozen reference made the lane side gate
+                # rule on a 1.6 m stub (stage 14 frame 48) and why the flag it
+                # returns is provenance only (the arc-length abstention lives
+                # in the lane gate itself).
+                route_local, _route_is_real, nav_route_ref =\
+                    self._route_window(pos, heading, nav_route,
+                                       nav_route_ref, args)
+                stack.route_is_real = bool(_route_is_real)
                 # Strict FSD never even builds the map-prior lane: the
                 # route is navigation intent, not a lateral reference.
                 _strict_lane = bool(
                     getattr(args, "strict", False)
                     and str(getattr(args, "lane_mode", "map")) == "sensor")
                 map_lane = None
-                if not _strict_lane and road_left is not None \
+                if not _strict_lane and road_left is not None\
                         and road_right is not None:
                     try:
                         map_lane = map_lane_edges(
@@ -3012,7 +3148,7 @@ class FSDriveSession:
                         map_lane = None
                 if map_lane is not None:
                     _mc = np.asarray(map_lane[0], dtype=float)[:, :2]
-                    if map_mc_smooth is not None and len(_mc) >= 3 \
+                    if map_mc_smooth is not None and len(_mc) >= 3\
                             and len(map_mc_smooth) >= 3:
                         try:
                             _a_new = np.concatenate([[0.0], np.cumsum(
@@ -3121,31 +3257,8 @@ class FSDriveSession:
                 painted_body_cross = False
                 if _plmarks:
                     try:
-                        _fbody = np.array([math.cos(heading), math.sin(heading)])
-                        _lbody = np.array([-_fbody[1], _fbody[0]])
-                        _pbody = np.asarray(pos[:2], dtype=float)
-                        _corners_body = footprint_corners(
-                            _pbody, float(heading))
-                        for _mk in _plmarks:
-                            _mw = np.asarray(_mk.world, dtype=float)[:, :2]
-                            _nearw = _mw[np.linalg.norm(_mw - _pbody, axis=1) < 25.0]
-                            if len(_nearw) < 4:
-                                continue
-                            _mlat = float(np.mean((_nearw - _pbody) @ _lbody))
-                            # A marking visibly left of the ego is the centre/
-                            # left boundary under right-hand traffic.  Do not
-                            # treat a right-edge marking as a centreline.
-                            if _mlat <= 0.1:
-                                continue
-                            for _corner in _corners_body:
-                                _clat, _cov = _boundary_lateral(
-                                    float(_corner[0]), float(_corner[1]), _mw,
-                                    _fbody)
-                                if _cov and _clat > 0.05:
-                                    painted_body_cross = True
-                                    break
-                            if painted_body_cross:
-                                break
+                        painted_body_cross = _painted_body_cross(
+                            _plmarks, pos, float(heading))
                     except Exception:
                         painted_body_cross = False
 
@@ -3242,15 +3355,15 @@ class FSDriveSession:
                                   and len(out.lane_ref) >= 4
                                   else (None if _strict_perc
                                         else route_local))
-                    if out.bev is not None and \
+                    if out.bev is not None and\
                             out.bev.shape == grid.occupancy.shape:
                         grid.occupancy[:] = np.asarray(out.bev, dtype=np.float32)
                         grid.obstacle[:] = (np.asarray(out.bev) >= 0.6
                                             ).astype(np.uint8)
-                        if out.drivable is not None and \
+                        if out.drivable is not None and\
                                 out.drivable.shape == grid.drivable.shape:
                             grid.drivable[:] = np.asarray(out.drivable)
-                        if out.observed is not None and \
+                        if out.observed is not None and\
                                 out.observed.shape == grid.drivable.shape:
                             grid.observed[:] = np.asarray(out.observed)
                         scene = Scene(pos=pos, heading=heading, grid=grid,
@@ -3315,7 +3428,7 @@ class FSDriveSession:
                 # verified trajectory when a later tick loses the path.
                 # Rule/map fallbacks and stale-sensor ticks are never
                 # offered: the hold replays perception evidence only.
-                if best is not None and len(best) >= 2 and verd.drivable \
+                if best is not None and len(best) >= 2 and verd.drivable\
                         and not verd.stale_sensor and not verd.stale_planner:
                     if monitor.offer_verified_path(
                             best, heading, verd.target_speed,
@@ -3496,7 +3609,7 @@ class FSDriveSession:
                 # minimal-risk stop stayed latched and braked the fallback
                 # to a standstill every frame (run_fix6: src=rule with
                 # brk=1.0 and v=0 for 60 s after a transient no-path frame).
-                if chosen.path is not None and len(chosen.path) >= 2 and \
+                if chosen.path is not None and len(chosen.path) >= 2 and\
                         (best is None or len(best) < 2 or not verd.safe):
                     try:
                         if chosen.source == "e2e" and _ve is not None:
@@ -3569,8 +3682,8 @@ class FSDriveSession:
                 # single-frame full stop.  The hold expires into a
                 # controlled stop; only a fresh verified path restarts.
                 if chosen.path is None and getattr(verd, "path_hold_active",
-                                                   False) \
-                        and bool(getattr(verd, "drivable", False)) \
+                                                   False)\
+                        and bool(getattr(verd, "drivable", False))\
                         and getattr(verd, "held_path", None) is not None:
                     chosen = ArbiterOutcome(
                         np.asarray(verd.held_path, dtype=float)[:, :2],
@@ -3598,153 +3711,14 @@ class FSDriveSession:
                 # (stays None / "none" while the zone is off).
                 _end_dir3 = None
                 _end_dir_src = "none"
-                if rem_end is not None and rem_end < END_PULL_START_M:
-                    _bear = None
-                    _anchor = np.asarray(pos[:2], dtype=float)
-                    # Perception-only end-zone lateral reference (FSD
-                    # realism rule 2026-09-03: lateral placement from a
-                    # nav route + offset is BANNED - a real self-driving
-                    # stack puts the car where the SENSORS say its lane
-                    # is).  When the semantic head sees the painted line,
-                    # aim the straight stop reference at the perceived
-                    # own-lane centre (line right side + lane half width,
-                    # the same perception helper as the start placement),
-                    # so the final stop converges into the lane instead of
-                    # riding the route centreline.  If the line is
-                    # invisible (faded / degenerate road end) the car keeps
-                    # converging to the LAST perceived own-lane centre for
-                    # a short window, and only falls back to holding the
-                    # current heading straight when that expires - still no
-                    # map lateral pull anywhere in the chain.
-                    _plc = None
-                    try:
-                        _sem = (out.head_outputs.get("semantic")
-                                if out is not None
-                                and getattr(out, "head_outputs", None)
-                                else None)
-                        if _sem is not None and out.cam is not None:
-                            # Own-lane centre = line right side + measured
-                            # lane half width.  The half width comes from the
-                            # PAIRED sensor lane when it is live (perception),
-                            # else the same 1.5 m default as start placement -
-                            # never a map-centre offset constant.
-                            _lh = 1.5
-                            try:
-                                if out is not None:
-                                    _lw = float(getattr(out, "lane_width",
-                                                        0.0) or 0.0)
-                                    _sel = str(out.meta.get("lane_src_sel", ""))
-                                    if _lw >= 2.4 and _sel == "sensor":
-                                        _lh = float(np.clip(_lw / 2.0,
-                                                            1.2, 2.6))
-                            except Exception:
-                                _lh = 1.5
-                            _plc = painted_line_lane_center(
-                                _sem, out.cam, pos, float(heading),
-                                ground_z=(float(pos[2])
-                                          - config.EGO_ORIGIN_GROUND_GAP_M
-                                          if len(pos) > 2 else None),
-                                lane_half_m=_lh, marks=_plmarks)
-                    except Exception:
-                        _plc = None
-                    # Travel orientation for the stop ray - PERCEPTION FIRST,
-                    # never a lateral offset.  1) the painted line's own
-                    # direction (the sensors' answer to "which way is my
-                    # lane"); 2) the paired sensor lane centreline's local
-                    # heading; 3) in the legacy non-strict mode only, the
-                    # nav route tangent as a plain orientation fallback;
-                    # 4) hold the current heading.  Strict FSD never even
-                    # reads the route here - the route tail folds onto the
-                    # centreline at road ends, which is exactly why the nose
-                    # used to park angled (docs/fsd_realism.md §1/§4).
-                    _painted_dir = None
-                    _sensor_dir = None
-                    if out is not None:
-                        try:
-                            if _sem is not None and out.cam is not None:
-                                _pd = painted_line_direction(
-                                    _sem, out.cam, pos, float(heading),
-                                    ground_z=(float(pos[2])
-                                              - config.EGO_ORIGIN_GROUND_GAP_M
-                                              if len(pos) > 2 else None))
-                                if _pd is not None:
-                                    _painted_dir = np.asarray(_pd[:2],
-                                                              dtype=float)
-                            if _painted_dir is None and \
-                                    str(out.meta.get("lane_src_sel", "")) \
-                                    == "sensor":
-                                # Sensor lane centreline local heading; sanity-
-                                # gate it to the travel direction so a stray
-                                # geometry read cannot aim the stop sideways.
-                                _dl = polyline_dir_at(out.lane_ref, _anchor)
-                                _hf = np.array([math.cos(float(heading)),
-                                                math.sin(float(heading))])
-                                if _dl is not None and \
-                                        float(_dl @ _hf) >= 0.5:
-                                    _sensor_dir = _dl
-                        except Exception:
-                            _painted_dir = None
-                            _sensor_dir = None
-                    _route_tan = None
-                    if not _strict_lane:
-                        _nav_ref = nav_route_ref \
-                            if nav_route_ref is not None else nav_route
-                        if _nav_ref is not None and len(_nav_ref) >= 4:
-                            _r3 = np.asarray(_nav_ref[:, :2], dtype=float)
-                            _d3 = np.linalg.norm(
-                                _r3 - _anchor[None, :], axis=1)
-                            _i3 = int(np.argmin(_d3))
-                            _i3a = max(0, _i3 - 2)
-                            _i3b = min(len(_r3) - 1, _i3 + 2)
-                            _tv3 = _r3[_i3b] - _r3[_i3a]
-                            _L3 = float(np.linalg.norm(_tv3))
-                            if _L3 > 1e-9:
-                                _route_tan = _tv3 / _L3
-                    _dir3, _dir_src = _endzone_travel_direction(
-                        float(heading), painted=_painted_dir,
-                        sensor=_sensor_dir, route_tangent=_route_tan,
-                        strict=_strict_lane)
-                    # Publish the resolved direction (and whether it came
-                    # from perception) for the alignment creep below.
-                    _end_dir3 = _dir3
-                    _end_dir_src = _dir_src
-                    _ref_xy = None
-                    if _plc is not None:
-                        _ref_xy = np.asarray(_plc, dtype=float)[:2]
-                        end_plc_cache = (_ref_xy, time.time())
-                        _end_ref = 2
-                    elif end_plc_cache is not None:
-                        # Line dropout: reuse the last perceived own-lane
-                        # centre while it is still fresh AND the car is
-                        # still near the same lane line (pedal to the
-                        # cached straight reference, projected ahead of the
-                        # ego), so the stop keeps converging instead of
-                        # freezing at the entry offset.
-                        _cxy, _t_seen = end_plc_cache
-                        _age = time.time() - float(_t_seen)
-                        _s_proj = float((_anchor - _cxy) @ _dir3)
-                        _perp = float((_anchor - _cxy)
-                                      @ np.array([-_dir3[1], _dir3[0]]))
-                        if _age <= END_PLC_HOLD_S \
-                                and _s_proj >= -1.0 \
-                                and _s_proj <= END_PLC_MAX_FWD_M \
-                                and abs(_perp) <= END_PLC_MAX_LAT_M:
-                            _ref_xy = _cxy
-                            _end_ref = 1
-                    if _ref_xy is not None:
-                        _tgt3 = _ref_xy + _dir3 * 5.0
-                        _v3 = _tgt3 - _anchor
-                        if float(np.linalg.norm(_v3)) > 1e-6:
-                            _bear = float(math.atan2(_v3[1], _v3[0]))
-                    if _bear is None:
-                        # No live line, no fresh last-good anchor: hold the
-                        # current heading straight instead of following the
-                        # degenerate tail or any map prior.
-                        _bear = float(heading)
-                    _f3 = np.array([math.cos(_bear), math.sin(_bear)])
-                    steer_path = _anchor + _f3 * np.arange(
-                        0.0, 8.0, 0.8)[:, None]
-                    _end_replaced = True
+                (steer_path, _end_replaced, _end_dir3,
+                 _end_dir_src) = self._end_zone_steer_path(
+                    rem_end=rem_end, pos=pos, heading=heading, out=out,
+                    nav_route=nav_route, nav_route_ref=nav_route_ref,
+                    _plmarks=_plmarks, _strict_lane=_strict_lane,
+                    steer_path=steer_path, _end_replaced=_end_replaced,
+                    _end_dir3=_end_dir3, _end_dir_src=_end_dir_src,
+                    end_plc_cache=end_plc_cache)
                 # End-zone post-processing is a steering-path transform too:
                 # the straight stop reference REPLACED the planner's path, so
                 # the verdict made on ``chosen.path`` no longer covers what is
@@ -3812,7 +3786,7 @@ class FSDriveSession:
                         _plc_shift = float(self._plc_pre_shift)
                     else:
                         _plc_shift = plc_corr.update(_plc_desired, dt, v)
-                    if steer_path is not None \
+                    if steer_path is not None\
                             and abs(_plc_shift) >= PLC_MIN_ENGAGE_M:
                         _steer_pre_plc = steer_path
                         steer_path = plc_corr.apply(
@@ -3883,7 +3857,7 @@ class FSDriveSession:
                         # the RIGHT of the nominal reference by ``offset``
                         # (env: lat settles at -applied, lat is left-positive),
                         # so the path shifts right by the same amount.
-                        if steer_path is not None and len(steer_path) >= 2 \
+                        if steer_path is not None and len(steer_path) >= 2\
                                 and abs(_offset) >= PLC_MIN_ENGAGE_M:
                             _steer_pre_rl = steer_path
                             steer_path = shift_path_right(
@@ -4101,7 +4075,7 @@ class FSDriveSession:
                 # back).  The raw road-graph polyline keeps the 90-degree
                 # kink - its look-ahead profile caps the entry speed at
                 # ~1.7 m/s, which is the speed the bend can actually take.
-                if route_round is not None and route_arc is not None \
+                if route_round is not None and route_arc is not None\
                         and route_rad is not None:
                     _rfull = route_round
                     _ga = route_arc
@@ -4173,7 +4147,7 @@ class FSDriveSession:
                             # through a widening junction (fsd opt23 t=36-45,
                             # lat_right 1.5->4.2).  A true hairpin turns
                             # 60-180 deg over the same window.
-                            if _route_turn_deg(route_round, _lo, _hi) >= \
+                            if _route_turn_deg(route_round, _lo, _hi) >=\
                                     BEND_GOV_MIN_TURN_DEG:
                                 # Floor the implied radius: the 0.8 m resample
                                 # can measure a hairpin fillet edge as R~0.8 m
@@ -4210,7 +4184,7 @@ class FSDriveSession:
                 # exceed the *planned* speed along the chosen trajectory - the
                 # FSD longitudinal plan (bend deceleration, obstacle brake
                 # band) must govern the actual pedals.
-                plan_speed = out.best_speed if out.best_speed > 0.0 \
+                plan_speed = out.best_speed if out.best_speed > 0.0\
                     else float(args.speed)
                 if _strict_no_lane and not verd.path_hold_active:
                     # No current perception lane means NO MOTION in strict
@@ -4319,11 +4293,11 @@ class FSDriveSession:
                     PLAN_UP_RATE_MPS2 * dt))
                 plan_sm = float(plan_sm + _dplan)
                 plan_speed = plan_sm
-                target = min(verd.target_speed, plan_speed,
-                             float(args.speed), dqn_cap)
+                target = min(_SpeedCap(verd.target_speed, "monitor"), _SpeedCap(plan_speed, "plan"),
+                             _SpeedCap(float(args.speed), "args_speed"), _SpeedCap(dqn_cap, "dqn"))
                 if mode_policy is not None                         and np.isfinite(mode_policy.max_speed_mps):
                     # D5: CONTROLLED_STOP caps to zero, RECOVERY creeps
-                    target = min(target, float(mode_policy.max_speed_mps))
+                    target = min(target, _SpeedCap(float(mode_policy.max_speed_mps), "mode_policy"))
                 # Heading-error speed scrub: the nav route is the intent;
                 # when the nose drifts off it (oscillation / over-rotation)
                 # slow down so the steering loop converges instead of
@@ -4343,14 +4317,14 @@ class FSDriveSession:
                                     + (HEADING_DEV_CAP_MPS
                                        - HEADING_DEV_FLOOR_MPS)
                                     * (1.0 - _k))
-                        target = min(target, _hdg_cap)
-                # No-route guard: without a nav route there is no map prior to
-                # keep the car on the road - a straight-line reference drives
-                # straight onto grass (opt13 2026-08-28: no route after a game
-                # restart, car crept on the grass at 0-4 m/s).  Never cruise
-                # without a route; the caller must pass --goal.
-                if nav_route is None:
-                    target = min(target, 1.0)
+                        target = min(target, _SpeedCap(_hdg_cap, "heading_dev"))
+                # No-route guard: without ANY reference line there is no map
+                # prior to keep the car on the road (opt13 2026-08-28).  The
+                # test is "is there any reference?", not "is nav_route set?":
+                # `--scenario-json` runs leave nav_route unset on purpose and
+                # supply nav_route_ref instead.  See ``_no_route_crawl_cap_mps``.
+                target = min(target, _SpeedCap(_no_route_crawl_cap_mps(
+                    nav_route, nav_route_ref), "no_route"))
                 # Map road-edge guard: the nav centreline + real DecalRoad
                 # edge rows are the map prior for "where the road is".  Once
                 # the ego is beyond the local road edge (grass/verge on the
@@ -4375,16 +4349,16 @@ class FSDriveSession:
                 # over the edge line at the road end (opt15).
                 if rem_end is not None:
                     if rem_end < END_STOP_M:
-                        target = 0.0
+                        target = _SpeedCap(0.0, "route_end_stop")
                     elif rem_end < END_START_SLOW_M:
-                        target = min(target, END_SLOW_MPS)
+                        target = min(target, _SpeedCap(END_SLOW_MPS, "route_end_slow"))
                 # Warm-up crawl + stale-tick scrub (real-time mode): before
                 # the object head is live, or after an unusually long tick,
                 # the car has been driving open-loop - keep it slow.
                 if time.time() < warmup_until and not out.meta.get("object_head"):
-                    target = min(target, WARMUP_SPEED_MPS)
+                    target = min(target, _SpeedCap(WARMUP_SPEED_MPS, "warmup"))
                 if _wall_dt > STALE_CTRL_S:
-                    target = min(target, STALE_CTRL_SPEED_MPS)
+                    target = min(target, _SpeedCap(STALE_CTRL_SPEED_MPS, "stale_tick"))
                 # Safety clearance along the CHOSEN path (FSD vector-space
                 # safety layer): the grid obstacle layer the planner itself
                 # scored against is the authority, so a wall beside the nose
@@ -4409,7 +4383,7 @@ class FSDriveSession:
                 force_stop = bool(
                     painted_body_cross or verd.level == "minimal_risk")
                 if force_stop:
-                    target = 0.0
+                    target = _SpeedCap(0.0, "body_cross" if painted_body_cross else "minimal")
                 fwd_clear = float("inf")
                 clear_src = "none"
                 clear_valid = False
@@ -4445,10 +4419,10 @@ class FSDriveSession:
                 fwd_clear_guarded = float(clear_read.value)
                 if np.isfinite(fwd_clear_guarded):
                     need = emergency_stop_clearance_m(v)
-                    clearance_stop, cap = emergency_speed_limit_mps(
-                        fwd_clear_guarded, need)
+                    clearance_stop, cap = emergency_speed_limit_mps(fwd_clear_guarded, need)
                     force_stop = bool(force_stop or clearance_stop)
-                    target = min(target, cap if not force_stop else 0.0)
+                    target = min(target, _SpeedCap(cap if not force_stop else 0.0, "clearance"))
+                _tgt_who, target = getattr(target, "who", "?"), float(target)  # unwrap: type() stays float
                 # Smooth the effective target: ramp toward the raw plan at a
                 # bounded rate (sim time), so the corner governor stepping the
                 # plan from 6 to 3.2 m/s in one tick cannot flip the pedals.
@@ -4574,7 +4548,7 @@ class FSDriveSession:
                         if not rman.enabled:
                             stuck_t = 0.0
                             stuck = False
-                if (chosen.path is None or force_stop or stuck) \
+                if (chosen.path is None or force_stop or stuck)\
                         and not climb and not off_recover:
                     thr, brk = 0.0, 1.0
                     steer = 0.0
@@ -4593,7 +4567,7 @@ class FSDriveSession:
                 # clearance data -> stay stopped).
                 has_forward_path = (chosen.path is not None
                                     and len(chosen.path) >= 2
-                                    and not force_stop and not stuck) or climb \
+                                    and not force_stop and not stuck) or climb\
                     or off_recover
                 # Arrived at the destination: once inside the stop zone and
                 # nearly stopped, treat the forward path as present so the
@@ -4850,7 +4824,7 @@ class FSDriveSession:
                     try:
                         _sem_r = out.head_outputs.get("semantic")
                         _label = None
-                        if _sem_r is not None and out.frame is not None \
+                        if _sem_r is not None and out.frame is not None\
                                 and "road" in getattr(_sem_r, "masks", {}):
                             _label = np.zeros(out.frame.shape[:2], dtype=np.uint8)
                             _label[_sem_r.masks["road"]] = 1
@@ -5059,536 +5033,14 @@ class FSDriveSession:
                         _no_path_mech = "all_candidates_rejected"
                     else:
                         _no_path_mech = "no_candidates_or_unrecorded"
-                hist.append({
-                    "t": round(time.time() - t0, 3),
-                    "pos": [round(float(p), 3) for p in pos[:3]],
-                    "heading": round(float(heading), 4),
-                    "speed": round(float(v), 3),
-                    "signed": round(float(signed), 3),
-                    "level": str(verd.level),
-                    "reason": verd.reason or "-",
-                    "no_path_mechanism": _no_path_mech,
-                    "path_occ_frac": round(
-                        float(getattr(verd, "path_occupied_frac", 0.0)), 4),
-                    "corridor_open": bool(
-                        getattr(verd, "corridor_open", False)),
-                    "corridor_state": getattr(verd, "corridor_state", "unknown"),
-                    "corridor_reason": getattr(verd, "corridor_reason", ""),
-                    "corridor_evidence": getattr(verd, "corridor_evidence", {}),
-                    "effective_rule": getattr(verd, "effective_rule", None),
-                    "rules_evaluated": list(
-                        getattr(verd, "rules_evaluated", [])),
-                    "rules_unevaluated": list(
-                        getattr(verd, "rules_unevaluated", [])),
-                    "masked_hard_rules": list(
-                        getattr(verd, "masked_hard_rules", [])),
-                    # Perceived road SURFACE (2026-09-20): "on_road" /
-                    # "unknown" / "off_road" from the same 2-12 m drivable
-                    # band the lateral guard reads, plus how long it has
-                    # not read ON.  Published even when the fail-closed
-                    # response is switched off, so a run measures what the
-                    # gate WOULD have done - the off-road evidence this
-                    # replaces (``road_off``) read 0.0 m on the frames the
-                    # car was 6.96 m past the pavement edge.
-                    #
-                    # ``road_checked`` says whether the reader ran at all.
-                    # An early return ("no drivable path", "stale sensor",
-                    # "perception lane unavailable") publishes the two
-                    # defaults above, which are byte-identical to a
-                    # consulted-but-evidence-less read - three gate runs
-                    # logged four such frames and every one of them was a
-                    # pre-check return.  Never read ``road_lost_s``
-                    # without it.
-                    "road_surface": str(
-                        getattr(verd, "road_surface", "unknown")),
-                    "road_lost_s": round(
-                        float(getattr(verd, "road_lost_s", 0.0)), 3),
-                    "road_checked": int(
-                        bool(getattr(verd, "road_checked", False))),
-                    # Where the CAR BODY is, from the same grid (P1-3):
-                    # "on_road" / "off_road" / "unknown", the observed
-                    # fraction of the footprint, and how long OFF has been
-                    # confirmed.  The road_surface gate above reads a 2-12 m
-                    # band AHEAD of the car; this one reads the rectangle
-                    # the car occupies, so the two can disagree (body on
-                    # pavement while the next band is off it, and vice
-                    # versa).  ``body_off_pavement`` is the rule that stops
-                    # the car on this evidence; ``body_cov_checked`` says
-                    # whether the measurement ran at all.
-                    "body_cov_status": str(
-                        getattr(verd, "body_cov_status", "")),
-                    "body_cov_frac": getattr(verd, "body_cov_frac", None),
-                    "body_cov_observed": int(
-                        getattr(verd, "body_cov_observed", 0)),
-                    "body_cov_footprint": int(
-                        getattr(verd, "body_cov_footprint", 0)),
-                    "body_cov_observed_frac": getattr(
-                        verd, "body_cov_observed_frac", None),
-                    "body_cov_low_s": round(
-                        float(getattr(verd, "body_cov_low_s", 0.0)), 3),
-                    "body_cov_checked": int(
-                        bool(getattr(verd, "body_cov_checked", False))),
-                    "closest_obs_m": round(
-                        float(getattr(verd, "closest_obs_m", 999.0)), 3),
-                    "planner_kind": str(out.meta.get("planner", {})
-                                         .get("kind", "")),
-                    "source": str(chosen.source),
-                    "e2e": int(e2e_path is not None and len(e2e_path) >= 2),
-                    "e2e_safe": int(bool(e2e_safe)),
-                    "e2e_ms": (round(float(e2e_ms), 1)
-                               if e2e_ms is not None else None),
-                    "e2e_extent": (round(float(e2e_ext), 2)
-                                   if e2e_ext is not None else None),
-                    "e2e_reject": e2e_reject or None,
-                    "e2e_lat": (round(float(e2e_val.lateral_m), 2)
-                                if e2e_val is not None else None),
-                    "e2e_backstep": (round(float(e2e_val.backstep_m), 2)
-                                     if e2e_val is not None else None),
-                    "e2e_curv": (round(float(e2e_val.max_curvature), 4)
-                                 if e2e_val is not None else None),
-                    "bc": int(bc_path is not None and len(bc_path) >= 2),
-                    "bc_safe": int(bool(bc_safe)),
-                    "bc_steer": (round(float(bc_steer), 3)
-                                 if bc_steer is not None else None),
-                    "bc_ms": (round(float(bc_ms), 1)
-                              if bc_ms is not None else None),
-                    "bc_reject": bc_reject or None,
-                    "bc_lat": (round(float(bc_val.lateral_m), 2)
-                               if bc_val is not None else None),
-                    "bc_backstep": (round(float(bc_val.backstep_m), 2)
-                                    if bc_val is not None else None),
-                    "bc_curv": (round(float(bc_val.max_curvature), 4)
-                                if bc_val is not None else None),
-                    "dqn_act": dqn_action,
-                    "dqn_contract_ok": (
-                        int(bool(dqn_rt.contract.ok))
-                        if dqn_rt is not None
-                        and dqn_rt.contract is not None else None),
-                    "dqn_contract_reason": (
-                        dqn_rt.contract.reason or None
-                        if dqn_rt is not None
-                        and dqn_rt.contract is not None else None),
-                    "dqn_contract_warning": (
-                        dqn_rt.meta_warning or None
-                        if dqn_rt is not None else None),
-                    "dqn_contract_git": (
-                        dqn_rt.meta.get("git_commit")
-                        if dqn_rt is not None and dqn_rt.meta else None),
-                    "cls_tree": int(_cls.get("tree", 0)),
-                    "cls_guardrail": int(_cls.get("guardrail", 0)),
-                    "cls_wall": int(_cls.get("wall", 0)),
-                    "cls_tree_d": _cls_near.get("tree"),
-                    "body_lat_left": body_lat_left,
-                    "body_lat_right": body_lat_right,
-                    "body_cross_l": int(body_cross_l > 0),
-                    "body_cross_r": int(body_cross_r > 0),
-                    "painted_body_cross": int(painted_body_cross),
-                    "plc_rejected": int(plc_rejected),
-                    "end_rejected": int(end_rejected),
-                    "pl_mask": int(_pl_mask),
-                    "pl_marks": int(_pl_marks),
-                    "pl_near": int(_pl_near),
-                    "cls_guardrail_d": _cls_near.get("guardrail"),
-                    "cls_wall_d": _cls_near.get("wall"),
-                    "dqn_ms": (round(float(dqn_ms), 1)
-                               if dqn_ms is not None else None),
-                    "e2e_act": ([round(float(a), 3) for a in e2e_act]
-                                if e2e_act is not None else None),
-                    "plan_speed": round(float(plan_speed), 2),
-                    "plan_raw": round(float(plan_raw_speed), 2),
-                    "target_sm": round(float(target_sm), 2),
-                    "hard_cap": round(float(target), 3),
-                    "final_target_speed": round(float(target_sm), 3),
-                    "final_stop": bool(final_stop),
-                    "dqn_cap": (round(float(dqn_cap), 3)
-                                if math.isfinite(dqn_cap) else None),
-                    "plan_src": str(out.meta.get("plan_src", "?")),
-                    # Why the planner did (or did not) publish a path.  The
-                    # 2026-09-11 town run had 34 frames with a PAIRED
-                    # perception lane and no path at all, and the record
-                    # could not say whether the constraint layer declined
-                    # every candidate, the strict gate fired, or the fan was
-                    # empty - `n_eval = 0` in the planner meta is just its
-                    # default when no plan exists.  Publish the decision.
-                    "plan_blocked": str(out.meta.get("plan_blocked", "")),
-                    # Which constraint gate killed the candidates (P1-3):
-                    # reason -> count, {} when nothing was rejected.
-                    "plan_rejects": out.meta.get("plan_rejects"),
-                    "n_candidates": int(out.meta.get("total_candidates",
-                                                     out.n_candidates) or 0),
-                    "tick_ms": out.meta.get("tick_ms"),
-                    "perception_ms": out.meta.get("perception_ms"),
-                    "semantic_ms": out.meta.get("semantic_ms"),
-                    "segmentation_ms": out.meta.get("segmentation_ms"),
-                    "head_trace_clock": out.meta.get("head_trace_clock"),
-                    "head_source_clock_basis": out.meta.get(
-                        "head_source_clock_basis"),
-                    "tick_wall_ms": round((_tb - _f0) * 1000.0, 1),
-                    # cumulative control sub-commands (plan A2/A4); the
-                    # per-run control rate is reported in the summary
-                    "substeps": int(substeps),
-                    # Nominal 15 Hz is a request; this is what ran.
-                    "substeps_expected": _sub_digest["expected"],
-                    "substeps_shortfall": _sub_digest["shortfall"],
-                    "cmd_gap_s": _commands.gap_s,
-                    "cmd_send_ms": _commands.send_ms,
-                    "watchdog_gap_s": _wd["gap_s"],
-                    "watchdog": _wd["action"],
-                    "watchdog_braked": bool(_commands.braked),
-                    "budget_s": round(float(_budget), 3),
-                    "budget_skips": list(
-                        out.meta.get("tick_budget_skips") or []),
-                    'frame_ms': {
-                        'local': round((_ta - _f0) * 1000.0, 1),
-                        'tick': round((_tb - _ta) * 1000.0, 1),
-                        'grid_mon': round((_tc - _tb) * 1000.0, 1),
-                        'rest': round((time.time() - _tc) * 1000.0, 1),
-                    },
-                    "throttle": round(float(thr), 4),
-                    "brake": round(float(brk), 4),
-                    "steer": round(float(steer), 4),
-                    # D3 shaping evidence: the applied steering rate, its
-                    # rate of change (jerk) and the reversal guard counters
-                    "steer_rate": round(float(steer_shaper.rate), 4),
-                    "steer_jerk": round(float(
-                        (steer_shaper.rate - _sr_prev)
-                        / max(1e-3, float(dt))), 3),
-                    "steer_rev": int(steer_shaper.reversals),
-                    "steer_supp": int(steer_shaper.suppressed),
-                    # D2 evidence: the blend's terms and scheduled weights
-                    # (None while the blend is off, i.e. Pure Pursuit only)
-                    "steer_blend": steer_blend_digest,
-                    # D4 evidence: the composed longitudinal terms and the
-                    # shaped reference (None while the planner is off)
-                    "long_plan": long_digest,
-                    # D5 evidence: which situation the car believed it was in
-                    "drive_mode": (mode_policy.mode
-                                   if mode_policy is not None
-                                   else None),
-                    "mode_why": (mode_policy.reason
-                                 if mode_policy is not None
-                                 else None),
-                    "mode_switches": int(drive_modes.switches),
-                    "reversing": int(bool(reversing)),
-                    "rev_state": str(rman.state),
-                    "rev_active": int(bool(rm.active)),
-                    "rear_clear": (round(float(rear_clear_m), 2)
-                                   if rear_clear_m is not None else None),
-                    "fwd_clear": float(out.forward_clearance)
-                        if np.isfinite(out.forward_clearance) else None,
-                    # The value the safety layer actually acted on, plus
-                    # the guard's own record of what it did to get there.
-                    # ``fwd_clear`` above is the RAW heading-corridor
-                    # reading, which is not what brakes the car when a
-                    # planned path exists - without these two columns a
-                    # collision cannot be attributed to either source, and
-                    # a held/jumped reading is invisible (town run
-                    # 2026-09-20: raw read 1.20 m at 3.54 m/s with
-                    # ``emergency=0``, and the log could not say which
-                    # source the emergency layer had believed).
-                    "fwd_clear_guarded": (
-                        None if not np.isfinite(fwd_clear_guarded)
-                        else round(float(fwd_clear_guarded), 3)),
-                    "clear_src": str(clear_src),
-                    "clear_guard": clear_read.digest(),
-                    "emergency": int(bool(force_stop)),
-                    # collision evidence: None means the Damage
-                    # sensor was not attached this run
-                    "damage_total": (round(float(_damage_total), 4)
-                                     if _damage_total is not None
-                                     else None),
-                    "stuck": int(bool(stuck)),
-                    "lane_src": str(out.meta.get("lane_src", "?")),
-                    "lane_mode": str(args.lane_mode),
-                    "lane_reject": str(out.meta.get("lane_reject_reason", "")),
-                    "lane_sel": str(out.meta.get("lane_src_sel", "")),
-                    "lane_paired": int(out.meta.get("lane_paired", 0)),
-                    "lane_pair_debug": out.meta.get("lane_pair_debug"),
-                    "lane_fusion_debug": out.meta.get("lane_fusion_debug"),
-                    # Why the lane gate refused a sensor lane, with the
-                    # measured offset that caused it: without the number a
-                    # refusal cannot be told apart from a pairing error.
-                    "lane_side_off_m": out.meta.get("lane_side_off_m"),
-                    "lane_side_limit_m": out.meta.get("lane_side_limit_m"),
-                    "pair_width_m": out.meta.get("pair_width_m"),
-                    "pair_span_m": out.meta.get("pair_span_m"),
-                    "pair_conf": out.meta.get("pair_conf"),
-                    "pair_paired": out.meta.get("pair_paired"),
-                    "pair_sources": out.meta.get("pair_sources"),
-                    "lane_marks_n": out.meta.get("lane_marks_n"),
-                    "lane_from": out.meta.get("lane_from"),
-                    "lane_drivable": out.meta.get("lane_drivable"),
-                    # Learned lateral residual participation (M5-L): which
-                    # action the policy chose, and whether the monitor
-                    # accepted the shift it proposed.
-                    "lat_rl_act": _lat_rl_act,
-                    "lat_rl_ok": int(bool(_lat_rl_ok)),
-                    "lat_rl_offset": (round(float(_lat_rl.applied), 3)
-                                      if _lat_rl is not None else None),
-                    "steer_away_clamped": int(bool(_steer_away_clamped)),
-                    # Cross-tick reference stability (P1-2): which authority
-                    # the accepted reference earned, the side/centre it was
-                    # judged on, and whether the authority clamp bit.
-                    # T05 geometry baseline: which ground model and which
-                    # attitude model produced this tick's numbers.
-                    "ground_model": out.meta.get("ground_model"),
-                    "ground_z": out.meta.get("ground_z"),
-                    "ego_ground_gap_m": out.meta.get("ego_ground_gap_m"),
-                    "pose_label": out.meta.get("pose_label"),
-                    "ref_authority": out.meta.get("ref_authority"),
-                    # T02 provenance: whether the accepted reference rests on
-                    # a real two-sided measurement OF THIS TICK, and the
-                    # geometry version the planner/controller consumed.  The
-                    # ids must match between the two keys on every frame.
-                    # T06 shadow lateral state posterior (read-only):
-                    # (e, e_dot, theta, theta_dot) + covariance.  Recorded
-                    # so it can be compared against the current behaviour;
-                    # never consumed by control.
-                    "lane_shadow": out.meta.get("lane_shadow"),
-                    # T09 bounded risk output (read-only): signed gaps,
-                    # first crossing, stopping margin, evidence freshness.
-                    "lateral_risk": out.meta.get("lateral_risk"),
-                    "hold_audit": out.meta.get("hold_audit"),
-                    "lane_ref_two_sided": out.meta.get("lane_ref_two_sided"),
-                    "lane_ref_fresh_obs": out.meta.get("lane_ref_fresh_obs"),
-                    "lane_ref_inferred": out.meta.get("lane_ref_inferred"),
-                    "lane_ref_geom_id": out.meta.get("lane_ref_geom_id"),
-                    "scene_ref_geom_id": out.meta.get("scene_ref_geom_id"),
-                    "scene_ref_geom_mismatch": out.meta.get(
-                        "scene_ref_geom_mismatch"),
-                    "ref_stability_reason": out.meta.get("ref_stability_reason"),
-                    "ref_side": out.meta.get("ref_side"),
-                    "ref_lat_m": out.meta.get("ref_lat_m"),
-                    "ref_stable_ticks": out.meta.get("ref_stable_ticks"),
-                    "ref_side_flips": out.meta.get("ref_side_flips"),
-                    "ref_flip": out.meta.get("ref_flip"),
-                    "steer_authority_clamped": int(
-                        bool(_steer_authority_clamped)),
-                    # T04 terminal contract: the magnitude bound in force for
-                    # this tick's commands, what set it, and how many steps
-                    # the shaper had to clip to obey it.  A reviewer checks
-                    # these against the sent command instead of trusting the
-                    # pre-shaper clamp.
-                    "steer_authority_cap": round(float(_authority_cap), 3),
-                    "steer_authority_src": _authority_src,
-                    "steer_final_clamped": int(bool(_steer_final_clamped)),
-                    "steer_shaper": steer_shaper.digest(),
-                    # Near-field drivable evidence (P1-1): which input mode
-                    # ran, what it cost, and the 0-4 m coverage the planner
-                    # actually saw (None = nothing observed = UNKNOWN).
-                    "nearfield_mode": out.meta.get("nearfield_mode"),
-                    "nearfield_ms": out.meta.get("nearfield_ms"),
-                    "nearfield_road_px": out.meta.get("nearfield_road_px"),
-                    "nearfield_skipped": out.meta.get("nearfield_skipped"),
-                    "nearfield_error": out.meta.get("nearfield_error"),
-                    "nearfield_injected_band_m": out.meta.get(
-                        "nearfield_injected_band_m"),
-                    "nearfield_cov": out.meta.get("nearfield_cov"),
-                    # Freshness ages.  The safety monitor's "stale sensor"
-                    # verdict is `max(all head ages, range, bev, lane) >
-                    # STALE_SNAPSHOT_S`, and without these in the log a
-                    # stale run cannot be attributed at all: on 2026-09-11
-                    # 33% of town frames went stale (0% on 2026-09-07) and
-                    # the telemetry gave no way to see WHICH modality aged.
-                    "freshness": (out.meta.get("snapshot") or {}).get(
-                        "freshness"),
-                    "head_age_s": (out.meta.get("snapshot") or {}).get(
-                        "head_age_s"),
-                    # WHICH modality threw this tick.  The ages above say a
-                    # modality went stale; without the error strings the log
-                    # cannot say WHY (2026-09-20 town: range_age p50 62 s and
-                    # the YOLO head age climbing to 113 s, with `out.errors`
-                    # never published).  ``head_errors`` carries the last
-                    # exception per head (async AND sync paths), and the two
-                    # worker digests separate a CRASHED job (errors > 0) from
-                    # a WEDGED one (busy=1, in_flight_s growing, submitted
-                    # stuck) - different causes, different fixes, and the age
-                    # alone cannot tell them apart.
-                    "errors": (dict((out.meta.get("snapshot") or {})
-                                    .get("errors") or {}) or None),
-                    "head_errors": out.meta.get("head_errors"),
-                    "head_worker": out.meta.get("head_worker"),
-                    "range_worker": out.meta.get("range_worker"),
-                    # Scheduler record: WHY each head did or did not run
-                    # this tick - cadence, budget deferral, keep-alive
-                    # forced refresh, async in flight / failed - with the
-                    # compute time it actually spent.  The ages say a
-                    # modality went stale and the errors say it did not
-                    # throw; this is the third answer, and the one that
-                    # separates "not scheduled" from "worker never
-                    # finished" from "finished but not published".
-                    "head_sched": out.meta.get("head_sched"),
-                    "range_sched": out.meta.get("range_sched"),
-                    "range_timing": out.meta.get("range_timing"),
-                    "range_age_basis": out.meta.get("range_age_basis"),
-                    # Line-evidence provenance (plan phase E3): the fused
-                    # line mask keeps historical support, and these say
-                    # how much of it is fresh observation vs. held
-                    # history, how long ago the line was last seen, and
-                    # whether continuous loss has expired it.
-                    "line_conf_current": out.meta.get("line_conf_current"),
-                    "line_conf_history": out.meta.get("line_conf_history"),
-                    # T03 provenance: added pixels split by origin, the
-                    # source-event counters (refresh request vs. real new
-                    # source evidence), the accepted reference's own
-                    # current-vs-history support, and the per-band ages.
-                    "line_added_current_px": out.meta.get(
-                        "line_added_current_px"),
-                    "line_added_history_px": out.meta.get(
-                        "line_added_history_px"),
-                    "line_added_yellow_px": out.meta.get(
-                        "line_added_yellow_px"),
-                    "line_evidence_events": out.meta.get(
-                        "line_evidence_events"),
-                    "lane_ref_support": out.meta.get("lane_ref_support"),
-                    "lane_left_support": out.meta.get("lane_left_support"),
-                    "lane_right_support": out.meta.get("lane_right_support"),
-                    "line_evidence_bands": out.meta.get(
-                        "line_evidence_bands"),
-                    "line_ev_age_s": out.meta.get("line_evidence_age_s"),
-                    "line_ev_expired": out.meta.get("line_evidence_expired"),
-                    "n_object_obstacles": int(
-                        out.meta.get("n_object_obstacles", 0)),
-                    "object_head": int(out.meta.get("object_head", 0)),
-                    "signal_state": str(out.meta.get("signal_state", "")),
-                    "signal_conf": (round(float(out.meta["signal_conf"]), 3)
-                                    if out.meta.get("signal_conf") else None),
-                    "intent": str(out.meta.get("intent", "")),
-                    "intent_turn_deg": out.meta.get("intent_turn_deg"),
-                    "change_left": int(out.meta.get("change_left", 0)),
-                    "change_right": int(out.meta.get("change_right", 0)),
-                    "n_tracks": int(out.meta.get("n_tracks", 0)),
-                    "fmap": int(out.feature_map is not None),
-                    # None = unmeasurable (no reference / no path), which is
-                    # NOT the same as 0.0 = aligned.
-                    "lane_dev_m": (None if getattr(verd, "lane_dev_m", None) is None
-                                   else round(float(verd.lane_dev_m), 3)),
-                    # F-C 步骤 0 诊断（只读）：规划器路径 vs 规划器参考，
-                    # 以及规划器参考 vs 监控器参考（0.77 m 偏差归因用）。
-                    "plan_dev_m": out.meta.get("plan_dev_m"),
-                    "ref_gap_m": out.meta.get("ref_gap_m"),
-                    "lat_left": lat_left,
-                    "lat_right": lat_right,
-                    "kind": str(out.meta.get("planner", {}).get("kind", "?")),
-                    "cost": round(float(out.meta.get("planner", {}).get("cost", 0.0)), 3),
-                    "n_eval": int(out.meta.get("planner", {}).get("n_eval", 0)),
-                    # Candidate hysteresis (plan phase D1): whether this
-                    # tick switched trajectory, why, and how long the
-                    # current candidate has been held - the evidence the
-                    # plan asks for (candidate_switch_count / reason /
-                    # current_candidate_age).
-                    "cand_switch": int(
-                        (out.meta.get("hysteresis") or {}).get("switch", 0)),
-                    "cand_reason": str(
-                        (out.meta.get("hysteresis") or {}).get("reason", "")),
-                    "cand_age_s": (out.meta.get("hysteresis") or {}).get(
-                        "age_s"),
-                    "cand_n_switch": int(
-                        (out.meta.get("hysteresis") or {}).get("n_switch", 0)),
-                    "pp_alpha": pp_alpha,
-                    "yaw_rate": round(float(yaw_rate), 3),
-                    "ff_steer": round(float(ff_steer), 3),
-                    "climb": int(bool(climb)),
-                    "road_off": round(float(road_off), 3),
-                    # Honest off-road metric: distance from the nav-route
-                    # (road centreline) polyline.  The perception-based
-                    # road_off is blind in strict mode (no boundaries ->
-                    # 0.0 even off the pavement); the route is the map's
-                    # road geometry used as a METRIC only, never as a
-                    # lateral reference.
-                    "route_dist": _route_dist,
-                    "edge_over": _edge_over,
-                    "off_recover": int(off_recover),
-                    "rem_end": (round(float(rem_end), 2)
-                                if rem_end is not None else None),
-                    "mon_target": round(float(verd.target_speed), 2),
-                    # --- consumption side of the traceability contract
-                    # (plan P1) ---
-                    # cmd_seq / cmd_t say WHICH command left and WHEN.  This
-                    # is a receipt for the SEND only: the game may not have
-                    # applied it by the next tick, and "sent" must never be
-                    # read as "executed".
-                    "cmd_seq": int(_cmd_seq),
-                    "cmd_t": _cmd_t,
-                    "cmd_clock": "wall_time",
-                    "cmd_monotonic_t": _cmd_monotonic_t,
-                    "protective_commands": _protective_receipts,
-                    # consumed: per head, which result_seq this tick acted
-                    # on, from which source frame, and how old it was at
-                    # command time.  A published result that never appears
-                    # here was published but not consumed.
-                    "consumed": _consumed,
-                    # Bounded PATH_HOLD + boundary-cross diagnostics (plan
-                    # phases B/C1): WHERE a hold served a verified path
-                    # instead of a single-frame stop, and whether a
-                    # boundary violation was the CURRENT body or a PLANNED
-                    # sweep pose (with its distance/segment/side).
-                    "path_hold_active": int(bool(
-                        getattr(verd, "path_hold_active", False))),
-                    "path_hold_phase": str(
-                        getattr(verd, "path_hold_phase", "") or ""),
-                    "path_hold_age_s": (
-                        round(float(verd.path_hold_age_s), 2)
-                        if getattr(verd, "path_hold_age_s", None) is not None
-                        else None),
-                    # 无路径 tick 上"为什么没复用有界 hold"（诊断）：
-                    # 2026-10-06 验收轮 24 次 offer 只复用 2 次，遥测里
-                    # 没有任何字段能说明其余被哪一条有界复检挡住。
-                    "hold_refuse_reason": str(
-                        getattr(verd, "hold_refuse_reason", "") or ""),
-                    "body_cross_current": int(bool(
-                        getattr(verd, "body_cross_current", False))),
-                    "body_cross_planned": int(bool(
-                        getattr(verd, "body_cross_planned", False))),
-                    "first_cross_m": (
-                        round(float(verd.first_crossing_distance_m), 2)
-                        if getattr(verd, "first_crossing_distance_m", None)
-                        else None),
-                    "cross_idx": (
-                        int(verd.crossing_path_index)
-                        if getattr(verd, "crossing_path_index", None)
-                        is not None else None),
-                    "cross_side": (str(verd.crossing_boundary_side)
-                                   if getattr(verd, "crossing_boundary_side",
-                                              "") else None),
-                    # Obstacle risk grading (plan phase C3): the worst
-                    # class among the tracked obstacles, the closest
-                    # time-to-collision and the nearest graded distance.
-                    "risk_kind": str(getattr(verd, "risk_kind", "") or ""),
-                    "risk_stop": int(bool(getattr(verd, "risk_stop", False))),
-                    "risk_n_braking": int(getattr(verd, "risk_n_braking", 0)),
-                    "risk_n_roadside": int(getattr(verd, "risk_n_roadside", 0)),
-                    "risk_n_unknown": int(getattr(verd, "risk_n_unknown", 0)),
-                    "min_ttc": (round(float(verd.min_ttc_s), 2)
-                                if getattr(verd, "min_ttc_s", None)
-                                is not None else None),
-                    "risk_closest_m": (
-                        round(float(verd.risk_closest_m), 2)
-                        if getattr(verd, "risk_closest_m", None) is not None
-                        else None),
-                    "closest_obs": (round(float(verd.closest_obs_m), 2)
-                                    if verd.closest_obs_m < 900.0 else None),
-                    "pp_tgt": ([round(float(v), 2) for v in pp_tgt[:2]]
-                               if pp_tgt is not None else None),
-                    "line_lat": line_lat,
-                    "plc_active": int(_plc_active),
-                    "plc_shift": round(float(_plc_shift), 3),
-                    "plc_pre_shift_m": out.meta.get("plc_pre_shift_m"),
-                    "plc_pre_error": out.meta.get("plc_pre_error"),
-                    # 最终发送时效门：发送边界的必需模态年龄下界（发布年龄 +
-                    # 感知返回后的单调时长），以及过期时按既有硬停收尾的原因。
-                    "stale_at_send_s": out.meta.get("stale_at_send_s"),
-                    "send_stale_stop_reason": out.meta.get("send_stale_stop_reason"),
-                    # 感知返回→发送完成的后链时长（tick_wall_ms 不覆盖的一段）
-                    "send_chain_ms": out.meta.get("send_chain_ms"),
-                    "plc_desired": (round(float(_plc_desired), 3)
-                                    if _plc_desired is not None else None),
-                    "end_ref": _end_ref,
-                    "end_dir_src": _dir_src,
-                    "lane_bear": _ref_bearing(out.lane_ref, pos),
-                    "route_bear": _ref_bearing(route_local, pos),
-                    "best_bear": _ref_bearing(out.best_path, pos),
-                })
+                hist.append(self._build_telemetry_row(locals()))
+                # STEP2 forensics channels (both default off, both
+                # read-only).  Placed AFTER the telemetry row is built so
+                # they observe exactly what that row observed; neither
+                # writes back into ``out`` / ``verd`` / ``st``, so the
+                # decision is the same with or without them (prereg F-V).
+                self._write_track_trace(out, verd, st, t0)
+                self._write_pair_mask(out, st, len(hist), t0)
                 if getattr(args, "probe_geometry", False):
                     _geometry_t0 = time.monotonic()
                     try:
@@ -5618,137 +5070,23 @@ class FSDriveSession:
                 # sensor evidence (ControlSubstep owns those rules); it
                 # brakes only for a stale plan or a contact-risk stop, and
                 # hands a body crossing back to the tick.
-                _sub_driving = (
-                    chosen.path is not None and len(chosen.path) >= 2
-                    and not final_stop and not stuck and not climb
-                    and not rm.active and not reversing and not off_recover
-                    and not (rem_end is not None and rem_end < END_STOP_M)
-                    and _sig_final != "red")
-                # Cache the plan this sub-step run may drive: the tick
-                # timestamp (age zero) and the tracked obstacles the risk
-                # re-check uses.  Sub-steps never update either.
-                _plan_t = time.time()
-                _sub_tracks = list(getattr(out, "tracks", None) or [])
-                _sub_receipts = []
-                _sub_skip = ("disabled" if SUBSTEP_HZ <= 0.0
-                             else "control_not_eligible" if not _sub_driving
-                             else "no_control_slack")
-                if _sub_driving and SUBSTEP_HZ > 0.0:
-                    _sub_until = min(_f0 + 1.0 / REALTIME_CTRL_HZ, t_end)
-                    _sub_last = time.time()
-                    while time.time() < _sub_until:
-                        if _wall_hit():
-                            _run_record.update(exit_code=4,
-                                               termination="drive_wall_timeout")
-                            _commands.send(throttle=0.0, brake=1.0, steering=0.0,
-                                           gear=fwd_gear, parkingbrake=1.0)
-                            break
-                        _sub_t0 = time.time()
-                        try:
-                            _ss = conn.get_state()
-                        except Exception:
-                            _sub_skip = "state_unavailable"
-                            break
-                        _sp = np.asarray(_ss.pos, dtype=float)
-                        _sh = float(_ss.heading)
-                        _sv = float(_ss.speed)
-                        _sdt = min(0.5, max(0.02, _sub_t0 - _sub_last))
-                        _sub_last = _sub_t0
-                        _now = time.time()
-                        _age = _now - _plan_t
-                        _cross_now = False
-                        if scene is not None:
-                            try:
-                                _cross_now = body_pose_crosses_lane(
-                                    scene, _sp, _sh,
-                                    half_len=HALF_LENGTH_M + 0.25,
-                                    half_width=HALF_WIDTH_M + 0.25)
-                            except Exception:
-                                _cross_now = True   # unknown -> hand back
-                        _risk = None
-                        try:
-                            _risk = assess_obstacles(
-                                _sub_tracks, _sp, _sh, _sv,
-                                path=np.asarray(steer_path, dtype=float)
-                                if steer_path is not None
-                                and len(steer_path) >= 2 else None)
-                        except Exception:
-                            _risk = None
-                        _dec = _substep.decide(
-                            plan_age_s=_age, target_speed=target_sm,
-                            pose_crosses=bool(_cross_now),
-                            risk_stop=bool(_risk is not None and _risk.stop),
-                            risk_cap=(float(_risk.target_speed_cap)
-                                      if _risk is not None else None))
-                        if not _dec.ok:
-                            _sub_skip = _dec.reason
-                            break
-                        if _dec.stop:
-                            _commands.send(throttle=0.0, brake=1.0,
-                                           steering=prev_steer, gear=gear_use,
-                                           parkingbrake=1.0)
-                            prev_thr, prev_brk = 0.0, 1.0
-                            substeps += 1
-                            _sub_receipts.append(_commands.receipt(
-                                out.meta.get("head_sched"), 0.0))
-                            _sub_skip = _dec.reason
-                            break
-                        _s_steer = steer
-                        if steer_path is not None and len(steer_path) >= 2:
-                            pp.lookahead = float(np.clip(
-                                5.0 + 0.55 * max(0.0, _sv), 4.0, 16.0))
-                            _sr, _stgt, _ = pp.steering(
-                                _sp, _sh, np.asarray(steer_path))
-                            _ff = _path_curvature_ff(steer_path, _sp, _sh)
-                            _new = float(np.clip(-float(_sr) / 0.6 + _ff,
-                                                 -1.0, 1.0))
-                            _vsq = max(_sv * _sv, 2.0)
-                            _cap = min(0.55, max(0.10, min(
-                                1.0, 5.0 * 2.9 / _vsq / 0.6)))
-                            # T04: the sub-step is a command send like any
-                            # other, so the tick's authority applies to it
-                            # as well.  Before this, a limiter that had
-                            # withdrawn authority in the main loop was
-                            # simply absent from the sub-steps (plan §2.3).
-                            _cap = min(_cap, float(_authority_cap))
-                            _new = float(np.clip(_new, -_cap, _cap))
-                            steer_shaper.value = float(prev_steer)
-                            _s_steer = steer_shaper.update(_new, _sdt,
-                                                           cap=_cap)
-                            _s_post_away = clamp_steer_away_from_road(
-                                _s_steer, _sh, _ref_bearing(route_local, _sp))
-                            if abs(_s_post_away - _s_steer) > 1e-9:
-                                _s_steer = _s_post_away
-                                steer_shaper.force_state(_s_steer)
-                                _steer_final_clamped = True
-                            if abs(steer_shaper.value) > _cap + 1e-9:
-                                # backstop: never let a sub-step command
-                                # leave the authority
-                                _s_steer = float(np.clip(steer_shaper.value,
-                                                         -_cap, _cap))
-                                steer_shaper.force_state(_s_steer)
-                                _steer_final_clamped = True
-                            prev_steer = _s_steer
-                        _sthr, _sbrk = speed_ctrl.update(
-                            _dec.target_speed, _sv,
-                            dt=min(0.25, max(0.01, _sdt)))
-                        _sthr, _sbrk = rate_limit_pedal(
-                            _sthr, _sbrk, prev_thr, prev_brk, _sdt)
-                        _sub_sent = _commands.send(
-                            throttle=_sthr, brake=_sbrk,
-                            steering=_s_steer, gear=gear_use, parkingbrake=pb)
-                        prev_thr, prev_brk = (_sub_sent["throttle"],
-                                             _sub_sent["brake"])
-                        substeps += 1
-                        _sub_receipts.append(_commands.receipt(
-                            out.meta.get("head_sched"), _dec.target_speed))
-                        _sub_skip = ""
-                        if _commands.braked:
-                            _sub_skip = "command_deadline"
-                            break
-                        _sl = (1.0 / SUBSTEP_HZ) - (time.time() - _sub_t0)
-                        if _sl > 0.0:
-                            time.sleep(_sl)
+                (prev_thr, prev_brk, substeps, prev_steer,
+                 _steer_final_clamped, _sub_receipts,
+                 _sub_skip) = self._apply_control_substeps(
+                    _authority_cap=_authority_cap, _commands=_commands,
+                    _f0=_f0, _run_record=_run_record, _sig_final=_sig_final,
+                    _substep=_substep, _wall_hit=_wall_hit, chosen=chosen,
+                    climb=climb, conn=conn, final_stop=final_stop,
+                    fwd_gear=fwd_gear, gear_use=gear_use,
+                    off_recover=off_recover, out=out, pb=pb, pp=pp,
+                    rem_end=rem_end, reversing=reversing, rm=rm,
+                    route_local=route_local, scene=scene,
+                    speed_ctrl=speed_ctrl, steer=steer,
+                    steer_path=steer_path, steer_shaper=steer_shaper,
+                    stuck=stuck, t_end=t_end, target_sm=target_sm,
+                    prev_thr=prev_thr, prev_brk=prev_brk,
+                    substeps=substeps, prev_steer=prev_steer,
+                    _steer_final_clamped=_steer_final_clamped)
                 # Real-time cadence: the sim keeps running; the heavy tick
                 # is paced to REALTIME_CTRL_HZ - the sub-steps above already
                 # consumed the interval when they ran.
@@ -5767,7 +5105,7 @@ class FSDriveSession:
                     "substeps_shortfall": _sub_digest["shortfall"],
                     "substeps_skip_reason": _sub_digest["skip_reason"],
                     "control_interval_s": round(_control_interval, 3),
-                    "substep_commands": _sub_receipts,
+                    "substep_commands": _sub_receipts, "speed_cap": [_tgt_who],
                 })
                 frames += 1
                 _fdir = getattr(args, "pairing_probe_frames_dir", None)
@@ -5783,180 +5121,1215 @@ class FSDriveSession:
                           f"level={verd.level} src={chosen.source:4s} "
                           f"reason={verd.reason or '-':22s} "
                           f"steer={steer:+.2f} thr={thr:.2f} "
-                          f"plan_v={plan_speed:.1f} {_e2e_s}"
+                          f"plan_v={plan_speed:.1f}/cap={target:.1f}:{_tgt_who} {_e2e_s}"
                           f"rev={int(reversing)} signed={signed:+.2f} "
                           f"lane={out.meta.get('lane_src', '?')}/"
                           f"{'P' if out.meta.get('lane_paired') else '1'} "
                           f"dev={('--' if getattr(verd, 'lane_dev_m', None) is None else format(verd.lane_dev_m, '.2f'))}")
-            _ll = [f["line_lat"] for f in hist if f.get("line_lat") is not None]
-            if _ll:
-                _arr = np.asarray(_ll, dtype=float)
-                print(f"[fsd-drive] painted line lateral (left=+): "
-                      f"mean={_arr.mean():+.2f}m p50="
-                      f"{np.percentile(_arr, 50):+.2f}m "
-                      f"min={_arr.min():+.2f} max={_arr.max():+.2f} "
-                      f"({int((_arr < -0.5).sum())} frames car left of line)")
-            _ps = [float(f.get("plc_shift", 0.0)) for f in hist]
-            _nplc = sum(1 for f in hist
-                        if abs(f.get("plc_shift", 0.0)) > PLC_MIN_ENGAGE_M)
-            if _nplc:
-                print(f"[fsd-drive] painted-line steady corrector: "
-                      f"active {_nplc}/{len(hist)} frames, "
-                      f"mean|shift|={np.mean(np.abs(_ps)):.2f}m")
-            _er = [(f.get("end_ref", 0), f.get("rem_end")) for f in hist
-                   if f.get("rem_end") is not None
-                   and f["rem_end"] < END_PULL_START_M]
-            if _er:
-                _n_live = sum(1 for _r, _ in _er if _r == 2)
-                _n_hold = sum(1 for _r, _ in _er if _r == 1)
-                _n_flat = sum(1 for _r, _ in _er if _r == 0)
-                print(f"[fsd-drive] end-zone ref: live-perception={_n_live} "
-                      f"last-good-hold={_n_hold} straight-hold={_n_flat}")
-            print(f"[fsd-drive] done: {frames} frames, {stopps} stops")
-            if SUBSTEP_HZ > 0.0 and substeps:
-                _run_s = max(1e-3, time.time() - t0)
-                print(f"[fsd-drive] control decoupling: {substeps} sub-steps "
-                      f"between {frames} ticks -> "
-                      f"{(frames + substeps) / _run_s:.1f} control "
-                      f"commands/s (target {SUBSTEP_HZ:.0f} Hz)")
-            if hist:
-                _n_cand_sw = sum(1 for f in hist if f.get("cand_switch"))
-                _n_cand_hold = sum(1 for f in hist
-                                   if f.get("cand_reason") in ("min_dwell",
-                                                               "cost_margin"))
-                if _n_cand_sw or _n_cand_hold:
-                    print(f"[fsd-drive] candidate hysteresis: "
-                          f"{_n_cand_sw} switch frames, "
-                          f"{_n_cand_hold} held frames "
-                          f"(total switches {hist[-1].get('cand_n_switch')})")
-            if steer_shaper.suppressed:
-                print(f"[fsd-drive] steering shaper: "
-                      f"{steer_shaper.suppressed} trim-wiggle reversals "
-                      f"suppressed (rate limit {FSD_STEER_RATE_PER_S}/s)")
-            if hold_frames or hold_offers:
-                # safe_stop_count and path_hold_count stay SEPARATE (plan
-                # phase B acceptance): a held tick is a degraded reuse of
-                # a verified path, not a stop.
-                print(f"[fsd-drive] path hold: {hold_frames}/{frames} "
-                      f"frames reused a bounded verified path "
-                      f"({hold_offers} verified offers) vs {stopps} "
-                      f"safe-stop frames")
-            _n_skip_fr = sum(1 for f in hist if f.get("budget_skips"))
-            if _n_skip_fr:
-                _n_skip_hd = sum(len(f.get("budget_skips") or [])
-                                 for f in hist)
-                _max_budget = max(float(f.get("budget_s") or 0.0)
-                                  for f in hist)
-                print(f"[fsd-drive] tick budget: {_n_skip_fr} frames "
-                      f"deferred {_n_skip_hd} heavy head(s) "
-                      f"(budget capped at {_max_budget:.2f}s)")
-            # Which scheduler policy this run actually used.  An A/B arm
-            # is only auditable if the log says which side of the switch
-            # it was on: the per-frame range_sched state shows it too, but
-            # only once the floor actually fires.
-            _ka = (f"ON (range {RANGE_KEEPALIVE_S:.1f}s, "
-                   f"object {OBJECT_KEEPALIVE_S:.1f}s)"
-                   if SCHED_KEEPALIVE_ENABLED
-                   else "OFF (BEAMNG_SCHED_KEEPALIVE=1 enables it)")
-            print(f"[fsd-drive] scheduler keep-alive: {_ka}")
-            if rec is not None:
-                try:
-                    _rec_out = rec.save()
-                    if _rec_out:
-                        print(f"[fsd-drive] shadow episode saved -> {_rec_out}")
-                    else:
-                        print("[fsd-drive] nothing recorded")
-                except Exception as _rec_e:
-                    print(f"[fsd-drive] shadow episode save failed: {_rec_e}")
+            self._emit_run_summary(
+                hist=hist, frames=frames, stopps=stopps, substeps=substeps,
+                steer_shaper=steer_shaper, hold_frames=hold_frames,
+                hold_offers=hold_offers, rec=rec, t0=t0,
+                run_record=_run_record)
         finally:
-            if sys.exc_info()[0] is not None:
-                _run_record.update(exit_code=2, termination="exception",
-                                   error=str(sys.exc_info()[1]))
-            elif locals().get("watchdog_lost", False):
-                _run_record.update(exit_code=2, termination="watchdog_lost")
-            if _drive_monotonic_t is not None:
-                _run_record["drive_elapsed_s"] = max(
-                    0.0, time.monotonic() - _drive_monotonic_t)
-            _run_record["wall_elapsed_s"] = max(0.0, time.monotonic() - _wall_t0)
-            _run_record["telemetry_frames"] = len(hist)
-            # input watchdog must always be lifted, even on a crash, so a
-            # later attach is not blocked by a stale Lua-frame timer
-            try:
-                wd_disarm(conn)
-            except Exception:
-                pass
-            # ensure the car stops
-            try:
-                conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                             gear=locals().get("fwd_gear"))
-                conn.step(3)
-            except Exception:
-                pass
-            # Remove the Tech camera/LiDAR sensors so a next attach process
-            # does not pile up sensors in the running game (leftover sensors
-            # made later camera polls fail intermittently).
-            try:
-                stack.close()
-            except Exception:
-                pass
-            try:
-                conn.close()
-            except Exception as _close_e:
-                _run_record["connection_close_error"] = str(_close_e)
-            # 关掉本次自己起的游戏（只关差集 + 创建时间校验；--attach 不碰）
-            if _pids_before is not None and _launch_t is not None:
-                try:
-                    from beamng_autopilot.experiments.collection import (
-                        close_started_game,
-                    )
-                    _gc = close_started_game(_pids_before,
-                                             launched_after=_launch_t,
-                                             verify_timeout_s=10.0)
-                    _run_record["cleanup"] = _gc
-                    print(f"[fsd-drive] 收尾关游戏：closed="
-                          f"{_gc.get('closed')} killed={_gc.get('killed')} "
-                          f"{_gc.get('reason') or _gc.get('note') or ''}",
-                          flush=True)
-                except Exception as _gc_e:
-                    _run_record["cleanup"] = {"closed": False, "reason": str(_gc_e)}
-                    print(f"[fsd-drive] 收尾关游戏失败（不吞）：{_gc_e}",
-                          flush=True)
-            if (_vis_index or []) and args.out:
-                try:
-                    Path(str(args.out) + ".vis_index.json").write_text(
-                        json.dumps(_vis_index, ensure_ascii=False, indent=1),
-                        encoding="utf-8")
-                    print(f"[fsd-drive] vis index -> {args.out}.vis_index.json "
-                          f"({len(_vis_index)} frames)", flush=True)
-                except Exception as _ve:
-                    print(f"[fsd-drive] vis index write failed: {_ve}")
-            if hist and args.out:
-                try:
-                    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-                    Path(args.out).write_text(
-                        json.dumps(hist, ensure_ascii=False), encoding="utf-8")
-                    print(f"[fsd-drive] telemetry -> {args.out} ({len(hist)} frames)")
-                except Exception as _e:
-                    print(f"[fsd-drive] telemetry write failed: {_e}")
-            if args.out:
-                try:
-                    _run_record["source_after"] = source_snapshot(config.PROJECT_ROOT)
-                    _run_record["source_unchanged"] = (
-                        _run_record["source_before"]["complete"]
-                        and _run_record["source_after"]["complete"]
-                        and _run_record["source_before"]["sha256"]
-                        == _run_record["source_after"]["sha256"])
-                    _audit_path = Path(str(args.out) + ".session.json")
-                    _audit_path.parent.mkdir(parents=True, exist_ok=True)
-                    _audit_tmp = _audit_path.with_suffix(".json.tmp")
-                    _audit_tmp.write_text(json.dumps(
-                        _run_record, ensure_ascii=False, indent=2), encoding="utf-8")
-                    os.replace(_audit_tmp, _audit_path)
-                except Exception as _audit_e:
-                    print(f"[fsd-drive] session audit write failed: {_audit_e}",
-                          flush=True)
+            self._finalize_session(
+                conn=conn, stack=locals().get("stack"), hist=hist,
+                _vis_index=_vis_index, args=args, _run_record=_run_record,
+                _pids_before=_pids_before, _launch_t=_launch_t,
+                _drive_monotonic_t=_drive_monotonic_t, _wall_t0=_wall_t0,
+                fwd_gear=locals().get("fwd_gear"),
+                watchdog_lost=locals().get("watchdog_lost", False),
+                exc=sys.exc_info(), source_snapshot=source_snapshot)
         return int(_run_record["exit_code"])
+    # ------------------------------------------------------------------
+    def _end_zone_steer_path(self, *, rem_end, pos, heading, out,
+                             nav_route, nav_route_ref, _plmarks,
+                             _strict_lane, steer_path, _end_replaced,
+                             _end_dir3, _end_dir_src, end_plc_cache):
+        """Rewrite the steering path inside the final stop zone.
 
+        Inside ``END_PULL_START_M`` the raw route tail sits on the road
+        centreline (the road ends and its edges swap), so the stop
+        reference is a straight ray whose lateral anchor comes from the
+        perceived painted line - never from the nav route plus an offset.
+        With no visible line the current heading is held.
+
+        Returns the path and the travel-direction record; the incoming
+        values pass through unchanged while the zone is off.
+        """
+        if rem_end is not None and rem_end < END_PULL_START_M:
+            _bear = None
+            _anchor = np.asarray(pos[:2], dtype=float)
+            # Perception-only end-zone lateral reference (FSD
+            # realism rule 2026-09-03: lateral placement from a
+            # nav route + offset is BANNED - a real self-driving
+            # stack puts the car where the SENSORS say its lane
+            # is).  When the semantic head sees the painted line,
+            # aim the straight stop reference at the perceived
+            # own-lane centre (line right side + lane half width,
+            # the same perception helper as the start placement),
+            # so the final stop converges into the lane instead of
+            # riding the route centreline.  If the line is
+            # invisible (faded / degenerate road end) the car keeps
+            # converging to the LAST perceived own-lane centre for
+            # a short window, and only falls back to holding the
+            # current heading straight when that expires - still no
+            # map lateral pull anywhere in the chain.
+            _plc = None
+            try:
+                _sem = (out.head_outputs.get("semantic")
+                        if out is not None
+                        and getattr(out, "head_outputs", None)
+                        else None)
+                if _sem is not None and out.cam is not None:
+                    # Own-lane centre = line right side + measured
+                    # lane half width.  The half width comes from the
+                    # PAIRED sensor lane when it is live (perception),
+                    # else the same 1.5 m default as start placement -
+                    # never a map-centre offset constant.
+                    _lh = 1.5
+                    try:
+                        if out is not None:
+                            _lw = float(getattr(out, "lane_width",
+                                                0.0) or 0.0)
+                            _sel = str(out.meta.get("lane_src_sel", ""))
+                            if _lw >= 2.4 and _sel == "sensor":
+                                _lh = float(np.clip(_lw / 2.0,
+                                                    1.2, 2.6))
+                    except Exception:
+                        _lh = 1.5
+                    _plc = painted_line_lane_center(
+                        _sem, out.cam, pos, float(heading),
+                        ground_z=(float(pos[2])
+                                  - config.EGO_ORIGIN_GROUND_GAP_M
+                                  if len(pos) > 2 else None),
+                        lane_half_m=_lh, marks=_plmarks)
+            except Exception:
+                _plc = None
+            # Travel orientation for the stop ray - PERCEPTION FIRST,
+            # never a lateral offset.  1) the painted line's own
+            # direction (the sensors' answer to "which way is my
+            # lane"); 2) the paired sensor lane centreline's local
+            # heading; 3) in the legacy non-strict mode only, the
+            # nav route tangent as a plain orientation fallback;
+            # 4) hold the current heading.  Strict FSD never even
+            # reads the route here - the route tail folds onto the
+            # centreline at road ends, which is exactly why the nose
+            # used to park angled (docs/fsd_realism.md §1/§4).
+            _painted_dir = None
+            _sensor_dir = None
+            if out is not None:
+                try:
+                    if _sem is not None and out.cam is not None:
+                        _pd = painted_line_direction(
+                            _sem, out.cam, pos, float(heading),
+                            ground_z=(float(pos[2])
+                                      - config.EGO_ORIGIN_GROUND_GAP_M
+                                      if len(pos) > 2 else None))
+                        if _pd is not None:
+                            _painted_dir = np.asarray(_pd[:2],
+                                                      dtype=float)
+                    if _painted_dir is None and\
+                            str(out.meta.get("lane_src_sel", ""))\
+                            == "sensor":
+                        # Sensor lane centreline local heading; sanity-
+                        # gate it to the travel direction so a stray
+                        # geometry read cannot aim the stop sideways.
+                        _dl = polyline_dir_at(out.lane_ref, _anchor)
+                        _hf = np.array([math.cos(float(heading)),
+                                        math.sin(float(heading))])
+                        if _dl is not None and\
+                                float(_dl @ _hf) >= 0.5:
+                            _sensor_dir = _dl
+                except Exception:
+                    _painted_dir = None
+                    _sensor_dir = None
+            _route_tan = None
+            if not _strict_lane:
+                _nav_ref = nav_route_ref\
+                    if nav_route_ref is not None else nav_route
+                if _nav_ref is not None and len(_nav_ref) >= 4:
+                    _r3 = np.asarray(_nav_ref[:, :2], dtype=float)
+                    _d3 = np.linalg.norm(
+                        _r3 - _anchor[None, :], axis=1)
+                    _i3 = int(np.argmin(_d3))
+                    _i3a = max(0, _i3 - 2)
+                    _i3b = min(len(_r3) - 1, _i3 + 2)
+                    _tv3 = _r3[_i3b] - _r3[_i3a]
+                    _L3 = float(np.linalg.norm(_tv3))
+                    if _L3 > 1e-9:
+                        _route_tan = _tv3 / _L3
+            _dir3, _dir_src = _endzone_travel_direction(
+                float(heading), painted=_painted_dir,
+                sensor=_sensor_dir, route_tangent=_route_tan,
+                strict=_strict_lane)
+            # Publish the resolved direction (and whether it came
+            # from perception) for the alignment creep below.
+            _end_dir3 = _dir3
+            _end_dir_src = _dir_src
+            _ref_xy = None
+            if _plc is not None:
+                _ref_xy = np.asarray(_plc, dtype=float)[:2]
+                end_plc_cache = (_ref_xy, time.time())
+                _end_ref = 2
+            elif end_plc_cache is not None:
+                # Line dropout: reuse the last perceived own-lane
+                # centre while it is still fresh AND the car is
+                # still near the same lane line (pedal to the
+                # cached straight reference, projected ahead of the
+                # ego), so the stop keeps converging instead of
+                # freezing at the entry offset.
+                _cxy, _t_seen = end_plc_cache
+                _age = time.time() - float(_t_seen)
+                _s_proj = float((_anchor - _cxy) @ _dir3)
+                _perp = float((_anchor - _cxy)
+                              @ np.array([-_dir3[1], _dir3[0]]))
+                if _age <= END_PLC_HOLD_S\
+                        and _s_proj >= -1.0\
+                        and _s_proj <= END_PLC_MAX_FWD_M\
+                        and abs(_perp) <= END_PLC_MAX_LAT_M:
+                    _ref_xy = _cxy
+                    _end_ref = 1
+            if _ref_xy is not None:
+                _tgt3 = _ref_xy + _dir3 * 5.0
+                _v3 = _tgt3 - _anchor
+                if float(np.linalg.norm(_v3)) > 1e-6:
+                    _bear = float(math.atan2(_v3[1], _v3[0]))
+            if _bear is None:
+                # No live line, no fresh last-good anchor: hold the
+                # current heading straight instead of following the
+                # degenerate tail or any map prior.
+                _bear = float(heading)
+            _f3 = np.array([math.cos(_bear), math.sin(_bear)])
+            steer_path = _anchor + _f3 * np.arange(
+                0.0, 8.0, 0.8)[:, None]
+            _end_replaced = True
+        return steer_path, _end_replaced, _end_dir3, _end_dir_src
+
+
+
+
+    def _build_telemetry_row(self, ns: dict) -> dict:
+        """Assemble one telemetry history row.
+
+        Extracted verbatim from ``run``'s inline ``hist.append({...})``
+        (2026-11-11 refactor): all 266 keys and every value expression are
+        unchanged.  The row forms no decision - it only serialises what the
+        tick already computed, so moving it cannot change the actuator
+        sequence.
+
+        ``ns`` is the caller's ``locals()``.  The frame names the row reads
+        are bound explicitly below so a missing one fails at this boundary
+        instead of silently producing a short row.
+        """
+        _authority_cap = ns["_authority_cap"]
+        _authority_src = ns["_authority_src"]
+        _budget = ns["_budget"]
+        _cls = ns["_cls"]
+        _cls_near = ns["_cls_near"]
+        _cmd_monotonic_t = ns["_cmd_monotonic_t"]
+        _cmd_seq = ns["_cmd_seq"]
+        _cmd_t = ns["_cmd_t"]
+        _commands = ns["_commands"]
+        _consumed = ns["_consumed"]
+        _damage_total = ns["_damage_total"]
+        _dir_src = ns["_dir_src"]
+        _edge_over = ns["_edge_over"]
+        _end_ref = ns["_end_ref"]
+        _f0 = ns["_f0"]
+        _lat_rl = ns["_lat_rl"]
+        _lat_rl_act = ns["_lat_rl_act"]
+        _lat_rl_ok = ns["_lat_rl_ok"]
+        _no_path_mech = ns["_no_path_mech"]
+        _pl_marks = ns["_pl_marks"]
+        _pl_mask = ns["_pl_mask"]
+        _pl_near = ns["_pl_near"]
+        _plc_active = ns["_plc_active"]
+        _plc_desired = ns["_plc_desired"]
+        _plc_shift = ns["_plc_shift"]
+        _protective_receipts = ns["_protective_receipts"]
+        _route_dist = ns["_route_dist"]
+        _sr_prev = ns["_sr_prev"]
+        _steer_authority_clamped = ns["_steer_authority_clamped"]
+        _steer_away_clamped = ns["_steer_away_clamped"]
+        _steer_final_clamped = ns["_steer_final_clamped"]
+        _sub_digest = ns["_sub_digest"]
+        _ta = ns["_ta"]
+        _tb = ns["_tb"]
+        _tc = ns["_tc"]
+        _wd = ns["_wd"]
+        args = ns["args"]
+        bc_ms = ns["bc_ms"]
+        bc_path = ns["bc_path"]
+        bc_reject = ns["bc_reject"]
+        bc_safe = ns["bc_safe"]
+        bc_steer = ns["bc_steer"]
+        bc_val = ns["bc_val"]
+        body_cross_l = ns["body_cross_l"]
+        body_cross_r = ns["body_cross_r"]
+        body_lat_left = ns["body_lat_left"]
+        body_lat_right = ns["body_lat_right"]
+        brk = ns["brk"]
+        chosen = ns["chosen"]
+        clear_read = ns["clear_read"]
+        clear_src = ns["clear_src"]
+        climb = ns["climb"]
+        dqn_action = ns["dqn_action"]
+        dqn_cap = ns["dqn_cap"]
+        dqn_ms = ns["dqn_ms"]
+        dqn_rt = ns["dqn_rt"]
+        drive_modes = ns["drive_modes"]
+        dt = ns["dt"]
+        e2e_act = ns["e2e_act"]
+        e2e_ext = ns["e2e_ext"]
+        e2e_ms = ns["e2e_ms"]
+        e2e_path = ns["e2e_path"]
+        e2e_reject = ns["e2e_reject"]
+        e2e_safe = ns["e2e_safe"]
+        e2e_val = ns["e2e_val"]
+        end_rejected = ns["end_rejected"]
+        ff_steer = ns["ff_steer"]
+        final_stop = ns["final_stop"]
+        force_stop = ns["force_stop"]
+        fwd_clear_guarded = ns["fwd_clear_guarded"]
+        heading = ns["heading"]
+        lat_left = ns["lat_left"]
+        lat_right = ns["lat_right"]
+        line_lat = ns["line_lat"]
+        long_digest = ns["long_digest"]
+        mode_policy = ns["mode_policy"]
+        off_recover = ns["off_recover"]
+        out = ns["out"]
+        painted_body_cross = ns["painted_body_cross"]
+        plan_raw_speed = ns["plan_raw_speed"]
+        plan_speed = ns["plan_speed"]
+        plc_rejected = ns["plc_rejected"]
+        pos = ns["pos"]
+        pp_alpha = ns["pp_alpha"]
+        pp_tgt = ns["pp_tgt"]
+        rear_clear_m = ns["rear_clear_m"]
+        rem_end = ns["rem_end"]
+        reversing = ns["reversing"]
+        rm = ns["rm"]
+        rman = ns["rman"]
+        road_off = ns["road_off"]
+        route_local = ns["route_local"]
+        signed = ns["signed"]
+        steer = ns["steer"]
+        steer_blend_digest = ns["steer_blend_digest"]
+        steer_shaper = ns["steer_shaper"]
+        stuck = ns["stuck"]
+        substeps = ns["substeps"]
+        t0 = ns["t0"]
+        target = ns["target"]
+        target_sm = ns["target_sm"]
+        thr = ns["thr"]
+        v = ns["v"]
+        verd = ns["verd"]
+        yaw_rate = ns["yaw_rate"]
+        return {
+            "t": round(time.time() - t0, 3),
+            "pos": [round(float(p), 3) for p in pos[:3]],
+            "heading": round(float(heading), 4),
+            "speed": round(float(v), 3),
+            "signed": round(float(signed), 3),
+            "level": str(verd.level),
+            "reason": verd.reason or "-",
+            "no_path_mechanism": _no_path_mech,
+            "path_occ_frac": round(
+                float(getattr(verd, "path_occupied_frac", 0.0)), 4),
+            "corridor_open": bool(
+                getattr(verd, "corridor_open", False)),
+            "corridor_state": getattr(verd, "corridor_state", "unknown"),
+            "corridor_reason": getattr(verd, "corridor_reason", ""),
+            "corridor_evidence": getattr(verd, "corridor_evidence", {}),
+            "effective_rule": getattr(verd, "effective_rule", None),
+            "rules_evaluated": list(
+                getattr(verd, "rules_evaluated", [])),
+            "rules_unevaluated": list(
+                getattr(verd, "rules_unevaluated", [])),
+            "masked_hard_rules": list(
+                getattr(verd, "masked_hard_rules", [])),
+            # Perceived road SURFACE (2026-09-20): "on_road" /
+            # "unknown" / "off_road" from the same 2-12 m drivable
+            # band the lateral guard reads, plus how long it has
+            # not read ON.  Published even when the fail-closed
+            # response is switched off, so a run measures what the
+            # gate WOULD have done - the off-road evidence this
+            # replaces (``road_off``) read 0.0 m on the frames the
+            # car was 6.96 m past the pavement edge.
+            #
+            # ``road_checked`` says whether the reader ran at all.
+            # An early return ("no drivable path", "stale sensor",
+            # "perception lane unavailable") publishes the two
+            # defaults above, which are byte-identical to a
+            # consulted-but-evidence-less read - three gate runs
+            # logged four such frames and every one of them was a
+            # pre-check return.  Never read ``road_lost_s``
+            # without it.
+            "road_surface": str(
+                getattr(verd, "road_surface", "unknown")),
+            "road_lost_s": round(
+                float(getattr(verd, "road_lost_s", 0.0)), 3),
+            "road_checked": int(
+                bool(getattr(verd, "road_checked", False))),
+            # Where the CAR BODY is, from the same grid (P1-3):
+            # "on_road" / "off_road" / "unknown", the observed
+            # fraction of the footprint, and how long OFF has been
+            # confirmed.  The road_surface gate above reads a 2-12 m
+            # band AHEAD of the car; this one reads the rectangle
+            # the car occupies, so the two can disagree (body on
+            # pavement while the next band is off it, and vice
+            # versa).  ``body_off_pavement`` is the rule that stops
+            # the car on this evidence; ``body_cov_checked`` says
+            # whether the measurement ran at all.
+            "body_cov_status": str(
+                getattr(verd, "body_cov_status", "")),
+            "body_cov_frac": getattr(verd, "body_cov_frac", None),
+            "body_cov_observed": int(
+                getattr(verd, "body_cov_observed", 0)),
+            "body_cov_footprint": int(
+                getattr(verd, "body_cov_footprint", 0)),
+            "body_cov_observed_frac": getattr(
+                verd, "body_cov_observed_frac", None),
+            "body_cov_low_s": round(
+                float(getattr(verd, "body_cov_low_s", 0.0)), 3),
+            "body_cov_checked": int(
+                bool(getattr(verd, "body_cov_checked", False))),
+            "closest_obs_m": round(
+                float(getattr(verd, "closest_obs_m", 999.0)), 3),
+            "planner_kind": str(out.meta.get("planner", {})
+                                 .get("kind", "")),
+            "source": str(chosen.source),
+            "e2e": int(e2e_path is not None and len(e2e_path) >= 2),
+            "e2e_safe": int(bool(e2e_safe)),
+            "e2e_ms": (round(float(e2e_ms), 1)
+                       if e2e_ms is not None else None),
+            "e2e_extent": (round(float(e2e_ext), 2)
+                           if e2e_ext is not None else None),
+            "e2e_reject": e2e_reject or None,
+            "e2e_lat": (round(float(e2e_val.lateral_m), 2)
+                        if e2e_val is not None else None),
+            "e2e_backstep": (round(float(e2e_val.backstep_m), 2)
+                             if e2e_val is not None else None),
+            "e2e_curv": (round(float(e2e_val.max_curvature), 4)
+                         if e2e_val is not None else None),
+            "bc": int(bc_path is not None and len(bc_path) >= 2),
+            "bc_safe": int(bool(bc_safe)),
+            "bc_steer": (round(float(bc_steer), 3)
+                         if bc_steer is not None else None),
+            "bc_ms": (round(float(bc_ms), 1)
+                      if bc_ms is not None else None),
+            "bc_reject": bc_reject or None,
+            "bc_lat": (round(float(bc_val.lateral_m), 2)
+                       if bc_val is not None else None),
+            "bc_backstep": (round(float(bc_val.backstep_m), 2)
+                            if bc_val is not None else None),
+            "bc_curv": (round(float(bc_val.max_curvature), 4)
+                        if bc_val is not None else None),
+            "dqn_act": dqn_action,
+            "dqn_contract_ok": (
+                int(bool(dqn_rt.contract.ok))
+                if dqn_rt is not None
+                and dqn_rt.contract is not None else None),
+            "dqn_contract_reason": (
+                dqn_rt.contract.reason or None
+                if dqn_rt is not None
+                and dqn_rt.contract is not None else None),
+            "dqn_contract_warning": (
+                dqn_rt.meta_warning or None
+                if dqn_rt is not None else None),
+            "dqn_contract_git": (
+                dqn_rt.meta.get("git_commit")
+                if dqn_rt is not None and dqn_rt.meta else None),
+            "cls_tree": int(_cls.get("tree", 0)),
+            "cls_guardrail": int(_cls.get("guardrail", 0)),
+            "cls_wall": int(_cls.get("wall", 0)),
+            "cls_tree_d": _cls_near.get("tree"),
+            "body_lat_left": body_lat_left,
+            "body_lat_right": body_lat_right,
+            "body_cross_l": int(body_cross_l > 0),
+            "body_cross_r": int(body_cross_r > 0),
+            "painted_body_cross": int(painted_body_cross),
+            "plc_rejected": int(plc_rejected),
+            "end_rejected": int(end_rejected),
+            "pl_mask": int(_pl_mask),
+            "pl_marks": int(_pl_marks),
+            "pl_near": int(_pl_near),
+            "cls_guardrail_d": _cls_near.get("guardrail"),
+            "cls_wall_d": _cls_near.get("wall"),
+            "dqn_ms": (round(float(dqn_ms), 1)
+                       if dqn_ms is not None else None),
+            "e2e_act": ([round(float(a), 3) for a in e2e_act]
+                        if e2e_act is not None else None),
+            "plan_speed": round(float(plan_speed), 2),
+            "plan_raw": round(float(plan_raw_speed), 2),
+            "target_sm": round(float(target_sm), 2),
+            "hard_cap": round(float(target), 3),
+            "final_target_speed": round(float(target_sm), 3),
+            "final_stop": bool(final_stop),
+            "dqn_cap": (round(float(dqn_cap), 3)
+                        if math.isfinite(dqn_cap) else None),
+            "plan_src": str(out.meta.get("plan_src", "?")),
+            # Why the planner did (or did not) publish a path.  The
+            # 2026-09-11 town run had 34 frames with a PAIRED
+            # perception lane and no path at all, and the record
+            # could not say whether the constraint layer declined
+            # every candidate, the strict gate fired, or the fan was
+            # empty - `n_eval = 0` in the planner meta is just its
+            # default when no plan exists.  Publish the decision.
+            "plan_blocked": str(out.meta.get("plan_blocked", "")),
+            # Which constraint gate killed the candidates (P1-3):
+            # reason -> count, {} when nothing was rejected.
+            "plan_rejects": out.meta.get("plan_rejects"),
+            "n_candidates": int(out.meta.get("total_candidates",
+                                             out.n_candidates) or 0),
+            "tick_ms": out.meta.get("tick_ms"),
+            "perception_ms": out.meta.get("perception_ms"),
+            "semantic_ms": out.meta.get("semantic_ms"),
+            "segmentation_ms": out.meta.get("segmentation_ms"),
+            "head_trace_clock": out.meta.get("head_trace_clock"),
+            "head_source_clock_basis": out.meta.get(
+                "head_source_clock_basis"),
+            "tick_wall_ms": round((_tb - _f0) * 1000.0, 1),
+            # cumulative control sub-commands (plan A2/A4); the
+            # per-run control rate is reported in the summary
+            "substeps": int(substeps),
+            # Nominal 15 Hz is a request; this is what ran.
+            "substeps_expected": _sub_digest["expected"],
+            "substeps_shortfall": _sub_digest["shortfall"],
+            "cmd_gap_s": _commands.gap_s,
+            "cmd_send_ms": _commands.send_ms,
+            "watchdog_gap_s": _wd["gap_s"],
+            "watchdog": _wd["action"],
+            "watchdog_braked": bool(_commands.braked),
+            "budget_s": round(float(_budget), 3),
+            "budget_skips": list(
+                out.meta.get("tick_budget_skips") or []),
+            'frame_ms': {
+                'local': round((_ta - _f0) * 1000.0, 1),
+                'tick': round((_tb - _ta) * 1000.0, 1),
+                'grid_mon': round((_tc - _tb) * 1000.0, 1),
+                'rest': round((time.time() - _tc) * 1000.0, 1),
+            },
+            "throttle": round(float(thr), 4),
+            "brake": round(float(brk), 4),
+            "steer": round(float(steer), 4),
+            # D3 shaping evidence: the applied steering rate, its
+            # rate of change (jerk) and the reversal guard counters
+            "steer_rate": round(float(steer_shaper.rate), 4),
+            "steer_jerk": round(float(
+                (steer_shaper.rate - _sr_prev)
+                / max(1e-3, float(dt))), 3),
+            "steer_rev": int(steer_shaper.reversals),
+            "steer_supp": int(steer_shaper.suppressed),
+            # D2 evidence: the blend's terms and scheduled weights
+            # (None while the blend is off, i.e. Pure Pursuit only)
+            "steer_blend": steer_blend_digest,
+            # D4 evidence: the composed longitudinal terms and the
+            # shaped reference (None while the planner is off)
+            "long_plan": long_digest,
+            # D5 evidence: which situation the car believed it was in
+            "drive_mode": (mode_policy.mode
+                           if mode_policy is not None
+                           else None),
+            "mode_why": (mode_policy.reason
+                         if mode_policy is not None
+                         else None),
+            "mode_switches": int(drive_modes.switches),
+            "reversing": int(bool(reversing)),
+            "rev_state": str(rman.state),
+            "rev_active": int(bool(rm.active)),
+            "rear_clear": (round(float(rear_clear_m), 2)
+                           if rear_clear_m is not None else None),
+            "fwd_clear": float(out.forward_clearance)
+                if np.isfinite(out.forward_clearance) else None,
+            # The value the safety layer actually acted on, plus
+            # the guard's own record of what it did to get there.
+            # ``fwd_clear`` above is the RAW heading-corridor
+            # reading, which is not what brakes the car when a
+            # planned path exists - without these two columns a
+            # collision cannot be attributed to either source, and
+            # a held/jumped reading is invisible (town run
+            # 2026-09-20: raw read 1.20 m at 3.54 m/s with
+            # ``emergency=0``, and the log could not say which
+            # source the emergency layer had believed).
+            "fwd_clear_guarded": (
+                None if not np.isfinite(fwd_clear_guarded)
+                else round(float(fwd_clear_guarded), 3)),
+            "clear_src": str(clear_src),
+            "clear_guard": clear_read.digest(),
+            "emergency": int(bool(force_stop)),
+            # collision evidence: None means the Damage
+            # sensor was not attached this run
+            "damage_total": (round(float(_damage_total), 4)
+                             if _damage_total is not None
+                             else None),
+            "stuck": int(bool(stuck)),
+            "lane_src": str(out.meta.get("lane_src", "?")),
+            "lane_mode": str(args.lane_mode),
+            "lane_reject": str(out.meta.get("lane_reject_reason", "")),
+            "lane_sel": str(out.meta.get("lane_src_sel", "")),
+            "lane_paired": int(out.meta.get("lane_paired", 0)),
+            "lane_pair_debug": out.meta.get("lane_pair_debug"),
+            "lane_fusion_debug": out.meta.get("lane_fusion_debug"),
+            # Why the lane gate refused a sensor lane, with the
+            # measured offset that caused it: without the number a
+            # refusal cannot be told apart from a pairing error.
+            "lane_side_off_m": out.meta.get("lane_side_off_m"),
+            "lane_side_limit_m": out.meta.get("lane_side_limit_m"),
+            "pair_width_m": out.meta.get("pair_width_m"),
+            "pair_span_m": out.meta.get("pair_span_m"),
+            "pair_conf": out.meta.get("pair_conf"),
+            "pair_paired": out.meta.get("pair_paired"),
+            "pair_sources": out.meta.get("pair_sources"),
+            "lane_marks_n": out.meta.get("lane_marks_n"),
+            "lane_from": out.meta.get("lane_from"),
+            "lane_drivable": out.meta.get("lane_drivable"),
+            # Learned lateral residual participation (M5-L): which
+            # action the policy chose, and whether the monitor
+            # accepted the shift it proposed.
+            "lat_rl_act": _lat_rl_act,
+            "lat_rl_ok": int(bool(_lat_rl_ok)),
+            "lat_rl_offset": (round(float(_lat_rl.applied), 3)
+                              if _lat_rl is not None else None),
+            "steer_away_clamped": int(bool(_steer_away_clamped)),
+            # Cross-tick reference stability (P1-2): which authority
+            # the accepted reference earned, the side/centre it was
+            # judged on, and whether the authority clamp bit.
+            # T05 geometry baseline: which ground model and which
+            # attitude model produced this tick's numbers.
+            "ground_model": out.meta.get("ground_model"),
+            "ground_z": out.meta.get("ground_z"),
+            "ego_ground_gap_m": out.meta.get("ego_ground_gap_m"),
+            "pose_label": out.meta.get("pose_label"),
+            "ref_authority": out.meta.get("ref_authority"),
+            # T02 provenance: whether the accepted reference rests on
+            # a real two-sided measurement OF THIS TICK, and the
+            # geometry version the planner/controller consumed.  The
+            # ids must match between the two keys on every frame.
+            # T06 shadow lateral state posterior (read-only):
+            # (e, e_dot, theta, theta_dot) + covariance.  Recorded
+            # so it can be compared against the current behaviour;
+            # never consumed by control.
+            "lane_shadow": out.meta.get("lane_shadow"),
+            # T09 bounded risk output (read-only): signed gaps,
+            # first crossing, stopping margin, evidence freshness.
+            "lateral_risk": out.meta.get("lateral_risk"),
+            "hold_audit": out.meta.get("hold_audit"),
+            "lane_ref_two_sided": out.meta.get("lane_ref_two_sided"),
+            "lane_ref_fresh_obs": out.meta.get("lane_ref_fresh_obs"),
+            "lane_ref_inferred": out.meta.get("lane_ref_inferred"),
+            "lane_ref_geom_id": out.meta.get("lane_ref_geom_id"),
+            "scene_ref_geom_id": out.meta.get("scene_ref_geom_id"),
+            "scene_ref_geom_mismatch": out.meta.get(
+                "scene_ref_geom_mismatch"),
+            "ref_stability_reason": out.meta.get("ref_stability_reason"),
+            "ref_side": out.meta.get("ref_side"),
+            "ref_lat_m": out.meta.get("ref_lat_m"),
+            "ref_stable_ticks": out.meta.get("ref_stable_ticks"),
+            "ref_side_flips": out.meta.get("ref_side_flips"),
+            "ref_flip": out.meta.get("ref_flip"),
+            "steer_authority_clamped": int(
+                bool(_steer_authority_clamped)),
+            # T04 terminal contract: the magnitude bound in force for
+            # this tick's commands, what set it, and how many steps
+            # the shaper had to clip to obey it.  A reviewer checks
+            # these against the sent command instead of trusting the
+            # pre-shaper clamp.
+            "steer_authority_cap": round(float(_authority_cap), 3),
+            "steer_authority_src": _authority_src,
+            "steer_final_clamped": int(bool(_steer_final_clamped)),
+            "steer_shaper": steer_shaper.digest(),
+            # Near-field drivable evidence (P1-1): which input mode
+            # ran, what it cost, and the 0-4 m coverage the planner
+            # actually saw (None = nothing observed = UNKNOWN).
+            "nearfield_mode": out.meta.get("nearfield_mode"),
+            "nearfield_ms": out.meta.get("nearfield_ms"),
+            "nearfield_road_px": out.meta.get("nearfield_road_px"),
+            "nearfield_skipped": out.meta.get("nearfield_skipped"),
+            "nearfield_error": out.meta.get("nearfield_error"),
+            "nearfield_injected_band_m": out.meta.get(
+                "nearfield_injected_band_m"),
+            "nearfield_cov": out.meta.get("nearfield_cov"),
+            # Freshness ages.  The safety monitor's "stale sensor"
+            # verdict is `max(all head ages, range, bev, lane) >
+            # STALE_SNAPSHOT_S`, and without these in the log a
+            # stale run cannot be attributed at all: on 2026-09-11
+            # 33% of town frames went stale (0% on 2026-09-07) and
+            # the telemetry gave no way to see WHICH modality aged.
+            "freshness": (out.meta.get("snapshot") or {}).get(
+                "freshness"),
+            "head_age_s": (out.meta.get("snapshot") or {}).get(
+                "head_age_s"),
+            # WHICH modality threw this tick.  The ages above say a
+            # modality went stale; without the error strings the log
+            # cannot say WHY (2026-09-20 town: range_age p50 62 s and
+            # the YOLO head age climbing to 113 s, with `out.errors`
+            # never published).  ``head_errors`` carries the last
+            # exception per head (async AND sync paths), and the two
+            # worker digests separate a CRASHED job (errors > 0) from
+            # a WEDGED one (busy=1, in_flight_s growing, submitted
+            # stuck) - different causes, different fixes, and the age
+            # alone cannot tell them apart.
+            "errors": (dict((out.meta.get("snapshot") or {})
+                            .get("errors") or {}) or None),
+            "head_errors": out.meta.get("head_errors"),
+            "head_worker": out.meta.get("head_worker"),
+            "range_worker": out.meta.get("range_worker"),
+            # Scheduler record: WHY each head did or did not run
+            # this tick - cadence, budget deferral, keep-alive
+            # forced refresh, async in flight / failed - with the
+            # compute time it actually spent.  The ages say a
+            # modality went stale and the errors say it did not
+            # throw; this is the third answer, and the one that
+            # separates "not scheduled" from "worker never
+            # finished" from "finished but not published".
+            "head_sched": out.meta.get("head_sched"),
+            "range_sched": out.meta.get("range_sched"),
+            "range_timing": out.meta.get("range_timing"),
+            "range_age_basis": out.meta.get("range_age_basis"),
+            # Line-evidence provenance (plan phase E3): the fused
+            # line mask keeps historical support, and these say
+            # how much of it is fresh observation vs. held
+            # history, how long ago the line was last seen, and
+            # whether continuous loss has expired it.
+            "line_conf_current": out.meta.get("line_conf_current"),
+            "line_conf_history": out.meta.get("line_conf_history"),
+            # T03 provenance: added pixels split by origin, the
+            # source-event counters (refresh request vs. real new
+            # source evidence), the accepted reference's own
+            # current-vs-history support, and the per-band ages.
+            "line_added_current_px": out.meta.get(
+                "line_added_current_px"),
+            "line_added_history_px": out.meta.get(
+                "line_added_history_px"),
+            "line_added_yellow_px": out.meta.get(
+                "line_added_yellow_px"),
+            "line_evidence_events": out.meta.get(
+                "line_evidence_events"),
+            "lane_ref_support": out.meta.get("lane_ref_support"),
+            "lane_left_support": out.meta.get("lane_left_support"),
+            "lane_right_support": out.meta.get("lane_right_support"),
+            "line_evidence_bands": out.meta.get(
+                "line_evidence_bands"),
+            "line_ev_age_s": out.meta.get("line_evidence_age_s"),
+            "line_ev_expired": out.meta.get("line_evidence_expired"),
+            "n_object_obstacles": int(
+                out.meta.get("n_object_obstacles", 0)),
+            "object_head": int(out.meta.get("object_head", 0)),
+            "signal_state": str(out.meta.get("signal_state", "")),
+            "signal_conf": (round(float(out.meta["signal_conf"]), 3)
+                            if out.meta.get("signal_conf") else None),
+            "intent": str(out.meta.get("intent", "")),
+            "intent_turn_deg": out.meta.get("intent_turn_deg"),
+            "change_left": int(out.meta.get("change_left", 0)),
+            "change_right": int(out.meta.get("change_right", 0)),
+            "n_tracks": int(out.meta.get("n_tracks", 0)),
+            "fmap": int(out.feature_map is not None),
+            # None = unmeasurable (no reference / no path), which is
+            # NOT the same as 0.0 = aligned.
+            "lane_dev_m": (None if getattr(verd, "lane_dev_m", None) is None
+                           else round(float(verd.lane_dev_m), 3)),
+            # F-C 步骤 0 诊断（只读）：规划器路径 vs 规划器参考，
+            # 以及规划器参考 vs 监控器参考（0.77 m 偏差归因用）。
+            "plan_dev_m": out.meta.get("plan_dev_m"),
+            "ref_gap_m": out.meta.get("ref_gap_m"),
+            "lat_left": lat_left,
+            "lat_right": lat_right,
+            "kind": str(out.meta.get("planner", {}).get("kind", "?")),
+            "cost": round(float(out.meta.get("planner", {}).get("cost", 0.0)), 3),
+            "n_eval": int(out.meta.get("planner", {}).get("n_eval", 0)),
+            # Candidate hysteresis (plan phase D1): whether this
+            # tick switched trajectory, why, and how long the
+            # current candidate has been held - the evidence the
+            # plan asks for (candidate_switch_count / reason /
+            # current_candidate_age).
+            "cand_switch": int(
+                (out.meta.get("hysteresis") or {}).get("switch", 0)),
+            "cand_reason": str(
+                (out.meta.get("hysteresis") or {}).get("reason", "")),
+            "cand_age_s": (out.meta.get("hysteresis") or {}).get(
+                "age_s"),
+            "cand_n_switch": int(
+                (out.meta.get("hysteresis") or {}).get("n_switch", 0)),
+            "pp_alpha": pp_alpha,
+            "yaw_rate": round(float(yaw_rate), 3),
+            "ff_steer": round(float(ff_steer), 3),
+            "climb": int(bool(climb)),
+            "road_off": round(float(road_off), 3),
+            # Honest off-road metric: distance from the nav-route
+            # (road centreline) polyline.  The perception-based
+            # road_off is blind in strict mode (no boundaries ->
+            # 0.0 even off the pavement); the route is the map's
+            # road geometry used as a METRIC only, never as a
+            # lateral reference.
+            "route_dist": _route_dist,
+            "edge_over": _edge_over,
+            "off_recover": int(off_recover),
+            "rem_end": (round(float(rem_end), 2)
+                        if rem_end is not None else None),
+            "mon_target": round(float(verd.target_speed), 2),
+            # --- consumption side of the traceability contract
+            # (plan P1) ---
+            # cmd_seq / cmd_t say WHICH command left and WHEN.  This
+            # is a receipt for the SEND only: the game may not have
+            # applied it by the next tick, and "sent" must never be
+            # read as "executed".
+            "cmd_seq": int(_cmd_seq),
+            "cmd_t": _cmd_t,
+            "cmd_clock": "wall_time",
+            "cmd_monotonic_t": _cmd_monotonic_t,
+            "protective_commands": _protective_receipts,
+            # consumed: per head, which result_seq this tick acted
+            # on, from which source frame, and how old it was at
+            # command time.  A published result that never appears
+            # here was published but not consumed.
+            "consumed": _consumed,
+            # Bounded PATH_HOLD + boundary-cross diagnostics (plan
+            # phases B/C1): WHERE a hold served a verified path
+            # instead of a single-frame stop, and whether a
+            # boundary violation was the CURRENT body or a PLANNED
+            # sweep pose (with its distance/segment/side).
+            "path_hold_active": int(bool(
+                getattr(verd, "path_hold_active", False))),
+            "path_hold_phase": str(
+                getattr(verd, "path_hold_phase", "") or ""),
+            "path_hold_age_s": (
+                round(float(verd.path_hold_age_s), 2)
+                if getattr(verd, "path_hold_age_s", None) is not None
+                else None),
+            # 无路径 tick 上"为什么没复用有界 hold"（诊断）：
+            # 2026-10-06 验收轮 24 次 offer 只复用 2 次，遥测里
+            # 没有任何字段能说明其余被哪一条有界复检挡住。
+            "hold_refuse_reason": str(
+                getattr(verd, "hold_refuse_reason", "") or ""),
+            "body_cross_current": int(bool(
+                getattr(verd, "body_cross_current", False))),
+            "body_cross_planned": int(bool(
+                getattr(verd, "body_cross_planned", False))),
+            "first_cross_m": (
+                round(float(verd.first_crossing_distance_m), 2)
+                if getattr(verd, "first_crossing_distance_m", None)
+                else None),
+            "cross_idx": (
+                int(verd.crossing_path_index)
+                if getattr(verd, "crossing_path_index", None)
+                is not None else None),
+            "cross_side": (str(verd.crossing_boundary_side)
+                           if getattr(verd, "crossing_boundary_side",
+                                      "") else None),
+            # Obstacle risk grading (plan phase C3): the worst
+            # class among the tracked obstacles, the closest
+            # time-to-collision and the nearest graded distance.
+            "risk_kind": str(getattr(verd, "risk_kind", "") or ""),
+            "risk_stop": int(bool(getattr(verd, "risk_stop", False))),
+            "risk_n_braking": int(getattr(verd, "risk_n_braking", 0)),
+            "risk_n_roadside": int(getattr(verd, "risk_n_roadside", 0)),
+            "risk_n_unknown": int(getattr(verd, "risk_n_unknown", 0)),
+            "min_ttc": (round(float(verd.min_ttc_s), 2)
+                        if getattr(verd, "min_ttc_s", None)
+                        is not None else None),
+            "risk_closest_m": (
+                round(float(verd.risk_closest_m), 2)
+                if getattr(verd, "risk_closest_m", None) is not None
+                else None),
+            # Stage 23B forensics (prereg §2.5).  ``risk_closest_m`` above
+            # minimises over EVERY class, so on the 2026-11-28 xy6 run it
+            # read 0.02 m on 22 frames while the class that actually capped
+            # the speed was RISK_BRAKING mid-lane: the 0.02 m was a roadside
+            # tree grazing the door.  ``threat_closest_m`` counts only
+            # RISK_BRAKING/RISK_HARD_COLLISION, and ``risk_debug`` carries
+            # one row per braking obstacle with the branch it took.  Both
+            # are None unless something graded RISK_BRAKING - they explain a
+            # ghost brake, they do not exist without one.
+            "threat_closest_m": (
+                round(float(verd.threat_closest_m), 2)
+                if getattr(verd, "threat_closest_m", None) is not None
+                else None),
+            "risk_debug": getattr(verd, "risk_debug", None),
+            "closest_obs": (round(float(verd.closest_obs_m), 2)
+                            if verd.closest_obs_m < 900.0 else None),
+            "pp_tgt": ([round(float(v), 2) for v in pp_tgt[:2]]
+                       if pp_tgt is not None else None),
+            "line_lat": line_lat,
+            "plc_active": int(_plc_active),
+            "plc_shift": round(float(_plc_shift), 3),
+            "plc_pre_shift_m": out.meta.get("plc_pre_shift_m"),
+            "plc_pre_error": out.meta.get("plc_pre_error"),
+            # 最终发送时效门：发送边界的必需模态年龄下界（发布年龄 +
+            # 感知返回后的单调时长），以及过期时按既有硬停收尾的原因。
+            "stale_at_send_s": out.meta.get("stale_at_send_s"),
+            "send_stale_stop_reason": out.meta.get("send_stale_stop_reason"),
+            # 感知返回→发送完成的后链时长（tick_wall_ms 不覆盖的一段）
+            "send_chain_ms": out.meta.get("send_chain_ms"),
+            "plc_desired": (round(float(_plc_desired), 3)
+                            if _plc_desired is not None else None),
+            "end_ref": _end_ref,
+            "end_dir_src": _dir_src,
+            "lane_bear": _ref_bearing(out.lane_ref, pos),
+            "route_bear": _ref_bearing(route_local, pos),
+            "best_bear": _ref_bearing(out.best_path, pos),
+        }
+
+
+
+    def _apply_control_substeps(self, *,_authority_cap, _commands, _f0, _run_record, _sig_final, _substep,
+                             _wall_hit, chosen, climb, conn, final_stop, fwd_gear,
+                             gear_use, off_recover, out, pb, pp, rem_end,
+                             reversing, rm, route_local, scene, speed_ctrl,
+                             steer, steer_path, steer_shaper, stuck, t_end,
+                             target_sm, prev_thr, prev_brk, substeps,
+                             prev_steer, _steer_final_clamped):
+        """Send the between-tick control sub-steps for this tick.
+
+        Extracted verbatim from ``run``'s drive loop (2026-11-11 refactor).
+        The sub-step re-reads the pose, re-checks the hard gates against the
+        SAME cached scene/plan and re-runs the pure steering + longitudinal
+        controllers; it never plans and never sees new sensor evidence.
+
+        Returns ``(prev_thr, prev_brk, substeps, prev_steer,
+        _steer_final_clamped, _sub_receipts, _sub_skip)`` - the mutable
+        control state the next tick (and the telemetry row) consumes.
+        """
+        _sub_driving = (
+            chosen.path is not None and len(chosen.path) >= 2
+            and not final_stop and not stuck and not climb
+            and not rm.active and not reversing and not off_recover
+            and not (rem_end is not None and rem_end < END_STOP_M)
+            and _sig_final != "red")
+        # Cache the plan this sub-step run may drive: the tick
+        # timestamp (age zero) and the tracked obstacles the risk
+        # re-check uses.  Sub-steps never update either.
+        _plan_t = time.time()
+        _sub_tracks = list(getattr(out, "tracks", None) or [])
+        _sub_receipts = []
+        _sub_skip = ("disabled" if SUBSTEP_HZ <= 0.0
+                     else "control_not_eligible" if not _sub_driving
+                     else "no_control_slack")
+        if _sub_driving and SUBSTEP_HZ > 0.0:
+            _sub_until = min(_f0 + 1.0 / REALTIME_CTRL_HZ, t_end)
+            _sub_last = time.time()
+            while time.time() < _sub_until:
+                if _wall_hit():
+                    _run_record.update(exit_code=4,
+                                       termination="drive_wall_timeout")
+                    _commands.send(throttle=0.0, brake=1.0, steering=0.0,
+                                   gear=fwd_gear, parkingbrake=1.0)
+                    break
+                _sub_t0 = time.time()
+                try:
+                    _ss = conn.get_state()
+                except Exception:
+                    _sub_skip = "state_unavailable"
+                    break
+                _sp = np.asarray(_ss.pos, dtype=float)
+                _sh = float(_ss.heading)
+                _sv = float(_ss.speed)
+                _sdt = min(0.5, max(0.02, _sub_t0 - _sub_last))
+                _sub_last = _sub_t0
+                _now = time.time()
+                _age = _now - _plan_t
+                _cross_now = False
+                if scene is not None:
+                    try:
+                        _cross_now = body_pose_crosses_lane(
+                            scene, _sp, _sh,
+                            half_len=HALF_LENGTH_M + 0.25,
+                            half_width=HALF_WIDTH_M + 0.25)
+                    except Exception:
+                        _cross_now = True   # unknown -> hand back
+                _risk = None
+                try:
+                    _risk = assess_obstacles(
+                        _sub_tracks, _sp, _sh, _sv,
+                        path=np.asarray(steer_path, dtype=float)
+                        if steer_path is not None
+                        and len(steer_path) >= 2 else None)
+                except Exception:
+                    _risk = None
+                _dec = _substep.decide(
+                    plan_age_s=_age, target_speed=target_sm,
+                    pose_crosses=bool(_cross_now),
+                    risk_stop=bool(_risk is not None and _risk.stop),
+                    risk_cap=(float(_risk.target_speed_cap)
+                              if _risk is not None else None))
+                if not _dec.ok:
+                    _sub_skip = _dec.reason
+                    break
+                if _dec.stop:
+                    _commands.send(throttle=0.0, brake=1.0,
+                                   steering=prev_steer, gear=gear_use,
+                                   parkingbrake=1.0)
+                    prev_thr, prev_brk = 0.0, 1.0
+                    substeps += 1
+                    _sub_receipts.append(_commands.receipt(
+                        out.meta.get("head_sched"), 0.0))
+                    _sub_skip = _dec.reason
+                    break
+                _s_steer = steer
+                if steer_path is not None and len(steer_path) >= 2:
+                    pp.lookahead = float(np.clip(
+                        5.0 + 0.55 * max(0.0, _sv), 4.0, 16.0))
+                    _sr, _stgt, _ = pp.steering(
+                        _sp, _sh, np.asarray(steer_path))
+                    _ff = _path_curvature_ff(steer_path, _sp, _sh)
+                    _new = float(np.clip(-float(_sr) / 0.6 + _ff,
+                                         -1.0, 1.0))
+                    _vsq = max(_sv * _sv, 2.0)
+                    _cap = min(0.55, max(0.10, min(
+                        1.0, 5.0 * 2.9 / _vsq / 0.6)))
+                    # T04: the sub-step is a command send like any
+                    # other, so the tick's authority applies to it
+                    # as well.  Before this, a limiter that had
+                    # withdrawn authority in the main loop was
+                    # simply absent from the sub-steps (plan §2.3).
+                    _cap = min(_cap, float(_authority_cap))
+                    _new = float(np.clip(_new, -_cap, _cap))
+                    steer_shaper.value = float(prev_steer)
+                    _s_steer = steer_shaper.update(_new, _sdt,
+                                                   cap=_cap)
+                    _s_post_away = clamp_steer_away_from_road(
+                        _s_steer, _sh, _ref_bearing(route_local, _sp))
+                    if abs(_s_post_away - _s_steer) > 1e-9:
+                        _s_steer = _s_post_away
+                        steer_shaper.force_state(_s_steer)
+                        _steer_final_clamped = True
+                    if abs(steer_shaper.value) > _cap + 1e-9:
+                        # backstop: never let a sub-step command
+                        # leave the authority
+                        _s_steer = float(np.clip(steer_shaper.value,
+                                                 -_cap, _cap))
+                        steer_shaper.force_state(_s_steer)
+                        _steer_final_clamped = True
+                    prev_steer = _s_steer
+                _sthr, _sbrk = speed_ctrl.update(
+                    _dec.target_speed, _sv,
+                    dt=min(0.25, max(0.01, _sdt)))
+                _sthr, _sbrk = rate_limit_pedal(
+                    _sthr, _sbrk, prev_thr, prev_brk, _sdt)
+                _sub_sent = _commands.send(
+                    throttle=_sthr, brake=_sbrk,
+                    steering=_s_steer, gear=gear_use, parkingbrake=pb)
+                prev_thr, prev_brk = (_sub_sent["throttle"],
+                                     _sub_sent["brake"])
+                substeps += 1
+                _sub_receipts.append(_commands.receipt(
+                    out.meta.get("head_sched"), _dec.target_speed))
+                _sub_skip = ""
+                if _commands.braked:
+                    _sub_skip = "command_deadline"
+                    break
+                _sl = (1.0 / SUBSTEP_HZ) - (time.time() - _sub_t0)
+                if _sl > 0.0:
+                    time.sleep(_sl)
+        return (prev_thr, prev_brk, substeps, prev_steer,
+                _steer_final_clamped, _sub_receipts, _sub_skip)
+
+    def _emit_run_summary(self, *, hist, frames: int, stopps: int,
+                           substeps: int, steer_shaper, hold_frames: int,
+                           hold_offers: int, rec, t0: float,
+                           run_record: dict | None = None) -> None:
+        """Print the end-of-run counters.
+
+        Extracted verbatim from ``run``'s post-loop block (2026-11-11
+        refactor).  Read-only: every statement only prints what ``hist``
+        already recorded, so ordering against the drive loop is the only
+        thing that can change.
+        """
+        _ll = [f["line_lat"] for f in hist if f.get("line_lat") is not None]
+        if _ll:
+            _arr = np.asarray(_ll, dtype=float)
+            print(f"[fsd-drive] painted line lateral (left=+): "
+                  f"mean={_arr.mean():+.2f}m p50="
+                  f"{np.percentile(_arr, 50):+.2f}m "
+                  f"min={_arr.min():+.2f} max={_arr.max():+.2f} "
+                  f"({int((_arr < -0.5).sum())} frames car left of line)")
+        _ps = [float(f.get("plc_shift", 0.0)) for f in hist]
+        _nplc = sum(1 for f in hist
+                    if abs(f.get("plc_shift", 0.0)) > PLC_MIN_ENGAGE_M)
+        if _nplc:
+            print(f"[fsd-drive] painted-line steady corrector: "
+                  f"active {_nplc}/{len(hist)} frames, "
+                  f"mean|shift|={np.mean(np.abs(_ps)):.2f}m")
+        _er = [(f.get("end_ref", 0), f.get("rem_end")) for f in hist
+               if f.get("rem_end") is not None
+               and f["rem_end"] < END_PULL_START_M]
+        if _er:
+            _n_live = sum(1 for _r, _ in _er if _r == 2)
+            _n_hold = sum(1 for _r, _ in _er if _r == 1)
+            _n_flat = sum(1 for _r, _ in _er if _r == 0)
+            print(f"[fsd-drive] end-zone ref: live-perception={_n_live} "
+                  f"last-good-hold={_n_hold} straight-hold={_n_flat}")
+        _term = (run_record or {}).get("termination")
+        print(f"[fsd-drive] done: {frames} frames, {stopps} stops"
+              + (f" ({_term})" if _term else ""))
+        if SUBSTEP_HZ > 0.0 and substeps:
+            _run_s = max(1e-3, time.time() - t0)
+            print(f"[fsd-drive] control decoupling: {substeps} sub-steps "
+                  f"between {frames} ticks -> "
+                  f"{(frames + substeps) / _run_s:.1f} control "
+                  f"commands/s (target {SUBSTEP_HZ:.0f} Hz)")
+        if hist:
+            _n_cand_sw = sum(1 for f in hist if f.get("cand_switch"))
+            _n_cand_hold = sum(1 for f in hist
+                               if f.get("cand_reason") in ("min_dwell",
+                                                           "cost_margin"))
+            if _n_cand_sw or _n_cand_hold:
+                print(f"[fsd-drive] candidate hysteresis: "
+                      f"{_n_cand_sw} switch frames, "
+                      f"{_n_cand_hold} held frames "
+                      f"(total switches {hist[-1].get('cand_n_switch')})")
+        if steer_shaper.suppressed:
+            print(f"[fsd-drive] steering shaper: "
+                  f"{steer_shaper.suppressed} trim-wiggle reversals "
+                  f"suppressed (rate limit {FSD_STEER_RATE_PER_S}/s)")
+        if hold_frames or hold_offers:
+            # safe_stop_count and path_hold_count stay SEPARATE (plan
+            # phase B acceptance): a held tick is a degraded reuse of
+            # a verified path, not a stop.
+            print(f"[fsd-drive] path hold: {hold_frames}/{frames} "
+                  f"frames reused a bounded verified path "
+                  f"({hold_offers} verified offers) vs {stopps} "
+                  f"safe-stop frames")
+        _n_skip_fr = sum(1 for f in hist if f.get("budget_skips"))
+        if _n_skip_fr:
+            _n_skip_hd = sum(len(f.get("budget_skips") or [])
+                             for f in hist)
+            _max_budget = max(float(f.get("budget_s") or 0.0)
+                              for f in hist)
+            print(f"[fsd-drive] tick budget: {_n_skip_fr} frames "
+                  f"deferred {_n_skip_hd} heavy head(s) "
+                  f"(budget capped at {_max_budget:.2f}s)")
+        # Which scheduler policy this run actually used.  An A/B arm
+        # is only auditable if the log says which side of the switch
+        # it was on: the per-frame range_sched state shows it too, but
+        # only once the floor actually fires.
+        _ka = (f"ON (range {RANGE_KEEPALIVE_S:.1f}s, "
+               f"object {OBJECT_KEEPALIVE_S:.1f}s)"
+               if SCHED_KEEPALIVE_ENABLED
+               else "OFF (BEAMNG_SCHED_KEEPALIVE=1 enables it)")
+        print(f"[fsd-drive] scheduler keep-alive: {_ka}")
+        if rec is not None:
+            try:
+                _rec_out = rec.save()
+                if _rec_out:
+                    print(f"[fsd-drive] shadow episode saved -> {_rec_out}")
+                else:
+                    print("[fsd-drive] nothing recorded")
+            except Exception as _rec_e:
+                print(f"[fsd-drive] shadow episode save failed: {_rec_e}")
+
+
+    def _finalize_session(self, *, conn, stack, hist, _vis_index, args,
+                          _run_record, _pids_before, _launch_t,
+                          _drive_monotonic_t, _wall_t0, fwd_gear,
+                          watchdog_lost: bool, exc,
+                          source_snapshot) -> None:
+        """Always-run teardown: watchdog, car stop, sensors, game, files.
+
+        Extracted verbatim from ``run``'s ``finally`` block (2026-11-11
+        refactor).  The in-flight exception arrives as ``exc`` (a
+        ``sys.exc_info()`` snapshot taken at the call site) because
+        ``sys.exc_info()`` inside this method would describe the method's
+        own frame rather than the drive loop's.
+
+        Every teardown step keeps its own try/except: one failing step
+        must never strand the game process or skip the audit write.
+        """
+        if exc[0] is not None:
+            _run_record.update(exit_code=2, termination="exception",
+                               error=str(exc[1]))
+        elif watchdog_lost:
+            _run_record.update(exit_code=2, termination="watchdog_lost")
+        if _drive_monotonic_t is not None:
+            _run_record["drive_elapsed_s"] = max(
+                0.0, time.monotonic() - _drive_monotonic_t)
+        _run_record["wall_elapsed_s"] = max(0.0, time.monotonic() - _wall_t0)
+        _run_record["telemetry_frames"] = len(hist)
+        # The two forensic channels return silently on every skip.  Record
+        # their totals so an empty output directory is explainable from the
+        # audit file alone (STEP2 left two empty mask dirs with no way to
+        # tell "no frame matched" from "channel never ran").
+        _chan = self._report_channel_stats()
+        if _chan:
+            _run_record["forensic_channels"] = _chan
+        # input watchdog must always be lifted, even on a crash, so a
+        # later attach is not blocked by a stale Lua-frame timer
+        try:
+            wd_disarm(conn)
+        except Exception:
+            pass
+        # ensure the car stops
+        try:
+            conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                         gear=fwd_gear)
+            conn.step(3)
+        except Exception:
+            pass
+        # Remove the Tech camera/LiDAR sensors so a next attach process
+        # does not pile up sensors in the running game (leftover sensors
+        # made later camera polls fail intermittently).
+        try:
+            stack.close()
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception as _close_e:
+            _run_record["connection_close_error"] = str(_close_e)
+        # 关掉本次自己起的游戏（只关差集 + 创建时间校验；--attach 不碰）
+        if _pids_before is not None and _launch_t is not None:
+            try:
+                from beamng_autopilot.experiments.collection import (
+                    close_started_game,
+                )
+                _gc = close_started_game(_pids_before,
+                                         launched_after=_launch_t,
+                                         verify_timeout_s=10.0)
+                _run_record["cleanup"] = _gc
+                print(f"[fsd-drive] 收尾关游戏：closed="
+                      f"{_gc.get('closed')} killed={_gc.get('killed')} "
+                      f"{_gc.get('reason') or _gc.get('note') or ''}",
+                      flush=True)
+            except Exception as _gc_e:
+                _run_record["cleanup"] = {"closed": False, "reason": str(_gc_e)}
+                print(f"[fsd-drive] 收尾关游戏失败（不吞）：{_gc_e}",
+                      flush=True)
+        if (_vis_index or []) and args.out:
+            try:
+                Path(str(args.out) + ".vis_index.json").write_text(
+                    json.dumps(_vis_index, ensure_ascii=False, indent=1),
+                    encoding="utf-8")
+                print(f"[fsd-drive] vis index -> {args.out}.vis_index.json "
+                      f"({len(vis_index)} frames)", flush=True)
+            except Exception as _ve:
+                print(f"[fsd-drive] vis index write failed: {_ve}")
+        if hist and args.out:
+            try:
+                Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+                Path(args.out).write_text(
+                    json.dumps(hist, ensure_ascii=False), encoding="utf-8")
+                print(f"[fsd-drive] telemetry -> {args.out} ({len(hist)} frames)")
+            except Exception as _e:
+                print(f"[fsd-drive] telemetry write failed: {_e}")
+        if args.out:
+            try:
+                _run_record["source_after"] = source_snapshot(config.PROJECT_ROOT)
+                _run_record["source_unchanged"] = (
+                    _run_record["source_before"]["complete"]
+                    and _run_record["source_after"]["complete"]
+                    and _run_record["source_before"]["sha256"]
+                    == _run_record["source_after"]["sha256"])
+                _audit_path = Path(str(args.out) + ".session.json")
+                _audit_path.parent.mkdir(parents=True, exist_ok=True)
+                _audit_tmp = _audit_path.with_suffix(".json.tmp")
+                _audit_tmp.write_text(json.dumps(
+                    _run_record, ensure_ascii=False, indent=2), encoding="utf-8")
+                os.replace(_audit_tmp, _audit_path)
+            except Exception as _audit_e:
+                print(f"[fsd-drive] session audit write failed: {_audit_e}",
+                      flush=True)
 
 def run(args) -> int:
     """Compatibility wrapper used by the thin script and benchmark."""
