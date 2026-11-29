@@ -49,6 +49,19 @@ class Constraints:
     # a corner inside a box -> full collision weight).
     w_body_collision: float = 5.0
     body_collision_full_frac: float = 0.25
+    # Adjacent-cell proximity (a corner within one cell of an obstacle box)
+    # is a TIE-BREAKER, not a collision.  It used to ride at half the
+    # collision weight (0.5 * 5.0 = 2.5) - 2.5x ``w_lane_align`` - so on a
+    # road with ordinary roadside trees / kerbs the CENTRED candidate was
+    # systematically penalised out of first place: measured 2026-11-29
+    # (s24s6 r3 i=31) the lane centre carried ``bad=0`` but ``near=5/11``
+    # and paid 1.1364, losing to a straight arc(0) that paid 0.  The car
+    # then drove the arc, stopped tracking the lane and clipped the paint
+    # (r3 i=25/26, road_off 0.988).  A corner that really lands IN an
+    # obstacle keeps the full ``w_body_collision`` above; only the near
+    # miss is demoted here.  Kept below half of ``w_lane_align`` so lane
+    # keeping always dominates an empty near-miss.
+    w_body_near: float = 0.3
     w_curvature: float = 1.0
     w_lane_align: float = 2.0
     w_progress: float = 0.01
@@ -309,9 +322,9 @@ class Constraints:
                 cost += self.w_body_collision * min(
                     1.0, _bfrac / self.body_collision_full_frac)
             elif _bnear:
-                # half weight: adjacent-cell proximity is the
-                # wedged-against-the-box precursor
-                cost += 0.5 * self.w_body_collision * min(
+                # Tie-breaker only (see ``w_body_near``): proximity must
+                # never outvote lane keeping.
+                cost += self.w_body_near * min(
                     1.0, _bnear / max(1, _btot))
         cost += self.w_curvature * cost_curvature(path)
         if _has_lane_reference(scene):
