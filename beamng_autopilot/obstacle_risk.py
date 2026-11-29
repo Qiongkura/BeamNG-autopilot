@@ -629,8 +629,11 @@ def assess_obstacles(tracks, pos, heading: float,
                                 reaction_s)
             why = f"closing, ttc {ttc:.2f}s"
         elif treat_in_corridor:
+            # Corridor distance, same unit as the band above: this branch is
+            # also reached by a track merely PREDICTED to intrude, which can
+            # still sit far outside.  In-corridor keeps contact_m == gap.
             kind = RISK_BRAKING
-            cap = ttc_speed_cap(gap, max(0.0, closing), decel_mps2,
+            cap = ttc_speed_cap(contact_m, max(0.0, closing), decel_mps2,
                                 margin_m, reaction_s)
             why = "stopping-distance bound"
         else:
