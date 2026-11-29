@@ -171,6 +171,12 @@ def test_collect_happy_path_records_gpu_time_and_a_data_factor(loop,
                                                               monkeypatch,
                                                               tmp_path):
     monkeypatch.setattr(loop, "game_running_probe", lambda: False)
+    # The fake collector starts no game, so the real ownership proof can only
+    # report UNKNOWN ("closed=False") since ccea73f — cleanup semantics have
+    # their own tests (test_experiments_collection.py).  This test is about
+    # the happy-path wiring (ledger/proposal/selection), so pin the gate.
+    monkeypatch.setattr(loop, "close_started_game",
+                        lambda *a, **kw: {"closed": True, "killed": []})
 
     class R:
         returncode = 0

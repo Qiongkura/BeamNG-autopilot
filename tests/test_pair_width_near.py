@@ -22,7 +22,7 @@ def _cand(xs, ys):
         med_lat=float(np.median(proj[:, 1])), score=0.5, world=world)
 
 
-def _pair_width(monkeypatch, near: bool):
+def _pair_width(monkeypatch, near: bool, policy=None):
     ys = np.arange(4.0, 45.0, 1.0)
     left = _cand(np.full_like(ys, 1.8), ys)
     # 右线近场 -1.8；12m 之后线性外漂到 -5.5（模拟远场回投误差）
@@ -34,7 +34,8 @@ def _pair_width(monkeypatch, near: bool):
         monkeypatch.delenv("BEAMNG_PAIR_WIDTH_NEAR", raising=False)
     dbg = {}
     best = P._best_vision_pair([left, right], [], np.array([0.0, 0.0]),
-                               np.array([0.0, 1.0]), 1.0, 64, debug=dbg)
+                               np.array([0.0, 1.0]), 1.0, 64, debug=dbg,
+                               research=policy)
     assert best is not None
     return float(best[4]), dbg
 
@@ -68,3 +69,20 @@ def test_near_width_default_off(monkeypatch):
     monkeypatch.delenv("BEAMNG_PAIR_WIDTH_NEAR", raising=False)
     _w, dbg = _pair_width(monkeypatch, near=False)
     assert "pair_width_near_m" not in dbg
+
+
+def test_near_width_policy_arm_without_env(monkeypatch):
+    """研究策略字段是显式入口；不依赖环境变量也能开启近场宽度。"""
+    monkeypatch.delenv("BEAMNG_PAIR_WIDTH_NEAR", raising=False)
+    pol = P.PairingResearchPolicy(width_near_allow=True)
+    w, dbg = _pair_width(monkeypatch, near=False, policy=pol)
+    assert abs(w - 3.6) < 0.25, w
+    assert abs(float(dbg["pair_width_near_m"]) - w) < 1e-6
+
+
+def test_policy_width_near_default_and_provenance():
+    assert P.DEFAULT_PAIRING_RESEARCH.as_dict()["width_near_allow"] is False
+    assert P.DEFAULT_PAIRING_RESEARCH.is_default() is True
+    pol = P.PairingResearchPolicy(width_near_allow=True)
+    assert pol.as_dict()["width_near_allow"] is True
+    assert pol.is_default() is False

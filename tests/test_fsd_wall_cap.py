@@ -147,7 +147,7 @@ def run_world(world, monkeypatch, *, cap, delay, output=None):
     monkeypatch.setattr(fd, "wd_arm", lambda conn: True)
     monkeypatch.setattr(fd, "wd_disarm", lambda conn: True)
     monkeypatch.setattr(session, "_build_route",
-                        lambda conn: (route, route, None, None))
+                        lambda conn, **kwargs: (route, route, None, None))
     monkeypatch.setattr(session, "_setup_runtime",
                         lambda conn, args: (None, stack, None, None, None))
     return session.run(), stack

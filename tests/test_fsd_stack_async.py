@@ -25,8 +25,15 @@ from beamng_autopilot.fsd_stack import (
 
 @pytest.fixture(autouse=True)
 def _enable_async(monkeypatch):
-    """The async worker path is opt-in; these tests exercise it."""
+    """The async worker path is opt-in; these tests exercise it.
+
+    Two switches on purpose: the heads (object/semantic) and the LiDAR
+    clustering shared ``ASYNC_HEADS_ENABLED`` until stage 23A, and turning
+    that one on also moved the semantic head - whose staleness fail-closes
+    the car.  They are separate now, so a test wanting both must say so.
+    """
     monkeypatch.setattr(fs, "ASYNC_HEADS_ENABLED", True)
+    monkeypatch.setattr(fs, "ASYNC_RANGE_ENABLED", True)
 from beamng_autopilot.vision.hydra import HydraNet, TaskOutput
 
 
@@ -137,6 +144,7 @@ def test_other_heads_stay_synchronous() -> None:
 def test_async_is_off_by_default(monkeypatch) -> None:
     """Default OFF: a behaviour-changing default needs live evidence."""
     monkeypatch.setattr(fs, "ASYNC_HEADS_ENABLED", False)
+    monkeypatch.setattr(fs, "ASYNC_RANGE_ENABLED", False)
     assert not _async_allowed("object", strict=False)
     assert not _async_allowed("semantic", strict=False)
 
@@ -210,6 +218,7 @@ def test_async_head_failure_message_is_published() -> None:
 def test_sync_head_failure_message_is_published(monkeypatch) -> None:
     """The synchronous path records the same message, in the same tick."""
     monkeypatch.setattr(fs, "ASYNC_HEADS_ENABLED", False)
+    monkeypatch.setattr(fs, "ASYNC_RANGE_ENABLED", False)
     st = _stack(_SlowHead("object", 0.0, boom=True))
     out = st.tick()
     assert "head exploded" in str(
@@ -276,17 +285,26 @@ class _SplitRange:
 
 
 def test_async_range_does_not_block_the_tick() -> None:
-    """A 400 ms clustering must not cost the tick 400 ms."""
+    """A 400 ms clustering must not cost the tick 400 ms - from the 2nd tick.
+
+    阶段 23A：第一帧必须同步付一次完整扫描（``_range_async_step`` 在
+    ``_last_range is None`` 时无缓存可服务，返回 None 会让调用方 raise）。
+    这是有意的、一次性的代价：开局那一帧本来也没有"上一帧的结果"可用。
+    从第二帧起聚类进 worker，tick 不再等它。
+    """
     prov = _SplitRange(cpu_seconds=0.4)
     st = _stack(_SlowHead("object", 0.0))
     st.range_prov = prov
+    out0 = st.tick()                     # first sample: synchronous by design
+    assert out0.meta["range_sched"]["state"] == "first_sample"
+    assert out0.ray_hits, "首帧必须拿到样本"
     t0 = time.perf_counter()
     out = st.tick()
     took = time.perf_counter() - t0
     assert took < 0.3, f"tick waited for the clustering: {took:.3f}s"
     assert out.meta.get("range_async") == 1
-    assert prov.fetches == 1, "the locked fetch must happen on the tick"
-    assert prov.processes == 1, "the CPU half goes to the worker"
+    assert prov.fetches == 1, "首帧的 scan() 不计 fetch；这一帧必须 fetch 一次"
+    assert prov.processes == 1, "首帧同步 process 一次，第二帧的进 worker"
     # the worker result lands and a later tick adopts it
     assert st._range_worker.join(timeout=5.0)
     out2 = st.tick()
@@ -301,6 +319,7 @@ def test_sync_range_age_includes_scan_latency_and_forced_scan_latency(monkeypatc
     clock = [1000.0]
     monkeypatch.setattr(fs.time, "time", lambda: clock[0])
     monkeypatch.setattr(fs, "ASYNC_HEADS_ENABLED", False)
+    monkeypatch.setattr(fs, "ASYNC_RANGE_ENABLED", False)
     st = _stack()
     monkeypatch.setattr(fs, "SCHED_KEEPALIVE_ENABLED", True)
     st._range_skip = skip
@@ -344,6 +363,9 @@ def test_async_range_source_time_precedes_slow_fetch_and_worker_queue(monkeypatc
     st = _stack()
     st._range_worker = runner
     st.range_prov = _SplitRange(0)
+    # 阶段 23A：首帧同步播种缓存，之后才走 runner（在 1000.0 提交）。
+    st._last_range = sample
+    st._last_range_t = 1000.0
 
     def fetch(pos):
         clock[0] += 0.5
@@ -381,7 +403,8 @@ def test_range_worker_health_is_published_for_telemetry() -> None:
     prov = _SplitRange(cpu_seconds=0.05)
     st = _stack(_SlowHead("object", 0.0))
     st.range_prov = prov
-    out = st.tick()
+    st.tick()                            # 阶段 23A：首帧同步播种缓存
+    out = st.tick()                      # 这一帧才提交给 worker
     digest = out.meta.get("range_worker")
     assert digest is not None
     assert digest["submitted"] >= 1
@@ -406,23 +429,44 @@ def test_async_range_worker_is_drained_on_teleport() -> None:
     prov = _SplitRange(cpu_seconds=0.2)
     st = _stack(_SlowHead("object", 0.0))
     st.range_prov = prov
-    st.tick()
+    st.tick()                            # 首帧同步播种（阶段 23A）
     assert st._range_worker.join(timeout=5.0)
     st.reset_temporal()
     out = st.tick()
-    # the pre-teleport cloud was dropped; this tick has no cached sample
-    assert out.meta["range_age_s"] is None
+    # The pre-teleport cloud was dropped, so this tick has no cached sample
+    # to age.  阶段 23A：teleport 后既没有缓存、又必须产出非 None 的
+    # 样本，所以它落在 ``first_sample``（同步扫一次），age 是新扫的 0.0，
+    # 而不是改前的 None。被丢掉的是**传送前**的云，这一点没变。
+    assert out.meta["range_sched"]["state"] == "first_sample"
+    assert out.meta["range_age_s"] == pytest.approx(0.0, abs=0.2)
+    assert out.ray_hits
 
 
-def test_async_range_is_off_by_default(monkeypatch) -> None:
-    monkeypatch.setattr(fs, "ASYNC_HEADS_ENABLED", False)
+def test_the_head_switch_alone_does_not_turn_range_async_on(monkeypatch) -> None:
+    """阶段 23A：两个开关分开了——开 head 总闸不再顺带搬走 range。
+
+    以前这个用例写的是「``ASYNC_HEADS_ENABLED=False`` 则 range 不同步」，
+    但那时 range 与 head 共用一个布尔。现在 range 有自己的开关：head 总闸
+    开着、range 开关关着，range 必须仍走同步路径。
+    """
+    monkeypatch.setattr(fs, "ASYNC_HEADS_ENABLED", True)
+    monkeypatch.setattr(fs, "ASYNC_RANGE_ENABLED", False)
     prov = _SplitRange(cpu_seconds=0.0)
     st = _stack(_SlowHead("object", 0.0))
     st.range_prov = prov
     out = st.tick()
-    assert out.meta.get("range_async") is None
+    assert out.meta.get("range_async") is None, (
+        "head 总闸把 range 一起搬走了——两个开关必须独立")
     assert prov.fetches == 0
     assert not hasattr(st, "_range_worker")
+
+
+def test_range_switch_alone_does_not_turn_async_heads_on(monkeypatch) -> None:
+    """反向也成立：range 开关开着，object/semantic 的判定不受影响。"""
+    monkeypatch.setattr(fs, "ASYNC_HEADS_ENABLED", False)
+    monkeypatch.setattr(fs, "ASYNC_RANGE_ENABLED", True)
+    assert fs._async_allowed("object", strict=False) is False
+    assert fs._async_allowed("semantic", strict=False) is False
 
 
 def test_async_adoption_keeps_job_source_and_actual_finish_time(monkeypatch):

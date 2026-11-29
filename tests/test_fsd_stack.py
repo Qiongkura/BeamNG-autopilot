@@ -634,6 +634,45 @@ def test_fsd_tick_route_intent_from_nav_route() -> None:
     assert float(out2.meta.get("intent_speed", 12.0)) < 12.0
 
 
+def test_route_is_real_reaches_the_lane_side_gate(monkeypatch) -> None:
+    """A caller that ran local_route must be able to say the route is fake.
+
+    ``local_route`` returns a straight line through the ego when there is
+    no route, so ``route_ref is not None`` cannot distinguish real road
+    geometry from a fabricated line.  fsd_drive sets ``route_is_real``;
+    the stack must forward it as ``has_nav_route`` - the flag that lets
+    the lane side gate abstain instead of measuring against that line
+    (stage 13: live xy6 rejected the correctly centred lane 20/55 frames).
+    """
+    import beamng_autopilot.fsd_stack as fs
+
+    seen: list[bool] = []
+    real = fs.select_lane_reference
+
+    def _spy(*args, **kwargs):
+        seen.append(kwargs.get("has_nav_route"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fs, "select_lane_reference", _spy)
+
+    st = _stack()
+    xs = np.linspace(0.0, 40.0, 41)
+    fake = np.column_stack([xs, np.zeros_like(xs)])
+
+    st.route_is_real = False
+    st.tick(route_ref=fake)
+    assert seen and seen[-1] is False, "the synthetic route must abstain"
+
+    st.route_is_real = True
+    st.tick(route_ref=fake)
+    assert seen[-1] is True, "a real route keeps the side gate"
+
+    # Default (no attribute): every existing caller keeps the old behaviour.
+    del st.route_is_real
+    st.tick(route_ref=fake)
+    assert seen[-1] is True, "absent flag must not silently skip the gate"
+
+
 def test_fsd_feature_map_rebuilds_per_tick() -> None:
     """A moving ego must not retain old ego-frame fmap evidence."""
     st = _stack()

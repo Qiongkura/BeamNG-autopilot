@@ -151,8 +151,12 @@ def test_frame_manifest_rejects_missing_and_malformed_digest(tmp_path):
 
 def test_sites_exclude_eval_geometry():
     m = _mod()
-    assert set(m.SITES) == {"S1", "S2", "S3", "P"}
+    # v1 四站 + v2 扩量六站（预注册修订 T16_PROVING_CAPTURE_PREREG_V2）
+    assert set(m.SITES) == {"S1", "S2", "S3", "P",
+                            "S4", "S5", "S6", "S7", "S8", "S9"}
     assert m.SITES["P"]["split"] == "holdout"
+    # 只有 P 是 holdout；其余全部 train
+    assert {n for n, s in m.SITES.items() if s["split"] == "holdout"} == {"P"}
     # 评测站点 (500,500) 不得出现在采集站里
     assert all([500.0, 500.0, 100.0] != s["mid"] for s in m.SITES.values())
 
@@ -163,6 +167,8 @@ def test_site_doc_is_proving_lane():
     assert doc["scene_type"] == "proving_lane"
     assert doc["capture"]["split"] == "train"
     assert len(doc["scene"]["lines"]) == 2
+    # node-less scene: declared length lets the strict reference clip (§6.3)
+    assert doc["scene"]["length_m"] == m.PROVING_LANE_LENGTH_M > 0
 
 
 def test_cell_args_and_unknown():
@@ -515,6 +521,34 @@ def test_capture_no_pid_leaked_engine_is_swept_by_diff(tmp_path, monkeypatch):
     assert sorted(state["killed_pids"]) == [999, 1000]
 
 
+def test_capture_retries_incomplete_summary_without_reclaim(tmp_path, monkeypatch):
+    """INCOMPLETE 的格不带 --reclaim 也应开新 attempt（run_site 的重试语义）。"""
+    fake_run, state = _fake_probe_run_factory(tmp_path)
+    m = _wire_capture(tmp_path, monkeypatch, fake_run, state)
+    cell = tmp_path / "cap" / "S1" / "noon_rain"
+    cell.mkdir(parents=True)
+    (cell / "capture.json").write_text(
+        json.dumps({"schema": "proving_capture_v2", "status": "INCOMPLETE"}),
+        encoding="utf-8")
+    assert m.capture("S1", "noon_rain") == 0
+    attempts = [p for p in cell.iterdir() if p.is_dir()]
+    assert len(attempts) == 1
+    assert json.loads((cell / "capture.json").read_text("utf-8"))["status"] == "ok"
+
+
+def test_capture_skips_ok_summary_without_reclaim(tmp_path, monkeypatch):
+    """status=ok 的历史证据默认受保护，不得被无声重采覆盖。"""
+    fake_run, state = _fake_probe_run_factory(tmp_path)
+    m = _wire_capture(tmp_path, monkeypatch, fake_run, state)
+    cell = tmp_path / "cap" / "S1" / "noon_rain"
+    cell.mkdir(parents=True)
+    (cell / "capture.json").write_text(
+        json.dumps({"schema": "proving_capture_v2", "status": "ok"}),
+        encoding="utf-8")
+    assert m.capture("S1", "noon_rain") == 1
+    assert not [p for p in cell.iterdir() if p.is_dir()]
+
+
 def test_capture_unknown_engine_enumeration_is_ownership_unverified(
         tmp_path, monkeypatch):
     """进程枚举未知（None）→ 不能建立差分基线 → 拒绝发起。"""
@@ -602,6 +636,82 @@ def test_kill_pid_tree_uses_recorded_pid(tmp_path, monkeypatch):
     assert seen["errors"] == "replace"
 
 
+def test_kill_pid_tree_not_found_is_success(monkeypatch):
+    """rc=128 = 进程已不存在，清理目的已达成（不是失败）。"""
+    import subprocess as sp
+    m = _mod()
+    monkeypatch.setattr(sp, "run", lambda cmd, **k: sp.CompletedProcess(
+        cmd, 128, stdout="", stderr="ERROR: not found"))
+    assert m._kill_pid_tree(4242) is True
+
+
+def test_wait_engine_gone_retries_transient_unknown(monkeypatch):
+    """一次枚举未知不得当终局；窗口内重试到明确空集合。"""
+    m = _mod()
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        return None if calls["n"] == 1 else set()
+
+    monkeypatch.setattr(m, "_game_pids", flaky)
+    assert m.wait_engine_gone(2.0) is True
+    assert calls["n"] == 2
+
+
+def test_reclaim_only_kills_recorded_leaks(tmp_path, monkeypatch):
+    """只清有归属记录的残留 PID；未记录的活进程一个都不碰。"""
+    m = _mod()
+    att = tmp_path / "S7" / "dawn_clear" / "attempt_x"
+    att.mkdir(parents=True)
+    (att / "attempt_result.json").write_text(json.dumps({
+        "engine_pid": 111, "engine_gone": False}), encoding="utf-8")
+    att2 = tmp_path / "S7" / "noon_clear" / "attempt_y"
+    att2.mkdir(parents=True)
+    (att2 / "attempt_result.json").write_text(json.dumps({
+        "engine_pid": 222, "engine_gone": True}), encoding="utf-8")
+
+    monkeypatch.setattr(m, "CAP_DIR", tmp_path)
+    live = {"now": {111, 222, 999}}
+    monkeypatch.setattr(m, "_game_pids", lambda: live["now"])
+    killed = []
+    monkeypatch.setattr(m, "_kill_pid_tree", lambda pid: killed.append(pid) or True)
+    def fake_wait(*a, **k):
+        live["now"] = set()
+        return True
+    monkeypatch.setattr(m, "wait_engine_gone", fake_wait)
+
+    assert m.reclaim_recorded_engines() is True
+    assert killed == [111]  # 222 记录为已清理、999 无记录：都不动
+
+
+def test_reclaim_never_guesses_without_live_evidence(tmp_path, monkeypatch):
+    """枚举未知 / 无匹配记录时不得动手。"""
+    m = _mod()
+    monkeypatch.setattr(m, "CAP_DIR", tmp_path)
+    monkeypatch.setattr(m, "_game_pids", lambda: None)
+    monkeypatch.setattr(m, "_kill_pid_tree", lambda pid: pytest.fail(
+        "must not kill when enumeration is unknown"))
+    assert m.reclaim_recorded_engines() is False
+
+    monkeypatch.setattr(m, "_game_pids", lambda: {555})
+    assert m.reclaim_recorded_engines() is False
+
+
+def test_engine_ready_needs_check_after_reclaim(monkeypatch):
+    """清理后必须**重新证明**为空；清理结果本身不抵充判定。"""
+    m = _mod()
+    monkeypatch.setattr(m, "wait_engine_gone", lambda *a, **k: False)
+    monkeypatch.setattr(m, "reclaim_recorded_engines", lambda **k: True)
+    assert m._engine_ready() is False
+
+    monkeypatch.setattr(m, "reclaim_recorded_engines", lambda **k: False)
+    assert m._engine_ready() is False
+
+    monkeypatch.setattr(m, "wait_engine_gone", lambda *a, **k: True)
+    assert m._engine_ready() is True
+
+
 def test_run_probe_attempt_survives_grandchild_holding_stdout(tmp_path):
     """回归：引擎（孙进程）继承探针 stdout 不得卡住编排侧。
 
@@ -655,3 +765,94 @@ def test_run_probe_attempt_timeout_kills_tree(tmp_path):
     listing = sp.run(["tasklist", "/FI", f"PID eq {pid}"],
                      capture_output=True, text=True, errors="replace").stdout
     assert str(pid) not in listing
+
+
+# ── v2 扩量（预注册修订 T16_PROVING_CAPTURE_PREREG_V2_20261108）─────────
+
+def test_v2_sites_are_registered_and_flat():
+    """v2 新增 6 站必须：train 划分、平地 z、方向为单位向量、间距达标。"""
+    import math
+    m = _mod()
+    v2 = ("S4", "S5", "S6", "S7", "S8", "S9")
+    assert tuple(m.V2_SITES) == v2
+    for name in v2:
+        s = m.SITES[name]
+        assert s["split"] == "train", name
+        assert abs(float(s["mid"][2]) - 100.0) < 1e-6, name
+        d = s["dir"]
+        assert abs(math.hypot(d[0], d[1]) - 1.0) < 1e-9, name
+        assert 0.8 <= float(s["edge_margin_m"]) <= 1.2, name
+
+    # 与评测试车场 (500,500) >= 250m；与已有采集站 >= 100m；新站互距 >= 100m
+    eval_site = (500.0, 500.0)
+    existing = [(300.0, 700.0), (700.0, 300.0), (500.0, 900.0), (600.0, 800.0)]
+    pts = [(float(m.SITES[n]["mid"][0]), float(m.SITES[n]["mid"][1]))
+           for n in v2]
+    for name, p in zip(v2, pts):
+        assert math.dist(p, eval_site) >= 250.0, (name, math.dist(p, eval_site))
+        assert min(math.dist(p, e) for e in existing) >= 100.0, name
+        others = [q for q in pts if q != p]
+        assert min(math.dist(p, q) for q in others) >= 100.0, name
+
+
+def test_v2_cells_are_the_five_with_measured_yield():
+    """v2 只采实测有产出的 5 格；4 fog + 3 非 noon rain 已证 0 产出。"""
+    m = _mod()
+    assert tuple(m.CELLS_V2) == ("noon_clear", "noon_rain", "dawn_clear",
+                                 "night_clear", "dusk_clear")
+    for cell in m.CELLS_V2:
+        assert cell in m.cells(), cell
+    removed = set(m.cells()) - set(m.CELLS_V2)
+    assert removed == {"dawn_fog", "dusk_fog", "night_fog", "noon_fog",
+                       "dawn_rain", "dusk_rain", "night_rain"}, removed
+
+
+def test_v2_sites_run_only_v2_cells(monkeypatch):
+    """run_site 对 v2 站只跑 5 格（不浪费时间在已证 0 产出的格上）。"""
+    m = _mod()
+    seen = []
+    monkeypatch.setattr(m, "wait_engine_gone", lambda: True)
+    monkeypatch.setattr(m, "capture",
+                        lambda site, cell, **k: seen.append((site, cell)) or 0)
+    monkeypatch.setattr(m, "CAP_DIR", Path("__nonexistent__"))
+    m.run_site("S4")
+    assert [c for _, c in seen] == list(m.CELLS_V2), seen
+
+
+def test_export_known_sites_matches_capture_sites():
+    """导出侧 KNOWN_SITES 必须与采集侧 SITES 完全一致（防加站漏改）。"""
+    import importlib.util as iu
+    root = Path(__file__).resolve().parents[1]
+    spec = iu.spec_from_file_location("mpe_sites",
+                                      str(root / "scripts" / "m5_proving_export.py"))
+    exp = iu.module_from_spec(spec)
+    spec.loader.exec_module(exp)
+    cap = _mod()
+    assert set(exp.KNOWN_SITES) == set(cap.SITES), (
+        set(exp.KNOWN_SITES) ^ set(cap.SITES))
+    # 分区映射必须与采集侧一致：唯一 holdout 是 P，其余全部 train。
+    assert exp.SITE_SPLIT == {s: cap.SITES[s]["split"] for s in cap.SITES}
+
+
+def test_capture_summary_records_split(tmp_path, monkeypatch):
+    """格级 summary 必须带预注册分区，否则导出侧只能看到 split=null。"""
+    fake_run, state = _fake_probe_run_factory(tmp_path)
+    m = _wire_capture(tmp_path, monkeypatch, fake_run, state)
+    assert m.capture("S1", "noon_rain") == 0
+    summary = json.loads((tmp_path / "cap" / "S1" / "noon_rain" / "capture.json")
+                         .read_text(encoding="utf-8"))
+    assert summary["split"] == "train"
+
+
+def test_plan_lists_exactly_the_run_all_matrix(capsys):
+    """``--plan`` must describe ``--run-all`` (S1/S2/S3 + P) and nothing else.
+
+    It used to loop all SITES x 12 cells, claiming 120 cells while the batch
+    entry captures 40; the v2 sites are on-demand via ``--run-site``.
+    """
+    m = _mod()
+    assert m.plan() == 0
+    out = capsys.readouterr().out
+    assert "40 cells" in out
+    assert "S4" not in out
+    assert "P     holdout  night_clear" in out

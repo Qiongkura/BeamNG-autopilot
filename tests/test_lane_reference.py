@@ -555,6 +555,107 @@ def test_unmeasurable_offset_is_reported_as_unknown_not_zero() -> None:
     assert ref.meta["lane_side_limit_m"] == pytest.approx(-0.2)
 
 
+# --------------------------------------------------------------------------
+# the side gate without a nav route (stage 13, 2026-11-26)
+#
+# fsd_stack substitutes a straight line THROUGH the ego when no nav route
+# exists (fsd_stack.py:1735-1740).  That line carries no road-centreline
+# information, so the side gate has no reference frame and must abstain -
+# exactly like lane_side_ok already does when the offset is None.
+#
+# Live xy6 evidence for why this matters: while the car rode the centre
+# line the gate saw side_off=-0.715 and PASSED, and once the car was
+# correctly centred in its own lane it saw +0.026..+0.481 and rejected
+# every frame (47 frames of no_drivable_path after the painted_body_cross
+# false positive was fixed).
+# --------------------------------------------------------------------------
+def _synthetic_route(pos=np.zeros(3), heading: float = 0.0) -> np.ndarray:
+    """The fallback fsd_stack builds when there is no nav route."""
+    xs = np.linspace(0.0, 40.0, 41)
+    return np.column_stack([pos[0] + xs * np.cos(heading),
+                            pos[1] + xs * np.sin(heading)])
+
+
+def test_without_a_nav_route_the_side_gate_abstains() -> None:
+    """A correctly centred lane must not be refused by a synthetic route.
+
+    The ego lane sits 1.8 m right of the road centreline; with no nav
+    route the fallback line passes through the car, so measuring the
+    lane centre against it yields ~0 and strict mode (limit -0.2 m)
+    rejects the correct lane on every frame.  The gate must abstain and
+    publish None - never a 0.0, which reads as "on the centre line".
+    """
+    ref = select_lane_reference(
+        lane_frame=_sensor_lane_at(-LANE_HALF_M),
+        pos=np.zeros(3), heading=0.0,
+        route_ref=_synthetic_route(), has_nav_route=False,
+        lane_mode="sensor", strict_sensor=True,
+    )
+    assert ref.src == SRC_SENSOR
+    assert ref.center is not None
+    assert ref.meta.get("lane_reject_reason", "") == ""
+    assert ref.meta["lane_side_off_m"] is None, "abstain, do not fabricate 0.0"
+    assert ref.meta["lane_side_limit_m"] is None, "the gate did not run"
+
+
+def test_with_a_nav_route_the_same_centred_lane_still_passes() -> None:
+    """has_nav_route=True keeps the gate: -1.8 m is the own lane."""
+    ref = select_lane_reference(
+        lane_frame=_sensor_lane_at(-LANE_HALF_M),
+        pos=np.zeros(3), heading=0.0,
+        route_ref=_route(), has_nav_route=True,
+        lane_mode="sensor", strict_sensor=True,
+    )
+    assert ref.src == SRC_SENSOR
+    assert ref.meta["lane_side_off_m"] == pytest.approx(-LANE_HALF_M, abs=1e-6)
+    assert ref.meta["lane_side_limit_m"] == pytest.approx(-0.2)
+
+
+def test_with_a_nav_route_the_oncoming_lane_is_still_refused() -> None:
+    """The regression this must not break: +0.16 m is oncoming, reject it.
+
+    Widening or skipping the gate whenever the offset is near zero would
+    turn the crossing state into an accepted one - the exact inversion
+    the live run exhibited.
+    """
+    ref = select_lane_reference(
+        lane_frame=_sensor_lane_at(+0.16),
+        pos=np.zeros(3), heading=0.0,
+        route_ref=_route(), has_nav_route=True,
+        lane_mode="sensor", strict_sensor=True,
+    )
+    assert ref.src == SRC_UNAVAILABLE
+    assert ref.center is None
+    assert ref.meta["lane_reject_reason"] == "side"
+    assert ref.meta["lane_side_off_m"] == pytest.approx(0.16, abs=1e-6)
+
+
+def test_without_a_nav_route_the_heading_gate_still_bites() -> None:
+    """Only the side gate loses its reference: heading must still reject."""
+    back = _sensor_lane(heading_axis="back")
+    ref = select_lane_reference(
+        lane_frame=back,
+        pos=np.zeros(3), heading=0.0,
+        route_ref=_synthetic_route(), has_nav_route=False,
+        lane_mode="sensor", strict_sensor=True,
+    )
+    assert ref.src == SRC_UNAVAILABLE
+    assert ref.center is None
+    assert ref.meta["lane_reject_reason"] == "heading"
+
+
+def test_the_gate_defaults_to_run_the_side_check() -> None:
+    """Omitting has_nav_route must not silently bypass the side gate."""
+    from beamng_autopilot.lane.reference import _lane_gate_verdict
+
+    oncoming = _sensor_lane_at(+0.16)
+    v = _lane_gate_verdict(
+        lane_frame=oncoming, lane_ref=oncoming.center,
+        route_ref=_route(), pos=np.zeros(3), heading=0.0,
+        lane_mode="sensor", strict_lane=True)
+    assert v["rejected"] is True and v["reason"] == "side"
+
+
 class _Marking:
     """Minimal LaneMarking stand-in for the divider fallback."""
 
@@ -1159,3 +1260,103 @@ def test_hard_boundaries_need_a_real_perceived_edge():
     assert _publishes_hard_boundaries(None, SRC_SENSOR, None,
                                       ("center", "left")) is True
     assert _publishes_hard_boundaries(None, SRC_SENSOR, None, None) is False
+
+
+#: A divider the way the SENSOR delivered it on 2026-11-29 (STEP4 r3
+#: i=68): 24 of that frame's 62 vertices, in delivery order, expressed in
+#: the CAR frame at that instant (``s`` along travel, ``lat`` left
+#: positive, origin at the ego).  The return is a point SET, so
+#: consecutive vertices in this order wander backwards along travel - the
+#: 24 stations go 0.000, -0.017, -0.028, +0.087, ... - which is a property
+#: of the LiDAR/semantic scan, not of the paint.
+_REAL_DIVIDER_PTS = np.array([
+    (0.0000, -0.0658), (-0.0167, -0.0177), (-0.0277, 0.0140),
+    (0.0871, -0.0283), (0.0396, 0.0731), (0.1331, -0.0084),
+    (0.1769, -0.0019), (0.2128, -0.0375), (0.2251, -0.0496),
+    (0.1921, 0.1020), (0.2850, -0.0413), (0.3343, -0.0201),
+    (0.3856, 0.0019), (0.4378, 0.0890), (1.3920, -0.0622),
+    (1.5545, -0.0588), (1.6645, 0.1558), (1.8357, 0.1563),
+    (2.0221, 0.1569), (4.8849, 0.0722), (5.7240, 0.0792),
+    (6.4005, 0.0849), (7.6579, 0.0955), (8.7517, -0.0502),
+], dtype=float)
+
+
+def _along_track(pts, pos, heading):
+    """Signed along-track station of each point in the car frame."""
+    fwd = np.array([np.cos(heading), np.sin(heading)])
+    return (np.asarray(pts, dtype=float)[:, :2] - np.asarray(pos)[None, :2]) @ fwd
+
+
+def test_divider_polyline_is_ordered_along_travel_not_by_range() -> None:
+    """The published left boundary must be a monotone along-track line.
+
+    Measured 2026-11-29 (STEP4 r3 i=64..70): the car was stationary at
+    x=-297.0, ``line_lat`` a constant -0.33 m, yet the published left
+    boundary was a 62-94 vertex zig-zag in which 8-26 segments ran
+    BACKWARDS along travel.  ``boundary_lateral`` signs its result with
+    cross(tangent, offset), so a corner landing on a backwards segment
+    reads the opposite side: ``body_lat_left`` flipped between -2.92 and
+    +5.96 m while the car did not move, and both ``body_cross_current``
+    and ``road_off`` fired on frames where no painted line was touched
+    (``painted_body_cross`` = 0 in all 8).
+    """
+    from beamng_autopilot.lane.reference import own_lane_beside_divider
+    from beamng_autopilot.vehicle_body import boundary_lateral
+
+    pos3 = np.zeros(3)
+    hd = 0.0
+
+    # The fixture really is out of order in delivery order.
+    s_delivery = _along_track(_REAL_DIVIDER_PTS, np.zeros(2), hd)
+    assert (np.diff(s_delivery) < 0).sum() >= 3, (
+        "fixture is not in raw sensor order; it cannot exercise the bug")
+
+    class _M:
+        kind, color, confidence = "solid", "white", 0.9
+
+    mk = _M()
+    mk.world = _REAL_DIVIDER_PTS
+
+    # A nav route along +x (the car frame the fixture is expressed in).
+    rx = np.linspace(0.0, 40.0, 41)
+    route = np.column_stack([rx, np.zeros_like(rx)])
+
+    grid = _grid_full()
+    got = own_lane_beside_divider([mk], pos3, hd, route, grid, debug={})
+    assert got is not None, "the real divider no longer qualifies"
+    _center, line, _dbg = got
+    line = np.asarray(line, dtype=float)[:, :2]
+
+    # 1. Monotone along travel: no backwards segment survives, so the
+    #    sign boundary_lateral reports cannot flip mid-line.
+    s = _along_track(line, np.zeros(2), hd)
+    assert (np.diff(s) >= 0.0).all(), (
+        f"{(np.diff(s) < 0).sum()} of {len(s) - 1} segments run backwards")
+
+    # 2. The line still spans the same paint: ordering is a permutation,
+    #    never a resampling or a shift.
+    assert len(line) == len(_REAL_DIVIDER_PTS)
+    assert np.allclose(np.sort(line, axis=0),
+                       np.sort(_REAL_DIVIDER_PTS, axis=0))
+
+    # 3. A corner may legitimately be on either side of the paint (the
+    #    band runs through the car), so the SIGN is not the invariant.
+    #    The magnitude is: a corner of a 4.4x1.8 m car can only sit
+    #    ~1.4 m from a line it is straddling.  The 6.5 m readings were
+    #    the defect - they came from applying the vertex slack to an
+    #    UNCLIPPED projection parameter of 32, i.e. a corner 6.5 m off
+    #    the paint claimed "covered" because the nearest segment's
+    #    extension happened to point past its far end.
+    fwd = np.array([np.cos(hd), np.sin(hd)])
+    lft = np.array([-fwd[1], fwd[0]])
+    corners = [2.2 * fwd + 0.9 * lft, 2.2 * fwd - 0.9 * lft,
+               -2.2 * fwd + 0.9 * lft, -2.2 * fwd - 0.9 * lft]
+    lats = []
+    for c in corners:
+        lat, covered = boundary_lateral(float(c[0]), float(c[1]),
+                                        line, None)
+        if covered:
+            lats.append(float(lat))
+    assert lats, "no corner had coverage on the divider"
+    assert max(abs(v) for v in lats) < 1.5, (
+        f"a covered lateral exceeded the car's own extent: {lats}")

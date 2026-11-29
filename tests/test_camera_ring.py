@@ -259,3 +259,45 @@ class TestMountGeometry:
         # _fwd's own convention: pan 0 -> +y, pan 90 -> +x (right)
         assert np.allclose(_fwd(0.0), [0.0, 1.0, 0.0], atol=1e-9)
         assert np.allclose(_fwd(90.0), [1.0, 0.0, 0.0], atol=1e-9)
+
+
+def test_provider_accepts_calibration_only_mounts(monkeypatch):
+    """A calibration ring may omit front_main and add high/rolled views.
+
+    Production callers must keep the implicit front_main; the ``mounts``
+    escape hatch is used by the independent calibration capture, where a
+    set of just ``cal_high`` is legitimate.
+    """
+    import threading
+
+    import beamng_autopilot_tech.providers as P
+    from beamng_autopilot.vision.ring import CALIBRATION_RING
+
+    created = {}
+
+    class FakeCamera:
+        def __init__(self, name, bng, vehicle, **kwargs):
+            created[name] = kwargs
+
+    class FakeConn:
+        user_dir = "."
+        bng = object()
+        vehicle = object()
+        io_lock = threading.Lock()
+
+    monkeypatch.setattr(P, "check_graphics_quality", lambda _: None)
+    monkeypatch.setattr("beamngpy.sensors.Camera", FakeCamera)
+
+    cal = P.TechCameraRingProvider(
+        FakeConn(), width=320, height=240, roles=("cal_high",),
+        mounts=CALIBRATION_RING)
+    assert cal._roles == ("cal_high",)
+    assert set(cal.cameras) == {"cal_high"}
+    key = f"autopilot_ring_cal_high_{P._PID}"
+    assert created[key]["field_of_view_y"] == 65.0
+    assert created[key]["up"][2] > 0.9
+
+    prod = P.TechCameraRingProvider(FakeConn(),
+                                    roles=("front_narrow",))
+    assert prod._roles[0] == "front_main"
+    assert set(prod.cameras) == {"front_main", "front_narrow"}

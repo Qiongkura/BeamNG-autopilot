@@ -128,7 +128,13 @@ def test_five_scene_classes_are_specified():
                              # 2026-11-04：试车场（先铺装、再画线）
                              "proving_lane",
                              # 2026-11-07：A1 对照①（只画左线，验右线无幽灵）
-                             "proving_lane_left"}
+                             "proving_lane_left",
+                             # 2026-11-12：P2 live 对象分离对照（只画右线）
+                             "proving_lane_right",
+                             # 2026-11-08：两线隔离实验（drivability /
+                             # render_priority 拉开，验偏移是否由两线被
+                             # 当成同一条路的两侧边界导致）
+                             "proving_lane_iso"}
     assert m.SCENES["known_no_line"]["lines"] == []
     assert m.SCENES["occluded_line"].get("occluder") is True
     assert m.SCENES["material_mix"].get("gravel") is True
@@ -175,6 +181,47 @@ def test_line_nodes_follow_the_site_direction_and_lateral_sign():
     # 沿链等距（1.0 m 步长：节点密到"节点连线 = 渲染贴花"）
     d = [abs(left[i + 1][0] - left[i][0]) for i in range(len(left) - 1)]
     assert all(abs(x - 1.0) < 1e-6 for x in d), d
+
+
+def test_line_nodes_outlive_the_capture_span():
+    """线必须比**采集里程**长，否则末站 ego 站在线末端、跨度撞 10m 门。
+
+    2026-11-08 实测根因：节点铺到 s=34、采集走到 s=30，逐帧最大可见深度
+    精确等于 ``34 - s``（S3/noon_clear：30.04 → 29.03 → …），kept=15 与
+    "s<=18 才够 10m" 逐帧吻合。全池 ``*_component_span_or_missing``
+    887/1080 帧，是最大的单一拒帧来源。
+
+    约束：``LINE_NODE_SPAN_M - CAPTURE_SPAN_M`` 必须 >= 跨度门 + 近场截断
+    余量，保证**末站**仍有足够的可见线。
+    """
+    m = _load()
+    capture_span = 30.0          # --kinematic-span-m 默认值
+    near_cutoff = 6.0            # 实测右线近场截断 5.78m（最差一侧）
+    span_gate = 10.0             # m5_proving_export.COMPONENT_SPAN_MIN_M
+    visible_at_last_station = (m.LINE_NODE_SPAN_M - capture_span - near_cutoff)
+    assert visible_at_last_station >= span_gate, (
+        f"末站可见跨度 {visible_at_last_station:.1f}m < 门 {span_gate}m；"
+        f"LINE_NODE_SPAN_M={m.LINE_NODE_SPAN_M} 太短")
+    # 节点链的实际末端也要对得上（_line_nodes 从 s=4 起）
+    site = {"mid": [0.0, 0.0, 1.0], "dir": [1.0, 0.0, 0.0],
+            "half_width_m": 4.0}
+    nodes = m._line_nodes(site, 0.0)
+    assert abs(nodes[-1][0] - m.LINE_NODE_SPAN_M) < 1.01, nodes[-1]
+
+
+def test_ground_profile_covers_the_line_nodes():
+    """地面剖面必须覆盖线节点链，否则坡道上线会脱离路面。
+
+    剖面采样到 36m 而线铺到 50m 时，``_z_at`` 对超出部分取末值——坡道上
+    最后一个采样点之后线被拉成水平，真值飘出路面（S3 土丘 2.87m 起伏
+    正是这么埋掉整段贴花的）。
+    """
+    m = _load()
+    import inspect
+    sig = inspect.signature(m._sample_ground_profile)
+    prof_span = float(sig.parameters["span_m"].default)
+    assert prof_span >= m.LINE_NODE_SPAN_M, (
+        f"剖面只采到 {prof_span}m，线铺到 {m.LINE_NODE_SPAN_M}m")
 
 
 def test_scene_roles_follow_the_lateral_sign_convention():
@@ -1252,7 +1299,7 @@ def test_pairing_probe_summary_and_defaults():
     assert DEFAULT_PAIRING_RESEARCH.is_default()
     assert DEFAULT_PAIRING_RESEARCH.as_dict() == {
         "far_thin_allow": False, "thin_near_relax": False,
-        "mirror_road_center_ok": False}
+        "mirror_road_center_ok": False, "width_near_allow": False}
     assert PairingResearchPolicy().is_default()
 
 
@@ -1260,8 +1307,10 @@ def test_pairing_probe_wiring():
     root = Path(__file__).resolve().parents[1]
     drv = (root / "scripts" / "m5_fsd_drive.py").read_text("utf-8")
     assert '"--pairing-probe-out"' in drv
+    assert '"width_near"' in drv
     sess = (root / "beamng_autopilot" / "fsd_drive.py").read_text("utf-8")
     assert "pairing_probe_out" in sess and '"pair"' in sess
+    assert 'width_near_allow=(_arm == "width_near")' in sess
     stack = (root / "beamng_autopilot" / "fsd_stack.py").read_text("utf-8")
     assert '"width_m"' in stack and '"center_xy"' in stack
     probe = (root / "scripts" / "m5_pairing_probe.py").read_text("utf-8")
@@ -1793,3 +1842,99 @@ def test_thin_span_relax2_scope():
     src = (root / "beamng_autopilot" / "lane" / "pairing.py").read_text("utf-8")
     assert '"relax", "relax2"' in src
     assert "1.0 if _span_mode == \"relax\" else 0.8" in src
+
+
+def test_ground_profile_sampled_when_site_declares_none():
+    """回归 2026-11-08：S3 地形起伏 2.87m 而建线 z 写死 mid[2]。
+
+    proving_lane 站点规格没有 z_profile，_z_at 退回恒定 mid[2]=100——
+    贴花被拉成一张平面，土丘把它整段埋掉（近场残差 0.49m、中距 2.28m，
+    12 格 324 帧全废，占矩阵 30%）。建线前必须沿中心线采地面高程。
+    """
+    m = _load()
+
+    class Conn:
+        # 模拟 S3：s=0..36m 上一个 2.87m 的土丘，峰值在 s≈10m
+        def ground_z_at(self, x, y):
+            s = 900.0 - y  # dir=(0,-1)，mid=(500,900)
+            return 100.0 + 2.87 * max(0.0, 1.0 - abs(s - 10.0) / 12.0)
+
+    site = {"mid": [500.0, 900.0, 100.0], "dir": [0.0, -1.0, 0.0]}
+    m._sample_ground_profile(Conn(), site)
+    assert site["ground_profile"]["status"] == "measured"
+    assert site["ground_profile"]["z_span_m"] > 2.0
+    assert site["z_profile"], "z_profile 必须写入，否则 _z_at 仍退回平地"
+    # 建线节点必须跟着地形爬（峰值处明显高于 mid[2]）
+    nodes = m._line_nodes(site, 0.0)
+    zs = [n[2] for n in nodes]
+    assert max(zs) - min(zs) > 2.0, "节点 z 未跟随地形"
+    assert max(zs) > 102.0
+
+
+def test_ground_profile_unknown_is_not_treated_as_flat():
+    """cast ray 全失败时不得写 z_profile（UNKNOWN != 平地）。"""
+    m = _load()
+
+    class Conn:
+        def ground_z_at(self, x, y):
+            return None
+
+    site = {"mid": [500.0, 900.0, 100.0], "dir": [0.0, -1.0, 0.0]}
+    m._sample_ground_profile(Conn(), site)
+    assert site["ground_profile"]["status"] == "unknown"
+    assert "z_profile" not in site
+    # 退回原行为（恒定 mid z），但状态已记录为 unknown
+    assert m._z_at(site, 10.0) == pytest.approx(100.0)
+
+
+def test_build_scenario_samples_ground_only_for_sites_without_profile():
+    root = Path(__file__).resolve().parents[1]
+    src = (root / "scripts" / "m5_controlled_scenes.py").read_text("utf-8")
+    # 已有 z_profile（road network 规划）的站点不得被 cast ray 覆盖
+    assert 'if not (_site.get("z_profile") or []):' in src
+    assert "_sample_ground_profile(conn, _site)" in src
+
+
+def test_panel_post_load_lua_uses_scenetree_and_set_field():
+    m = _load()
+    rec = {"vehicles": {"cal_target": {"post_load": {
+        "instance_color": "0 0 1 1",
+        "use_instance_render_data": True}}}}
+    chunk = m.panel_post_load_lua(rec)
+    assert "scenetree.findObject('cal_target')" in chunk
+    assert "o.useInstanceRenderData = true" in chunk
+    assert "o:setField('instanceColor', 0, '0 0 1 1')" in chunk
+    assert "return 'ok'" in chunk
+    assert m.panel_post_load_lua({"vehicles": {}}) is None
+    assert m.panel_post_load_lua({"vehicles": {"cal_target": {}}}) is None
+
+
+def test_scene_record_persists_the_line_convention_it_was_generated_with():
+    """生成时用的线位约定必须随场景落盘，否则重载会得到不同的几何。
+
+    消费侧 ``fsd_drive._setup_scenario_and_env`` 会按这份 JSON **重建**
+    场景。它过去默认 ``right_lane``，而生成侧用的是 ``symmetric``
+    （±1.8 m）；两者相差一个常数横向平移
+    （``right_lane_lats(5.5, 0.6) = (-1.300, -4.900)``，中心 −3.100 m），
+    线位与 ego 一起被平移。于是拿 JSON 里的 ``mid`` 当车道中心核对运行
+    结果，会得出一个**不存在**的 3.1 m 偏差（2026-11-25 阶段 10 实测踩到，
+    见 ``docs/T16_STAGE10_CLOSED_LOOP_FIRST_DRIVE_20261125.md`` §8.6）。
+
+    这条测试锁两件事：
+    1. 站点记录里带 ``line_convention``，且等于实际生效的约定；
+    2. 不同约定下这个字段跟着变（不是写死的常量）。
+    """
+    m = _load()
+    src = (ROOT / "scripts" / "m5_controlled_scenes.py").read_text(
+        encoding="utf-8")
+    assert '"line_convention": str(_lc)' in src, (
+        "站点记录必须把生效的线位约定落盘；删掉它重载几何就会漂移")
+
+    # 两种约定给出的线位确实不同 —— 这正是必须持久化它的原因
+    ll_sym = -m.LAT_LANE_HALF if hasattr(m, "LAT_LANE_HALF") else -1.8
+    ll_rl, rl_rl = m.right_lane_lats(5.5, edge_margin_m=0.6)
+    assert abs(ll_sym - ll_rl) > 0.4, (
+        "symmetric 与 right_lane 的左线位必须可区分，否则持久化没有意义")
+    centre_shift = 0.5 * ((ll_rl + rl_rl) - (ll_sym + 1.8))
+    assert abs(centre_shift + 3.100) < 1e-6, (
+        f"重建平移应为 −3.100 m，实得 {centre_shift:+.3f}")

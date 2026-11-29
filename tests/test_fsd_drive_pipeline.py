@@ -208,7 +208,7 @@ def drive(monkeypatch, tmp_path, *, caps=(3.3,), delays=None,
     monkeypatch.setattr(fd, "wd_heartbeat", lambda conn: True)
     monkeypatch.setattr(fd, "wd_disarm", lambda conn: True)
     monkeypatch.setattr(fd.FSDriveSession, "_build_route",
-                        lambda self, conn: (route, route, None, None))
+                        lambda self, conn, **kwargs: (route, route, None, None))
     monkeypatch.setattr(fd.FSDriveSession, "_setup_runtime",
                         lambda self, conn, args: (None, stack, e2e_rt, None,
                                                   policy))

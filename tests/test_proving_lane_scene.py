@@ -49,3 +49,15 @@ def test_proving_lane_left_is_single_left_line_without_pavement():
     assert scene["lines"][0][1] == +1
     assert "pave_width_m" not in scene
     assert "occluder" not in scene
+
+
+def test_proving_lane_right_is_symmetric_single_right_line():
+    """P2 live 对象分离对照：只右线，规格与 left-only 镜像。"""
+    mod = _load_scenes_module()
+    scene = mod.SCENES["proving_lane_right"]
+    assert [ln[2] for ln in scene["lines"]] == ["right"]
+    assert scene["lines"][0][0] == "yellow"
+    assert scene["lines"][0][1] == -1
+    assert scene["line_width_m"] == mod.SCENES["proving_lane_left"]["line_width_m"]
+    assert "pave_width_m" not in scene
+    assert "occluder" not in scene
