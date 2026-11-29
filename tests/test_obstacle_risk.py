@@ -576,3 +576,64 @@ def test_losing_the_track_is_the_only_thing_that_changes() -> None:
                                                     abs=1e-12)
     assert fresh.predicted_intrusion is True
     assert stale.predicted_intrusion is False
+
+
+# --- The stopping-distance bound is a CORRIDOR distance too --------------
+# ``treat_in_corridor`` is true for a track that is merely PREDICTED to
+# enter the corridor, so at grading time it can still sit well outside it.
+# The branch used ``gap`` (the along-path projection) while the contact
+# band above it used ``contact_m`` - the same unit error the band was fixed
+# for, one branch further down.  Measured on the 2026-11-29 probe run: 23
+# "stopping-distance bound" gradings, all with predicted_intrusion=1, and
+# the recorded cap reproduces ``ttc_speed_cap(gap)`` to the digit
+# (gap=12.00 -> 6.888, contact_m=12.46 -> 7.055).  Median gain +0.060 m/s,
+# worst +3.36 (gap 1.29 against a true 4.26 m clearance, cap 0 -> 3.36).
+
+def test_the_stopping_bound_uses_the_corridor_distance() -> None:
+    """Predicted to intrude but still 5 m out: cap on the real clearance.
+
+    ``gap`` is 30 m along the path while the track sits 3.4 m outside the
+    1.6 m corridor, so the distance that matters is ``hypot(30, 3.4)``.
+    """
+    from beamng_autopilot.obstacle_risk import (
+        CORRIDOR_HALF_WIDTH_M, RISK_BRAKE_DECEL_MPS2,
+        RISK_REACTION_S, RISK_STOP_MARGIN_M,
+    )
+    crossing = _track(30.0, -5.0, vx=-1.0, vy=1.5)
+    risk = assess_obstacles([crossing], (0.0, 0.0), 0.0, 0.0,
+                            path=_straight())
+    item = risk.items[0]
+    assert item.why == "stopping-distance bound"
+    assert item.in_corridor is False
+    assert item.predicted_intrusion is True
+    expect = ttc_speed_cap(
+        math.hypot(30.0, 5.0 - CORRIDOR_HALF_WIDTH_M),
+        max(0.0, item.closing_speed_mps), RISK_BRAKE_DECEL_MPS2,
+        RISK_STOP_MARGIN_M, RISK_REACTION_S)
+    assert item.target_speed_cap == pytest.approx(expect, abs=1e-9)
+    # and it must be LOOSER than the along-path projection
+    along = ttc_speed_cap(30.0, max(0.0, item.closing_speed_mps),
+                          RISK_BRAKE_DECEL_MPS2, RISK_STOP_MARGIN_M,
+                          RISK_REACTION_S)
+    assert item.target_speed_cap > along
+
+
+def test_an_in_corridor_stopping_bound_is_unchanged() -> None:
+    """Inside the corridor ``contact_m == gap``, so the cap is bit-exact.
+
+    This is the safety side of the same change: an object already in the
+    driven corridor must grade exactly as before - no loosening.
+    """
+    ahead = _track(30.0, -0.5, vx=-1.0)
+    risk = assess_obstacles([ahead], (0.0, 0.0), 0.0, 0.0,
+                           path=_straight())
+    item = risk.items[0]
+    assert item.in_corridor is True
+    assert item.why == "stopping-distance bound"
+    from beamng_autopilot.obstacle_risk import (
+        RISK_BRAKE_DECEL_MPS2, RISK_REACTION_S,
+    )
+    expect = ttc_speed_cap(30.0, max(0.0, item.closing_speed_mps),
+                           RISK_BRAKE_DECEL_MPS2, RISK_STOP_MARGIN_M,
+                           RISK_REACTION_S)
+    assert item.target_speed_cap == pytest.approx(expect, abs=1e-9)
