@@ -964,8 +964,12 @@ def test_pavement_gate_can_ignore_the_bev_obstacle_layer():
 
     实测（2 次 town、415 帧）：被撤销的 202/202 帧全部由 obstacle 合取项触发，
     n_off_mask 中位 0 —— obstacle 层是 BEV 头的预测，不该否决"车道在哪"。
-    默认关（obstacle 项照旧参与）；打开后只按可行驶掩码判定，且 obstacle 证据
-    仍留在诊断字段里。
+
+    这里测的是 ``_drivable_fraction`` 的**函数参数**，不是生产默认：
+    参数默认值仍是 ``ignore_obstacle=False``（保守）。生产行为的默认由
+    ``LANE_PAVEMENT_GATE_NO_OCC`` 决定，2026-11-29（阶段 25）已从 "0"
+    改为 "1"，理由见 ``docs/T16_STAGE25_PREREG_20261129.md``。
+    那条生产默认由 ``tests/test_lane_drivable_gate.py`` 覆盖。
     """
     import numpy as _np
     from beamng_autopilot.occupancy import OccupancyGrid
@@ -983,7 +987,7 @@ def test_pavement_gate_can_ignore_the_bev_obstacle_layer():
     center = _np.column_stack([_np.linspace(0, 25, 26), _np.zeros(26)])
     d1: dict = {}
     frac1, n1 = _drivable_fraction(center, grid, pos=(0.0, 0.0), detail=d1)
-    assert frac1 < 0.6, "默认：obstacle 项参与 -> 撤销"
+    assert frac1 < 0.6, "参数默认 False：obstacle 项参与 -> 撤销"
     assert d1["obstacle_veto"] is True and d1["n_obstacle"] > 0
     d2: dict = {}
     frac2, n2 = _drivable_fraction(center, grid, pos=(0.0, 0.0), detail=d2,
