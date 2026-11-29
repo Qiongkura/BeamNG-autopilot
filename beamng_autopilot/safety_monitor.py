@@ -46,7 +46,11 @@ from beamng_autopilot.planning.constraints import (
 from beamng_autopilot.planning.lateral_ref import (
     REF_NONE, REF_SENSOR, lateral_reference,
 )
-from beamng_autopilot.obstacle_risk import assess_obstacles
+from beamng_autopilot.obstacle_risk import (
+    assess_obstacles,
+    risk_debug_rows,
+    threat_closest_m,
+)
 from beamng_autopilot.vehicle_body import (
     CORRIDOR_HALF_WIDTH_M,
     HALF_LENGTH_M,
@@ -490,6 +494,25 @@ class SafetyVerdict:
     risk_n_braking: int = 0
     risk_n_roadside: int = 0
     risk_n_unknown: int = 0
+    # Stage 23B forensics (read-only): the nearest THREAT distance, which
+    # excludes RISK_ROADSIDE - ``risk_closest_m`` minimises over every class
+    # and read 0.02 m on 22 frames of the 2026-11-28 xy6 run while the
+    # class that actually capped the speed was RISK_BRAKING mid-lane.  The
+    # per-obstacle rows say WHY each braking grade happened; both are
+    # derived from the verdict that was already returned and are published
+    # only when something graded as RISK_BRAKING.  Nothing here feeds a
+    # decision.
+    #
+    # ``compare=False`` keeps them out of equality: two verdicts that took
+    # the same decision are the same verdict, and a caller (or a test)
+    # comparing verdicts must not be told otherwise because a diagnostic
+    # list differs.  ``repr=False`` keeps them out of log lines - the rows
+    # are already published through the telemetry row, and a 20-field
+    # dict per obstacle in every repr is pure noise.
+    threat_closest_m: float | None = field(
+        default=None, repr=False, compare=False)
+    risk_debug: list[dict] | None = field(
+        default=None, repr=False, compare=False)
 
     @property
     def safe(self) -> bool:
@@ -1031,6 +1054,16 @@ class SafetyMonitor:
             v.risk_n_unknown = int(risk.n_unknown)
             v.risk_closest_m = (None if not math.isfinite(risk.closest_m)
                                 else float(risk.closest_m))
+            if risk.n_braking > 0:
+                # Stage 23B forensics.  Both values are DERIVED from the
+                # verdict above; nothing downstream of this block reads them,
+                # so the grading, the cap and the stop decision are the same
+                # with or without it (prereg F-V).
+                v.threat_closest_m = threat_closest_m(risk)
+                v.risk_debug = risk_debug_rows(
+                    risk, tracks, scene.pos, float(scene.heading),
+                    corridor_half_m=EASE_CORRIDOR_HALF_WIDTH_M,
+                    grid=getattr(scene, "grid", None))
         if v.level == "minimal_risk":
             return v
         if risk.stop:
