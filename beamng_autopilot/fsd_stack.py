@@ -227,6 +227,26 @@ ASYNC_HEAD_TIMEOUT_S = 1.5
 # tests/test_fsd_stack_async.py.
 ASYNC_HEADS_ENABLED = os.environ.get("BEAMNG_ASYNC_HEADS", "0") == "1"
 
+# LiDAR clustering has its OWN switch (2026-11-28).  It used to ride the
+# head gate above, and that gate is a WHOLE-BUS switch: ``=1`` moves the
+# object *and* semantic heads off the tick in one step.  The two have
+# nothing in common with ``range`` as a safety input -
+# ``_modality_age`` (safety_monitor) requires the semantic head and reads
+# its age with NO tolerance (``None`` -> inf -> stale_sensor), while range
+# is judged only by ``range_age_s > STALE_RANGE_S`` (2.0 s), a bound the
+# clustering (146 ms) sits two orders of magnitude inside.  So the A/B that
+# made ``BEAMNG_ASYNC_HEADS=1`` look bad - 49.6 m driven vs 89.5 m, stall
+# 99 vs 78, off-road 63 vs 23 (docs/tech_ab_20260920.md §2) and "every
+# tick stale, both fail-closed gates reading not checked"
+# (scripts/m5_phase1_ab.py) - measured the semantic/object move, not the
+# clustering move, and cannot be read either way about ``range``.
+# Default OFF for the same reason every behaviour-changing perception
+# switch here is: it has to be decided on live evidence.  With
+# ``BEAMNG_ASYNC_RANGE=1`` the fetch stays on this thread (the connector
+# lock is not thread-safe) and only the pure-CPU clustering goes to the
+# worker.
+ASYNC_RANGE_ENABLED = os.environ.get("BEAMNG_ASYNC_RANGE", "0") == "1"
+
 
 # --- scheduler keep-alive (2026-09-20) ---------------------------------
 # The tick-budget governor defers a due modality whenever the tick has
@@ -654,6 +674,97 @@ def _pose_and_ground(st) -> tuple:
     return pos, heading, rotation, ground_z, meta
 
 
+#: T09 近场横向窗口（米）：只量车头前方这一段边界。
+#:
+#: 为什么不是整条边界：``lane_left`` / ``lane_right`` 是从车前铺到 20 m 外
+#: 的折线（``lane_side_offset_m`` 采样到 20 m，配对 ``span_m`` 实测
+#: 1.5–8.6 m）。弯道上远处点的横向偏移与近场差好几米，对整条折线取中位数
+#: 得到的既不是近场间隙、也不是任何一处真实间隙——而 ``signed_gap_m`` 会
+#: 拿它减半车宽，给出一个不存在的数。
+LATERAL_RISK_NEAR_M = 20.0
+
+
+def _body_lateral_m(boundary, pos, heading,
+                    near_m: float = LATERAL_RISK_NEAR_M) -> float | None:
+    """边界折线在**车体系**下的有符号横向偏移中位数（``+ = left``）。
+
+    这是 T09 ``lat_left_m`` / ``lat_right_m`` 的唯一正确取法。旧写法是
+    ``median(boundary[:, 1]) - pos[1]``——世界 Y 的标量差，只在 ``heading
+    == 0`` 时等于车体横向（实测 0°/90°/168.45°/270° 分别给出
+    ``+1.800 / +10.000 / +0.239 / −10.000``，真值恒 ``+1.800``）。
+
+    旋转不变性来自构造：``fwd`` / ``lft`` 随 ``heading`` 一起转，``d`` 同向
+    转，两次点积都不变。所以同一自车 + 同一（整体旋转过的）边界在任何航向
+    下给出同一个数——这正是这一步必须满足的性质，否则风险报告随车头一偏
+    就变。
+
+    近场窗口是第二道修正：只取 ``0 <= ahead <= near_m`` 的点。取不到至少
+    两个点就返回 ``None``（UNKNOWN），**不外推、不补 0**——``signed_gap_m``
+    对 ``None`` 的处理是"缺边界"，对 ``0.0`` 的处理是"贴着边界"，两者在
+    安全语义上相反。
+    """
+    if boundary is None:
+        return None
+    try:
+        pts = np.asarray(boundary, dtype=float)
+        if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+            return None
+        fwd = np.array([math.cos(float(heading)), math.sin(float(heading))])
+        lft = np.array([-fwd[1], fwd[0]])
+        d = pts[:, :2] - np.asarray(pos, dtype=float)[:2]
+        ahead = d @ fwd
+        lateral = d @ lft
+        near = (ahead >= 0.0) & (ahead <= float(near_m))
+        if int(near.sum()) < 2:
+            return None
+        val = float(np.median(lateral[near]))
+    except (TypeError, ValueError, IndexError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _publish_lateral_risk(out, lane_ref_out, pos, heading, st, stack) -> None:
+    """T09 只读风险报告：发布到 ``out.meta["lateral_risk"]``。
+
+    边界取自 ``lane_ref_out``（本帧被接受的那条参考），**不是**
+    ``out.lane_left`` / ``out.lane_right``——后者在 ``tick`` 里要更靠后
+    才赋值（``lane_ref_out.boundaries`` 那段），在这里读它拿到的是
+    上一帧的几何，或首帧的 None。gap 是"车身到漆线"的距离，必须量在
+    本帧实际接受的几何上。
+
+    横向值在**车体系近场**里算（``_body_lateral_m``）。旧写法是世界 Y 的
+    标量差，只在 ``heading == 0`` 时等于车体横向。
+
+    **调用时机是被测对象的一部分。** 它读 ``out.meta`` 里的两个键——
+    ``line_evidence_age_s``（``semantic_to_meta`` 写）和
+    ``lane_ref_support``（T03 支持度块写）——所以必须在两者都写完之后
+    调用。``out`` 每个 tick 新建，提前调用读到的永远是 ``None``：
+    ``evidence_interval`` 会因此一律报 "UNKNOWN"，而它本来要做的
+    "证据陈旧就降级"那条分支永远不执行（阶段 21 的调用点就早了一步，
+    且早于任一写入）。
+
+    缺陷（UNKNOWN）显式发布；这里不除以接近零的接近速度。
+    """
+    from beamng_autopilot.lane.lateral_risk import lateral_risk
+    from beamng_autopilot.obstacle_risk import RISK_BRAKE_DECEL_MPS2
+
+    _sup = out.meta.get("lane_ref_support")
+    _sh = out.meta.get("lane_shadow") or {}
+    _risk = lateral_risk(
+        body_half_width_m=float(geometry.FOOTPRINT_HALF_WIDTH_M),
+        lat_left_m=_body_lateral_m(lane_ref_out.left, pos, heading),
+        lat_right_m=_body_lateral_m(lane_ref_out.right, pos, heading),
+        e_m=_sh.get("e_m"), e_dot_mps=_sh.get("e_dot_mps"),
+        speed_mps=float(getattr(st, "speed", 0.0) or 0.0),
+        latency_s=float(getattr(stack, "risk_latency_s", 0.35)),
+        a_min_mps2=float(getattr(stack, "a_min_mps2",
+                                 RISK_BRAKE_DECEL_MPS2)),
+        evidence_age_s=out.meta.get("line_evidence_age_s"),
+        history_only_frac=(_sup.get("history_only_frac")
+                           if isinstance(_sup, dict) else None))
+    out.meta["lateral_risk"] = _risk.as_dict()
+
+
 def _publish_lane_reference(out, lane_ref_out) -> None:
     """把选源结果发布进 tick 输出：meta + 几何身份 + 三个证据位。
 
@@ -689,7 +800,8 @@ class FSDStack:
                  lane_mode: str = "map",
                  strict_sensor: bool = False,
                  corridor_fallback: bool = False,
-                 paved_fallback: bool = False):
+                 paved_fallback: bool = False,
+                 cam_dx_off: float = 0.0):
         self.conn = conn
         # Pairing-free strict-mode lane fallback (bev corridor right edge
         # + half a lane, width-gated).  Default OFF: it changes which
@@ -720,7 +832,8 @@ class FSDStack:
         self.lane_envelope: SensorLaneEnvelope | None = None
 
         ring, self.mode = build_camera_ring_provider(
-            conn, mode, cam_w, cam_h, roles=ring_roles)
+            conn, mode, cam_w, cam_h, roles=ring_roles,
+            cam_dx_off=cam_dx_off)
         self.ring = ring
         if self.ring is None:
             self.mode = "steam-front"    # front camera only available
@@ -856,6 +969,7 @@ class FSDStack:
         rng = None
         ran_ms = None
         _adopted = _submitted = _scanned = _deferred = _forced = False
+        _first_sample = False
         result = runner.poll()
         if result is not None:
             if result.ok:
@@ -880,7 +994,24 @@ class FSDStack:
             # its bound either (the same rule the synchronous path and the
             # every-n throttle obey).
             _forced = _keepalive_expired("range", _age)
-            if (budget is not None and (time.time() - tick_t0) > budget
+            _no_cache = getattr(self, "_last_range", None) is None
+            if _no_cache:
+                # FIRST sample: there is nothing to serve while a worker
+                # runs, and the caller raises on a None sample, so the
+                # initial fetch+cluster is taken synchronously here.
+                # ``providers.scan`` IS ``process(fetch(...))`` - the same
+                # work on this thread, not a second acquisition - which is
+                # why this is a fallback and not a duplicate read.
+                _t_scan = time.perf_counter()
+                _scan_started_t = time.time()
+                rng = self.range_prov.scan(pos)
+                ran_ms = round(
+                    (time.perf_counter() - _t_scan) * 1000.0, 1)
+                self._last_range = rng
+                self._last_range_t = _scan_started_t
+                _scanned = True
+                _first_sample = True
+            elif (budget is not None and (time.time() - tick_t0) > budget
                     and not _forced):
                 # over budget this tick: keep the compensated cache, fetch
                 # on the next affordable tick (same rule as the sync path)
@@ -916,6 +1047,8 @@ class FSDStack:
             state = "async_adopted"
         elif _submitted:
             state = "async_submitted"
+        elif _first_sample:
+            state = "first_sample"
         elif _scanned:
             state = "scanned_fallback"
         elif _deferred:
@@ -928,6 +1061,625 @@ class FSDStack:
                 if getattr(self, "_last_range", None) is not None else None)
         return rng, error, {"state": state, "age_s": _age,
                             "compute_ms": ran_ms}
+
+    # ------------------------------------------------------------------
+    def _perceive_heads(self, *, snap, out, pos, heading, _ground_z,
+                        _rotation, _tick_cost0, _budget, _budget_skips,
+                        _sched, _times, _tw, _perception_ms, _res_seq,
+                        _result_trace, _new_heads, _source_t):
+        """Run the ring's HydraNet heads and publish their outputs.
+
+        Phase 1 of :meth:`tick`, from the acquired ring to the BEV grid.
+        The containers (``out``, ``_sched``, ``_times``,
+        ``_perception_ms``, ``_res_seq``, ``_result_trace``,
+        ``_new_heads``) are mutated in place, so they are inputs only;
+        the lap timer ``_tw`` is the one scalar this phase advances.
+        """
+        _heads_t0 = time.perf_counter()
+        role = "front_main" if "front_main" in snap \
+            else next(iter(snap))
+        frame, cam = snap[role]
+        out.frame = frame
+        out.cam = cam
+        ctx = FrameContext(
+            frame_rgb=frame, cam=cam, pos=pos, heading=heading,
+            # the road plane, not the ego-origin plane (T05)
+            ground_z=float(_ground_z),
+            rotation=_rotation,
+            role=role, timestamp=float(_tick_cost0),
+            # Per-camera frame counter: the evidence layer keys its
+            # votes on (source, capture) so a reprocessed frame cannot
+            # add a vote (plan §3.2/T03).
+            seq=int(getattr(self, "_tick_num", 0)))
+        heads: dict = {}
+        head_ages: dict[str, float] = {}
+        _tick_num = int(getattr(self, '_tick_num', 0))
+        _phase = getattr(self, '_head_phase', None)
+        if _phase is None:
+            _phase = {}
+            self._head_phase = _phase
+        _retry = getattr(self, '_head_retry', None)
+        if _retry is None:
+            _retry = set()
+            self._head_retry = _retry
+        _last = getattr(self, '_last_heads', None)
+        if _last is None:
+            _last = {}
+            self._last_heads = _last
+        _head_stamps = getattr(self, "_head_timestamps", None)
+        if _head_stamps is None:
+            _head_stamps = {}
+            self._head_timestamps = _head_stamps
+        for _name, _head in self.hydra._heads.items():
+            if _name == "topology":
+                # The topology head needs the PAIRED sensor lane,
+                # which only exists after perception fusion - it runs
+                # once at end-of-tick with the real LaneFrame.
+                # Running it here always feeds sensor_lane=None
+                # (has_lane=False) and wastes a lane-graph build.
+                continue
+            if _name == "semantic":
+                _n = int(getattr(self, 'semantic_every_n', 1))
+            elif _name == "object":
+                _n = int(getattr(self, 'object_every_n', 1))
+            else:
+                _n = 1
+            _n = max(1, _n)
+            _due = ((_tick_num + int(_phase.get(_name, 0))) % _n == 0
+                    or _name in _retry)
+            # The head's own output age BEFORE this tick's decision:
+            # the keep-alive floor and the deferral telemetry are both
+            # about what we would serve, not about what we just ran.
+            _stamp_now = _head_stamps.get(_name)
+            _age_now = (None if _stamp_now is None
+                        else max(0.0, time.time() - float(_stamp_now)))
+            # When this head became a candidate for this tick.  All the
+            # contract times use time.time(), matching command traces;
+            # only the separate duration counters are monotonic.
+            _eligible_t = time.time()
+            if not _due:
+                _pub = _eligible_t
+                if _last.get(_name) is not None:
+                    heads[_name] = _last[_name]
+                    _stamp = _head_stamps.get(
+                        _name, _tick_cost0)
+                    head_ages[_name] = max(0.0, time.time() - _stamp)
+                _sched[_name] = sched_record(
+                    _name, "not_due", source_seq=_tick_num,
+                    result_seq=_res_seq.get(_name),
+                    eligible_t=_pub, source_t=_source_t, age_s=_age_now,
+                    reason=f"every_n={_n}", publish_t=_pub)
+                continue
+            # Tick time-budget governor (smoothness): when a heavy
+            # head is due but this tick has already consumed its time
+            # budget, defer it and serve the last cached output.  The
+            # head stays due (`_head_retry`) and runs on the first
+            # later tick the budget allows, so a semantic + YOLO +
+            # fresh-LiDAR collision can never freeze the control loop
+            # ("stutter every few frames, car barely moves").
+            #
+            # STRICT exception: the semantic lane is the lateral
+            # safety input, and serving a stale one reads as "stale
+            # sensor" -> minimal-risk stop (live base_emergency run:
+            # 9 stall frames, "tick budget: 19 frames deferred 35
+            # heavy heads").  In strict sensor mode the semantic head
+            # is never deferred - the tick overruns its budget
+            # instead, and the drive loop's own stale-control guard
+            # owns the overly-long-tick case.  YOLO still defers.
+            if _async_allowed(
+                    _name,
+                    strict=bool(getattr(self, "strict_sensor", False))):
+                # Heavy head in the background (plan A4): submit the
+                # current frame and serve the newest AVAILABLE output
+                # this tick - the tick never waits for the head, so a
+                # slow UNet/YOLO costs freshness, not control cadence.
+                # Only pure-CPU heads may go async: anything touching
+                # the BeamNGpy connection stays on this thread.
+                _workers = getattr(self, "_head_workers", None)
+                if _workers is None:
+                    _workers = {}
+                    self._head_workers = _workers
+                _async_set = getattr(self, "_head_async", None)
+                if _async_set is None:
+                    _async_set = set()
+                    self._head_async = _async_set
+                _runner = _workers.get(_name)
+                if _runner is None:
+                    _runner = LatestJobRunner(
+                        _name, timeout_s=ASYNC_HEAD_TIMEOUT_S)
+                    _workers[_name] = _runner
+                    _async_set.add(_name)
+                _frames = getattr(self, "_head_job_frame_t", None)
+                if _frames is None:
+                    _frames = {}
+                    self._head_job_frame_t = _frames
+                _job_maps = getattr(self, "_head_job_traces", None)
+                if _job_maps is None:
+                    _job_maps = {}
+                    self._head_job_traces = _job_maps
+                _jobs = _job_maps.setdefault(_name, {})
+                _poll_t0 = time.perf_counter()
+                _res = _runner.poll() if _due or _runner.busy else None
+                _perception_ms["heads_async_poll"] = (
+                    (_perception_ms["heads_async_poll"] or 0.0)
+                    + (time.perf_counter() - _poll_t0) * 1000.0)
+                _job = (_jobs.pop(_res.token, {})
+                        if _res is not None else {})
+                _finish_t = _job.get("finish_t")
+                _ran_ms = None
+                if _res is not None and _res.ok:
+                    heads[_name] = _res.value
+                    _last[_name] = _res.value
+                    _retry.discard(_name)
+                    # a NEW result entered the cache: bump its version
+                    _res_seq[_name] = _res_seq.get(_name, 0) + 1
+                    # the output's age starts at the frame that
+                    # produced it, not at this tick
+                    _head_stamps[_name] = float(
+                        _job.get("frame_t", _frames.get(_name, _tick_cost0)))
+                    _result_trace[_name] = {
+                        key: _job.get(key) for key in (
+                            "source_seq", "source_t", "eligible_t",
+                            "dispatch_t", "finish_t")}
+                    _result_trace[_name]["publish_t"] = time.time()
+                    _new_heads.add(_name)
+                    _ran_ms = round(float(_res.duration_s) * 1000.0, 1)
+                if _name not in heads and _last.get(_name) is not None:
+                    heads[_name] = _last[_name]
+                if _res is not None and not _res.ok:
+                    self.hydra.errors[_name] = str(_res.error)
+                _stamp = _head_stamps.get(_name)
+                head_ages[_name] = (
+                    float("inf") if _stamp is None
+                    else max(0.0, time.time() - float(_stamp)))
+                _dispatch_t = None
+                if _due and not _runner.busy:
+                    _dispatch_t = time.time()
+                    _job_trace = {
+                        "source_seq": _tick_num, "source_t": _source_t,
+                        "eligible_t": _eligible_t,
+                        "dispatch_t": _dispatch_t, "finish_t": None,
+                        "frame_t": float(_tick_cost0)}
+                    _submit_t0 = time.perf_counter()
+                    _token = _runner.submit(_run_head_job, _head, ctx,
+                                            _job_trace)
+                    _perception_ms["heads_async_dispatch"] = (
+                        (_perception_ms["heads_async_dispatch"] or 0.0)
+                        + (time.perf_counter() - _submit_t0) * 1000.0)
+                    _jobs[_token] = _job_trace
+                    # At most one unread result plus one running job.
+                    for _old_token in sorted(_jobs)[:-2]:
+                        del _jobs[_old_token]
+                    _frames[_name] = float(_tick_cost0)
+                if _res is not None and not _res.ok:
+                    # The failed job and the newly submitted job are
+                    # different attempts; keep the failure's own clock.
+                    _dispatch_t = _job.get("dispatch_t")
+                # An async head has four distinct "did not run this
+                # tick" meanings and only the runner knows which one
+                # applies: failed, still in flight, just submitted, or
+                # idle with no output at all.
+                _pub_t = time.time()
+                if _res is not None and not _res.ok:
+                    _sched[_name] = sched_record(
+                        _name, "async_failed", source_seq=_job.get("source_seq"),
+                        result_seq=_res_seq.get(_name),
+                        eligible_t=_eligible_t, source_t=_job.get("source_t"),
+                        age_s=_age_now,
+                        compute_ms=_ran_ms, reason=str(_res.error),
+                        dispatch_t=_dispatch_t, finish_t=_finish_t)
+                elif _res is not None and _res.ok:
+                    _sched[_name] = sched_record(
+                        _name, "async_adopted", source_seq=_tick_num,
+                        result_seq=_res_seq.get(_name),
+                        eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
+                        compute_ms=_ran_ms, dispatch_t=_dispatch_t,
+                        finish_t=_finish_t, publish_t=_pub_t)
+                elif _runner.busy:
+                    _sched[_name] = sched_record(
+                        _name, "async_in_flight", source_seq=_tick_num,
+                        result_seq=_res_seq.get(_name),
+                        eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
+                        reason=(f"in_flight_s={_runner.in_flight_s():.2f}"),
+                        dispatch_t=_dispatch_t)
+                elif _due:
+                    _sched[_name] = sched_record(
+                        _name, "async_submitted", source_seq=_tick_num,
+                        result_seq=_res_seq.get(_name),
+                        eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
+                        dispatch_t=_dispatch_t)
+                else:
+                    _sched[_name] = sched_record(
+                        _name, "async_idle_no_output",
+                        source_seq=_tick_num,
+                        result_seq=_res_seq.get(_name),
+                        eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
+                        reason="no result and not due")
+                continue
+            _elapsed_now = time.time() - _tick_cost0
+            # "Starved, not deferred": the tick is over budget and the
+            # head is due, so only the keep-alive floor can let it run
+            # - record it as a forced refresh, not as a plain run.
+            _keepalive_forced = (
+                _budget is not None
+                and _elapsed_now > float(_budget)
+                and _n > 1
+                and _keepalive_expired(_name, _age_now))
+            if _budget_defers(
+                    _name, strict=bool(getattr(self, "strict_sensor",
+                                               False)),
+                    every_n=_n, budget=_budget,
+                    elapsed=_elapsed_now, age_s=_age_now):
+                if _last.get(_name) is not None:
+                    heads[_name] = _last[_name]
+                    _stamp = _head_stamps.get(
+                        _name, _tick_cost0)
+                    head_ages[_name] = max(0.0, time.time() - _stamp)
+                _retry.add(_name)
+                _budget_skips.append(_name)
+                _sched[_name] = sched_record(
+                    _name, "budget_deferred", source_seq=_tick_num,
+                    result_seq=_res_seq.get(_name),
+                    eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
+                    reason=(f"tick {_elapsed_now:.2f}s > budget "
+                            f"{float(_budget):.2f}s"),
+                    # the cached result is what gets published
+                    publish_t=time.time())
+                continue
+            _dispatch_t = None
+            try:
+                _t_run = time.perf_counter()
+                _dispatch_t = time.time()
+                out_head = _head.run(ctx)
+                _finish_t = time.time()
+                _head_ms = round(
+                    (time.perf_counter() - _t_run) * 1000.0, 1)
+                heads[_name] = out_head
+                _last[_name] = out_head
+                _head_stamps[_name] = time.time()
+                head_ages[_name] = 0.0
+                _retry.discard(_name)
+                _res_seq[_name] = _res_seq.get(_name, 0) + 1
+                _result_trace[_name] = {
+                    "source_seq": _tick_num, "source_t": _source_t,
+                    "eligible_t": _eligible_t,
+                    "dispatch_t": _dispatch_t, "finish_t": _finish_t,
+                    "publish_t": time.time()}
+                _new_heads.add(_name)
+                _sched[_name] = sched_record(
+                    _name,
+                    "keepalive_forced" if _keepalive_forced else "ran",
+                    source_seq=_tick_num,
+                    result_seq=_res_seq.get(_name),
+                    eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
+                    compute_ms=_head_ms, dispatch_t=_dispatch_t,
+                    finish_t=_finish_t, publish_t=time.time())
+            except Exception as _exc:
+                self.hydra.errors[_name] = str(_exc)
+                # finish_t IS set: the work ended, it just failed, so
+                # the stage is "finished but not published" - not
+                # "in flight", which would look like it is still coming.
+                _sched[_name] = sched_record(
+                    _name, "error", source_seq=_tick_num,
+                    result_seq=_res_seq.get(_name),
+                    eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
+                    reason=str(_exc), dispatch_t=_dispatch_t,
+                    finish_t=time.time())
+            finally:
+                _perception_ms["heads_sync"] = (
+                    (_perception_ms["heads_sync"] or 0.0)
+                    + (time.perf_counter() - _t_run) * 1000.0)
+        self._tick_num = _tick_num + 1
+        # Keep scheduling attempts distinct from the evidence actually
+        # served: a new submission must not relabel an older result.
+        for _name, _record in _sched.items():
+            _record["attempt_source_seq"] = _record.get("source_seq")
+            _record["attempt_source_t"] = _record.get("source_t")
+            _record["attempt_eligible_t"] = _record.get("eligible_t")
+            _record["attempt_dispatch_t"] = _record.get("dispatch_t")
+            _record["attempt_finish_t"] = _record.get("finish_t")
+            _record["result_available"] = _name in heads
+            if _name in heads:
+                _trace = _result_trace.get(_name, {})
+                for _key in ("source_seq", "source_t", "eligible_t",
+                             "dispatch_t", "finish_t", "publish_t"):
+                    _record[_key] = _trace.get(_key)
+            else:
+                _record["result_seq"] = None
+        _perception_ms["heads"] = (
+            time.perf_counter() - _heads_t0) * 1000.0
+        if "semantic" in _new_heads:
+            _sem_meta = getattr(heads.get("semantic"), "meta", {}) or {}
+            for _key in ("semantic_ms", "segmentation_ms"):
+                if isinstance(_sem_meta.get(_key), dict):
+                    out.meta[_key] = _sem_meta[_key]
+        # Every registered head gets an explicit age.  A missing output
+        # is not silently "fresh": without a previous result it is
+        # represented as +inf and SafetyMonitor can fail closed.
+        for _name in self.hydra._heads:
+            if _name not in head_ages:
+                _stamp = _head_stamps.get(_name)
+                head_ages[_name] = (max(0.0, time.time() - _stamp)
+                                    if _stamp is not None else float("inf"))
+        out.head_outputs = heads
+        out.meta["head_age_s"] = {
+            k: round(float(v), 3) if np.isfinite(v) else None
+            for k, v in head_ages.items()}
+        # Per-head scheduler record: WHY each head did not run, not
+        # only how old its output is.  Ages are rounded like the rest
+        # of the telemetry so the frames stay small.
+        if _sched:
+            out.meta["head_sched"] = {
+                k: {**v,
+                    "age_s": (None if v.get("age_s") is None
+                              else round(float(v["age_s"]), 3))}
+                for k, v in _sched.items()}
+        out.meta["object_head"] = int("object" in self.hydra._heads)
+        _async = getattr(self, "_head_async", None)
+        if _async:
+            out.meta["head_async"] = sorted(_async)
+            out.meta["head_worker"] = {
+                _n: _r.digest()
+                for _n, _r in getattr(self, "_head_workers", {}).items()
+                if _n in _async}
+        # WHICH head threw, in words.  ``head_age_s`` above says a head
+        # stopped refreshing; the exception that stopped it is kept on
+        # ``hydra.errors`` (dropped again the moment the head succeeds)
+        # and was never published - the 2026-09-20 town runs show the
+        # object head's age climbing to 113 s with no way to tell a
+        # crashed head from a merely slow one.  Sticky by design: it is
+        # the LAST error per head, not "an error happened this tick".
+        _head_errs = dict(getattr(self.hydra, "errors", None) or {})
+        if _head_errs:
+            out.meta["head_errors"] = _head_errs
+        _times['ring'] = round((time.time() - _tw) * 1000.0, 1)
+        _tw = time.time()
+        return _tw
+
+    # ------------------------------------------------------------------
+    def _build_bev(self, *, out, snap, grid, pos, heading, _ground_z,
+                   _budget, _budget_skips, _tick_cost0):
+        """Build the occupancy grid and fuse the range/camera evidence.
+
+        Phase 2 of :meth:`tick`.  ``grid`` and ``out`` are mutated in
+        place; the returned range sample is the one value later phases
+        read dynamically through ``locals().get("rng")``, so it must
+        stay bound in the caller.
+        """
+        semantic = out.head_outputs.get("semantic")
+        if semantic is not None and "road" in semantic.masks \
+                and "front_main" in snap:
+            project_road_mask_to_grid(
+                grid, semantic.masks["road"],
+                snap["front_main"][1], pos, heading, step=4,
+                ground_z=float(_ground_z))
+        # --- near-field drivable evidence (P1-1) --------------------
+        # ``semantic`` is bound inside the guard above and does not
+        # exist when the ring returned nothing; read it here instead.
+        _nf = nearfield_step(self, out, snap,
+                             out.head_outputs.get("semantic"), grid, pos,
+                             heading, int(getattr(self, "_tick_num", 0)))
+        if _nf:
+            out.meta.update(_nf)
+        # What the planner actually sees in the band that stalls it:
+        # reported every tick, in every mode (including ``off``), so the
+        # A/B compares the same measurement.
+        out.meta["nearfield_cov"] = nearfield_coverage(
+            grid, pos, heading, ahead_m=NEARFIELD_BAND_AHEAD_M)
+        try:
+            # getattr defaults keep __new__-built test stubs
+            # (no __init__) working: they always scan.
+            if ASYNC_RANGE_ENABLED and bool(
+                    getattr(self.range_prov, "range_split", False)):
+                # LiDAR decoupling (plan A4): the provider declared the
+                # fetch/process split, so the clustering runs off this
+                # thread and the tick serves the compensated cache in
+                # the meantime; a slow cloud costs freshness (bounded
+                # by STALE_RANGE_S / RANGE_REUSE_MAX_DT_S), not the
+                # control cadence.
+                rng, _range_err, _range_state = self._range_async_step(
+                    pos, _budget, _tick_cost0, _budget_skips)
+                if _range_err:
+                    out.errors["range"] = _range_err
+                out.meta["range_async"] = 1
+                out.meta["range_sched"] = _range_state
+                _rworker = getattr(self, "_range_worker", None)
+                if _rworker is not None:
+                    # The same health summary the async heads publish:
+                    # from ``range_age_s`` alone a WEDGED clustering
+                    # worker (busy=1, in_flight_s still growing, no new
+                    # submit) is indistinguishable from a healthy-but-
+                    # slow one - and range age is what trips the stale
+                    # verdict.
+                    out.meta["range_worker"] = _rworker.digest()
+            elif getattr(self, '_range_skip', 0) <= 0:
+                _has_prev = getattr(self, '_last_range', None) is not None
+                _r_age = ((time.time()
+                           - float(getattr(self, '_last_range_t', 0.0)))
+                          if _has_prev else None)
+                # Keep-alive floor: the budget may only reuse the scan
+                # while it is still inside its bound.  Past it the
+                # modality is STARVED, not deferred, and the scan runs
+                # whatever the budget says - this is the rule whose
+                # absence deferred range on 151/151 and 120/120 frames
+                # of the 2026-09-20 town runs.
+                # Same decision as before, but named and testable: the
+                # inline version could only be exercised by driving town.
+                _r_elapsed = time.time() - _tick_cost0
+                _action, _state = range_schedule(
+                    budget=_budget, elapsed=_r_elapsed,
+                    age_s=_r_age, has_prev=_has_prev,
+                    keepalive_s=_keepalive_s("range"))
+                if _action == "defer":
+                    rng = compensate_range_motion(
+                        self._last_range, _r_age)
+                    _budget_skips.append("range")
+                    out.meta["range_sched"] = {
+                        "state": _state, "age_s": _r_age,
+                        "compute_ms": None}
+                else:
+                    _t_scan = time.perf_counter()
+                    _scan_started_t = time.time()
+                    rng = self.range_prov.scan(pos)
+                    _scan_ms = round(
+                        (time.perf_counter() - _t_scan) * 1000.0, 1)
+                    self._last_range = rng
+                    self._last_range_t = _scan_started_t
+                    self._range_skip = max(
+                        0, int(getattr(self, 'range_every_n', 1)) - 1)
+                    out.meta["range_sched"] = {
+                        "state": _state, "age_s": _r_age,
+                        "compute_ms": _scan_ms}
+            else:
+                _dt = (time.time()
+                       - float(getattr(self, '_last_range_t', 0.0)))
+                if _keepalive_expired("range", _dt):
+                    # The every-n throttle may not push the safety scan
+                    # past its bound either: that reuse is exactly the
+                    # shape that produced 4-6 s range age before
+                    # range_every_n was forced to 1 in strict mode, and
+                    # fixing the throttle alone only handed the
+                    # starvation to the budget gate.
+                    _t_scan = time.perf_counter()
+                    _scan_started_t = time.time()
+                    rng = self.range_prov.scan(pos)
+                    _scan_ms = round(
+                        (time.perf_counter() - _t_scan) * 1000.0, 1)
+                    self._last_range = rng
+                    self._last_range_t = _scan_started_t
+                    self._range_skip = max(
+                        0, int(getattr(self, 'range_every_n', 1)) - 1)
+                    out.meta["range_sched"] = {
+                        "state": "keepalive_forced", "age_s": _dt,
+                        "compute_ms": _scan_ms}
+                else:
+                    self._range_skip -= 1
+                    rng = compensate_range_motion(
+                        getattr(self, '_last_range', None), _dt)
+                    out.meta["range_sched"] = {
+                        "state": "every_n_reuse", "age_s": _dt,
+                        "compute_ms": None}
+            if rng is None:
+                raise RuntimeError("no range sample")
+            out.meta["range_timing"] = dict(getattr(rng, "meta", {}) or {})
+            out.meta["range_age_basis"] = "poll_start_proxy"
+            out.ray_hits = list(getattr(rng, "ray_hits", []) or [])
+            out.forward_clearance = forward_clearance_m(
+                out.ray_hits, pos,
+                np.array([math.cos(heading), math.sin(heading)]),
+                half_width=float(getattr(self, "ego_half_width",
+                                         CORRIDOR_HALF_WIDTH_M)))
+            out.meta["fwd_clearance"] = round(
+                float(out.forward_clearance), 3)
+            # Fuse only the CLUSTERED obstacle boxes (walls, vehicles,
+            # poles) into the BEV.  The raw ray hits are ignored for
+            # the obstacle layer: in a tree-lined town road dozens of
+            # ground/foliage reflections land inside the drivable lane,
+            # push the cell occupancy past 0.6 and the temporal fusion
+            # then re-derives obstacle=(bev>=0.6), turning the whole
+            # road ahead "occupied" and making every FSD path graze an
+            # obstacle (town runs 2026-08-21 - 86% of the forward 4 m
+            # corridor was marked occupied).  Clustered boxes keep the
+            # real walls/vehicles, the drivable layer keeps the road.
+            fuse_obstacles_to_grid(grid, rng.obstacles)
+            out.meta["n_obstacles"] = len(rng.obstacles)
+            # Geometric obstacle identity (tree / guardrail / wall):
+            # per-class counts + nearest distance, refreshed on every
+            # fresh scan and cached between scans so every tick's
+            # telemetry carries the last-known read.
+            from beamng_autopilot.perception import obstacle_class_counts
+            self._cls_counts, self._cls_nearest = obstacle_class_counts(
+                rng.obstacles, pos)
+        except Exception as exc:
+            out.errors["range"] = str(exc)
+        # YOLO object head: fuse detected vehicles/pedestrians into
+        # the same vector space as the LiDAR clusters (the head may
+        # be throttled by object_every_n; its world-space obstacles
+        # are re-projected on the next fresh run).
+        obj = out.head_outputs.get("object")
+        if obj is not None:
+            try:
+                _obs = getattr(obj, "obstacles", None) or []
+                if _obs:
+                    fuse_obstacles_to_grid(grid, _obs)
+                out.meta["n_object_obstacles"] = len(_obs)
+            except Exception as exc:
+                out.errors["object"] = str(exc)
+        # Multi-camera BEV feature map (the FSD vector-space channel
+        # stack).  The semantic road / lane masks are back-projected
+        # into ego space and accumulated per channel together with the
+        # LiDAR + YOLO obstacle points, so the stack keeps a persistent
+        # fused feature map (later the learning input) instead of only
+        # the transient occupancy grid.
+        try:
+            # The feature map is a per-tick ego snapshot, not a
+            # persistent world map: semantic points and detections are
+            # already in the CURRENT ego frame, so reusing the old
+            # raster would leave ghosts behind as the car moves.
+            fmap = BEVFeatureMap(
+                n=int(getattr(self, "grid_n", 60)),
+                res=float(getattr(self, "grid_res", 0.5)))
+            self.fmap = fmap
+            _gnd = float(pos[2]) if len(pos) > 2 else 0.0
+            _role0 = "front_main" if "front_main" in snap \
+                else (next(iter(snap)) if snap else None)
+            if semantic is not None and _role0 is not None:
+                if "road" in semantic.masks:
+                    _pts = project_mask_to_ego(
+                        semantic.masks["road"], snap[_role0][1], pos,
+                        heading, ground_z=_gnd, channel="drivable",
+                        step=8, max_ahead_m=40.0)
+                    for _p in _pts:
+                        fmap.accumulate(CameraFeature(
+                            _role0, "drivable", _p, confidence=0.7))
+                if "line" in semantic.masks:
+                    _pts = project_mask_to_ego(
+                        semantic.masks["line"], snap[_role0][1], pos,
+                        heading, ground_z=_gnd, channel="lane",
+                        step=8, max_ahead_m=40.0)
+                    for _p in _pts:
+                        fmap.accumulate(CameraFeature(
+                            _role0, "lane", _p, confidence=0.75))
+            # Traffic-signal head -> "sign" channel: a confidently
+            # detected lamp is stamped along its pixel bearing so the
+            # vector space carries "traffic control ahead" instead of
+            # a dead (never-written) channel.
+            _sig = out.head_outputs.get("traffic")
+            if _sig is not None and _role0 is not None:
+                _smeta = getattr(_sig, "meta", {}) or {}
+                _sst = str(_smeta.get("signal_state") or "none")
+                _scf = float(_smeta.get("signal_conf", 0.0) or 0.0)
+                _spx = _smeta.get("signal_px")
+                if (_sst in ("red", "yellow", "green")
+                        and _scf >= SIGN_MIN_CONF
+                        and _spx is not None):
+                    stamp_signal_bearing(
+                        fmap, snap[_role0][1], _spx,
+                        confidence=0.5 + 0.5 * _scf)
+            _obs_pts: list[tuple[float, float, float]] = []
+            _rng = locals().get("rng", None)
+            _obs_pts.extend(
+                (float(_o.x), float(_o.y), 0.0)
+                for _o in (getattr(_rng, "obstacles", None) or []))
+            if obj is not None:
+                _obs_pts.extend(
+                    (float(_o.x), float(_o.y), 0.0)
+                    for _o in (getattr(obj, "obstacles", None) or []))
+            if _obs_pts:
+                # obstacle detections are WORLD coordinates; fmap points
+                # are EGO coordinates.  Transform once before stamping
+                # so nonzero origin/heading cannot move a wall to a
+                # fictitious cell (canonical BEV contract).
+                _ego_obs = world_points_to_ego(
+                    np.asarray(_obs_pts, dtype=float).reshape(-1, 3),
+                    pos, heading)
+                fmap.accumulate(CameraFeature(
+                    "sensor_fusion", "obstacle", _ego_obs,
+                    confidence=0.85))
+            out.feature_map = fmap
+        except Exception as exc:
+            out.errors["bev_fusion"] = str(exc)
+        return rng
 
     # ------------------------------------------------------------------
     def tick(self, st=None, route_ref: np.ndarray | None = None,
@@ -996,604 +1748,24 @@ class FSDStack:
         # acquisition-return boundary, not a claim about sensor capture time.
         _source_t = time.time()
         if snap:
-            _heads_t0 = time.perf_counter()
-            role = "front_main" if "front_main" in snap \
-                else next(iter(snap))
-            frame, cam = snap[role]
-            out.frame = frame
-            out.cam = cam
-            ctx = FrameContext(
-                frame_rgb=frame, cam=cam, pos=pos, heading=heading,
-                # the road plane, not the ego-origin plane (T05)
-                ground_z=float(_ground_z),
-                rotation=_rotation,
-                role=role, timestamp=float(_tick_cost0),
-                # Per-camera frame counter: the evidence layer keys its
-                # votes on (source, capture) so a reprocessed frame cannot
-                # add a vote (plan §3.2/T03).
-                seq=int(getattr(self, "_tick_num", 0)))
-            heads: dict = {}
-            head_ages: dict[str, float] = {}
-            _tick_num = int(getattr(self, '_tick_num', 0))
-            _phase = getattr(self, '_head_phase', None)
-            if _phase is None:
-                _phase = {}
-                self._head_phase = _phase
-            _retry = getattr(self, '_head_retry', None)
-            if _retry is None:
-                _retry = set()
-                self._head_retry = _retry
-            _last = getattr(self, '_last_heads', None)
-            if _last is None:
-                _last = {}
-                self._last_heads = _last
-            _head_stamps = getattr(self, "_head_timestamps", None)
-            if _head_stamps is None:
-                _head_stamps = {}
-                self._head_timestamps = _head_stamps
-            for _name, _head in self.hydra._heads.items():
-                if _name == "topology":
-                    # The topology head needs the PAIRED sensor lane,
-                    # which only exists after perception fusion - it runs
-                    # once at end-of-tick with the real LaneFrame.
-                    # Running it here always feeds sensor_lane=None
-                    # (has_lane=False) and wastes a lane-graph build.
-                    continue
-                if _name == "semantic":
-                    _n = int(getattr(self, 'semantic_every_n', 1))
-                elif _name == "object":
-                    _n = int(getattr(self, 'object_every_n', 1))
-                else:
-                    _n = 1
-                _n = max(1, _n)
-                _due = ((_tick_num + int(_phase.get(_name, 0))) % _n == 0
-                        or _name in _retry)
-                # The head's own output age BEFORE this tick's decision:
-                # the keep-alive floor and the deferral telemetry are both
-                # about what we would serve, not about what we just ran.
-                _stamp_now = _head_stamps.get(_name)
-                _age_now = (None if _stamp_now is None
-                            else max(0.0, time.time() - float(_stamp_now)))
-                # When this head became a candidate for this tick.  All the
-                # contract times use time.time(), matching command traces;
-                # only the separate duration counters are monotonic.
-                _eligible_t = time.time()
-                if not _due:
-                    _pub = _eligible_t
-                    if _last.get(_name) is not None:
-                        heads[_name] = _last[_name]
-                        _stamp = _head_stamps.get(
-                            _name, _tick_cost0)
-                        head_ages[_name] = max(0.0, time.time() - _stamp)
-                    _sched[_name] = sched_record(
-                        _name, "not_due", source_seq=_tick_num,
-                        result_seq=_res_seq.get(_name),
-                        eligible_t=_pub, source_t=_source_t, age_s=_age_now,
-                        reason=f"every_n={_n}", publish_t=_pub)
-                    continue
-                # Tick time-budget governor (smoothness): when a heavy
-                # head is due but this tick has already consumed its time
-                # budget, defer it and serve the last cached output.  The
-                # head stays due (`_head_retry`) and runs on the first
-                # later tick the budget allows, so a semantic + YOLO +
-                # fresh-LiDAR collision can never freeze the control loop
-                # ("stutter every few frames, car barely moves").
-                #
-                # STRICT exception: the semantic lane is the lateral
-                # safety input, and serving a stale one reads as "stale
-                # sensor" -> minimal-risk stop (live base_emergency run:
-                # 9 stall frames, "tick budget: 19 frames deferred 35
-                # heavy heads").  In strict sensor mode the semantic head
-                # is never deferred - the tick overruns its budget
-                # instead, and the drive loop's own stale-control guard
-                # owns the overly-long-tick case.  YOLO still defers.
-                if _async_allowed(
-                        _name,
-                        strict=bool(getattr(self, "strict_sensor", False))):
-                    # Heavy head in the background (plan A4): submit the
-                    # current frame and serve the newest AVAILABLE output
-                    # this tick - the tick never waits for the head, so a
-                    # slow UNet/YOLO costs freshness, not control cadence.
-                    # Only pure-CPU heads may go async: anything touching
-                    # the BeamNGpy connection stays on this thread.
-                    _workers = getattr(self, "_head_workers", None)
-                    if _workers is None:
-                        _workers = {}
-                        self._head_workers = _workers
-                    _async_set = getattr(self, "_head_async", None)
-                    if _async_set is None:
-                        _async_set = set()
-                        self._head_async = _async_set
-                    _runner = _workers.get(_name)
-                    if _runner is None:
-                        _runner = LatestJobRunner(
-                            _name, timeout_s=ASYNC_HEAD_TIMEOUT_S)
-                        _workers[_name] = _runner
-                        _async_set.add(_name)
-                    _frames = getattr(self, "_head_job_frame_t", None)
-                    if _frames is None:
-                        _frames = {}
-                        self._head_job_frame_t = _frames
-                    _job_maps = getattr(self, "_head_job_traces", None)
-                    if _job_maps is None:
-                        _job_maps = {}
-                        self._head_job_traces = _job_maps
-                    _jobs = _job_maps.setdefault(_name, {})
-                    _poll_t0 = time.perf_counter()
-                    _res = _runner.poll() if _due or _runner.busy else None
-                    _perception_ms["heads_async_poll"] = (
-                        (_perception_ms["heads_async_poll"] or 0.0)
-                        + (time.perf_counter() - _poll_t0) * 1000.0)
-                    _job = (_jobs.pop(_res.token, {})
-                            if _res is not None else {})
-                    _finish_t = _job.get("finish_t")
-                    _ran_ms = None
-                    if _res is not None and _res.ok:
-                        heads[_name] = _res.value
-                        _last[_name] = _res.value
-                        _retry.discard(_name)
-                        # a NEW result entered the cache: bump its version
-                        _res_seq[_name] = _res_seq.get(_name, 0) + 1
-                        # the output's age starts at the frame that
-                        # produced it, not at this tick
-                        _head_stamps[_name] = float(
-                            _job.get("frame_t", _frames.get(_name, _tick_cost0)))
-                        _result_trace[_name] = {
-                            key: _job.get(key) for key in (
-                                "source_seq", "source_t", "eligible_t",
-                                "dispatch_t", "finish_t")}
-                        _result_trace[_name]["publish_t"] = time.time()
-                        _new_heads.add(_name)
-                        _ran_ms = round(float(_res.duration_s) * 1000.0, 1)
-                    if _name not in heads and _last.get(_name) is not None:
-                        heads[_name] = _last[_name]
-                    if _res is not None and not _res.ok:
-                        self.hydra.errors[_name] = str(_res.error)
-                    _stamp = _head_stamps.get(_name)
-                    head_ages[_name] = (
-                        float("inf") if _stamp is None
-                        else max(0.0, time.time() - float(_stamp)))
-                    _dispatch_t = None
-                    if _due and not _runner.busy:
-                        _dispatch_t = time.time()
-                        _job_trace = {
-                            "source_seq": _tick_num, "source_t": _source_t,
-                            "eligible_t": _eligible_t,
-                            "dispatch_t": _dispatch_t, "finish_t": None,
-                            "frame_t": float(_tick_cost0)}
-                        _submit_t0 = time.perf_counter()
-                        _token = _runner.submit(_run_head_job, _head, ctx,
-                                                _job_trace)
-                        _perception_ms["heads_async_dispatch"] = (
-                            (_perception_ms["heads_async_dispatch"] or 0.0)
-                            + (time.perf_counter() - _submit_t0) * 1000.0)
-                        _jobs[_token] = _job_trace
-                        # At most one unread result plus one running job.
-                        for _old_token in sorted(_jobs)[:-2]:
-                            del _jobs[_old_token]
-                        _frames[_name] = float(_tick_cost0)
-                    if _res is not None and not _res.ok:
-                        # The failed job and the newly submitted job are
-                        # different attempts; keep the failure's own clock.
-                        _dispatch_t = _job.get("dispatch_t")
-                    # An async head has four distinct "did not run this
-                    # tick" meanings and only the runner knows which one
-                    # applies: failed, still in flight, just submitted, or
-                    # idle with no output at all.
-                    _pub_t = time.time()
-                    if _res is not None and not _res.ok:
-                        _sched[_name] = sched_record(
-                            _name, "async_failed", source_seq=_job.get("source_seq"),
-                            result_seq=_res_seq.get(_name),
-                            eligible_t=_eligible_t, source_t=_job.get("source_t"),
-                            age_s=_age_now,
-                            compute_ms=_ran_ms, reason=str(_res.error),
-                            dispatch_t=_dispatch_t, finish_t=_finish_t)
-                    elif _res is not None and _res.ok:
-                        _sched[_name] = sched_record(
-                            _name, "async_adopted", source_seq=_tick_num,
-                            result_seq=_res_seq.get(_name),
-                            eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
-                            compute_ms=_ran_ms, dispatch_t=_dispatch_t,
-                            finish_t=_finish_t, publish_t=_pub_t)
-                    elif _runner.busy:
-                        _sched[_name] = sched_record(
-                            _name, "async_in_flight", source_seq=_tick_num,
-                            result_seq=_res_seq.get(_name),
-                            eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
-                            reason=(f"in_flight_s={_runner.in_flight_s():.2f}"),
-                            dispatch_t=_dispatch_t)
-                    elif _due:
-                        _sched[_name] = sched_record(
-                            _name, "async_submitted", source_seq=_tick_num,
-                            result_seq=_res_seq.get(_name),
-                            eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
-                            dispatch_t=_dispatch_t)
-                    else:
-                        _sched[_name] = sched_record(
-                            _name, "async_idle_no_output",
-                            source_seq=_tick_num,
-                            result_seq=_res_seq.get(_name),
-                            eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
-                            reason="no result and not due")
-                    continue
-                _elapsed_now = time.time() - _tick_cost0
-                # "Starved, not deferred": the tick is over budget and the
-                # head is due, so only the keep-alive floor can let it run
-                # - record it as a forced refresh, not as a plain run.
-                _keepalive_forced = (
-                    _budget is not None
-                    and _elapsed_now > float(_budget)
-                    and _n > 1
-                    and _keepalive_expired(_name, _age_now))
-                if _budget_defers(
-                        _name, strict=bool(getattr(self, "strict_sensor",
-                                                   False)),
-                        every_n=_n, budget=_budget,
-                        elapsed=_elapsed_now, age_s=_age_now):
-                    if _last.get(_name) is not None:
-                        heads[_name] = _last[_name]
-                        _stamp = _head_stamps.get(
-                            _name, _tick_cost0)
-                        head_ages[_name] = max(0.0, time.time() - _stamp)
-                    _retry.add(_name)
-                    _budget_skips.append(_name)
-                    _sched[_name] = sched_record(
-                        _name, "budget_deferred", source_seq=_tick_num,
-                        result_seq=_res_seq.get(_name),
-                        eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
-                        reason=(f"tick {_elapsed_now:.2f}s > budget "
-                                f"{float(_budget):.2f}s"),
-                        # the cached result is what gets published
-                        publish_t=time.time())
-                    continue
-                _dispatch_t = None
-                try:
-                    _t_run = time.perf_counter()
-                    _dispatch_t = time.time()
-                    out_head = _head.run(ctx)
-                    _finish_t = time.time()
-                    _head_ms = round(
-                        (time.perf_counter() - _t_run) * 1000.0, 1)
-                    heads[_name] = out_head
-                    _last[_name] = out_head
-                    _head_stamps[_name] = time.time()
-                    head_ages[_name] = 0.0
-                    _retry.discard(_name)
-                    _res_seq[_name] = _res_seq.get(_name, 0) + 1
-                    _result_trace[_name] = {
-                        "source_seq": _tick_num, "source_t": _source_t,
-                        "eligible_t": _eligible_t,
-                        "dispatch_t": _dispatch_t, "finish_t": _finish_t,
-                        "publish_t": time.time()}
-                    _new_heads.add(_name)
-                    _sched[_name] = sched_record(
-                        _name,
-                        "keepalive_forced" if _keepalive_forced else "ran",
-                        source_seq=_tick_num,
-                        result_seq=_res_seq.get(_name),
-                        eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
-                        compute_ms=_head_ms, dispatch_t=_dispatch_t,
-                        finish_t=_finish_t, publish_t=time.time())
-                except Exception as _exc:
-                    self.hydra.errors[_name] = str(_exc)
-                    # finish_t IS set: the work ended, it just failed, so
-                    # the stage is "finished but not published" - not
-                    # "in flight", which would look like it is still coming.
-                    _sched[_name] = sched_record(
-                        _name, "error", source_seq=_tick_num,
-                        result_seq=_res_seq.get(_name),
-                        eligible_t=_eligible_t, source_t=_source_t, age_s=_age_now,
-                        reason=str(_exc), dispatch_t=_dispatch_t,
-                        finish_t=time.time())
-                finally:
-                    _perception_ms["heads_sync"] = (
-                        (_perception_ms["heads_sync"] or 0.0)
-                        + (time.perf_counter() - _t_run) * 1000.0)
-            self._tick_num = _tick_num + 1
-            # Keep scheduling attempts distinct from the evidence actually
-            # served: a new submission must not relabel an older result.
-            for _name, _record in _sched.items():
-                _record["attempt_source_seq"] = _record.get("source_seq")
-                _record["attempt_source_t"] = _record.get("source_t")
-                _record["attempt_eligible_t"] = _record.get("eligible_t")
-                _record["attempt_dispatch_t"] = _record.get("dispatch_t")
-                _record["attempt_finish_t"] = _record.get("finish_t")
-                _record["result_available"] = _name in heads
-                if _name in heads:
-                    _trace = _result_trace.get(_name, {})
-                    for _key in ("source_seq", "source_t", "eligible_t",
-                                 "dispatch_t", "finish_t", "publish_t"):
-                        _record[_key] = _trace.get(_key)
-                else:
-                    _record["result_seq"] = None
-            _perception_ms["heads"] = (
-                time.perf_counter() - _heads_t0) * 1000.0
-            if "semantic" in _new_heads:
-                _sem_meta = getattr(heads.get("semantic"), "meta", {}) or {}
-                for _key in ("semantic_ms", "segmentation_ms"):
-                    if isinstance(_sem_meta.get(_key), dict):
-                        out.meta[_key] = _sem_meta[_key]
-            # Every registered head gets an explicit age.  A missing output
-            # is not silently "fresh": without a previous result it is
-            # represented as +inf and SafetyMonitor can fail closed.
-            for _name in self.hydra._heads:
-                if _name not in head_ages:
-                    _stamp = _head_stamps.get(_name)
-                    head_ages[_name] = (max(0.0, time.time() - _stamp)
-                                        if _stamp is not None else float("inf"))
-            out.head_outputs = heads
-            out.meta["head_age_s"] = {
-                k: round(float(v), 3) if np.isfinite(v) else None
-                for k, v in head_ages.items()}
-            # Per-head scheduler record: WHY each head did not run, not
-            # only how old its output is.  Ages are rounded like the rest
-            # of the telemetry so the frames stay small.
-            if _sched:
-                out.meta["head_sched"] = {
-                    k: {**v,
-                        "age_s": (None if v.get("age_s") is None
-                                  else round(float(v["age_s"]), 3))}
-                    for k, v in _sched.items()}
-            out.meta["object_head"] = int("object" in self.hydra._heads)
-            _async = getattr(self, "_head_async", None)
-            if _async:
-                out.meta["head_async"] = sorted(_async)
-                out.meta["head_worker"] = {
-                    _n: _r.digest()
-                    for _n, _r in getattr(self, "_head_workers", {}).items()
-                    if _n in _async}
-            # WHICH head threw, in words.  ``head_age_s`` above says a head
-            # stopped refreshing; the exception that stopped it is kept on
-            # ``hydra.errors`` (dropped again the moment the head succeeds)
-            # and was never published - the 2026-09-20 town runs show the
-            # object head's age climbing to 113 s with no way to tell a
-            # crashed head from a merely slow one.  Sticky by design: it is
-            # the LAST error per head, not "an error happened this tick".
-            _head_errs = dict(getattr(self.hydra, "errors", None) or {})
-            if _head_errs:
-                out.meta["head_errors"] = _head_errs
-            _times['ring'] = round((time.time() - _tw) * 1000.0, 1)
-            _tw = time.time()
+            _tw = self._perceive_heads(
+                snap=snap, out=out, pos=pos, heading=heading,
+                _ground_z=_ground_z, _rotation=_rotation,
+                _tick_cost0=_tick_cost0, _budget=_budget,
+                _budget_skips=_budget_skips, _sched=_sched,
+                _times=_times, _tw=_tw, _perception_ms=_perception_ms,
+                _res_seq=_res_seq, _result_trace=_result_trace,
+                _new_heads=_new_heads, _source_t=_source_t)
 
         # --- 2) BEV vector space (occupancy grid) -----------------------
         grid = OccupancyGrid(self.grid_n, self.grid_n, self.grid_res,
                              origin=(float(pos[0]), float(pos[1])),
                              heading=heading)
         if include_bev:
-            semantic = out.head_outputs.get("semantic")
-            if semantic is not None and "road" in semantic.masks \
-                    and "front_main" in snap:
-                project_road_mask_to_grid(
-                    grid, semantic.masks["road"],
-                    snap["front_main"][1], pos, heading, step=4,
-                    ground_z=float(_ground_z))
-            # --- near-field drivable evidence (P1-1) --------------------
-            # ``semantic`` is bound inside the guard above and does not
-            # exist when the ring returned nothing; read it here instead.
-            _nf = nearfield_step(self, out, snap,
-                                 out.head_outputs.get("semantic"), grid, pos,
-                                 heading, int(getattr(self, "_tick_num", 0)))
-            if _nf:
-                out.meta.update(_nf)
-            # What the planner actually sees in the band that stalls it:
-            # reported every tick, in every mode (including ``off``), so the
-            # A/B compares the same measurement.
-            out.meta["nearfield_cov"] = nearfield_coverage(
-                grid, pos, heading, ahead_m=NEARFIELD_BAND_AHEAD_M)
-            try:
-                # getattr defaults keep __new__-built test stubs
-                # (no __init__) working: they always scan.
-                if ASYNC_HEADS_ENABLED and bool(
-                        getattr(self.range_prov, "range_split", False)):
-                    # LiDAR decoupling (plan A4): the provider declared the
-                    # fetch/process split, so the clustering runs off this
-                    # thread and the tick serves the compensated cache in
-                    # the meantime; a slow cloud costs freshness (bounded
-                    # by STALE_RANGE_S / RANGE_REUSE_MAX_DT_S), not the
-                    # control cadence.
-                    rng, _range_err, _range_state = self._range_async_step(
-                        pos, _budget, _tick_cost0, _budget_skips)
-                    if _range_err:
-                        out.errors["range"] = _range_err
-                    out.meta["range_async"] = 1
-                    out.meta["range_sched"] = _range_state
-                    _rworker = getattr(self, "_range_worker", None)
-                    if _rworker is not None:
-                        # The same health summary the async heads publish:
-                        # from ``range_age_s`` alone a WEDGED clustering
-                        # worker (busy=1, in_flight_s still growing, no new
-                        # submit) is indistinguishable from a healthy-but-
-                        # slow one - and range age is what trips the stale
-                        # verdict.
-                        out.meta["range_worker"] = _rworker.digest()
-                elif getattr(self, '_range_skip', 0) <= 0:
-                    _has_prev = getattr(self, '_last_range', None) is not None
-                    _r_age = ((time.time()
-                               - float(getattr(self, '_last_range_t', 0.0)))
-                              if _has_prev else None)
-                    # Keep-alive floor: the budget may only reuse the scan
-                    # while it is still inside its bound.  Past it the
-                    # modality is STARVED, not deferred, and the scan runs
-                    # whatever the budget says - this is the rule whose
-                    # absence deferred range on 151/151 and 120/120 frames
-                    # of the 2026-09-20 town runs.
-                    # Same decision as before, but named and testable: the
-                    # inline version could only be exercised by driving town.
-                    _r_elapsed = time.time() - _tick_cost0
-                    _action, _state = range_schedule(
-                        budget=_budget, elapsed=_r_elapsed,
-                        age_s=_r_age, has_prev=_has_prev,
-                        keepalive_s=_keepalive_s("range"))
-                    if _action == "defer":
-                        rng = compensate_range_motion(
-                            self._last_range, _r_age)
-                        _budget_skips.append("range")
-                        out.meta["range_sched"] = {
-                            "state": _state, "age_s": _r_age,
-                            "compute_ms": None}
-                    else:
-                        _t_scan = time.perf_counter()
-                        _scan_started_t = time.time()
-                        rng = self.range_prov.scan(pos)
-                        _scan_ms = round(
-                            (time.perf_counter() - _t_scan) * 1000.0, 1)
-                        self._last_range = rng
-                        self._last_range_t = _scan_started_t
-                        self._range_skip = max(
-                            0, int(getattr(self, 'range_every_n', 1)) - 1)
-                        out.meta["range_sched"] = {
-                            "state": _state, "age_s": _r_age,
-                            "compute_ms": _scan_ms}
-                else:
-                    _dt = (time.time()
-                           - float(getattr(self, '_last_range_t', 0.0)))
-                    if _keepalive_expired("range", _dt):
-                        # The every-n throttle may not push the safety scan
-                        # past its bound either: that reuse is exactly the
-                        # shape that produced 4-6 s range age before
-                        # range_every_n was forced to 1 in strict mode, and
-                        # fixing the throttle alone only handed the
-                        # starvation to the budget gate.
-                        _t_scan = time.perf_counter()
-                        _scan_started_t = time.time()
-                        rng = self.range_prov.scan(pos)
-                        _scan_ms = round(
-                            (time.perf_counter() - _t_scan) * 1000.0, 1)
-                        self._last_range = rng
-                        self._last_range_t = _scan_started_t
-                        self._range_skip = max(
-                            0, int(getattr(self, 'range_every_n', 1)) - 1)
-                        out.meta["range_sched"] = {
-                            "state": "keepalive_forced", "age_s": _dt,
-                            "compute_ms": _scan_ms}
-                    else:
-                        self._range_skip -= 1
-                        rng = compensate_range_motion(
-                            getattr(self, '_last_range', None), _dt)
-                        out.meta["range_sched"] = {
-                            "state": "every_n_reuse", "age_s": _dt,
-                            "compute_ms": None}
-                if rng is None:
-                    raise RuntimeError("no range sample")
-                out.meta["range_timing"] = dict(getattr(rng, "meta", {}) or {})
-                out.meta["range_age_basis"] = "poll_start_proxy"
-                out.ray_hits = list(getattr(rng, "ray_hits", []) or [])
-                out.forward_clearance = forward_clearance_m(
-                    out.ray_hits, pos,
-                    np.array([math.cos(heading), math.sin(heading)]),
-                    half_width=float(getattr(self, "ego_half_width",
-                                             CORRIDOR_HALF_WIDTH_M)))
-                out.meta["fwd_clearance"] = round(
-                    float(out.forward_clearance), 3)
-                # Fuse only the CLUSTERED obstacle boxes (walls, vehicles,
-                # poles) into the BEV.  The raw ray hits are ignored for
-                # the obstacle layer: in a tree-lined town road dozens of
-                # ground/foliage reflections land inside the drivable lane,
-                # push the cell occupancy past 0.6 and the temporal fusion
-                # then re-derives obstacle=(bev>=0.6), turning the whole
-                # road ahead "occupied" and making every FSD path graze an
-                # obstacle (town runs 2026-08-21 - 86% of the forward 4 m
-                # corridor was marked occupied).  Clustered boxes keep the
-                # real walls/vehicles, the drivable layer keeps the road.
-                fuse_obstacles_to_grid(grid, rng.obstacles)
-                out.meta["n_obstacles"] = len(rng.obstacles)
-                # Geometric obstacle identity (tree / guardrail / wall):
-                # per-class counts + nearest distance, refreshed on every
-                # fresh scan and cached between scans so every tick's
-                # telemetry carries the last-known read.
-                from beamng_autopilot.perception import obstacle_class_counts
-                self._cls_counts, self._cls_nearest = obstacle_class_counts(
-                    rng.obstacles, pos)
-            except Exception as exc:
-                out.errors["range"] = str(exc)
-            # YOLO object head: fuse detected vehicles/pedestrians into
-            # the same vector space as the LiDAR clusters (the head may
-            # be throttled by object_every_n; its world-space obstacles
-            # are re-projected on the next fresh run).
-            obj = out.head_outputs.get("object")
-            if obj is not None:
-                try:
-                    _obs = getattr(obj, "obstacles", None) or []
-                    if _obs:
-                        fuse_obstacles_to_grid(grid, _obs)
-                    out.meta["n_object_obstacles"] = len(_obs)
-                except Exception as exc:
-                    out.errors["object"] = str(exc)
-            # Multi-camera BEV feature map (the FSD vector-space channel
-            # stack).  The semantic road / lane masks are back-projected
-            # into ego space and accumulated per channel together with the
-            # LiDAR + YOLO obstacle points, so the stack keeps a persistent
-            # fused feature map (later the learning input) instead of only
-            # the transient occupancy grid.
-            try:
-                # The feature map is a per-tick ego snapshot, not a
-                # persistent world map: semantic points and detections are
-                # already in the CURRENT ego frame, so reusing the old
-                # raster would leave ghosts behind as the car moves.
-                fmap = BEVFeatureMap(
-                    n=int(getattr(self, "grid_n", 60)),
-                    res=float(getattr(self, "grid_res", 0.5)))
-                self.fmap = fmap
-                _gnd = float(pos[2]) if len(pos) > 2 else 0.0
-                _role0 = "front_main" if "front_main" in snap \
-                    else (next(iter(snap)) if snap else None)
-                if semantic is not None and _role0 is not None:
-                    if "road" in semantic.masks:
-                        _pts = project_mask_to_ego(
-                            semantic.masks["road"], snap[_role0][1], pos,
-                            heading, ground_z=_gnd, channel="drivable",
-                            step=8, max_ahead_m=40.0)
-                        for _p in _pts:
-                            fmap.accumulate(CameraFeature(
-                                _role0, "drivable", _p, confidence=0.7))
-                    if "line" in semantic.masks:
-                        _pts = project_mask_to_ego(
-                            semantic.masks["line"], snap[_role0][1], pos,
-                            heading, ground_z=_gnd, channel="lane",
-                            step=8, max_ahead_m=40.0)
-                        for _p in _pts:
-                            fmap.accumulate(CameraFeature(
-                                _role0, "lane", _p, confidence=0.75))
-                # Traffic-signal head -> "sign" channel: a confidently
-                # detected lamp is stamped along its pixel bearing so the
-                # vector space carries "traffic control ahead" instead of
-                # a dead (never-written) channel.
-                _sig = out.head_outputs.get("traffic")
-                if _sig is not None and _role0 is not None:
-                    _smeta = getattr(_sig, "meta", {}) or {}
-                    _sst = str(_smeta.get("signal_state") or "none")
-                    _scf = float(_smeta.get("signal_conf", 0.0) or 0.0)
-                    _spx = _smeta.get("signal_px")
-                    if (_sst in ("red", "yellow", "green")
-                            and _scf >= SIGN_MIN_CONF
-                            and _spx is not None):
-                        stamp_signal_bearing(
-                            fmap, snap[_role0][1], _spx,
-                            confidence=0.5 + 0.5 * _scf)
-                _obs_pts: list[tuple[float, float, float]] = []
-                _rng = locals().get("rng", None)
-                _obs_pts.extend(
-                    (float(_o.x), float(_o.y), 0.0)
-                    for _o in (getattr(_rng, "obstacles", None) or []))
-                if obj is not None:
-                    _obs_pts.extend(
-                        (float(_o.x), float(_o.y), 0.0)
-                        for _o in (getattr(obj, "obstacles", None) or []))
-                if _obs_pts:
-                    # obstacle detections are WORLD coordinates; fmap points
-                    # are EGO coordinates.  Transform once before stamping
-                    # so nonzero origin/heading cannot move a wall to a
-                    # fictitious cell (canonical BEV contract).
-                    _ego_obs = world_points_to_ego(
-                        np.asarray(_obs_pts, dtype=float).reshape(-1, 3),
-                        pos, heading)
-                    fmap.accumulate(CameraFeature(
-                        "sensor_fusion", "obstacle", _ego_obs,
-                        confidence=0.85))
-                out.feature_map = fmap
-            except Exception as exc:
-                out.errors["bev_fusion"] = str(exc)
+            rng = self._build_bev(
+                out=out, snap=snap, grid=grid, pos=pos, heading=heading,
+                _ground_z=_ground_z, _budget=_budget,
+                _budget_skips=_budget_skips, _tick_cost0=_tick_cost0)
         _cc = getattr(self, "_cls_counts", None)
         if _cc:
             out.meta["cls_counts"] = dict(_cc)
@@ -1688,10 +1860,10 @@ class FSDStack:
         out.observed = getattr(grid, "observed", None)
 
         # --- 3) lane perception -----------------------------------------
-        # ``has_nav_route``: only a caller-supplied map/nav route carries
-        # real road geometry for the map-prior own-lane fallback; a
-        # synthetic straight line does not.
-        has_nav_route = route_ref is not None and len(route_ref) >= 2
+        # ``has_nav_route``: only a real nav route carries road geometry;
+        # a fabricated ``local_route`` straight line does not (default True).
+        has_nav_route = (getattr(self, "route_is_real", True)
+                         and route_ref is not None and len(route_ref) >= 2)
         if route_ref is None or len(route_ref) < 2:
             xs = np.linspace(0, 40, 41)
             route_ref = np.column_stack(
@@ -1887,37 +2059,6 @@ class FSDStack:
             out.meta["lane_shadow"] = _shadow_state.as_dict()
         except Exception as exc:
             out.meta["lane_shadow_error"] = str(exc)
-        # --- T09 bounded lateral risk (read-only) -----------------------
-        # Signed gaps to the published boundaries, the first crossing (only
-        # while the car actually closes on one), the stopping margin with
-        # its declared inputs, and how current the evidence is.  UNKNOWN is
-        # published explicitly; nothing here is divided by a near-zero rate.
-        try:
-            from beamng_autopilot.lane.lateral_risk import lateral_risk
-            from beamng_autopilot.obstacle_risk import RISK_BRAKE_DECEL_MPS2
-            _sh = out.meta.get("lane_shadow") or {}
-            _risk = lateral_risk(
-                body_half_width_m=float(geometry.FOOTPRINT_HALF_WIDTH_M),
-                lat_left_m=(None if out.lane_left is None
-                            else float(np.median(np.asarray(
-                                out.lane_left, dtype=float)[:, 1])
-                                - float(pos[1]))),
-                lat_right_m=(None if out.lane_right is None
-                             else float(np.median(np.asarray(
-                                 out.lane_right, dtype=float)[:, 1])
-                                 - float(pos[1]))),
-                e_m=_sh.get("e_m"), e_dot_mps=_sh.get("e_dot_mps"),
-                speed_mps=float(getattr(st, "speed", 0.0) or 0.0),
-                latency_s=float(getattr(self, "risk_latency_s", 0.35)),
-                a_min_mps2=float(getattr(self, "a_min_mps2",
-                                         RISK_BRAKE_DECEL_MPS2)),
-                evidence_age_s=out.meta.get("line_evidence_age_s"),
-                history_only_frac=(out.meta.get("lane_ref_support") or {}
-                                   ).get("history_only_frac")
-                if isinstance(out.meta.get("lane_ref_support"), dict) else None)
-            out.meta["lateral_risk"] = _risk.as_dict()
-        except Exception as exc:
-            out.meta["lateral_risk_error"] = str(exc)
         lane_left = lane_ref_out.left
         lane_right = lane_ref_out.right
         lane_width = lane_ref_out.width
@@ -1992,6 +2133,26 @@ class FSDStack:
             except Exception as exc:
                 _warn_once("topology", f"topology head failed: {exc}")
         out.meta.update(semantic_to_meta(out.head_outputs))
+        # --- T09 bounded lateral risk (read-only) -----------------------
+        # Implementation in ``_publish_lateral_risk``: it documents why the
+        # boundaries must come from ``lane_ref_out`` (this tick) and why the
+        # lateral is measured in the body frame near field.
+        #
+        # ORDER: this must stay AFTER both evidence blocks above.  The risk
+        # report carries an ``evidence`` state built from
+        # ``line_evidence_age_s`` (written by ``semantic_to_meta`` just
+        # above) and ``lane_ref_support.history_only_frac`` (written by the
+        # T03 support block, further up).  While this call sat before them
+        # it read two keys that had not been assigned yet on a per-tick
+        # fresh ``out``, so ``evidence_interval`` always saw
+        # ``age_s=None`` and reported "UNKNOWN" - the degradation branch it
+        # exists for could never fire.  The boundaries still come from
+        # ``lane_ref_out`` so this reads no earlier than the tick it
+        # describes.
+        try:
+            _publish_lateral_risk(out, lane_ref_out, pos, heading, st, self)
+        except Exception as exc:
+            out.meta["lateral_risk_error"] = str(exc)
         # --- 4) canonical perception snapshot ---------------------------
         # Sensing is complete here: ring -> heads -> BEV -> tracking ->
         # lane envelope.  Freeze it into the ONE snapshot every downstream
