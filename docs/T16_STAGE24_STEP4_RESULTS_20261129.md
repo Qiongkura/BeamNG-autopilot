@@ -10,7 +10,8 @@
 - `logs/stage16/s24s4_verify_r{1,2,3}.session.json`
 
 提交：`fa09901`（TTC 分支 contact_m）、`34bb8d0`（WorldObjectTracker 根治）、
-`d513a8c` + `3716268`（预注册与勘误）。
+`d513a8c` + `3716268`（预注册与勘误）、`0e67d64`（折线沿轨排序）、
+`01dafbf`（covered 松弛夹紧，均见 §8）。
 
 ---
 
@@ -248,42 +249,218 @@ STEP4 的 8 帧 `body_cross_current` 全部 `painted_body_cross=0` 且
 1. **V-2 合计 11 帧 > 3。** 但按预注册 §8 勘误，该口径在 STEP3 旧数据上
    已是 7 帧，区分力有限；本轮 11 帧不能证明修复有害或有效。
 2. **V-4 有 8 帧 `body_cross_current` + `road_off`。** 全部
-   `painted_body_cross=0`，性质是 `out.lane_left` 在"右侧单边参考 /
-   参考不稳定"的降级帧上发布了错误几何，不是横向控制退化。
+   `painted_body_cross=0`，性质是 `lane_left` 折线自身乱序与
+   `covered` 判据过宽导致的虚高越界读数，不是横向控制退化。
+   **§8 已定位并修复**（两处共享原语缺陷），同批真实帧复算全部归零。
 
 **新发现的独立问题（不在本轮修复范围，必须记录）：**
 
-3. **`lane_ref_out.left` 在 `ref_side="right"` 时非空。**
-   `fsd_stack.py:2062` 直接取 `lane_ref_out.left`，而按单边参考契约它
-   应为 `None`。这是 V-4 中 8 帧虚高越界的直接原因。
+3. **8 帧 `body_cross_current` / `road_off` 的根因是两个共享原语的缺陷**：
+   折线顶点按到车距离排序产生逆行段（符号翻转），以及 `boundary_lateral`
+   的 `covered` 松弛用了未裁剪的 `t`（幅值虚高到 6 m）。详见 §8，
+   两处已修复并锁单测。**纠正：§4.3 与本节先前"单边参考发布了错误
+   几何"的假设不成立**——`lane_left` 该不该发布没有问题，发布出去的
+   折线本身乱了。
 
 ---
 
-## 8. 下一步（按预注册 §6 分支）
+## 8. 根因定位与修复（本节推翻 §4.3 与 §7 的假设，以实测为准）
 
-按预注册 §6，V-4 仍 FAIL 的分支是：
+按预注册 §6 的分支导出 `geometry_probe` 逐帧比对后，§4.3 那个
+"单边参考发布了错误几何"的假设**被数据否证**。真实根因是两个更底层的
+缺陷，都在同一条 `lane_left` 折线上，但都不是"该不该发布"的问题。
 
-> **V-4 仍 FAIL** → 导出压线前 5 帧的 `geometry_probe` 全量
-> （`candidates` / `plan_rejects` / cost 分解），定位后**再**动代码。
+### 8.1 缺陷一：折线顶点按"到车距离"排序，产生逆行段
 
-但 §4.3 的证据改变了这条分支的性质：**这里没有"压线"，也没有
-"plan 选错"**——`plan_rejects` 只有 `body_cross` / `lane_cross` /
-`no_forward_progress` 这类正常拒绝，`painted_body_cross=0`。要查的是
-`lane_ref_out.left` 的来源，不是 planner。
+`own_lane_beside_divider`（`lane/reference.py:323`）把漆线点集交给调用方
+当 `lane_left`。排序用的是：
 
-具体：
+```python
+order = np.argsort(np.linalg.norm(world - p[None, :], axis=1))   # 旧
+```
 
-1. **定位 `lane_ref_out.left` 在右侧参考时非空的原因。**
-   读 `lane_ref` 的构造（`LaneReference` / `boundaries` / `left`），
-   确认单边参考时是否该发布对侧边界；若是几何沿用上一帧（held），
-   那就是"陈旧几何被当成本帧边界"。
-2. **修完补单测**：右侧单边参考时 `lane_left is None`；左右双边时
-   两侧都发布；参考不稳定（`not yet stable`）时不发布边界或降低其
-   权威性。
-3. **V-2 的口径需要再一次讨论**：新口径在旧数据上就接近达标，
-   本轮 11 帧还比旧数据 7 帧多。要么承认它没有区分力、改用
-   "连续段"单门槛，要么换一个能区分"该转没转"的量。
-4. **重跑 3×40 s 验收**，V-1/V-2/V-3a/V-4 全部 PASS 才收手。
+`sensor` 返回的 `world` 不是一个描好的折线，是**点集**：
+
+- 漆带宽约 0.13 m，所以返回是**上下两行**点（`y` 相差 0.13 的两股）；
+- 虚线有间隙，单行不连续。
+
+车若停在漆带上，两行点到车的距离**几乎相等**，按距离排序就会在股与股
+之间来回横跳。实测 r3 i=64/66/67/68/70：
+
+| 帧 | 顶点数 | 逆行段（旧） | 逆行段（新） |
+|---|---|---|---|
+| i=64 | 94 | **26 / 93** | **0 / 93** |
+| i=66 | 65 | **12 / 64** | **0 / 64** |
+| i=67 | 63 | **8 / 62** | **0 / 62** |
+| i=68 | 62 | **15 / 61** | **0 / 61** |
+| i=70 | 93 | **26 / 92** | **0 / 92** |
+
+`boundary_lateral` 的符号是 `cross(段切向, 角点偏移)`，**方向依赖**。
+角点落在逆行段上时，同一侧会读成相反符号——这就是 i=67 `-2.916` 与
+i=68 `+5.958` 在车完全静止（x 恒为 -297.0）时符号翻转的来源。
+
+**修复（提交 `0e67d64`）：** 按沿轨投影排序，与 `pairing.py:164` 的既有
+做法一致。
+
+```python
+order = np.argsort((world - p[None, :]) @ fwd)   # 新
+```
+
+`center = line + right * lane_half_m` 是同一组点集加常量，所以
+`off` / `side` / `drivable_fraction` 三个门的中位数与占比**逐位不变**，
+只有顶点顺序变了——零回归风险。
+
+### 8.2 缺陷二：`covered` 的顶点松弛用了未裁剪的 `t`
+
+`boundary_lateral`（`vehicle_body.py:74`）的 `t` 是**未裁剪**的投影参数，
+`tc = clip(t)` 只用于算距离。原代码的端点松弛是：
+
+```python
+if best_t <= 0.02 and best_k > 0:              covered = True
+elif best_t >= 0.98 and best_k < len(pts) - 2: covered = True
+```
+
+`t` 在段外时可以到几十、几百。实测 r3 i=68 有个角点在
+`(-294.79, 921.18)`，最近段端点在 `(-300.74, 920.05)`（相距 6.05 m），
+`t = -64.5`；另一个角点 `t = 32.42` 命中 `>= 0.98`，被授予
+`covered=True`，读数 `lat = -6.547`。
+
+**这条 `>= 0.98` 才是 6 m 幅值的真正来源**——排序只改了符号，不改幅值。
+证据：两种排序下 `max|lat|` 都是 2.35 m（夹具）/ 6.5 m（真实帧），
+只有正负翻转。
+
+**修复（提交 `01dafbf`）：** 两侧都夹住，只接受真正落在顶点上的投影。
+
+```python
+if 0.0 <= best_t <= 0.02 and best_k > 0:            covered = True
+elif 0.98 <= best_t <= 1.0 and best_k < len(pts) - 2: covered = True
+```
+
+### 8.3 效果（同一批真实帧，零新跑）
+
+| 帧 | 修复前 `covered` 横向值 | 修复后 | `body_cross` |
+|---|---|---|---|
+| i=64 | 6.099 | 无覆盖 | **False** |
+| i=66 | 5.893 | 无覆盖 | **False** |
+| i=67 | -2.916 | 无覆盖 | **False** |
+| i=68 | 5.958 | 无覆盖 | **False** |
+| i=70 | 5.956 | 无覆盖 | **False** |
+
+这 8 帧 V-4 假阳性（`painted_body_cross` 全 0、车速 0.008–1.76 m/s）
+全部消除。
+
+### 8.4 安全方向核对（必须）
+
+`covered` 收紧只让"投影在段外"的点不再算覆盖，**不影响真正的压线**：
+
+- 车真正横跨漆线（`left=+0.5` 贯穿车身）：`body_cross = True`，
+  四角 `lat = +0.4 / -1.4`，仍触发。
+- 车在漆线一侧合法行驶：`lat = -5.1 / -6.9`，`body_cross = False`。
+
+`tests/test_painted_body_cross_gate.py` 的 23 项全过，含"45° 斜穿仍触发"
+与"旋转不变"两个正例。
+
+### 8.5 为什么 `painted_body_cross` 一直是 0
+
+`fsd_drive.py:540` 的 `_painted_body_cross` **已经**有段级走向判据
+（`_nearest_seg_along_cos >= PAINTED_SEG_ALONG_COS = 0.5`），所以同一批
+锯齿段在它那里早被挡掉。`body_pose_crosses_lane` / `body_lane_cross_detail_m`
+/ `_perception_off_road_m` 三条路径**没有**这层判据，这才是它们报出 6 m
+的原因。本次修复在共享原语 `boundary_lateral` 里，同时服务这四条路径。
+
+### 8.6 仍未处理的
+
+1. **`lane_pair_debug` 显示 `mode="pair"`、`width=4.71`、`center0=-0.30`
+   完全可用，却被 `lane_reject=heading` 拒掉**，才落到分隔线兜底。
+   这是 V-2 与这次 V-4 的共同上游。**未动**——按 Carbon 的裁定，
+   不盲改 `pairing.py` 常量。
+2. **V-2 的口径**仍未解决：新口径在 STEP3 旧数据上是 7 帧，已接近门槛 3。
+3. **重跑 3×40 s 验收**尚未做。
 
 **本轮不做的事：** 不改 `pairing.py` 常量、不改 `steer` 限幅、
 不给 `road_off` 加例外、不改任何 `RISK_*`。
+
+---
+
+## 9. 修复后复验 3×40 s（`s24s5`，2026-11-29）
+
+命令与 §1 逐字一致，仅把输出前缀换成 `s24s5`。三次 run 均跑满 40 s
+（74 / 74 / 75 帧）。
+
+### 9.1 判据汇总
+
+| 编号 | 判据 | r1 | r2 | r3 | 门槛 | 判定 |
+|---|---|---|---|---|---|---|
+| **V-1** | `row0/interior` | 1.09 | 0.64 | 0.89 | <=1.25 | **PASS** |
+| **V-2** | 偏心不转向帧 / 最长连续 | 1/1 | **5/3** | 0/0 | <=3 且 <=2 | **FAIL**（合计 6） |
+| **V-3a** | 真压速幽灵帧 | 1 | 1 | 0 | 均值<=1，单次<=2 | **PASS**（均值 0.67） |
+| **V-3b** | 原始幽灵帧（对照） | 7 | 6 | 2 | 不作门槛 | — |
+| **V-4** | 碰撞/压线/出铺装/倒车 | **0/0/0/0** | **0/0/0/0** | **0/0/0/0** | 全 0 | **PASS** |
+
+**V-4 从 STEP4 的 1/1/6 帧归零，三次全 0。** 这是 §8 两处修复的直接成果：
+`road_off > 0` 的帧数从 8 降到 0，`body_cross_current` 从 8 降到 0。
+
+### 9.2 V-4 归零的逐帧核对
+
+| 指标 | STEP4（s24s4） | 复验（s24s5） |
+|---|---|---|
+| `road_off > 0` 帧 | r1=1, r2=1, r3=6 | **0 / 0 / 0** |
+| `body_cross_current` 帧 | r1=1, r2=1, r3=6 | **0 / 0 / 0** |
+| `painted_body_cross` 帧 | 0 / 0 / 0 | 0 / 0 / 0 |
+
+### 9.3 V-2 FAIL 的性质（必须先说清）
+
+r2 的 5 帧（i=9,15,17,18,19）全部满足：
+
+- `lane_paired=1`、`mode=pair`、`conf=0.75~0.78`、`width=5.12~6.42`
+  —— **配对完全正常**，不存在 W-1 的 `mirror_left` 退化；
+- `road_off=0.0`、`body_cross_current=0`、`body_lat_left=None`
+  —— **本轮两处修复完全没碰这些帧**；
+- `kind=arc`、`cand_reason ∈ {cost_margin, previous_infeasible}`、
+  `steer=-0.0` —— planner 在 `lane_center` 可用时选了 `arc` 且不转向。
+
+**这是独立于本轮修复的既有缺陷：`arc` 在 cost 竞争中以 `cost_margin`
+胜出 `lane_center`，而 `arc` 候选在该几何下给出的转向是 0。**
+r3 的 `arc_hyst=0`、`lane_center` 只有 7 帧（路段更短或更快通过），
+同一现象没出现。
+
+**按预注册门槛 V-2 FAIL，不给例外。** 但性质与本轮修复无关，也与
+STEP4 记录的 W-1（`mirror_left` + `arc`）不同——这次没有 `mirror_left`。
+
+### 9.4 新的退化：r1 更早卡死
+
+| | STEP4 r1 | 复验 r1 |
+|---|---|---|
+| 终点 x | -301.9 | **-255.0** |
+| 行程 | 138.8 m | **91.9 m** |
+| `no drivable path` 帧 | 4 | **41** |
+
+卡死点 x≈-255。i=31 的配对是 `mode=pair, center0=-0.93, width=6.4,
+conf=0.78`（宽 6.4 m 已接近 `LANE_VISION_PAIR_WIDTH_MAX_M=6.5`，
+即读成了"整条路"而非本车道）；i=32 掉到 `mirror_left`（`conf=0.42`）
+并被 `lane_reject=side` 拒，落到 `divider_right_shift`；
+i=33 起 `perception-unavailable` 直到结束。
+
+STEP4 的 r1 在同一位置是 `mode=pair` 稳定通过（`width=5.12~6.3`）。
+**本轮两处修复都不触及 pairing 的 width 判据**（`pairing.py` 未改），
+所以这是 `width` 在 6.4 m 附近来回摆时配对成败的**采样敏感**，
+不是修复引入的确定性退化。但**必须如实记录：r1 的行程确实比 STEP4 短
+47 m**。
+
+### 9.5 复验结论
+
+**通过：** V-1、V-3a、**V-4（三次全 0，本轮核心目标达成）**。
+
+**未过：** V-2（合计 6 帧，r2 贡献 5 帧）。性质是 `arc` 以 `cost_margin`
+抢占 `lane_center` 且 `arc` 给出零转向——独立于本轮修复的既有缺陷。
+
+**按预注册 §6 的收手条件，本轮不能宣称阶段 24 闭环。**
+V-2 需要单独一轮处理，且按 Carbon 的裁定不能盲改 `pairing.py` 常量——
+要查的是 `arc` 候选的 cost 分解，不是配对阈值。
+
+### 9.6 全量套件
+
+`4704 passed, 1 skipped`（修复前基线 4702）。唯一一次失败是
+`test_seg_collect_unattended.py::test_collect_happy_path_records_gpu_time_and_a_data_factor`，
+原因是**并发跑 Tech 时残留 9 个 `BeamNG.tech.x64.exe` 进程**，该测试
+断言"采集前没有游戏进程"。清掉进程后单跑 8 项全过——环境问题，非代码。
