@@ -54,18 +54,9 @@ REASON_DWELL = "min_dwell"
 REASON_DEGRADED = "previous_degraded"
 REASON_IMPROVED = "cost_improved"
 REASON_MARGIN = "cost_margin"
-# Rejoining the lane after an arc.  The anti-flap rules exist so two
-# NEAR-EQUAL candidates cannot alternate, but they must never pin the car
-# to an arc that is COLLIDING while the lane centre this tick is clean
-# and strictly cheaper.  Measured 2026-11-29 (s24s6 r2 i=25, runtime
-# weights w_lane_align=1.0): lane_center 0.1450 with body bad=0/21 sat
-# in the feasible set, while the held arc(-0.208) cost 11.8003 with body
-# bad=4/6 - a real collision - and ``min_dwell`` kept it; the car
-# stopped dead two frames later (i=26..28 speed <= 2.0).
-REASON_REJOIN = "rejoin_lane"
 
 _SWITCH_REASONS = (REASON_FIRST, REASON_GONE, REASON_EMERGENCY,
-                   REASON_DEGRADED, REASON_IMPROVED, REASON_REJOIN)
+                   REASON_DEGRADED, REASON_IMPROVED)
 
 
 def candidate_key(candidate) -> tuple:
@@ -84,38 +75,6 @@ def candidate_key(candidate) -> tuple:
             except (TypeError, ValueError):
                 return (kind,)
     return (kind,)
-
-
-def _kind_of(candidate) -> str:
-    return str((getattr(candidate, "meta", None) or {}).get("kind", "?"))
-
-
-def _is_lane_rejoin(prev, best, best_cost: float, prev_cost: float) -> bool:
-    """Whether this tick may leave a straight arc for the lane centre at once.
-
-    The anti-flap rules (``min_dwell`` / ``cost_margin``) are symmetric:
-    they protect any held candidate.  That is right for ``arc <-> arc``
-    and for leaving the lane, but wrong one way round - while the held
-    candidate is an ARC and the lane centre is STRICTLY cheaper this
-    tick, pinning the arc keeps a colliding trajectory alive.  Measured
-    2026-11-29 (s24s6 r2 i=25, runtime weights): the held arc(-0.208)
-    cost 11.8003 with body bad=4/6 (a real collision) while the lane
-    centre cost 0.1450 with body bad=0/21; ``min_dwell`` held the arc
-    and the car stopped dead at i=26..28.
-
-    Deliberately narrow:
-
-    * only ``arc -> lane_center`` - every other direction keeps the full
-      dwell / margin protection, so the lane centre cannot start
-      flapping against the arc fan or against itself;
-    * only when the lane centre is STRICTLY cheaper this tick - an equal
-      cost still holds, so a genuine tie does not switch;
-    * the lane centre must still be in this tick's feasible list (it is
-      ``best``, which comes from the constraint-approved entries).
-    """
-    if _kind_of(prev) != "arc" or _kind_of(best) != "lane_center":
-        return False
-    return float(best_cost) < float(prev_cost)
 
 
 @dataclass
@@ -164,8 +123,9 @@ class CandidateHysteresis:
                emergency: bool = False):
         """Pick one entry from ``feasible`` (``[(cost, candidate), ...]``).
 
-        It must already be this tick's approved list, sorted by cost.
-        Returns ``(cost, candidate, info)`` for telemetry.
+        ``feasible`` must already be this tick's constraint-approved
+        list, sorted ascending by cost.  Returns ``(cost, candidate,
+        info)`` where ``info`` describes the decision for telemetry.
         """
         entries = list(feasible or ())
         if not entries:
@@ -185,8 +145,6 @@ class CandidateHysteresis:
             reason = REASON_GONE
         elif emergency:
             reason = REASON_EMERGENCY
-        elif _is_lane_rejoin(prev[1], best, best_cost, prev[0]):
-            reason = REASON_REJOIN
         elif (self.state.chosen_at is not None
               and now_s - self.state.chosen_at < self.min_dwell_s):
             reason = REASON_DWELL
@@ -197,6 +155,7 @@ class CandidateHysteresis:
             reason = REASON_IMPROVED
         else:
             reason = REASON_MARGIN
+
         if reason in _SWITCH_REASONS:
             cost, cand = float(best_cost), best
             if self.state.chosen_at is not None:

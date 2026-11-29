@@ -15,7 +15,6 @@ from beamng_autopilot.planning.hysteresis import (
     REASON_GONE,
     REASON_IMPROVED,
     REASON_MARGIN,
-    REASON_REJOIN,
     CandidateHysteresis,
     candidate_key,
 )
@@ -184,70 +183,3 @@ def test_selector_holds_and_then_switches() -> None:
     assert meta["hysteresis"]["reason"] == REASON_IMPROVED
     assert meta["hysteresis"]["switch"] == 1
     assert meta["cost"] == pytest.approx(1.0)
-
-
-# ---------------------------------------------------------------------------
-# REASON_REJOIN: an arc must never be pinned over a STRICTLY cheaper lane
-# centre.
-#
-# Measured 2026-11-29 (s24s6 r2 i=25, runtime weights w_lane_align=1.0):
-# the held arc(-0.208) cost 11.8003 with body bad=4/6 - a real collision -
-# while the lane centre cost 0.1450 with body bad=0/21 and was sitting in
-# the same feasible set.  ``min_dwell`` held the arc, the car stopped dead
-# at i=26..28.  The anti-flap rules stay in force for every other
-# direction: this is one-way, arc -> lane_center.
-# ---------------------------------------------------------------------------
-
-
-def test_arc_yields_to_a_strictly_cheaper_lane_centre_inside_the_dwell():
-    """The measured case: cheaper lane centre wins immediately."""
-    h = CandidateHysteresis(min_dwell_s=0.7, cost_margin=0.6)
-    h.choose([(11.8003, _cand("arc", steer=-0.2084))], now_s=14.317)
-    cost, cand, info = h.choose(
-        [(0.1450, _cand("lane_center", offset=0.0)),
-         (5.6347, _cand("arc", steer=0.0)),
-         (11.8003, _cand("arc", steer=-0.2084))],
-        now_s=14.6)          # well inside the dwell window
-    assert info["reason"] == REASON_REJOIN
-    assert info["switch"] == 1
-    assert cand.meta["kind"] == "lane_center"
-    assert cost == pytest.approx(0.1450)
-
-
-def test_a_tied_lane_centre_does_not_trigger_the_rejoin():
-    """Equal cost is not an improvement - the arc still holds."""
-    h = CandidateHysteresis(min_dwell_s=0.7, cost_margin=0.6)
-    h.choose([(0.1450, _cand("arc", steer=-0.2084))], now_s=14.317)
-    _cost, cand, info = h.choose(
-        [(0.1450, _cand("lane_center", offset=0.0)),
-         (0.1450, _cand("arc", steer=-0.2084))],
-        now_s=14.6)
-    assert info["reason"] != REASON_REJOIN
-    assert info["switch"] == 0
-    assert cand.meta["kind"] == "arc"
-
-
-def test_leaving_the_lane_centre_still_respects_the_dwell():
-    """lane_center -> arc is NOT relaxed: the opposite direction keeps
-    the full anti-flap protection, otherwise the lane reference could
-    start alternating with the arc fan every tick."""
-    h = CandidateHysteresis(min_dwell_s=0.7, cost_margin=0.6)
-    h.choose([(1.0, _cand("lane_center", offset=0.0))], now_s=10.0)
-    _cost, cand, info = h.choose(
-        [(0.1, _cand("arc", steer=0.0)),
-         (1.0, _cand("lane_center", offset=0.0))],
-        now_s=10.2)
-    assert info["reason"] == REASON_DWELL
-    assert cand.meta["kind"] == "lane_center"
-
-
-def test_arc_to_arc_still_respects_the_dwell():
-    """arc <-> arc is untouched by the rejoin rule."""
-    h = CandidateHysteresis(min_dwell_s=0.7, cost_margin=0.6)
-    h.choose([(2.0, _cand("arc", steer=0.0))], now_s=10.0)
-    _cost, cand, info = h.choose(
-        [(1.0, _cand("arc", steer=0.1)),
-         (2.0, _cand("arc", steer=0.0))],
-        now_s=10.2)
-    assert info["reason"] == REASON_DWELL
-    assert cand.meta["steer"] == 0.0
