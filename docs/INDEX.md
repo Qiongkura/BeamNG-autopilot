@@ -3,18 +3,18 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **529** 篇：交接 5 / 其它 127 / 协议 4 / 定因 7 / 审计 11 / 报告 13 / 状态 9 / 索引 1 / 结果 164 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 158；预注册↔结果已配对 **234** 篇；**47** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **530** 篇：交接 5 / 其它 127 / 协议 4 / 定因 7 / 审计 11 / 报告 13 / 状态 9 / 索引 1 / 结果 164 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 159；预注册↔结果已配对 **234** 篇；**47** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（422）
+## T16（423）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 6 |
 | 2026-11-29 | 其它 | [T16_HISTORY_SQUASH_20261129.md](T16_HISTORY_SQUASH_20261129.md) | 历史压缩与推送记录（2026-11-29） |  | 0 |
 | 2026-11-29 | 其它 | [T16_STAGE24_AB_REVERT_20261129.md](T16_STAGE24_AB_REVERT_20261129.md) | 阶段 24 A/B 隔离实验结果：回滚两提交（s24s9，2026-11-29） |  | 0 |
-| 2026-11-29 | 其它 | [T16_STAGE24_CLOSEOUT_20261129.md](T16_STAGE24_CLOSEOUT_20261129.md) | 阶段 24 结案报告（2026-11-29） |  | 0 |
+| 2026-11-29 | 其它 | [T16_STAGE24_CLOSEOUT_20261129.md](T16_STAGE24_CLOSEOUT_20261129.md) | 阶段 24 结案报告（2026-11-29） |  | 1 |
 | 2026-11-29 | 其它 | [T16_STAGE24_STEP2_ERRATUM_20261129.md](T16_STAGE24_STEP2_ERRATUM_20261129.md) | 阶段 24 步骤 2 勘误：`v_rep/v_meas = 2.80×` 是分母假象（2026-11-29） |  | 2 |
 | 2026-11-29 | 预注册 | [T16_STAGE24_STEP3_PREREG_20261129.md](T16_STAGE24_STEP3_PREREG_20261129.md) | 阶段 24 步骤 3 预注册：三处根因修复的验收（2026-11-29） |  | 2 |
 | 2026-11-29 | 结果 | [T16_STAGE24_STEP3_RESULTS_20261129.md](T16_STAGE24_STEP3_RESULTS_20261129.md) | 阶段 24 步骤 3 验收结果（2026-11-29） |  | 1 |
@@ -25,6 +25,7 @@
 | 2026-11-29 | 结果 | [T16_STAGE24_STEP5_RESULTS_20261129.md](T16_STAGE24_STEP5_RESULTS_20261129.md) | 阶段 24 步骤 5 结果：约束权重与选线粘滞修复后的验收（2026-11-29） |  | 1 |
 | 2026-11-29 | 预注册 | [T16_STAGE24_STEP8_PREREG_20261129.md](T16_STAGE24_STEP8_PREREG_20261129.md) | 阶段 24 步骤 8 预注册：冻结现状下的 V-5 复现率测量（2026-11-29） |  | 2 |
 | 2026-11-29 | 结果 | [T16_STAGE24_STEP8_RESULTS_20261129.md](T16_STAGE24_STEP8_RESULTS_20261129.md) | 阶段 24 步骤 8 结果：冻结现状下的 V-5 复现率测量（2026-11-29） |  | 0 |
+| 2026-11-29 | 预注册 | [T16_STAGE25_PREREG_20261129.md](T16_STAGE25_PREREG_20261129.md) | 阶段 25 预注册：停死根因的确定性冻结帧定位与修复（2026-11-29） |  | 0 |
 | 2026-11-28 | 预注册 | [T16_STAGE23A_ASYNC_RANGE_WIRING_PREREG_20261128.md](T16_STAGE23A_ASYNC_RANGE_WIRING_PREREG_20261128.md) | 阶段 23A：压降 range 259 ms —— 首版前提被推翻后的重做（2026-11-28） |  | 0 |
 | 2026-11-28 | 结果 | [T16_STAGE23B_FORENSICS_RESULTS_20261128.md](T16_STAGE23B_FORENSICS_RESULTS_20261128.md) | 阶段 23B 实测取证：幽灵刹车归因与宽配对（2026-11-28） |  | 0 |
 | 2026-11-28 | 预注册 | [T16_STAGE24_GHOST_BRAKE_AND_WIDE_PAIR_PREREG_20261128.md](T16_STAGE24_GHOST_BRAKE_AND_WIDE_PAIR_PREREG_20261128.md) | 阶段 23B/24：幽灵刹车与宽配对（2026-11-28，只读取证 + 预注册） |  | 1 |
@@ -771,8 +772,8 @@
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
 | 2026-11-29 | 其它 | [T16_HISTORY_SQUASH_20261129.md](T16_HISTORY_SQUASH_20261129.md) | 历史压缩与推送记录（2026-11-29） |
 | 2026-11-29 | 其它 | [T16_STAGE24_AB_REVERT_20261129.md](T16_STAGE24_AB_REVERT_20261129.md) | 阶段 24 A/B 隔离实验结果：回滚两提交（s24s9，2026-11-29） |
-| 2026-11-29 | 其它 | [T16_STAGE24_CLOSEOUT_20261129.md](T16_STAGE24_CLOSEOUT_20261129.md) | 阶段 24 结案报告（2026-11-29） |
 | 2026-11-29 | 结果 | [T16_STAGE24_STEP8_RESULTS_20261129.md](T16_STAGE24_STEP8_RESULTS_20261129.md) | 阶段 24 步骤 8 结果：冻结现状下的 V-5 复现率测量（2026-11-29） |
+| 2026-11-29 | 预注册 | [T16_STAGE25_PREREG_20261129.md](T16_STAGE25_PREREG_20261129.md) | 阶段 25 预注册：停死根因的确定性冻结帧定位与修复（2026-11-29） |
 | 2026-11-28 | 预注册 | [T16_STAGE23A_ASYNC_RANGE_WIRING_PREREG_20261128.md](T16_STAGE23A_ASYNC_RANGE_WIRING_PREREG_20261128.md) | 阶段 23A：压降 range 259 ms —— 首版前提被推翻后的重做（2026-11-28） |
 | 2026-11-28 | 结果 | [T16_STAGE23B_FORENSICS_RESULTS_20261128.md](T16_STAGE23B_FORENSICS_RESULTS_20261128.md) | 阶段 23B 实测取证：幽灵刹车归因与宽配对（2026-11-28） |
 | 2026-11-27 | 预注册 | [T16_STAGE20_POSTPROC_DEAD_WORK_PREREG_20261127.md](T16_STAGE20_POSTPROC_DEAD_WORK_PREREG_20261127.md) | T16 阶段 20：后处理死计算清理（预注册） |
