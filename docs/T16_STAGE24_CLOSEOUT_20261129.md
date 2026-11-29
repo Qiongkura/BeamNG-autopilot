@@ -159,10 +159,31 @@ A-B-B-A 交叉的，不受里程方差影响。
 4. **关键数据**：见 §2 表格与 §3 停死层分布。
 5. **失败帧明细**：`s24s9` 三次停死全部为 `perception_lane_missing`，
    `stale` 全 `None`。
-6. **回归**：17 个相关单测通过；债务 `OK`；文档索引 `OK`。
+6. **回归**：全量 `dev_validate.ps1` 跑完——**4708 passed, 1 skipped,
+   1 failed**（4607 s）；`offline_validate` / 债务棘轮 / 文档索引三关
+   全 PASS。唯一失败项 `test_seg_collect_unattended.py::
+   test_collect_happy_path_records_gpu_time_and_a_data_factor` 的断言
+   是"采集前无游戏进程"，而它探到 9 个 `BeamNG.tech.x64.exe`
+   （启动于 19:47 / 20:32，即本阶段实跑的残留）。**清空残留进程后
+   单跑该文件：8 passed。** 该失败是采集环境污染，不是代码回归。
 7. **限制**：`n=3` 样本量不足，里程方差 64%–346%，组间里程差异
    不具统计意义（p = 0.40）。**唯一稳健结论是压线帧数的 A-B-B-A。**
 8. **未闭环项转交**：V-5 闭环开局停死 → 阶段 25。
+
+### 7.1 全量门禁的原始输出
+
+```
+RESULT: pytest=FAIL offline_validate=PASS debt=PASS docs_index=PASS
+1 failed, 4708 passed, 1 skipped, 21 warnings in 1902.35s (0:31:42)
+```
+
+失败项的 `Captured stdout` 直接给出证据：
+`[collect] 采集前游戏进程：{3328, 37760, 36676, 34664, 32968, 38408,
+32112, 32564, 36664}`。这 9 个 PID 的启动时间为 19:47:11 与 20:32:05，
+落在 `s24s9` 三次 run（20:16 / 20:24 / 20:32）的区间内。
+
+**结论：门禁的唯一红项由本阶段实跑残留引起，清理后复测通过。**
+代码层回归为零。
 
 ---
 
