@@ -242,3 +242,104 @@ def test_vertex_slack_still_covers_a_projection_on_a_bend():
     lat, covered = vehicle_body.boundary_lateral(10.0, 2.0, poly, None)
     assert covered is True, "interior vertex lost its coverage"
     assert abs(lat) < 0.1
+
+
+def test_a_corner_cutting_a_bend_is_still_a_crossing():
+    """A corner just outside a BEND is a real crossing, both ways.
+
+    The projection of such a corner lands on the outgoing segment at a
+    t near 0 (or the incoming one near 1), a fraction of a metre from
+    the bend vertex.  It is outside the paint and must trip the gate.
+
+    Measured 2026-11-29: an earlier version of the vertex slack - which
+    only glued the two segments end-to-end - reported ``covered=False``
+    for corners 0.2-1.0 m outside a 15 degree bend, in BOTH turn
+    directions.  That is a silently dropped lane crossing, caught in
+    review before it shipped.
+    """
+    p0 = np.array([0.0, 0.0])
+    p1 = np.array([10.0, 0.0])
+    for sign in (1, -1):
+        ang = np.radians(15.0 * sign)
+        p2 = p1 + 10.0 * np.array([np.cos(ang), np.sin(ang)])
+        poly = np.array([p0, p1, p2])
+        d0 = (p1 - p0) / np.linalg.norm(p1 - p0)
+        d1 = (p2 - p1) / np.linalg.norm(p2 - p1)
+        # Convex side of a turn is opposite the turn direction.
+        n0 = np.array([d0[1], -d0[0]]) * (-sign)
+        n1 = np.array([d1[1], -d1[0]]) * (-sign)
+        bis = n0 + n1
+        bis = bis / np.linalg.norm(bis)
+        for r in (0.2, 0.5, 1.0):
+            q = p1 + r * bis
+            lat, covered = vehicle_body.boundary_lateral(
+                float(q[0]), float(q[1]), poly, None)
+            assert covered is True, (
+                f"corner {r} m outside a {15 * sign:+.0f} deg bend lost "
+                f"coverage (lat={lat:.3f})")
+            assert abs(abs(lat) - r) < 0.03, (
+                f"offset should be the vertex distance {r}, got {lat:.3f}")
+            if lat > 0:
+                assert vehicle_body.corners_cross_boundaries(
+                    [q], poly, None), "left-side bend crossing not caught"
+            else:
+                assert vehicle_body.corners_cross_boundaries(
+                    [q], None, poly), "right-side bend crossing not caught"
+
+
+def test_a_corner_just_past_the_bend_vertex_still_covers():
+    """t a hair PAST 1.0 is still the same boundary, not a line end.
+
+    On a bend the convex side projects onto the incoming segment with
+    t slightly greater than 1 even at 0.3 m out - measured below at
+    t = 1.0026..1.0078 for a 15 degree bend.  A version of the slack
+    that clamped t to [0.98, 1.0] reported covered=False for exactly
+    those points, which is a real lane crossing going unpunished.
+    """
+    p0 = np.array([0.0, 0.0])
+    p1 = np.array([10.0, 0.0])
+    ang = np.radians(15.0)
+    p2 = p1 + 10.0 * np.array([np.cos(ang), np.sin(ang)])
+    poly = np.array([p0, p1, p2])
+    for deg in (275.0, 280.0, 285.0):
+        th = np.radians(deg)
+        q = p1 + 0.3 * np.array([np.cos(th), np.sin(th)])
+        t = float((q - p0) @ (p1 - p0)) / float((p1 - p0) @ (p1 - p0))
+        assert t > 1.0, f"fixture no longer exercises t>1 (t={t:.4f})"
+        lat, covered = vehicle_body.boundary_lateral(
+            float(q[0]), float(q[1]), poly, None)
+        assert covered is True, (
+            f"bearing {deg} deg with t={t:.4f} lost coverage "
+            f"(lat={lat:.3f})")
+
+
+def test_vertex_slack_is_bounded_by_distance_not_by_t():
+    """A point on a segment's infinite EXTENSION is not covered.
+
+    ``best_t`` is unclipped, so a corner tens of metres past the end of
+    a short paint band still reports t >= 0.98.  Measured 2026-11-29
+    (STEP4 r3 i=68): t=32 and t=41 at 6.1-6.9 m from the nearest vertex
+    read lat=-6.547 / -7.004 with covered=True, and that became 6 m of
+    ``road_off`` for a stationary car sitting on pavement.
+
+    The band must be the NEAREST thing for this to bite: a long parallel
+    segment elsewhere legitimately covers its own span, so the fixture
+    here is the real one - a short noisy stub, with the point far along
+    its extension.
+    """
+    # A 0.5 m stub; the point sits 30 m along its extension, where t = 60.
+    poly = np.array([[0.0, 2.0], [0.5, 2.0]])
+    for x in (10.0, 30.0):
+        lat, covered = vehicle_body.boundary_lateral(x, 2.0, poly, None)
+        assert covered is False, (
+            f"x={x} on the stub's extension reported covered "
+            f"(lat={lat:.3f})")
+
+
+def test_vertex_slack_still_covers_near_the_vertex():
+    """Hugging the vertex from just past the end must stay covered."""
+    poly = np.array([[0.0, 2.0], [10.0, 2.0], [10.5, 3.5],
+                     [20.0, 3.5]])
+    for x, y in ((10.05, 2.05), (10.1, 2.1), (10.3, 2.2)):
+        _lat, covered = vehicle_body.boundary_lateral(x, y, poly, None)
+        assert covered is True, f"({x}, {y}) lost coverage near the vertex"
