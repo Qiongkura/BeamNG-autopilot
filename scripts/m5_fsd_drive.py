@@ -25,9 +25,17 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from beamng_autopilot.fsd_drive import run
+from beamng_autopilot.fsd_realism import lane_mode_is_fsd_compliant
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """CLI 定义（抽出来是为了让"默认值是否合规"可被单测钉住）。
+
+    2026-10-20：``--lane-mode`` 默认从 ``map`` 改成 ``sensor``、``--strict``
+    默认开启。理由见 AGENTS.md 铁律——**FSD 入口不得用导航线/地图线 + 偏移做
+    横向参考**；旧默认等于每个不带参数的 FSD 运行都在用被禁的参考。需要诊断
+    旧行为时显式加 ``--allow-legacy-map-lane``，那一轮不算 FSD 合规运行。
+    """
     ap = argparse.ArgumentParser(description="FSD-mode live driving")
     ap.add_argument("--runtime", choices=("auto", "steam", "tech"),
                     default="auto")
@@ -36,6 +44,10 @@ def main() -> int:
                     help="BeamNG map/level to drive on (default italy; "
                          "with --attach this forces a scenario load to "
                          "switch the running instance to the map)")
+    ap.add_argument("--tod", type=str, default=None, metavar="HH:MM",
+                    help="时刻（条件矩阵用）：夜间/黄昏鲁棒性；EnvironmentApi.set_tod")
+    ap.add_argument("--weather-preset", type=str, default=None,
+                    help="天气预设名（art/weather/defaults.json 中的名字）")
     ap.add_argument("--seconds", type=float, default=20.0)
     ap.add_argument("--max-wall-s", type=float, default=None,
                     help="整轮墙钟上限（秒）：放置阶段超限即放弃并正常收尾；默认 None=不限"
@@ -49,6 +61,19 @@ def main() -> int:
     ap.add_argument("--cam-h", type=int, default=403)
     ap.add_argument("--seg-model", type=str, default=None,
                     help="segmentation checkpoint override (default deployed model)")
+    ap.add_argument("--scenario-json", type=str, default=None,
+                    help="Phase 2 试车场：放置前用采集器构建 decal 车道场景"
+                         "（试车场场景规格 JSON；默认关）")
+    ap.add_argument("--scenario-line-convention", default="right_lane")
+    ap.add_argument("--scenario-edge-margin", type=float, default=0.6)
+    ap.add_argument("--mat-white", default=None)
+    ap.add_argument("--mat-yellow", default=None)
+    ap.add_argument("--mat-pave", default=None)
+    ap.add_argument("--mat-gravel", default=None)
+    ap.add_argument("--seg-model2", type=str, default=None,
+                    help="部署集成（研究候选，默认关）：与 --seg-model 组成"
+                         "EnsembleSegmenter（概率平均）；只给 --seg-model "
+                         "时行为与现行完全一致")
     ap.add_argument("--line-seg-model", type=str, default=None,
                     help="optional separate painted-line checkpoint; road mask "
                          "still comes from --seg-model, while line extraction "
@@ -69,16 +94,54 @@ def main() -> int:
     ap.add_argument("--probe-geometry", action="store_true",
                     help="record exact sensor boundaries, candidates, control path and grid; "
                          "diagnostic overhead is reported separately")
+    ap.add_argument("--seg-post-norm-width", type=int, default=None,
+                    help="研究开关（默认 None=现行行为）：后处理在固定宽度"
+                         "（如 192）运行再放大，修复 536 输入下细黄线被像素核"
+                         "删除；见 T16_POST_NORM_RESULT_20261104")
+    ap.add_argument("--pairing-research", choices=("off", "far_thin",
+                                                   "thin_near", "width_near"),
+                    default="off",
+                    help="研究臂开关（默认 off = 现行行为）：far_thin 放行"
+                         "几何自洽的远场薄线对；thin_near 放宽薄线近场计数；"
+                         "width_near 世界宽度只取近场站点（等价 "
+                         "BEAMNG_PAIR_WIDTH_NEAR=1）。仅用于预注册实验，"
+                         "不改变默认门限")
+    ap.add_argument("--pairing-probe-frames-dir", type=str, default=None,
+                    help="回放诊断（默认关闭）：放置阶段逐 tick 保存 live 帧"
+                         "+位姿+相机模型到该目录（npz），供离线 detect_lines 回放")
+    ap.add_argument("--pairing-probe-out", type=str, default=None,
+                    help="研究探针（默认关闭）：放置阶段逐 tick 把配对决策、"
+                         "拒绝计数、ego 位姿写入 JSONL；只读记录，不参与控制。"
+                         "供 scripts/m5_pairing_probe.py 使用")
+    ap.add_argument("--track-trace-out", type=str, default=None,
+                    help="取证通道（默认关闭，只读）：主循环逐 tick 把全部 "
+                         "out.tracks（track_id/x/y/vx/vy/matches/lost/category）"
+                         "与当帧 risk_debug 命中的 track_id 写入 "
+                         "DIR/track_trace.jsonl。与 verdict 完全解耦，不改任何"
+                         "决策；见 T16_STAGE24_STEP2_PREREG_20261128 §2")
+    ap.add_argument("--pair-mask-out", type=str, default=None,
+                    help="取证通道（默认关闭，只读）：对 mode=pair 且 "
+                         "width_m>=4.0 的帧导出 road_mask（npy）+ 候选与"
+                         "配对决策（json），供 annotation 像素真值判定 "
+                         "G-A/G-B；见 T16_STAGE24_STEP2_PREREG_20261128 §3")
     ap.add_argument("--lane-mode", choices=("map", "auto", "sensor"),
-                    default="map",
-                    help="lane-keep reference policy: map (rule-stable "
-                         "default), auto (sensor leads only when it agrees "
-                         "with the map lane), sensor (perception-led; map "
-                         "prior stays the hard guard-rail)")
-    ap.add_argument("--strict", action="store_true",
-                    help="FSD realism mode (docs/fsd_realism.md): with "
-                         "--lane-mode sensor the map lane may NEVER lead; "
-                         "no paired perception lane -> no-lane degradation")
+                    default="sensor",
+                    help="lane-keep reference policy: sensor = perception-led "
+                         "(default, the only FSD-compliant mode), auto/map = "
+                         "legacy map-prior lane (requires "
+                         "--allow-legacy-map-lane; AGENTS.md forbids it on FSD "
+                         "entries)")
+    ap.add_argument("--strict", action=argparse.BooleanOptionalAction,
+                    default=True,
+                    help="FSD realism mode (docs/fsd_realism.md, default ON): "
+                         "the map lane may NEVER steer or label a frame; no "
+                         "paired perception lane -> no-lane degradation. "
+                         "--no-strict re-enables the legacy rule stack and "
+                         "needs --allow-legacy-map-lane")
+    ap.add_argument("--allow-legacy-map-lane", action="store_true",
+                    help="诊断用逃生口：允许 --lane-mode map/auto 或 --no-strict。"
+                         "AGENTS.md 铁律禁止 FSD 入口用导航线/地图线做横向参考；"
+                         "开了它这一轮**不算 FSD 合规运行**，结果不得用于验收")
     ap.add_argument("--allow-unplaced", action="store_true",
                     help="collection mode: on cross-map lane-placement "
                          "failure keep driving unplaced instead of aborting")
@@ -99,6 +162,18 @@ def main() -> int:
                          "guardrail, because the road mask classifies the "
                          "gravel shoulder as pavement.  Needs a trustworthy "
                          "pavement edge (fine-tuned model) + live A/B.")
+    ap.add_argument("--cam-dx-off", type=float, default=0.0,
+                    help="OPT-IN, comparison only: shift every front camera "
+                         "model along vehicle-right by this many metres.  "
+                         "Calibration Stage 3M measured -0.327857 m for the "
+                         "shared mount offset, but the live path never "
+                         "applied it; back-projecting paint with the "
+                         "nominal mount put the right line 0.166 m off while "
+                         "the left stayed at 0.000.  Default 0.0 = the "
+                         "shipped geometry, unchanged.  Applying it moves "
+                         "EVERY lateral measurement (pairing width, "
+                         "body_cross, line crossing), so it stays a "
+                         "measurement lever, not a default.")
     ap.add_argument("--e2e-model", type=str, default=None,
                     help="trained E2ENetTorch checkpoint to rank as the "
                          "neural planning candidate (default: "
@@ -152,7 +227,21 @@ def main() -> int:
                     help="disable shadow-episode recording during the drive")
     ap.add_argument("--capture-range-replay", action="store_true",
                     help="Tech-only: save one raw range input during warmup; requires --out")
+    return ap
+
+
+def main() -> int:
+    ap = build_parser()
     args = ap.parse_args()
+    if not lane_mode_is_fsd_compliant(args.lane_mode, args.strict):
+        if not args.allow_legacy_map_lane:
+            ap.error(
+                f"--lane-mode {args.lane_mode} / --strict={args.strict} 不是 FSD "
+                "合规路径：AGENTS.md 铁律禁止 FSD 入口用导航线/地图线 + 偏移做横向"
+                "参考。默认已是 sensor+strict；确需诊断旧行为请显式加 "
+                "--allow-legacy-map-lane（那一轮不得用于验收）。")
+        print("[warn] 本轮走 legacy 地图横向参考（--allow-legacy-map-lane）："
+              "结果不得用于 FSD 验收", file=sys.stderr)
     if args.capture_range_replay and (args.runtime != "tech" or not args.out):
         ap.error("--capture-range-replay requires --runtime tech and --out")
 

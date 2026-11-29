@@ -232,65 +232,101 @@ def test_the_tech_process_name_is_probed_too():
     assert "BeamNG.tech.x64.exe" in GAME_IMAGES, GAME_IMAGES
 
 
-def test_game_probe_treats_unreadable_output_as_not_running(monkeypatch):
-    """中文 Windows 的 tasklist 输出不是 UTF-8；乱码里没有进程名就是没在跑。"""
-    import subprocess as sp
+def test_game_probe_reads_the_process_table_and_never_guesses(monkeypatch):
+    """进程表看清了才敢说在不在跑；看不清就是 None（不是 False）。
 
-    class R:
-        returncode = 0
-        stdout = ("\u4fe1\u606f: \u6ca1\u6709\u8fd0\u884c\u7684\u4efb\u52a1"
-                  "\u5339\u914d\u6307\u5b9a\u7684\u6807\u51c6\u3002")
-
-    monkeypatch.setattr(sp, "run", lambda *a, **k: R())
-    assert game_running_probe() is False
-
-    class R2:
-        returncode = 0
-        stdout = ("BeamNG.drive.x64.exe           1234 Console"
-                  "                    1  1,000,000 K")
-
-    monkeypatch.setattr(sp, "run", lambda *a, **k: R2())
-    assert game_running_probe() is True
-
-    class R3:
-        returncode = 1
-        stdout = ""
-
-    monkeypatch.setattr(sp, "run", lambda *a, **k: R3())
-    assert game_running_probe() is None, "返回码非 0 时不敢说'没在跑'"
-
-
-def test_game_pids_parses_tasklist_and_refuses_to_guess(monkeypatch):
-    """进程列表：看清了才敢给集合，看不清就返 None。
-
-    实测坑：中文 Windows 的 tasklist 输出不是 UTF-8，读空了当成"没进程"
-    会把正在驾驶的会话当成可以杀的对象。
+    2026-10-20 前的实现读 ``tasklist`` 文本；受限令牌下 ``tasklist`` 直接
+    ``Access denied``，探测永远不确定。现在读 ``Get-Process`` 的 pid/名字表，
+    所以这里钉的是**表语义**：命中即 True，表里没有即 False，拿不到表即 None。
     """
+    from beamng_autopilot.experiments import collection as col
+
+    monkeypatch.setattr(col, "_process_table",
+                        lambda: {1: "explorer", 2: "chrome"})
+    assert col.game_running_probe() is False
+
+    monkeypatch.setattr(col, "_process_table",
+                        lambda: {1234: "BeamNG.drive.x64"})
+    assert col.game_running_probe() is True
+
+    monkeypatch.setattr(col, "_process_table",
+                        lambda: {4242: "BeamNG.tech.x64"})
+    assert col.game_running_probe() is True
+
+    monkeypatch.setattr(col, "_process_table", lambda: None)
+    assert col.game_running_probe() is None, "探测失败时不敢说'没在跑'"
+
+
+def test_game_pids_filters_the_table_and_refuses_to_guess(monkeypatch):
+    """进程集合：只收游戏名，探测失败返 None（不能当成空集合去收尾）。"""
+    from beamng_autopilot.experiments import collection as col
+
+    monkeypatch.setattr(col, "_process_table",
+                        lambda: {4242: "BeamNG.tech.x64", 7: "python"})
+    assert col.game_pids() == {4242}
+
+    monkeypatch.setattr(col, "_process_table", lambda: {7: "python"})
+    assert col.game_pids() == set()
+
+    monkeypatch.setattr(col, "_process_table", lambda: None)
+    assert col.game_pids() is None, "探测失败不能当成空集合"
+
+
+def test_process_table_parses_get_process_output(monkeypatch):
+    """``Get-Process`` 的输出形状是 ``pid,name``，乱行跳过，空/失败即 None。"""
     import subprocess as sp
 
     from beamng_autopilot.experiments import collection as col
 
     class R:
         returncode = 0
-        stdout = ("BeamNG.tech.x64.exe        4242 Console"
-                  "                    1  4,400,000 K")
+        stdout = "4242,BeamNG.tech.x64\n7,python\n\nbad,line\n"
+        stderr = ""
 
     monkeypatch.setattr(sp, "run", lambda *a, **k: R())
-    assert col.game_pids() == {4242}
+    assert col._process_table() == {4242: "BeamNG.tech.x64", 7: "python"}
 
-    class RNone:
+    class REmpty:
         returncode = 0
-        stdout = "信息: 没有运行的任务匹配指定的标准。"
+        stdout = ""
+        stderr = ""
 
-    monkeypatch.setattr(sp, "run", lambda *a, **k: RNone())
-    assert col.game_pids() == set()
+    monkeypatch.setattr(sp, "run", lambda *a, **k: REmpty())
+    assert col._process_table() is None, "空表=看不清，不是'没有进程'"
 
-    class RBad:
+    class RFail:
         returncode = 1
         stdout = ""
+        stderr = "Access denied"
 
-    monkeypatch.setattr(sp, "run", lambda *a, **k: RBad())
-    assert col.game_pids() is None, "探测失败不能当成空集合"
+    monkeypatch.setattr(sp, "run", lambda *a, **k: RFail())
+    assert col._process_table() is None
+
+
+def test_process_table_uses_powershell_not_tasklist(monkeypatch):
+    """"进程枚举必须走 ``Get-Process``：``tasklist`` 在受限令牌下会被拒。"""
+    import subprocess as sp
+
+    from beamng_autopilot.experiments import collection as col
+
+    seen = {}
+
+    class R:
+        returncode = 0
+        stdout = "1,BeamNG.drive.x64\n"
+        stderr = ""
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["kwargs"] = kwargs
+        return R()
+
+    monkeypatch.setattr(sp, "run", fake_run)
+    assert col._process_table() == {1: "BeamNG.drive.x64"}
+    argv = seen["argv"]
+    assert "tasklist" not in " ".join(argv).lower()
+    assert "get-process" in " ".join(argv).lower()
+    assert seen["kwargs"].get("encoding") == "utf-8"
 
 
 def test_close_started_game_kills_only_the_new_pids(monkeypatch):
@@ -311,12 +347,16 @@ def test_close_started_game_kills_only_the_new_pids(monkeypatch):
 
     monkeypatch.setattr(sp, "run", fake_run)
     # 调用顺序：先看到 {7,8,9}，杀完再看到 {7}（实现里就是这么校验的）
-    seq = [{7, 8, 9}, {7}]
+    seq = [{7, 8, 9}, {7, 8, 9}]
     monkeypatch.setattr(col, "game_pids", lambda *a, **k: seq.pop(0))
-    got = col.close_started_game({7})
-    assert got["closed"] is True and got["killed"] == [8, 9], got
-    killed = [c[c.index("/PID") + 1] for c in calls if "/PID" in c]
-    assert killed == ["8", "9"], "不能动已存在的 pid 7"
+    now = __import__("time").time()
+    ticks = lambda unix: str(int((unix + 62135596800) * 1e7))
+    monkeypatch.setattr(col, "game_procs", lambda *a, **k: {
+        8: ticks(now + 1), 9: ticks(now + 1)})
+    got = col.close_started_game({7}, launched_after=now)
+    assert got["closed"] is False and got["killed"] == [], got
+    assert {u["pid"] for u in got["unverified"]} == {8, 9}
+    assert calls == [], "时间戳与 PID 差集不足以授权杀任何进程"
 
 
 def test_close_started_game_never_guesses(monkeypatch):
@@ -343,9 +383,54 @@ def test_close_started_game_reports_what_is_still_running(monkeypatch):
     monkeypatch.setattr(col.subprocess, "run", lambda *a, **k: R())
     seq = [{5, 6}, {6}]        # 杀前看到 5/6，杀后 6 还在
     monkeypatch.setattr(col, "game_pids", lambda *a, **k: seq.pop(0))
-    got = col.close_started_game({4})
+    monkeypatch.setattr(col, "game_procs", lambda *a, **k: {5: "t", 6: "t"})
+    got = col.close_started_game({4}, launched_after=0.0)
     assert got["closed"] is False and got["still_running"] == [6], got
     assert "GPU 仍在被占用" in got["reason"], got
+
+def test_empty_process_snapshot_is_not_proof_launch_chain_ended(monkeypatch):
+    from beamng_autopilot.experiments import collection as col
+    monkeypatch.setattr(col, "game_pids", lambda *a, **k: set())
+    got = col.close_started_game(set(), launched_after=1.0)
+    assert got["closed"] is False and got["verification_unknown"] is True
+    assert got["killed"] == []
+
+
+def test_post_cleanup_unknown_is_not_reported_as_closed(monkeypatch):
+    from beamng_autopilot.experiments import collection as col
+    snapshots = [{8}, None, None]
+    monkeypatch.setattr(col, "game_pids", lambda *a, **k: snapshots.pop(0))
+    monkeypatch.setattr(col, "game_procs", lambda *a, **k: {8: "invalid"})
+    monkeypatch.setattr(col.subprocess, "run",
+                        lambda *a, **k: type("Result", (), {"returncode": 0})())
+    result = col.close_started_game(set(), launched_after=0.0)
+    assert result["closed"] is False and result["verification_unknown"]
+
+
+def test_cleanup_waits_for_authoritative_exit_after_taskkill(monkeypatch):
+    from beamng_autopilot.experiments import collection as col
+    snapshots = [{8}, {8}, set()]
+    monkeypatch.setattr(col, "game_pids", lambda *a, **k: snapshots.pop(0))
+    monkeypatch.setattr(col.time, "sleep", lambda *a: None)
+    monkeypatch.setattr(col.subprocess, "run",
+                        lambda *a, **k: type("Result", (), {"returncode": 0})())
+    monkeypatch.setattr(col, "game_procs", lambda *a, **k: {8: "t"})
+    result = col.close_started_game(set(), launched_after=0.0, verify_timeout_s=1.0)
+    assert not result["closed"] and result["verification_unknown"]
+    assert not result["still_running"]
+
+
+def test_vanished_child_is_not_killed_or_treated_as_live_unverified(monkeypatch):
+    from beamng_autopilot.experiments import collection as col
+    snapshots = [{8}, set()]
+    monkeypatch.setattr(col, "game_pids", lambda *a, **k: snapshots.pop(0))
+    monkeypatch.setattr(col, "game_procs", lambda *a, **k: {})
+    calls = []
+    monkeypatch.setattr(col.subprocess, "run", lambda *a, **k: calls.append(a))
+    result = col.close_started_game(set(), launched_after=1.0, verify_timeout_s=1.0)
+    assert not result["closed"] and result["verification_unknown"] and not calls
+    assert result["vanished_before_verification"][0]["pid"] == 8
+
 
 
 def test_the_game_is_closed_only_with_proven_ownership(monkeypatch):
@@ -376,19 +461,18 @@ def test_the_game_is_closed_only_with_proven_ownership(monkeypatch):
     monkeypatch.setattr(col.subprocess, "run",
                         lambda cmd, **k: calls.append(list(cmd)) or R())
     got = col.close_started_game({7}, launched_after=now)
-    assert got["killed"] == [8], got
-    killed = [c[c.index("/PID") + 1] for c in calls if "/PID" in c]
-    assert killed == ["8"], killed
-    assert [u["pid"] for u in got["unverified"]] == [9], got
+    assert got["killed"] == [] and calls == [], got
+    assert {u["pid"] for u in got["unverified"]} == {8, 9}, got
     # 创建时间早于启动时刻（PID 复用）也不关
     monkeypatch.setattr(col, "game_procs", lambda *a, **k: {
         7: ticks(now - 3600), 8: ticks(now - 60), 9: ticks(now + 1)})
     calls.clear()
     got2 = col.close_started_game({7}, launched_after=now)
-    assert got2["killed"] == [9], got2
-    assert any(u["pid"] == 8 and "pid reuse" in u["why"]
-               for u in got2["unverified"]), got2
-    # 不给 launched_after（旧调用）：保持原行为，不做所有权判定
+    assert got2["killed"] == [] and calls == [], got2
+    assert {u["pid"] for u in got2["unverified"]} == {8, 9}, got2
+    # 不给 launched_after：当前安全契约拒绝按 PID 差集清理
     calls.clear()
     got3 = col.close_started_game({7})
-    assert sorted(got3["killed"]) == [8, 9], got3
+    assert got3["killed"] == []
+    assert "ownership unproven" in str(got3["unverified"])
+    assert calls == []

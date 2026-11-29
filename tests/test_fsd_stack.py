@@ -634,6 +634,45 @@ def test_fsd_tick_route_intent_from_nav_route() -> None:
     assert float(out2.meta.get("intent_speed", 12.0)) < 12.0
 
 
+def test_route_is_real_reaches_the_lane_side_gate(monkeypatch) -> None:
+    """A caller that ran local_route must be able to say the route is fake.
+
+    ``local_route`` returns a straight line through the ego when there is
+    no route, so ``route_ref is not None`` cannot distinguish real road
+    geometry from a fabricated line.  fsd_drive sets ``route_is_real``;
+    the stack must forward it as ``has_nav_route`` - the flag that lets
+    the lane side gate abstain instead of measuring against that line
+    (stage 13: live xy6 rejected the correctly centred lane 20/55 frames).
+    """
+    import beamng_autopilot.fsd_stack as fs
+
+    seen: list[bool] = []
+    real = fs.select_lane_reference
+
+    def _spy(*args, **kwargs):
+        seen.append(kwargs.get("has_nav_route"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(fs, "select_lane_reference", _spy)
+
+    st = _stack()
+    xs = np.linspace(0.0, 40.0, 41)
+    fake = np.column_stack([xs, np.zeros_like(xs)])
+
+    st.route_is_real = False
+    st.tick(route_ref=fake)
+    assert seen and seen[-1] is False, "the synthetic route must abstain"
+
+    st.route_is_real = True
+    st.tick(route_ref=fake)
+    assert seen[-1] is True, "a real route keeps the side gate"
+
+    # Default (no attribute): every existing caller keeps the old behaviour.
+    del st.route_is_real
+    st.tick(route_ref=fake)
+    assert seen[-1] is True, "absent flag must not silently skip the gate"
+
+
 def test_fsd_feature_map_rebuilds_per_tick() -> None:
     """A moving ego must not retain old ego-frame fmap evidence."""
     st = _stack()
@@ -837,3 +876,37 @@ def test_the_tick_publishes_the_reference_stability_verdict() -> None:
                 "ref_flip"):
         assert key in out.meta, key
     assert out.meta["ref_authority"] in ("full", "limited")
+
+
+def test_published_lane_reference_tags_geometry_and_evidence():
+    """发布层：几何身份 + 三个证据位必须来自**被接受的那一帧**。
+
+    ``lane_ref_geom_id`` 是"同一参考几何"的版本号（plan §3.3-4）；空参考
+    必须**不带** id——两个都不存在的参考不能看起来像"两个匹配的几何"
+    （2026-09-22 实测 20 帧里 16 帧带过不存在的 id）。
+    """
+    from types import SimpleNamespace
+
+    from beamng_autopilot.fsd_stack import _publish_lane_reference
+    from beamng_autopilot.lane import LaneReference
+
+    ref = LaneReference(
+        center=np.column_stack([np.linspace(0.0, 10.0, 6),
+                                np.full(6, -1.8)]),
+        src="sensor", two_sided=True, fresh_obs=True, inferred=False,
+        meta={"lane_src": "sensor", "lane_side_off_m": -1.8})
+    out = SimpleNamespace(meta={})
+    _publish_lane_reference(out, ref)
+    assert out.lane_ref is ref.center
+    assert out.meta["lane_src"] == "sensor"
+    assert out.meta["lane_ref_geom_id"] == ref.geom_id
+    assert out.meta["lane_ref_two_sided"] == 1
+    assert out.meta["lane_ref_fresh_obs"] == 1
+    assert out.meta["lane_ref_inferred"] == 0
+
+    empty = LaneReference(center=None, src="perception-unavailable")
+    out2 = SimpleNamespace(meta={})
+    _publish_lane_reference(out2, empty)
+    assert out2.meta["lane_ref_geom_id"] is None, "空参考不能带几何 id"
+    assert out2.meta["lane_ref_two_sided"] == 0
+    assert out2.lane_ref is None

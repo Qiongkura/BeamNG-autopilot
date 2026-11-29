@@ -164,11 +164,41 @@ def _color_masks(frame_rgb):
     return [("white", white), ("yellow", yellow)]
 
 
+def _component_fill_ok(labels, label_id: int, x: int, y: int, w: int, h: int,
+                       area: int, *, roi: bool) -> bool:
+    """组件是否致密到可以当作漆线笔画（bbox 填充率的斜线修正）。
+
+    轴对齐 bbox 的填充率会把**斜向细长线**误判成稀疏噪声：一条斜线在自己
+    的 bbox 里只占很小比例，运动/透视变化就可能把 9.4% 压到 10% 门以下
+    （2026-11-05 GridMap 运动后右线整条被 `too_sparse` 丢弃的根因）。
+    先用 bbox 快速判定；可疑时改用**最小外接旋转矩形**再算一次填充率：
+    线状组件在旋转矩形里是致密的，真正的散点/团块仍然稀疏。
+    """
+    import cv2
+
+    if w <= 0 or h <= 0:
+        return False
+    if area / float(w * h) >= 0.10:
+        return True
+    if roi:
+        yy, xx = np.where(labels[y:y + h, x:x + w] == label_id)
+    else:
+        yy, xx = np.where(labels == label_id)
+    if len(xx) < 3:
+        return False
+    pts = np.column_stack([xx, yy]).astype(np.float32)
+    (_cx, _cy), (rw, rh), _ang = cv2.minAreaRect(pts)
+    if rw <= 0 or rh <= 0:
+        return False
+    return area / float(rw * rh) >= 0.10
+
+
 def _mask_to_markings(mask0, color, cam_model, pos, heading,
                       ground_z: float | None = None,
                       min_area: int | None = None, min_height: int | None = None,
                       max_dist: float = 45.0, solid_len: float = 6.0,
-                      debug: dict | None = None, rotation=None
+                      debug: dict | None = None, rotation=None,
+                      component_roi: bool = False
                       ) -> list[LaneMarking]:
     """Turn a binary mask into LaneMarking polylines (shared pipeline).
 
@@ -184,6 +214,10 @@ def _mask_to_markings(mask0, color, cam_model, pos, heading,
     in the mask and no marking), and without it the reason is invisible.
     Sets ``components``, ``drops`` (``"<L|R>:<reason>"``), ``kept`` and
     ``kinds``.
+
+    ``component_roi`` confines learned-mask pixel lookups to each component's
+    exact stats rectangle. Row-major order and the existing sampling stay
+    identical. Classic-CV callers retain their original default path.
     """
     import cv2
 
@@ -222,14 +256,19 @@ def _mask_to_markings(mask0, color, cam_model, pos, heading,
         side = "L" if (float(x) + 0.5 * float(w)) < _cx else "R"
         key = f"{side}:{reason}"
         debug["drops"][key] = int(debug["drops"].get(key, 0)) + 1
-        stats = debug.setdefault("drop_stats", [])
-        if len(stats) < 4000:
+        drop_stats = debug.setdefault("drop_stats", [])
+        if len(drop_stats) < 4000:
             n_px = gt_px = 0
             if _gt is not None and label_id >= 0:
-                comp = labels == label_id
+                if component_roi:
+                    bx, by, bw, bh, _ = stats[label_id]
+                    comp = labels[by:by + bh, bx:bx + bw] == label_id
+                    gt = np.asarray(_gt)[by:by + bh, bx:bx + bw]
+                else:
+                    comp, gt = labels == label_id, _gt
                 n_px = int(comp.sum())
-                gt_px = int(np.logical_and(comp, _gt).sum())
-            stats.append((side, reason, int(w), int(h), int(area),
+                gt_px = int(np.logical_and(comp, gt).sum())
+            drop_stats.append((side, reason, int(w), int(h), int(area),
                           n_px, gt_px))
 
     mask = cv2.morphologyEx(mask0, cv2.MORPH_OPEN, kernel)
@@ -250,10 +289,15 @@ def _mask_to_markings(mask0, color, cam_model, pos, heading,
         if w > max(8, h * 2.5):
             _drop(x, w, "too_wide", h, area, i)
             continue
-        if w * h <= 0 or area / (w * h) < 0.10:
+        if not _component_fill_ok(labels, i, x, y, w, h, area,
+                                  roi=component_roi):
             _drop(x, w, "too_sparse", h, area, i)
             continue
-        ys, xs = np.where(labels == i)
+        if component_roi:
+            ys, xs = np.where(labels[y:y + h, x:x + w] == i)
+            ys, xs = ys + y, xs + x
+        else:
+            ys, xs = np.where(labels == i)
         order = np.argsort(ys)
         xs = xs[order].astype(float)
         ys = ys[order].astype(float)
@@ -744,7 +788,9 @@ def painted_line_markings(sem, cam_model, pos, heading,
                 y = yellow_line_mask(rgb)
                 if y.shape == mask.shape:
                     mask = np.maximum(mask, y.astype(np.uint8) * 255)
-            except Exception:
+            except (ImportError, ValueError, TypeError):
+                # 黄色掩码是**附加**增强：模块缺失或颜色空间不匹配时保留
+                # 基础白线掩码即可。只吞这两类；别的错误说明掩码链坏了。
                 pass
         return _mask_to_markings(mask, "white", cam_model, pos, heading,
                                  ground_z=ground_z)

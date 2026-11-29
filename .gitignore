@@ -29,3 +29,13 @@ probe_route.json
 data/*
 !data/track_smallgrid.npz
 .playwright-cli/
+
+# 历史重写救援备份与本地工具状态（只留在本机，不入库）
+.git.bak-*/
+rescue-*/
+.workbuddy-ai/
+/Item
+
+# 本地大体积归档（34.7 MB，2026-11-01 生成；发布走 logs/paper_release/ 的正式包）
+logs_paper_archive.tar.gz
+*.tar.gz

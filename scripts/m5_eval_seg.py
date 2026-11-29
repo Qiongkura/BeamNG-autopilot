@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from beamng_autopilot import config
 from beamng_autopilot.vision.segmentation import (
-    Segmenter, N_CLASSES, CLASS_NAMES, iou_from_accum,
+    Segmenter, N_CLASSES, CLASS_NAMES, iou_from_accum, prob_average,
 )
 from beamng_autopilot.vision.dataset_split import (
     FrameRef, select_hard_negatives,
@@ -41,6 +41,10 @@ def main() -> None:
     ap.add_argument("--runs", nargs="+", required=True,
                     help="数据目录（可多个）")
     ap.add_argument("--model", required=True, help="模型路径 best.pt")
+    ap.add_argument("--adapter-scale", type=float, default=None,
+                    help="Stage 4h：编码器旁路强度（0=走原权重路径，"
+                         "1=启用旁路）。缺省=模型自带默认；仅在带旁路的"
+                         "checkpoint 上有意义")
     ap.add_argument("--device", default=None,
                     help="推理设备（cuda/cpu），默认自动；训练占用 GPU 时"
                          "建议 --device cpu 避免互抢")
@@ -48,6 +52,44 @@ def main() -> None:
                     help="enable Segmenter temporal line-mask smoothing "
                          "(component hysteresis; ablation: slightly "
                          "negative on pixel line IoU)")
+    ap.add_argument("--line-gate-road", choices=("stripped", "raw"),
+                    default="stripped",
+                    help="标线\"必须在路面上\"用哪份路面掩码：stripped=现行"
+                         "（剥土后，夜间会把路面删到个位数百分比进而删光标线）"
+                         "；raw=模型原始路面预测（预注册 "
+                         "T16_NIGHT_SOIL_STRIP_PREREG 的实验臂）")
+    ap.add_argument("--appearance-gate-rel", action="store_true",
+                    help="低光外观门：额外接受「相对路面亮度够亮的暖白」"
+                         "（预注册 T16_APPEARANCE_GATE_LOWLIGHT_PREREG）")
+    ap.add_argument("--no-post-light-banding", dest="post_light_banding",
+                    action="store_false",
+                    help="关闭亮度分段后处理（**默认开启**，部署决策 "
+                         "T16_LIGHT_BANDING_DEPLOY_DECISION）。用这个开关"
+                         "做对照评测，复现旧行为")
+    ap.add_argument("--post-light-banding", dest="post_light_banding",
+                    action="store_true",
+                    help="显式开启亮度分段后处理（默认已是开启，保留此"
+                         "开关只为脚本兼容）")
+    ap.set_defaults(post_light_banding=True)
+    ap.add_argument("--lowlight-new-comp-rel", type=float, default=None,
+                    help="低光新增组件的亮度对比下限（预注册 "
+                         "T16_LOWLIGHT_NEWCOMP_REL_PREREG；默认不启用）")
+    ap.add_argument("--ensemble-weights", default=None,
+                    help="逗号分隔的集成权重（需与成员数一致；默认等权）")
+    ap.add_argument("--model3", default=None,
+                    help="third checkpoint for --ensemble-deploy (optional)")
+    ap.add_argument("--model2", default=None,
+                    help="second checkpoint for --tta ens (same-fold "
+                         "different-seed model; probabilities are averaged "
+                         "before argmax)")
+    ap.add_argument("--ensemble-deploy", action="store_true",
+                    help="部署路径：用 EnsembleSegmenter(model, model2) 做概率"
+                         "平均（需要 --model2），与 --tta ens 同一数学")
+    ap.add_argument("--tta", choices=("none", "hflip", "ens"), default="none",
+                    help="test-time augmentation: hflip averages the "
+                         "probabilities of the frame and its mirror; ens "
+                         "averages this model with --model2 (2x inference; "
+                         "same post-processing)")
     ap.add_argument("--save", action="store_true",
                     help="保存可视化对比帧")
     ap.add_argument("--hard-neg-out", type=str, default=None,
@@ -75,10 +117,56 @@ def main() -> None:
         raise SystemExit(f"没有找到数据: {args.runs}")
     print(f"[eval] 数据 {len(files)} 帧")
 
-    seg = Segmenter(model_path=args.model, device=args.device,
-                    temporal_smooth=args.temporal)
-    print(f"[eval] 模型加载完成: {args.model} "
-          f"(temporal_smooth={args.temporal})")
+    if args.ensemble_deploy:
+        if not args.model2:
+            raise SystemExit("--ensemble-deploy 需要 --model2")
+        from beamng_autopilot.vision.segmentation import EnsembleSegmenter
+        _paths = [args.model, args.model2]
+        if getattr(args, "model3", None):
+            _paths.append(args.model3)
+        _w = None
+        if getattr(args, "ensemble_weights", None):
+            _w = [float(x) for x in str(args.ensemble_weights).split(",")
+                  if x.strip()]
+        seg = EnsembleSegmenter(model_paths=_paths, device=args.device,
+                                weights=_w,
+                                line_gate_road=args.line_gate_road,
+                                appearance_gate_rel=args.appearance_gate_rel,
+                                post_light_banding=args.post_light_banding,
+                        lowlight_new_comp_rel=args.lowlight_new_comp_rel)
+        print(f"[eval] 部署集成加载: {seg.model_path}")
+    else:
+        seg = Segmenter(model_path=args.model, device=args.device,
+                        temporal_smooth=args.temporal,
+                        line_gate_road=args.line_gate_road,
+                        appearance_gate_rel=args.appearance_gate_rel,
+                        post_light_banding=args.post_light_banding,
+                        lowlight_new_comp_rel=args.lowlight_new_comp_rel)
+        if args.adapter_scale is not None:
+            if not getattr(seg.model, "use_adapters", False):
+                raise SystemExit(
+                    "--adapter-scale 给了但该 checkpoint 没有旁路"
+                    f"（arch_args.adapters 缺失）：{args.model}")
+            seg.model.set_adapter_scale(float(args.adapter_scale))
+            print(f"[eval] 旁路强度 adapter_scale={args.adapter_scale}",
+                  flush=True)
+        print(f"[eval] 模型加载完成: {args.model} "
+              f"(temporal_smooth={args.temporal}, "
+              f"line_gate_road={args.line_gate_road}, "
+              f"appearance_gate_rel={args.appearance_gate_rel}, "
+              f"post_light_banding={args.post_light_banding}, "
+              f"lowlight_new_comp_rel={args.lowlight_new_comp_rel})")
+    seg2 = None
+    if args.tta == "ens":
+        if not args.model2:
+            raise SystemExit("--tta ens 需要 --model2")
+        seg2 = Segmenter(model_path=args.model2, device=args.device,
+                         temporal_smooth=args.temporal,
+                         line_gate_road=args.line_gate_road,
+                         appearance_gate_rel=args.appearance_gate_rel,
+                         post_light_banding=args.post_light_banding,
+                        lowlight_new_comp_rel=args.lowlight_new_comp_rel)
+        print(f"[eval] 集成第二模型: {args.model2}")
 
     save_dir = config.LOGS_DIR / "m5_seg" / "eval"
     if args.save:
@@ -100,7 +188,15 @@ def main() -> None:
         d = np.load(f)
         colour, label = d["colour"], d["label"]
         known = np.asarray(label) != 255
-        road, line = seg.predict(colour)
+        if args.tta == "hflip":
+            road, line = seg.predict_tta(colour)
+        elif args.tta == "ens" and seg2 is not None:
+            p1 = seg.probability_maps_small(colour)
+            p2 = seg2.probability_maps_small(colour)
+            road, line = seg.masks_from_model_probs(
+                colour, prob_average(p1, p2))
+        else:
+            road, line = seg.predict(colour)
         pred = np.zeros(label.shape, dtype=np.uint8)
         pred[line] = 2
         pred[road] = 1
@@ -206,7 +302,10 @@ def main() -> None:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json).write_text(json.dumps({
             "model": str(args.model),
+            "model2": str(args.model2) if args.model2 else None,
+            "model3": str(args.model3) if getattr(args, "model3", None) else None,
             "runs": [str(x) for x in args.runs],
+            "tta": str(args.tta),
             "frames": int(n_frames),
             "ignore_value": 255,
             "iou": [float(x) for x in ious],

@@ -160,3 +160,128 @@ def test_ray_hits_fuse_as_soft_evidence() -> None:
     fuse_obstacles_to_grid(g, [], ray_hits=[(6.0, -1.0), (6.0, 1.0)])
     cell = g.world_to_cell(6.0, 0.0)  # between the two hits
     assert g.sources[cell] == 0  # soft hits are sparse; fine
+
+# ---------------------------------------------------------------------------
+# Obstacles outside the BEV must not be dragged onto the grid edge.
+#
+# The non-rotated branch used to clamp every corner into +/-extent, so an
+# object beyond the grid was flattened onto row 0 / column N-1.  Over a
+# tick the far field accumulated a fake wall: on the 2026-11-29 probe run
+# 63.6% of row 0 read "occupied" against 34.0% in the interior.  That wall
+# fed the planner's body-collision cost (one pose inside it is worth 0.95
+# of a 5.0 collision weight), a lane-following candidate lost to a 6 m
+# straight arc, and the car drifted with the commanded steering at
+# exactly 0.0.
+#
+# Measured directly against the pre-fix implementation:
+#   ORIGINAL  n=20 extent=5  dx=25 -> 3 cells, row0=0.15
+#   FIXED     n=20 extent=5  dx=25 -> 0 cells, row0=0.00
+# ---------------------------------------------------------------------------
+
+def _edge_fractions(g):
+    ob = g.obstacle
+    return {
+        "row0": float(ob[0].mean()),
+        "rowN": float(ob[-1].mean()),
+        "col0": float(ob[:, 0].mean()),
+        "colN": float(ob[:, -1].mean()),
+        "interior": float(ob[2:-2, 2:-2].mean()),
+    }
+
+
+@pytest.mark.parametrize("dx, dy, edge", [
+    (25.0, 0.0, "row0"),      # far ahead  -> front edge
+    (-25.0, 0.0, "rowN"),     # far behind -> rear edge
+    (0.0, 25.0, "col0"),      # far left   -> left edge
+    (0.0, -25.0, "colN"),     # far right  -> right edge
+])
+def test_an_obstacle_outside_the_bev_stamps_nothing(dx, dy, edge) -> None:
+    """A box wholly outside the grid must not touch any cell.
+
+    The 20x20 grid has extent 5.0 m, so 25 m out is well past the horizon.
+    """
+    g = OccupancyGrid(20, 20, 0.5)
+    g.origin = (0.0, 0.0)
+    g.mark_obstacle_region(dx, dy, 0.5, 0.5)
+    fracs = _edge_fractions(g)
+    assert fracs[edge] == 0.0, fracs
+    assert int(g.obstacle.sum()) == 0, fracs
+
+
+def test_a_far_field_sweep_leaves_the_edges_clean() -> None:
+    """The failure is cumulative: many far objects across one tick.
+
+    Stamping a fan of boxes 16-40 m ahead - the range LiDAR returns trees
+    at - used to fill row 0.  Measured: ORIGINAL row0=0.47, FIXED 0.00.
+    """
+    g = OccupancyGrid(60, 60, 0.5)     # extent 15 m
+    g.origin = (0.0, 0.0)
+    for d in np.arange(16.0, 41.0, 1.0):
+        for lat in np.arange(-6.0, 6.5, 1.0):
+            g.mark_obstacle_region(float(d), float(lat), 0.6, 0.6)
+    fracs = _edge_fractions(g)
+    assert fracs["row0"] == 0.0, fracs
+    assert int(g.obstacle.sum()) == 0, fracs
+
+
+def test_a_box_straddling_the_boundary_keeps_its_in_grid_part() -> None:
+    """The fix must not blind an obstacle sitting ON the horizon."""
+    g = OccupancyGrid(60, 60, 0.5)     # extent 15 m
+    g.origin = (0.0, 0.0)
+    g.mark_obstacle_region(12.0, 0.0, 1.0, 1.0)
+    assert g.obstacle[g.world_to_cell(12.0, 0.0)] == 1
+
+    g2 = OccupancyGrid(60, 60, 0.5)
+    g2.origin = (0.0, 0.0)
+    g2.mark_obstacle_region(14.5, 0.0, 1.0, 1.0)
+    assert int(g2.obstacle.sum()) > 0, "straddling box must not be dropped"
+    assert g2.obstacle[g2.world_to_cell(14.0, 0.0)] == 1
+
+
+def test_a_box_exactly_at_the_edge_is_kept() -> None:
+    """The guard is strict (<= / >=): touching the boundary is inside."""
+    g = OccupancyGrid(60, 60, 0.5)     # extent 15 m
+    g.origin = (0.0, 0.0)
+    g.mark_obstacle_region(14.6, 0.0, 0.4, 0.4)   # spans 14.2..15.0
+    assert int(g.obstacle.sum()) > 0
+
+
+def test_a_wall_bigger_than_the_grid_fills_it() -> None:
+    """Rejecting out-of-grid boxes must not shrink a box that swamps the BEV.
+
+    A 50 x 50 m wall has all nine samples outside a 30 x 30 m grid.  An
+    implementation that quantises only the *in-grid* samples therefore
+    sees nothing and stamps nothing - the wall vanishes and the planner
+    happily drives through it.  Measured: the early "drop anything with no
+    in-grid sample" version left ``obstacle.sum() == 0`` here; clipping
+    the AABB to the grid stamps all 3600 cells.
+    """
+    g = OccupancyGrid(60, 60, 0.5)     # extent 15 m, 30 x 30 m
+    g.origin = (0.0, 0.0)
+    g.mark_obstacle_region(3.0, 0.0, 50.0, 50.0)
+    assert int(g.obstacle.sum()) == g.n_rows * g.n_cols
+    assert float(g.obstacle[0].mean()) == 1.0
+    assert float(g.obstacle[-1].mean()) == 1.0
+    assert float(g.obstacle[:, 0].mean()) == 1.0
+    assert float(g.obstacle[:, -1].mean()) == 1.0
+
+
+def test_a_box_past_the_far_edge_still_covers_its_in_grid_part() -> None:
+    """A box straddling ONE edge must cover the full span it holds inside.
+
+    This footprint spans x 12..24 with its centre 18 m out, so only the
+    half from 12 m to the 15 m front edge is inside.  Quantising only the
+    in-grid samples stamps a couple of cells near the middle sample;
+    clipping the AABB covers the whole in-grid footprint (every row from
+    12 m to the edge, and the full -5..5 m lateral span).
+    """
+    g = OccupancyGrid(60, 60, 0.5)     # extent 15 m
+    g.origin = (0.0, 0.0)
+    g.mark_obstacle_region(18.0, 0.0, 6.0, 5.0)   # x 12..24, y -5..5
+    assert int(g.obstacle.sum()) > 0
+    # full lateral span at the front edge: ~20 of 60 columns
+    fwd_row = g.obstacle[0]
+    assert int(fwd_row.sum()) >= 18, int(fwd_row.sum())
+    # and it reaches back to where the box starts (12 m -> ~6 rows)
+    rows_hit = np.flatnonzero(g.obstacle.any(axis=1))
+    assert len(rows_hit) >= 5, len(rows_hit)

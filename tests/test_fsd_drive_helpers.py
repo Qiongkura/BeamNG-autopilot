@@ -627,3 +627,226 @@ def test_hard_pedal_bypasses_the_ramp_when_no_path_remains():
     assert fsd_drive._needs_hard_pedal(
         has_path=True, force_stop=False, stuck=False, climb=False,
         reverse_active=False, reversing=False, rem_end=1.0)
+
+
+def test_stuck_timer_ignores_brake_release_pedal_overlap() -> None:
+    """When rate_limit_pedal is still releasing brake (brk > 0.05), thr > 0
+    is a launch pedal overlap, not a stuck spin (gridmap_plain_drive fix)."""
+    assert not fsd_drive._counts_as_stuck(
+        has_path=True, force_stop=False, v=0.0, thr=0.25, brk=0.60,
+        plan_speed=2.8, near_obs_m=999.0, rem_end=None)
+    assert fsd_drive._counts_as_stuck(
+        has_path=True, force_stop=False, v=0.0, thr=0.25, brk=0.0,
+        plan_speed=2.8, near_obs_m=999.0, rem_end=None)
+
+
+def test_climb_clearance_ok_accepts_infinite_clearance() -> None:
+    """path_grid_clearance_m returns +inf on an obstacle-free road; climb
+    must treat +inf as clear (> 3.0) rather than rejecting via isfinite."""
+    assert fsd_drive._climb_clearance_ok(float("inf"))
+    assert fsd_drive._climb_clearance_ok(8.5)
+    assert not fsd_drive._climb_clearance_ok(2.5)
+    assert not fsd_drive._climb_clearance_ok(float("nan"))
+
+
+
+def test_stuck_detector_receives_last_applied_brake() -> None:
+    """The stuck filter must see the brake actually in force (prev_brk).
+
+    The raw controller brake is 0 whenever target > v, so passing it made
+    ``brk <= 0.05`` always true and the brake-release overlap filter a
+    no-op (2026-11-05 review).
+    """
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1] / "beamng_autopilot"
+           / "fsd_drive.py").read_text("utf-8")
+    assert "brk=prev_brk" in src
+    assert "_log_drive" not in src
+
+
+def test_scenario_road_reference_follows_scene_centreline(tmp_path):
+    import json
+    import numpy as np
+    scene = {"scene": {"mid": [40.0, -612.0, 100.0],
+                       "dir": [-1.0, 0.0, 0.0]}}
+    p = tmp_path / "scene.json"
+    p.write_text(json.dumps(scene), encoding="utf-8")
+    ref = fsd_drive._scenario_road_reference(
+        str(p), np.array([40.0, -610.9, 100.1]))
+    assert ref is not None and len(ref) >= 4
+    assert np.allclose(ref[:, 1], -612.0)      # 道路中线，不是自车线
+    assert ref[0, 0] > ref[-1, 0]              # 沿场景 dir（-x）向前
+
+
+def test_scenario_road_reference_degenerate_and_missing(tmp_path):
+    import json
+    import numpy as np
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"scene": {"mid": [0, 0, 0],
+                                         "dir": [0, 0, 0]}}), encoding="utf-8")
+    assert fsd_drive._scenario_road_reference(
+        str(bad), np.array([0.0, 0.0])) is None
+    assert fsd_drive._scenario_road_reference(
+        str(tmp_path / "missing.json"), np.array([0.0, 0.0])) is None
+
+
+# --- strict scenario-reference wiring (TRANSITION 2026-11-07 §6.3) ------
+class _RouteConn:
+    class _State:
+        pos = np.array([0.0, 0.0, 0.0])
+
+    def get_state(self):
+        return self._State()
+
+    def read_navigation_route(self):
+        return None
+
+
+def test_strict_scenario_build_failure_aborts_route_build():
+    args = SimpleNamespace(goal=None, traffic=0, scenario_json="s.json",
+                           strict=True, lane_mode="sensor")
+    session = fsd_drive.FSDriveSession(args)
+    with pytest.raises(fsd_drive.ScenarioReferenceError):
+        session._build_route(_RouteConn(), scenario_ready=False)
+
+
+def test_non_strict_scenario_build_failure_keeps_old_fallback():
+    args = SimpleNamespace(goal=None, traffic=0, scenario_json="s.json",
+                           strict=False, lane_mode="map")
+    session = fsd_drive.FSDriveSession(args)
+    assert session._build_route(
+        _RouteConn(), scenario_ready=False) == (None, None, None, None)
+
+
+def test_scenario_setup_reports_failed_build(tmp_path):
+    args = SimpleNamespace(
+        scenario_json=str(tmp_path / "missing.json"), map=None,
+        tod=None, weather_preset=None, teleport=None,
+        mat_white=None, mat_yellow=None, mat_pave=None, mat_gravel=None)
+    record: dict = {}
+    ok = fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
+        None, args, record)
+    assert ok is False
+    assert record["scenario"]["loaded"] is False
+    assert record["scenario"]["error"]
+
+
+class _EnvConn:
+    """Minimal BeamNG connection for the TOD/weather readback record."""
+
+    class _Env:
+        def set_weather_preset(self, name):
+            self.weather = name
+
+        def set_tod(self, tod):
+            self.tod = tod
+
+        def get_tod(self):
+            return {"timeStr": "12:00:01"}
+
+    class _Control:
+        def __init__(self, weather):
+            self.weather = weather
+
+        def queue_lua_command(self, *a, **k):
+            if self.weather == "raise":
+                raise RuntimeError("weather state unavailable")
+            return self.weather
+
+    def __init__(self, weather="rainy"):
+        self.bng = SimpleNamespace(env=self._Env(),
+                                   control=self._Control(weather))
+
+
+def _env_args(wx="rainy"):
+    return SimpleNamespace(
+        scenario_json=None, map=None, tod="12:00", weather_preset=wx,
+        teleport=None, mat_white=None, mat_yellow=None, mat_pave=None,
+        mat_gravel=None)
+
+
+def test_environment_record_carries_weather_readback(monkeypatch):
+    """§6.4: 天气读回必须来自引擎侧状态，而不是请求回声。"""
+    monkeypatch.setattr(fsd_drive.time, "sleep", lambda _s: None)
+    args = _env_args()
+    record: dict = {}
+    fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
+        _EnvConn("rainy"), args, record)
+    env = record["environment"]
+    assert env["tod"] == "12:00" and env["tod_after"] == "12:00:01"
+    assert env["weather_preset"] == "rainy"
+    assert env["weather_after"] == "rainy"
+    assert env["weather_readback_ok"] is True
+
+
+def test_environment_record_weather_readback_failure_is_none(monkeypatch):
+    """读回失败记 None（评分侧 fail-closed），不把请求回声伪装成读回。"""
+    monkeypatch.setattr(fsd_drive.time, "sleep", lambda _s: None)
+    args = _env_args()
+    record: dict = {}
+    fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
+        _EnvConn("raise"), args, record)
+    assert record["environment"]["weather_after"] is None
+    assert record["environment"]["weather_readback_ok"] is False
+
+
+def test_environment_record_clear_nil_is_checked(monkeypatch):
+    """clear 的引擎状态是 nil：查询成功但无预设，仍算有效读回。"""
+    monkeypatch.setattr(fsd_drive.time, "sleep", lambda _s: None)
+    args = _env_args(wx="")
+    record: dict = {}
+    fsd_drive.FSDriveSession(args)._setup_scenario_and_env(
+        _EnvConn(None), args, record)
+    env = record["environment"]
+    assert env["weather_after"] is None
+    assert env["weather_readback_ok"] is True
+
+
+# --- _no_route_crawl_cap_mps -------------------------------------------
+def test_no_route_guard_caps_only_when_there_is_no_reference_at_all():
+    """无参考线才爬行；有场景参考线时不设限。
+
+    守卫的原始意图是"完全没有先验时别巡航上草地"。旧实现只看
+    ``nav_route``，而 ``--scenario-json`` 路径**故意**不设它（避免 snap
+    把车从车道中心拉走），改由 ``nav_route_ref`` 提供 60 点场景参考。
+    旧判据于是把这个有感知、有参考的运行压到 1.0 m/s —— 阶段 10 闭环
+    全程 40 s 卡在 1.5 m/s 就是这个原因（2026-11-25 实测
+    ``target=1.0`` + 0.45 m/s 死区 => ``thr=0.000 brk=0.078``）。
+    """
+    cap = fsd_drive._no_route_crawl_cap_mps
+    route = np.column_stack([np.linspace(0, 20, 11), np.zeros(11)])
+
+    # 两者都没有 -> 爬行
+    assert cap(None, None) == fsd_drive.NO_ROUTE_CRAWL_MPS
+    # 只有场景参考线（scenario-json 路径的形状）-> 不设限
+    assert cap(None, route) == float("inf")
+    # 只有 nav route -> 不设限
+    assert cap(route, None) == float("inf")
+    # 都有 -> 不设限
+    assert cap(route, route) == float("inf")
+
+
+def test_no_route_guard_treats_degenerate_references_as_missing():
+    """空/单点参考线不算参考线：``local_route`` 同样建不出可用窗口。"""
+    cap = fsd_drive._no_route_crawl_cap_mps
+    assert cap(np.zeros((0, 2)), None) == fsd_drive.NO_ROUTE_CRAWL_MPS
+    assert cap(None, np.zeros((1, 2))) == fsd_drive.NO_ROUTE_CRAWL_MPS
+    assert cap(np.zeros((1, 2)), np.zeros((0, 2))) == fsd_drive.NO_ROUTE_CRAWL_MPS
+
+
+def test_the_stage10_crawl_is_reproducible_from_the_cap() -> None:
+    """回归锁：1.0 m/s 上限 + deadband/hyst 足以复现实测的油门/刹车。
+
+    这是把"根因"钉住的证据测试，不是行为规定：只要 ``target=1.0`` 且
+    v≈1.5，SpeedController 就必须给出 ``thr≈0`` 和 ``brk≈0.075`` ——
+    与阶段 10 日志的 ``thr=0.000 brk=0.074..0.083`` 一致。若哪天常量改了
+    导致这条不再成立，说明爬行机理已变，必须重新归因。
+    """
+    from beamng_autopilot.control.speed import SpeedController
+
+    ctrl = SpeedController(deadband=fsd_drive.SPEED_DEADBAND_MPS,
+                           hyst_mps=fsd_drive.SPEED_HYST_MPS)
+    for _ in range(40):                      # settle into the band
+        thr, brk = ctrl.update(1.0, 1.5, dt=0.25)
+    assert thr < 0.01, f"target=1.0 v=1.5 应无油门，实得 {thr:.3f}"
+    assert 0.05 < brk < 0.10, f"实测刹车 0.074..0.083，实得 {brk:.3f}"

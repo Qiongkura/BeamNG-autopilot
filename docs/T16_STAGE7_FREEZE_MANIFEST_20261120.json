@@ -1,0 +1,63 @@
+{
+ "stage": "stage7_colour_gap",
+ "status": "FROZEN",
+ "frozen_at": "2026-11-20",
+ "prereg_doc": "docs/T16_STAGE7_PREREG_COLOUR_20261120.md",
+ "prereg_sha256": "5f14717f1312c91cfe7bc3aae740956019d9e35a046323ebce07a54a38f9e8e0",
+ "code_hashes": {
+  "road_perception/augmentations.py": "52909394fcc3733255ef835d350b8134314585032a2da9b34998b43c226ebbfa",
+  "scripts/train_road_perception.py": "8692bbbbb8a442763f1c4f9c85b0f4a18dc2c84e0d8f884b478c00863fa8a22e",
+  "tests/test_whiten_augmentation.py": "ded2d0b5692621424d3b862b65eec9e3a7463fdaaa165c80e205890edfba2388"
+ },
+ "frozen_parameters": {
+  "whiten_p": 0.5,
+  "arms": ["imagenet"],
+  "seeds": [42, 43, 44, 45, 46],
+  "fold": "C",
+  "epochs": 20,
+  "steps_per_epoch": 50,
+  "batch": 8,
+  "lr": 0.00035,
+  "train_h": 448,
+  "train_w": 448,
+  "fpn_channels": 128,
+  "backbone": "segformer_b2",
+  "delta": 0.02,
+  "n_seeds": 5
+ },
+ "arm0_reuse": {
+  "allowed": true,
+  "basis": "aug_equivalence_check_20261120.py: 6 real frames x 7 seeds x 4 arrays all bit-identical, final rng state equal",
+  "checkpoints": "data/road_perception_models/stage6_control_20261119/imagenet_s{42..46}/best.pt",
+  "retrain_required": false
+ },
+ "evaluation_data": {
+  "rlmd_primary": "data/real_datasets/rlmd/images/val (100 frames, NON-holdout, verified zero overlap)",
+  "comma_aux": "data/real_datasets/comma10k/val (60 frames, NON-holdout)",
+  "forbidden": [
+   "stage6_holdout_comma_20261120_01 (consumed extra 15 passes in screening; no longer 'seen once')",
+   "final set (unopened)"
+  ]
+ },
+ "metrics": {
+  "M1": "RLMD longitudinal white IoU, ignore-framing, fp=count(pred & (sub==0))",
+  "M2": "RLMD longitudinal all (1-4) micro IoU, ignore-framing",
+  "M3": "longitudinal white PR-AUC, domain = pos | (sub==0), classes 3,4,5,6 excluded",
+  "M4": "comma micro IoU + PR-AUC via decode_comma10k_mask_rgb",
+  "M5_tiers": {
+   "lossless": "yellow IoU drop <= 0.03 and PR-AUC drop <= 0.04",
+   "tradeoff": "yellow IoU drop in (0.03, 0.08]",
+   "collapse": "yellow IoU drop > 0.08"
+  }
+ },
+ "decision_rule": {
+  "lossless_success": "M1>=0.05 and M3>=0.10 and M2 significantly UP (mean>0.02 and CI_low>0) and M5 lossless",
+  "tradeoff_success": "M1/M2/M3 threshold met and M5 in tradeoff tier",
+  "falsified": "M1<0.01 or M2 not net-increased or M5 collapse"
+ },
+ "notes": [
+  "whiten_p fixed at 0.5 BEFORE any Arm 1 training; must not be tuned afterwards",
+  "sim_va uses augmentor=None, so internal model selection sees only original yellow lines",
+  "Arm 0 checkpoints were trained before the augmentation change; bit-identical equivalence was proven, not assumed"
+ ]
+}

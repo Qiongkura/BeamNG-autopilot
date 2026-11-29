@@ -73,8 +73,11 @@ MAT_GRAVEL = "m_dirt_road_gravels"
 #: west_coast_usa 的材质来自 2026-10-07 对 `content/levels/*.zip` 的离线扫描
 #: （`items.level.json` 里 line_white 3112 次、line_yellow 1470 次、
 #: line_dashed_short 215 次），用于第二张地图的复测（审查 E4）。
-#: 其余地图（gridmap_v2/smallgrid/utah/east_coast_usa/jungle_rock_island）扫描
-#: 未见成规模的白/黄线贴花，故不建档案；要用得先找材质再补档案。
+#: 2026-10-18 全嵌套 `items.level.json` 复扫（初扫只读了首个文件，判
+#: 「未见成规模」不正确）：east_coast_usa 有 line_white 72 站、line_yellow 15 站
+#: DecalRoad 实例，四材质均在 `art/road/main.materials.json` 有 map 级定义
+#: → 补第三张地图档案；无蓝色虚线材质，material_mix 场景不可用。
+#: utah 2026-10-18 建档：Utah.zip 全嵌套复扫 + 同款探针实测后入库（见下条目）。
 MAP_PROFILES: dict[str, dict] = {
     "italy": {"pave": MAT_PAVE, "white": MAT_LINE_WHITE, "yellow": MAT_LINE_YELLOW,
               "blue": MAT_LINE_BLUE, "gravel": MAT_GRAVEL,
@@ -83,6 +86,35 @@ MAP_PROFILES: dict[str, dict] = {
                        "yellow": "line_yellow", "blue": "line_dashed_short",
                        "gravel": "m_dirt_road_gravels", "anchor": None,
                        "note": "第二张地图（审查 E4）：材质为离线扫描所得"},
+    "east_coast_usa": {"pave": "AsphaltRoad_variation_two_way",
+                       "white": "line_yellow_double", "yellow": "line_yellow_double",
+                       "blue": None, "gravel": "DirtRoad_variation_01",
+                       "anchor": None, "line_width": 0.40,
+                       "note": "第三张地图：2026-10-18 全嵌套复扫所得；无蓝色虚线材质。"
+                               "线材质/线宽 2026-10-18 换 line_yellow_double@0.40m："
+                               "该图 line_white/line_yellow 家族 opacityFactor 0.7 × "
+                               "baseColorFactor alpha 0.8–0.9 → annotation pass 的 "
+                               "alphaRef=255 alpha 测试全像素剔除（annotation 写不进，"
+                               "ECA1/ECA2 0/5 根因，见 m5_decal_annotation_probe.py）；"
+                               "实测唯一替代：line_yellow_double（alphaTest=True/alphaRef=0）"
+                               "0.40m 冻结门三门全过（appearance 1.00×2 运行），"
+                               "0.15m appearance 0.43–0.67 挂（双条纹亚像素+中心 gap），"
+                               "0.50m 回落（gap 回到真值点）"},
+    "utah": {"pave": "AsphaltRoad_variation_01",
+             "white": "line_yellow_double", "yellow": "line_yellow_double",
+             "blue": None, "gravel": "dirt_road_gravels",
+             "anchor": None, "line_width": 0.40,
+             "note": "第四张地图：2026-10-18 Utah.zip 全嵌套复扫 + 同款探针实测；"
+                     "该图 line_white/line_yellow 家族同 east alpha 缺陷"
+                     "（opacityFactor 0.7 × bcf alpha 0.90/1.0，alphaRef=255 全剔）；"
+                     "line_yellow_double（alphaTest=True/alphaRef=0）实测唯一可写实线"
+                     "（近距 bin solid 4/4 vs line_white 0/3、line_yellow 0/4，2 运行一致）；"
+                     "0.40m 探针 annotation 全写、导出门 paint_like 30/30×2，"
+                     "严格外观掩码 0.53–0.87（utah bcf 渲染偏暗贴严格阈值下沿，"
+                     "掩码侧证据保留）；0.20–0.30m 双条纹亚像素无漆，0.50m 远距回落；"
+                     "线宽=场景规格适配非降门（与 east 同 0.40m）；"
+                     "road z 与地形实测一致（探针站点 delta 0.02m），不进 GROUND_ALIGN_MAPS；"
+                     "无蓝色虚线材质，material_mix 不可用"},
 }
 
 
@@ -93,6 +125,7 @@ def apply_map_profile(map_name: str, *, overrides: dict | None = None) -> dict:
     生成的"线"会用错材质——宁可报错也不要静默生成错东西）。
     """
     global MAT_PAVE, MAT_LINE_WHITE, MAT_LINE_YELLOW, MAT_LINE_BLUE, MAT_GRAVEL, _MAT
+    global LINE_WIDTH_M
     prof = dict(MAP_PROFILES.get(map_name) or {})
     ov = {k: v for k, v in (overrides or {}).items() if v}
     if not prof and not ov:
@@ -106,6 +139,10 @@ def apply_map_profile(map_name: str, *, overrides: dict | None = None) -> dict:
            "gravel": ov.get("gravel") or prof.get("gravel"),
            "anchor": prof.get("anchor"),
            "note": (prof.get("note") or "") + ("（含 CLI 覆盖）" if ov else "")}
+    # 线宽按档案走（east 0.40：见档案 note 的 annotation 可写性实测）；
+    # 档案没声明的保持 0.15 合同宽度。
+    LINE_WIDTH_M = float(ov.get("line_width") or prof.get("line_width") or 0.15)
+    eff["line_width"] = LINE_WIDTH_M
     missing = [k for k in ("pave", "white", "yellow", "gravel") if not eff[k]]
     if missing:
         raise SystemExit(f"地图 {map_name!r} 档案缺材质：{missing}")
@@ -115,6 +152,8 @@ def apply_map_profile(map_name: str, *, overrides: dict | None = None) -> dict:
     _MAT = {"white": MAT_LINE_WHITE, "yellow": MAT_LINE_YELLOW, "blue": MAT_LINE_BLUE}
     return eff
 
+#: 生成线宽（米）：默认合同宽度 0.15；``apply_map_profile`` 会按地图档案
+#: 覆盖（east_coast_usa 0.40——见 MAP_PROFILES note 的 annotation 可写性实测）。
 LINE_WIDTH_M = 0.15
 #: 车道半宽（米）：受控场景里"行驶车道"是生成出来的——线放在 ±LAT_LANE_HALF。
 #: 不用地图路面的外缘：外缘常被边缘贴花覆盖（annotation 里是背景/非路面），
@@ -223,6 +262,47 @@ OCCLUDER_AHEAD_M = 8.0
 #: 米数"给：车道宽的一半即车道分界。
 SCENES: dict[str, dict] = {
     "known_line": {"lines": [("white", +1, "left"), ("yellow", -1, "right")]},
+    # 试车场（GridMap 等无标线地图）：只有两条线，不铺装。
+    # 2026-11-04 实测：铺 20m 深色沥青 decal 会让画面更"像路"，但同时把
+    # 纹理亮度带进经典白漆臂与学习掩码（线被切成 3–9m 碎段，pair 6/12）；
+    # 纯 GridMap 浅色地面 + BEAMNG_CV_WHITE=0 反而给出两条 30m+ solid、
+    # 12/12 双侧 pair。`pave_width_m` 仍保留为可选（默认不设），但默认
+    # 试车场不铺装；需要时由场景规格显式打开。
+    # line_width_m：实测渲染宽度（2026-11-08）。line_yellow_double 在
+    # 0.15m 声明下渲染出 0.225m 实心条带（2181 样本，5-20m 反投影，
+    # med=0.2248 / p25=0.178 / p75=0.244）。
+    #
+    # **作用范围（实测核实，勿再误推）**：宽度只喂 `geometry_from_built`
+    # 的 rails —— 即 `road` 掩码（车道多边形）和真值点走廊。它**不影响**
+    # `line` 掩码：导出侧 `line[component_pixels] = 2` 直接把检测到的漆
+    # 像素写进标签，与声明宽度无关（同帧实测 0.15 vs 0.225：line 掩码
+    # 3210px 完全相同，road 掩码 67675 → 68344px，+1%）。
+    #
+    # 因此这里是**场景规格适配**（让 road 掩码与真实铺装宽度一致），
+    # 不是"修标签保真"。真正的标签保真缺陷是渲染横向偏移（见
+    # docs/T16_PROVING_EXPORT_PILOT_BLOCKER_20261105.md 2026-11-08 节）。
+    "proving_lane": {"lines": [("white", +1, "left"), ("yellow", -1, "right")],
+                     "line_width_m": 0.225},
+    # 仅左线的试车场变体（预注册 A1 对照实验①）：几何/约定与 proving_lane
+    # 完全一致，但不生成右线——用于判定两线场景里右线位置的橙色是否真的
+    # 由右线节点生成。诊断用途，不进认证/训练池。
+    "proving_lane_left": {"lines": [("white", +1, "left")],
+                          "line_width_m": 0.225},
+    # 仅右线的试车场变体（2026-11-12 P2 live 对象分离对照）：与
+    # proving_lane_left 完全对称，只生成右线；用于判定右线偏移是否是
+    # 单线自身属性。诊断用途，不进认证/训练池。
+    "proving_lane_right": {"lines": [("yellow", -1, "right")],
+                           "line_width_m": 0.225},
+    # 两线隔离实验（2026-11-08）：单线场景左线偏移精确为 0、双线 -0.158m，
+    # 指向"两条 DecalRoad 被引擎当成同一条路的两侧边界"。此变体保持双线
+    # 几何/材质/宽度完全不变，只把 drivability 与 render_priority 拉开——
+    # 若偏移消失，则根因确认且修法可用（仍是双线配对场景，不改预注册）。
+    # 诊断用途，不进认证/训练池。
+    "proving_lane_iso": {"lines": [("white", +1, "left"),
+                                   ("yellow", -1, "right")],
+                         "line_width_m": 0.225,
+                         "drivability_by_role": {"left": 1, "right": 2},
+                         "priority_by_role": {"left": 20, "right": 60}},
     "known_no_line": {"lines": []},
     "occluded_line": {"lines": [("white", +1, "left")], "occluder": True},
     "slope_curve": {"lines": [("white", +1, "left"), ("yellow", -1, "right")]},
@@ -296,6 +376,109 @@ def _unit(v) -> np.ndarray:
     a = np.asarray(v, dtype=float).ravel()
     n = float(np.linalg.norm(a))
     return a / n if n > 1e-12 else a
+
+
+def _vehicle_basis_from_state(state) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the current vehicle (forward, left, up) world basis."""
+    fwd = _unit(getattr(state, "dir", None))
+    if fwd.size < 3 or not np.isfinite(fwd[:3]).all() or np.linalg.norm(fwd[:3]) < 1e-9:
+        h = float(getattr(state, "heading", 0.0))
+        fwd = np.array([math.cos(h), math.sin(h), 0.0], dtype=float)
+    else:
+        fwd = fwd[:3]
+    up = _unit(getattr(state, "up", None))
+    if up.size < 3 or not np.isfinite(up[:3]).all() or np.linalg.norm(up[:3]) < 1e-9:
+        up = np.array([0.0, 0.0, 1.0], dtype=float)
+    else:
+        up = up[:3]
+    left = _unit(np.cross(up, fwd))
+    if left.size < 3 or np.linalg.norm(left[:3]) < 1e-9:
+        left = _unit(np.cross(np.array([0.0, 0.0, 1.0]), fwd))
+    up = _unit(np.cross(fwd, left))
+    return fwd, left, up
+
+
+def _camera_arg_to_world(camera_dir, state) -> np.ndarray:
+    """Transform BeamNG ``Camera(dir=...)`` local arg to current world direction.
+
+    ``_camera_dir_arg`` applies the BeamNG convention ``arg=(local_left,
+    -local_forward, local_up)``. The inverse is therefore ``local=(-arg_y,
+    arg_x,arg_z)``. Keeping this local vector fixed is essential: the camera is
+    vehicle-mounted, so its world optical axis must follow the vehicle's current
+    pitch/roll instead of being re-aimed at the road direction each frame.
+    """
+    fwd, left, up = _vehicle_basis_from_state(state)
+    arg = np.asarray(camera_dir, dtype=float).ravel()[:3]
+    if arg.size < 3 or not np.isfinite(arg).all():
+        raise ValueError("camera local direction must contain three finite values")
+    local = np.array([-arg[1], arg[0], arg[2]], dtype=float)
+    return _unit(local[0] * fwd + local[1] * left + local[2] * up)
+
+
+#: 路网 z 与真实地形不一致、需要地面重对齐的地图（实测判据，不是猜测）：
+#: west_coast_usa 差约 69 m（2026-10-11），east_coast_usa 路网 z 对地形差约
+#: 28 m（2026-10-18 ECA1 实测：road z 26.07 对地形 54.2）。italy 实测一致，
+#: 不进集合——进集合必须有该地图的实测 z 偏差证据。
+#:
+#: **更正（2026-10-18，ECA2 + m5_decal_annotation_probe 定因）**：ECA1 时把
+#: 0/5 判成"生成路链整体埋入地下"是**错的**——ECA2 对齐后 ground_alignment
+#: delta≈0、遮挡深度比 1.000，逐帧 RGB 里漆线一直可见，仍然 0/5；探针
+#: 变量分离（z 抬 ≤0.5 m、renderPriority 0/50、宽度、插入序全部无效）定因
+#: 是 annotation pass 的 alpha 测试剔除：east 线材质 opacityFactor 0.7 ×
+#: bcf alpha 0.8–0.9 → 最终 alpha ≤0.56，配 alphaRef=255 全像素剔，annotation
+#: 写不进（west 线材质无 opacity 缩放所以正常）。z 偏差本身是真实测得的、
+#: 重对齐仍然必须做，但它**不是** annotation 丢失的原因。
+GROUND_ALIGN_MAPS = {"west_coast_usa", "east_coast_usa"}
+
+
+def per_site_scenario_mode(map_name: str) -> bool:
+    """该地图是否用**每站一个 Scenario**采集（2026-10-29 utah 探针判决，
+    2026-11-02 起全图统一；保留本函数做兼容断言）。
+
+    单 Scenario 里 10 条贴花路会让**后创建的路渲染截断**（探针实测：单站
+    2 路全跨渲染 22-34m，同几何放进批次 10 路结构后 idx9 的 22-34 bin
+    annotation 全灭、beauty 同步塌陷；线位/坡度/节点 z 提升/优先级/多站
+    资源均被变量分离排除）。GROUND_ALIGN_MAPS 的加载后 ground 重检已下沉
+    到每站循环（加载→重测→偏离 >2 m 时重对齐并重建该站 Scenario）。
+    """
+    return True
+
+
+def _align_sites_to_ground(conn, sites: list[dict], map_name: str) -> list[dict]:
+    """Align generated road-chain heights to the loaded map surface.
+
+    Maps in ``GROUND_ALIGN_MAPS`` had their road-network ``middle.z`` observed
+    tens of meters below the actual terrain at captured anchors.  Keeping that
+    value made both DecalRoad lines and truth points invisible while the
+    vehicle/camera stood on the real surface.  We only apply the correction to
+    maps with measured evidence and record every delta; a missing ground read
+    is UNKNOWN and never guessed.
+    """
+    if str(map_name) not in GROUND_ALIGN_MAPS:
+        return sites
+    for site in sites:
+        mid = np.asarray(site.get("mid", []), dtype=float)
+        if mid.size < 3:
+            site["ground_alignment"] = {"status": "unknown", "why": "mid.z missing"}
+            continue
+        try:
+            gz = conn.ground_z_at(float(mid[0]), float(mid[1]))
+        except Exception as exc:  # noqa: BLE001
+            gz = None
+            site["ground_alignment"] = {"status": "unknown",
+                                         "why": f"ground query failed: {exc}"}
+        if gz is None or not np.isfinite(float(gz)):
+            site.setdefault("ground_alignment", {
+                "status": "unknown", "why": "ground_z_at returned no finite value"})
+            continue
+        delta = float(gz) - float(mid[2])
+        site["mid"][2] = float(gz)
+        prof = site.get("z_profile") or []
+        site["z_profile"] = [[float(s), float(z) + delta] for s, z in prof]
+        site["ground_alignment"] = {"status": "measured",
+                                     "ground_z_m": float(gz),
+                                     "delta_m": delta}
+    return sites
 
 
 # ── 站点几何（沿 road network 走）─────────────────────────────────────────────
@@ -557,7 +740,85 @@ def _z_at(site: dict, s_m: float) -> float:
     return float(prof[-1][1])
 
 
-def _line_nodes(site: dict, lat_m: float, *, span_m: float = 34.0,
+def right_lane_lats(half_width_m: float,
+                    lane_half_m: float = LAT_LANE_HALF,
+                    edge_margin_m: float = 0.6) -> tuple[float, float]:
+    """配对专用场景的双线横向位置（左正）：(left_lat, right_lat)。
+
+    右线距右侧铺装边保持 ``edge_margin_m`` 余量（默认 0.6 m：贴边会让
+    右线与路缘漆在感知里合并，配对宽度被拉宽）；左线 = 右线 + 2*lane_half。
+    """
+    half = float(half_width_m)
+    right_lat = -(half - float(edge_margin_m))
+    left_lat = right_lat + 2.0 * float(lane_half_m)
+    return left_lat, right_lat
+
+
+def _sample_ground_profile(conn, site: dict, *, span_m: float = 52.0,
+                           step_m: float = 2.0) -> dict:
+    """沿站点中心线采样地面高度，写入 ``site["z_profile"]``。
+
+    **为什么需要**（2026-11-08 实测）：S3 站点 (500,900) 处地形有 2.87 m
+    起伏（峰值在 s≈10m），而 ``proving_lane`` 的站点规格没有 z_profile，
+    ``_z_at`` 退回恒定 ``mid[2]=100``——贴花被拉成一张平面，土丘把它整段
+    埋掉。后果是近场真值残差 0.49 m、中距 2.28 m，12 格 324 帧全废（占
+    矩阵 30%）。这不是门的问题，是"真值线不在路面上"。
+
+    采样失败（cast ray 返回 nil / 无连接）时**不写** z_profile，保持原
+    行为并记录 `ground_profile.status="unknown"`——UNKNOWN 不当作平地。
+    """
+    mid = np.asarray(site["mid"], dtype=float)
+    if mid.size < 3:
+        site["ground_profile"] = {"status": "unknown", "why": "mid.z missing"}
+        return site
+    d = _unit(site["dir"])
+    prof: list[list[float]] = []
+    failed = 0
+    s = 0.0
+    while s <= span_m:
+        x = float(mid[0] + d[0] * s)
+        y = float(mid[1] + d[1] * s)
+        try:
+            gz = conn.ground_z_at(x, y)
+        except Exception:  # noqa: BLE001
+            gz = None
+        if gz is None or not np.isfinite(float(gz)):
+            failed += 1
+        else:
+            prof.append([round(s, 3), float(gz)])
+        s += step_m
+    if not prof:
+        site["ground_profile"] = {"status": "unknown",
+                                  "why": "no finite ground sample",
+                                  "samples_failed": failed}
+        return site
+    site["z_profile"] = prof
+    zs = [p[1] for p in prof]
+    site["ground_profile"] = {
+        "status": "measured", "samples": len(prof),
+        "samples_failed": failed, "span_m": span_m, "step_m": step_m,
+        "z_min": round(min(zs), 3), "z_max": round(max(zs), 3),
+        "z_span_m": round(max(zs) - min(zs), 3),
+    }
+    return site
+
+
+#: 线节点链的**世界延伸**（自站点 mid 起算的里程上界）。
+#:
+#: 2026-11-08 根因修正：原值 34.0 与采集里程（s=4..30）几乎等长，导致
+#: 末站 ego 已站在线的末端——末几帧可见跨度只剩 1–6 m，直接撞
+#: ``COMPONENT_SPAN_MIN_M=10`` 门。实测 S3/noon_clear 逐帧最大可见深度
+#: 精确等于 ``34 - s``（30.04 → 29.03 → …），kept=15 与
+#: "s<=18 才够 10 m" 逐帧吻合。**这是全池最大的单一拒帧来源**
+#: （``*_component_span_or_missing`` 887/1080 帧）。
+#:
+#: 取 50.0：末站 s=30 时前方仍有 20 m 线，扣掉近场截断（左 4.1 m、
+#: 右 5.8 m）后跨度 14–16 m，稳过 10 m 门。地形剖面按 ``_z_at`` 外推
+#: （超出剖面取末值），平地站点不受影响。
+LINE_NODE_SPAN_M = 50.0
+
+
+def _line_nodes(site: dict, lat_m: float, *, span_m: float = LINE_NODE_SPAN_M,
                 step_m: float = 1.0) -> list[list[float]]:
     """一条线/铺装的节点链：沿站点方向按 ``step_m`` 前推，横向 ``lat_m``，
     z 取该里程处的**路面高程**（坡道上必须跟着爬，否则真值点飘出路面）。"""
@@ -607,31 +868,51 @@ def assign_scene_types(a_sites: list, types_order: list) -> list[str]:
     return types
 
 
-def build_scenario(conn, sites: list[dict], *, scene_types: list[str],
-                   scene_names: list[str]):
+def build_scenario(conn, sites: list[dict], *, map_name: str = "italy",
+                   scene_types: list[str],
+                   scene_names: list[str],
+                   line_convention: str | None = None,
+                   edge_margin_m: float = 0.6,
+                   line_span_m: float | None = None,
+                   cal_target: dict | None = None):
     """把全部站点生成进**一个** Scenario（一次加载；扩量后站点分布在多条路段）。
 
     ``scene_types`` 是五类规格的键（决定生成什么），``scene_names`` 是每条站点的
     唯一名（报告/凭证的键）——扩量后同一类场景会在不同路段重复出现。
+
+    ``line_span_m`` 覆盖贴花的纵向延伸（默认 ``LINE_NODE_SPAN_M``）。闭环
+    验收要看持续巡航时，46 m 的线在 7 m/s 下 6.6 s 就走完了，所以这个值
+    要跟着目标的"跑多久"一起放大。
     """
     from beamngpy import Scenario, Vehicle
     from beamngpy.scenario.road import Road
     from beamngpy.scenario.scenario_object import ScenarioObject
     from beamngpy.misc.quat import angle_to_quat
 
-    scen = Scenario("italy", "m5_controlled_scenes")
+    _lc = line_convention or LINE_CONVENTION
+    _span = float(line_span_m or LINE_NODE_SPAN_M)
+    scen = Scenario(str(map_name), "m5_controlled_scenes")
     site_of = {name: sites[k] for k, name in enumerate(scene_names)}
     record: dict = {"sites": {}, "line_instances": [], "vehicles": {}}
     occ_site = next((sites[k] for k, t in enumerate(scene_types)
                      if t == "occluded_line"), None)
 
+    # 没有 z_profile 的站点先沿中心线采地面高程（2026-11-08：S3 地形起伏
+    # 2.87m 而建线 z 写死 100.0，贴花被土丘埋掉，12 格 324 帧全废）。
+    # 已有 z_profile 的站点（road network 规划出来的）不动——它们的高程
+    # 来自真实路网，比 cast ray 更权威。
+    for _site in sites:
+        if not (_site.get("z_profile") or []):
+            _sample_ground_profile(conn, _site)
+
     def _add_road(material: str, rid: str, nodes: list, width: float,
-                  priority: int) -> None:
+                  priority: int, drivability: int = 1) -> None:
         # interpolate=False：贴花按节点间的**直线段**渲染。实测踩到——用
         # Catmull-Rom 插值时渲染线在节点之间鼓出，与"节点连线"的真值点错开
         # 2 px 以上，判定全成 PROJECTION_MISMATCH。关掉插值后定义与渲染一致。
         road = Road(material=material, rid=rid, interpolate=False,
-                    default_width=float(width), render_priority=int(priority))
+                    default_width=float(width), render_priority=int(priority),
+                    drivability=int(drivability))
         road.add_nodes(*[tuple(n) for n in nodes])
         scen.add_road(road)
 
@@ -642,36 +923,61 @@ def build_scenario(conn, sites: list[dict], *, scene_types: list[str],
                "mid": site["mid"], "dir": site["dir"],
                "half_width_m": site["half_width_m"],
                "slope_pct": site["slope_pct"], "curve_deg": site["curve_deg"],
+               # 生成时用的线位约定**必须**随场景落盘：消费侧
+               # （``fsd_drive._setup_scenario_and_env``）会按这份 JSON 重建
+               # 场景，过去它默认 ``right_lane``，而生成侧用的是
+               # ``symmetric``（±1.8 m），于是重载后的线位与 ego 一起平移
+               # 了 −3.100 m —— 拿 JSON 里的 ``mid`` 当车道中心核对运行结果，
+               # 会得出一个不存在的 3.1 m 偏差（2026-11-25 实测踩到）。
+               "line_convention": str(_lc),
+               # 贴花纵向延伸同样要落盘：重载时用默认 50 m 会把一条为
+               # 持续巡航生成的长线剪短，闭环会提前
+               # scenario_reference_exhausted。
+               "line_span_m": float(_span),
                "line_generated": bool(spec["lines"]),
                "line_texture_embedded": False,
                "materials": {}, "lines": [], "gravel": None}
         # 车道边界（真值几何：铺装边界 = 路面边缘；线在车道分界上）
         _specs = spec["lines"]
         _devlat: dict | None = None      # devdist/pairfar：按声明横向放线（见下）
-        if LINE_CONVENTION in ("devdist", "pairfar") and spec["lines"]:
+        if _lc in ("devdist", "pairfar") and spec["lines"]:
             # **开发集线位分布驱动 / 同侧成对扩量**：每站取循环里的 (role, lat) 对
             # （角色与探针 assign_roles 同规则，测试用探针自己校验）。
-            _cyc = (LINE_PAIRFAR_CYCLE if LINE_CONVENTION == "pairfar"
+            _cyc = (LINE_PAIRFAR_CYCLE if _lc == "pairfar"
                     else LINE_DEVDIST_CYCLE)
             _pair = _cyc[k % len(_cyc)]
             _devlat = {rn: float(lat) for rn, lat in _pair}
             _specs = [("yellow" if rn.endswith("_left") else "white",
                        1 if float(lat) >= 0 else -1, rn)
                       for rn, lat in _pair]
-        elif LINE_CONVENTION in ("measured", "relative", "tiers") and spec["lines"]:
+        elif _lc in ("measured", "relative", "tiers") and spec["lines"]:
             # 按参考词表放线：位置来自 LINE_ROLE_TARGETS，夹在铺装内
             # （|lat| > half-0.3 的线会落在铺装外、annotation 不覆盖 ->
             # 资格门必失败），并去掉彼此 <1 m 的重复线。
             # 混合密度：按站点序号取一组角色（多数站 2 条，少数 straddled）
             _roles = MIXED_DENSITY_CYCLE[k % len(MIXED_DENSITY_CYCLE)]
-            if LINE_CONVENTION == "tiers":
+            if _lc == "tiers":
                 # 多档线位：档位也按站点轮换（角色不变），横向在下面按档位算
                 _tier = float(LINE_TIER_M[k % len(LINE_TIER_M)])
             _specs = [("yellow" if rn.endswith("_left") else "white",
                        1 if float(LINE_ROLE_LATERAL_M[rn]) >= 0 else -1, rn)
                       for rn in _roles]
+        # 试车场铺装：先铺深色路面 decal，线画在它上面（优先级低于线）。
+        # 仅 proving_lane 场景声明 pave_width_m；其他场景保持"线直接画在
+        # 地图自带路面上"的历史行为不变。
+        if spec.get("pave_width_m"):
+            _pw = float(spec["pave_width_m"])
+            _pnodes = _line_nodes(site, 0.0, span_m=_span)
+            _prid = f"m5_pave_{name}"
+            _add_road(MAT_PAVE, _prid, _pnodes, _pw, 10 + k)
+            rec["pavement"] = {"id": _prid, "material": MAT_PAVE,
+                               "width_m": _pw, "nodes": _pnodes}
+            record["line_instances"].append(
+                {"scene": name, "id": _prid, "role": "pave",
+                 "material": MAT_PAVE, "width_m": _pw, "nodes": _pnodes})
         for kind, sign, role in _specs:
-            if LINE_CONVENTION in ("devdist", "pairfar"):
+            _lz = float(spec.get("line_z_offset_m") or 0.0)
+            if _lc in ("devdist", "pairfar"):
                 # 声明线位直接用；仍夹在铺装内（|lat| <= half-0.3），
                 # **夹紧量记进实例**（`lat_clamped_m`）——远线在窄路上被夹回
                 # 近线带时，报告里必须能看出来，否则"生成了 far_*"是假的。
@@ -680,33 +986,54 @@ def build_scenario(conn, sites: list[dict], *, scene_types: list[str],
                 _clamped = max(-(half - 0.3), min(half - 0.3, lat))
                 _lat_clamp = round(_clamped - lat, 3)
                 lat = _clamped
-            elif LINE_CONVENTION == "tiers":
+            elif _lc == "tiers":
                 half = float(site["half_width_m"])
                 if role == "straddled":
                     lat = -0.4
                 else:
                     lat = (_tier if role == "near_left" else -_tier)
                 lat = max(-(half - 0.3), min(half - 0.3, lat))
-            elif LINE_CONVENTION == "relative":
+            elif _lc == "right_lane":
+                # 配对专用场景：双线整体贴到右侧铺装边，车道宽 3.6m，
+                # 使贴花车道中心与道路右侧可行驶车道对齐。
+                _ll, _rl = right_lane_lats(site["half_width_m"],
+                                           edge_margin_m=edge_margin_m)
+                lat = _ll if role == "left" else _rl
+            elif _lc == "relative":
                 half = float(site["half_width_m"])
                 lat = float(LINE_RELATIVE_FRAC.get(role, -0.10)) * half
                 lat = max(-(half - 0.3), min(half - 0.3, lat))
                 if role == "straddled":
                     lat = max(-0.45, min(0.45, lat))
-            elif LINE_CONVENTION == "measured":
+            elif _lc == "measured":
                 lat = float(LINE_ROLE_LATERAL_M.get(role, -0.4))
                 lat = max(-(float(site["half_width_m"]) - 0.3),
                           min(float(site["half_width_m"]) - 0.3, lat))
             else:
                 lat = sign * LAT_LANE_HALF
-            nodes = _line_nodes(site, lat)
+            nodes = _line_nodes(site, lat, span_m=_span)
+            if _lz:
+                # 线贴花抬到铺装之上（默认 0）：与铺装 decal 共面会 z-fighting，
+                # 画面里线被切成规则/不规则的虚线（2026-11-04 实测），候选
+                # span 从 30m 掉到 3–9m。GT 用同一组节点，抬升自洽。
+                nodes = [[float(x), float(y), float(z) + _lz]
+                         for x, y, z in nodes]
             rid = f"m5_line_{name}_{role}"
-            _add_road(_MAT[kind], rid, nodes, LINE_WIDTH_M, 30 + k)
+            # 场景级线宽优先（实测渲染宽度）；未声明则用地图档案/合同宽度
+            _lw = float(spec.get("line_width_m") or LINE_WIDTH_M)
+            # drivability / render_priority 可按角色覆盖（2026-11-08）：
+            # 单线场景左线偏移精确为 0、双线场景 -0.158m，指向"两条
+            # DecalRoad 被引擎当成同一条路的两侧边界"。这两个属性是
+            # 唯一还没试过的区分维度。
+            _drv = int((spec.get("drivability_by_role") or {}).get(role, 1))
+            _pri = int((spec.get("priority_by_role") or {}).get(role, 30 + k))
+            _add_road(_MAT[kind], rid, nodes, _lw, _pri, _drv)
             rec["materials"][rid] = _MAT[kind]
             inst = {"id": rid, "role": role, "material": _MAT[kind],
-                    "width_m": LINE_WIDTH_M, "lateral_m": round(lat, 3),
+                    "width_m": _lw, "lateral_m": round(lat, 3),
+                    "drivability": _drv, "render_priority": _pri,
                     "nodes": nodes, "truth_points": _line_truth(nodes, role)}
-            if LINE_CONVENTION in ("devdist", "pairfar"):
+            if _lc in ("devdist", "pairfar"):
                 # 声明线位 vs 实际线位：窄路上远线被夹回近线带时必须可见
                 inst["declared_lateral_m"] = round(
                     float((_devlat or {}).get(role, lat)), 3)
@@ -714,7 +1041,7 @@ def build_scenario(conn, sites: list[dict], *, scene_types: list[str],
             rec["lines"].append(inst)
             record["line_instances"].append({"scene": name, **inst})
         if spec.get("gravel"):
-            nodes = _line_nodes(site, +(site["half_width_m"] + 1.6))
+            nodes = _line_nodes(site, +(site["half_width_m"] + 1.6), span_m=_span)
             rid = f"m5_gravel_{name}"
             _add_road(MAT_GRAVEL, rid, nodes, GRAVEL_WIDTH_M, 20 + k)
             rec["materials"][rid] = MAT_GRAVEL
@@ -722,22 +1049,105 @@ def build_scenario(conn, sites: list[dict], *, scene_types: list[str],
                              "width_m": GRAVEL_WIDTH_M, "nodes": nodes}
         record["sites"][name] = rec
 
-    # ego：停在第一个站点，朝站点方向
+    # ego：停在第一个站点，朝站点方向；right_lane 约定下同时移到车道中心
     site0 = sites[0]
     yaw_deg = -math.degrees(math.atan2(site0["dir"][1], site0["dir"][0])) - 90.0
+    ego_pos = [float(v) for v in site0["mid"]]
+    ego_lat = 0.0
+    if _lc == "right_lane":
+        _ll0, _rl0 = right_lane_lats(site0["half_width_m"],
+                                     edge_margin_m=edge_margin_m)
+        ego_lat = 0.5 * (_ll0 + _rl0)
+        d0 = _unit(site0["dir"])
+        left0 = np.array([-d0[1], d0[0]])
+        ego_pos = [ego_pos[0] + float(left0[0]) * ego_lat,
+                   ego_pos[1] + float(left0[1]) * ego_lat,
+                   ego_pos[2]]
     ego = Vehicle("ego", model="etk800", color="Red")
-    scen.add_vehicle(ego, pos=tuple(site0["mid"]), rot_quat=angle_to_quat(
+    scen.add_vehicle(ego, pos=tuple(ego_pos), rot_quat=angle_to_quat(
         (0.0, 0.0, yaw_deg)), cling=True)
-    record["vehicles"]["ego"] = {"pos": site0["mid"], "yaw_deg": yaw_deg}
+    record["vehicles"]["ego"] = {"pos": ego_pos, "yaw_deg": yaw_deg,
+                                 "lane_lat_m": round(ego_lat, 3)}
+
+    # Stage 3 标定目标：车辆目标（Stage 3a）或静态蓝色靶面（Stage 3b）。
+    # 车辆目标由采集侧逐帧 Vehicle.get_bbox() 读回；靶面由内置容器
+    # 网格的已知 AABB 给出完整 3D bbox，不用车型尺寸表。
+    if cal_target:
+        from m5_vertical_target import (PANEL_ASSETS, DEFAULT_PANEL_ASSET,
+                                        panel_corners, panel_pose)
+        station = float(cal_target.get("station_m", 35.0))
+        lateral = float(cal_target.get("lateral_m", 0.0))
+        kind = str(cal_target.get("kind") or "vehicle")
+        yaw_off = float(cal_target.get("yaw_deg", 0.0))
+        if kind == "panel":
+            asset_name = str(cal_target.get("asset") or DEFAULT_PANEL_ASSET)
+            if asset_name not in PANEL_ASSETS:
+                raise KeyError(f"unknown panel asset: {asset_name}")
+            tpos, tyaw = panel_pose(
+                site0["mid"], site0["dir"], station, lateral,
+                _z_at(site0, station), yaw_off, asset_name)
+            spec = PANEL_ASSETS[asset_name]
+            panel_scale = tuple(float(v) for v in
+                                (spec.get("scale") or (1.0, 1.0, 1.0)))
+            opts = {"shapeName": spec["shape"]}
+            if spec.get("instance_color"):
+                opts["instanceColor"] = str(spec["instance_color"])
+            if spec.get("use_instance_render_data"):
+                opts["useInstanceRenderData"] = True
+            # Stage 3i: some assets apply the instance color after the
+            # scenario is loaded.  Creation-time instance options make a
+            # TSStatic disappear (Stage 3h), so keep them separate.
+            post = {}
+            if spec.get("instance_color_post"):
+                post["instance_color"] = str(spec["instance_color_post"])
+            if spec.get("use_instance_render_data_post"):
+                post["use_instance_render_data"] = True
+            oid = "cal_target"
+            scen.add_object(ScenarioObject(
+                oid, oid, "TSStatic",
+                pos=tuple(float(v) for v in tpos),
+                scale=panel_scale,
+                rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
+                **opts))
+            corners = panel_corners(tpos, tyaw, asset_name)
+            record["vehicles"]["cal_target"] = {
+                "kind": "panel", "pos": [float(v) for v in tpos],
+                "yaw_deg": float(tyaw), "station_m": station,
+                "lateral_m": lateral, "asset": asset_name,
+                "scale": list(panel_scale),
+                "instance_color": spec.get("instance_color"),
+                "post_load": post or None,
+                "corners": corners.tolist(),
+            }
+        else:
+            model = str(cal_target.get("model") or "pickup")
+            color = str(cal_target.get("color") or "Blue")
+            d0 = _unit(site0["dir"])
+            left0 = np.array([-d0[1], d0[0]])
+            tpos = np.asarray(site0["mid"], float) + d0 * station \
+                + np.array([left0[0], left0[1], 0.0]) * lateral
+            tpos[2] = _z_at(site0, station)
+            tyaw = yaw_deg + yaw_off
+            target = Vehicle("cal_target", model=model, color=color)
+            scen.add_vehicle(target, pos=tuple(float(v) for v in tpos),
+                             rot_quat=angle_to_quat((0.0, 0.0, tyaw)),
+                             cling=True)
+            record["vehicles"]["cal_target"] = {
+                "kind": "vehicle", "pos": [float(v) for v in tpos],
+                "yaw_deg": float(tyaw), "station_m": station,
+                "lateral_m": lateral, "model": model, "color": color,
+            }
 
     # 遮挡车：只在第一个 occluded_line 站点前方（真车模型，真实遮挡）
     if occ_site is not None:
         mid = np.asarray(occ_site["mid"], dtype=float)
         d = _unit(occ_site["dir"])
         left2d = np.array([-d[1], d[0]])
-        if LINE_CONVENTION in ("relative", "tiers"):
+        if _lc == "right_lane":
+            _occ_lat = -(float(occ_site["half_width_m"]) - 0.05)
+        elif _lc in ("relative", "tiers"):
             _occ_lat = -0.4
-        elif LINE_CONVENTION == "measured":
+        elif _lc == "measured":
             _occ_lat = LINE_ROLE_LATERAL_M["straddled"]
         else:
             _occ_lat = LAT_LANE_HALF
@@ -786,6 +1196,40 @@ def build_scenario(conn, sites: list[dict], *, scene_types: list[str],
                     "lateral_m": round(lat, 3), "station_m": round(s, 2),
                     "pos": [float(p[0]), float(p[1]), float(z)]})
     return scen, record
+
+
+def panel_post_load_lua(record: dict) -> str | None:
+    """Lua chunk applying the shipped instance color after scenario load.
+
+    Stage 3h showed that passing ``instanceColor``/``useInstanceRenderData``
+    as TSStatic creation options makes even a known-visible object vanish.
+    The game's own asset browser instead sets the property and calls
+    ``setField('instanceColor', 0, ...)`` after creation.
+    """
+    target = ((record.get("vehicles") or {}).get("cal_target") or {})
+    post = target.get("post_load") or {}
+    color = str(post.get("instance_color") or "").strip()
+    if not color:
+        return None
+    use = "true" if post.get("use_instance_render_data") else "false"
+    return (
+        "local o = scenetree.findObject('cal_target')\n"
+        "if o == nil then return 'missing' end\n"
+        f"o.useInstanceRenderData = {use}\n"
+        f"o:setField('instanceColor', 0, '{color}')\n"
+        "return 'ok'\n"
+    )
+
+
+def ndc_depth_to_meters(depth_ndc, *, near: float, far: float) -> np.ndarray:
+    """OpenGL NDC 浮点深度 -> 沿光轴米。端点：0→near，1→far，单调递增。
+
+    为什么需要它：共享内存深度是 **uint8 米制**（量化 ~1 m，见探针
+    2026-09-27 实测），分辨不出链-贴花的亚米分离（T16_LINEPOOL_COLLECTION
+    结果 §8）；非共享内存路径返回 [0,1] NDC 浮点，按 near/far 反解。
+    """
+    d = np.asarray(depth_ndc, dtype=float)
+    return (2.0 * near * far) / (far + near - (2.0 * d - 1.0) * (far - near))
 
 
 def capture_site(conn, probe, *, site: dict, n_frames: int, width: int,
@@ -887,15 +1331,15 @@ def capture_site(conn, probe, *, site: dict, n_frames: int, width: int,
             # 这个偏差污染成 PROJECTION_MISMATCH。车辆状态带 dir/up（含俯仰与
             # 侧倾），挂载偏移在车体系里已知，重建的位姿与渲染一致。
             st = st_pre          # 用 poll **前**的姿态（最接近渲染时刻）
-            fwd_w = _unit(np.asarray(st.dir, dtype=float))
-            up_w = _unit(np.asarray(st.up, dtype=float))
-            left_w = _unit(np.cross(up_w, fwd_w))
-            # 车体系：x=左, y=-前, z=上（与 Camera(dir=) 的参数约定一致，见
-            # `m5_auto_truth_probe._camera_dir_arg` 的实测记录）
-            # 位置用**传感器读回**（权威）：实测（2026-09-27 扩量批次）我按
-            # 车体系 + CAMERA_POS 重建的位置与读回差 ~0.36 m——10 m 处就是 ~4 px，
-            # 正好是扩量后残差 3–5 px 的量级。方向仍用车辆状态（get_direction()
-            # 不含俯仰/侧倾，见 `m5_auto_truth_probe` 的记录）：两个量各取权威来源。
+            # 相机是挂载在车辆上的：创建时传入的 cam_dir 是车体系局部
+            # 光轴，采帧时必须用当前车辆基架把同一个局部向量正向变换回世界系。
+            # 旧代码反过来用 site.dir 重建，等价于每帧把相机重新瞄回世界道路
+            # 方向；在坡/弯道上会把挂载姿态误差伪装成链-贴花投影残差。
+            fwd_w, left_w, up_w = _vehicle_basis_from_state(st)
+            fwd = _camera_arg_to_world(cam_dir, st)
+            right = _unit(np.cross(fwd, up_w))
+            up = _unit(np.cross(right, fwd))
+            # 位置用**传感器读回**（权威）：重建失败才用当前车辆基架 + 挂载偏移。
             try:
                 _pos_read = [float(v) for v in cam.get_position()]
             except Exception:                                 # noqa: BLE001
@@ -904,14 +1348,7 @@ def capture_site(conn, probe, *, site: dict, n_frames: int, width: int,
                     np.asarray(st.pos, dtype=float) + float(_CPOS[0]) * left_w
                     + (-float(_CPOS[1])) * fwd_w + float(_CPOS[2]) * up_w)]
             cam_pos = _pos_read
-            rd = _unit(np.asarray(site["dir"], dtype=float))
-            d_local = np.array([float(rd @ left_w), -float(rd @ fwd_w),
-                                float(rd @ up_w)])
-            fwd = _unit(d_local[0] * left_w + (-d_local[1]) * fwd_w
-                        + d_local[2] * up_w)
-            right = _unit(np.cross(fwd, up_w))
-            up = np.cross(right, fwd)
-            # 传感器读回（只作记录：两者的角度差就是上面那条发现的证据）
+            # 传感器读回只作记录；其方向不替代挂载相机的局部光轴重建。
             try:
                 _read_fwd = _unit(np.asarray(cam.get_direction(), dtype=float))
                 _read_pos = [float(v) for v in cam.get_position()]
@@ -922,7 +1359,8 @@ def capture_site(conn, probe, *, site: dict, n_frames: int, width: int,
                         "pose": {"pos": cam_pos,
                                  "basis": {"right": [float(v) for v in right],
                                            "fwd": [float(v) for v in fwd],
-                                           "up": [float(v) for v in up]}}}
+                                           "up": [float(v) for v in up]}},
+                        "mount_dir_local": [float(v) for v in np.asarray(cam_dir)[:3]]}
             if palette is None:
                 palette = probe._tech_palette(conn, ann)
             label = np.ascontiguousarray(probe.to_label(
@@ -984,24 +1422,115 @@ def capture_site(conn, probe, *, site: dict, n_frames: int, width: int,
                 out_dir / f"{tag}_{i:05d}.npz", rgb=fr["rgb"],
                 annotation=fr["annotation"], depth_raw=np.asarray(fr["depth"]),
                 label=fr["label"], camera_json=json.dumps(fr["camera"]))
+        # 浮点深度标定帧（T16_LINEPOOL_COLLECTION_RESULT §9）：uint8 米制深度
+        # 量化 ~1 m，分辨不出链-贴花的亚米分离；非共享内存路径返回 [0,1] NDC
+        # 浮点。只拍一帧专供诊断；失败/跳过原样记录，不影响主产物。
+        _NEAR, _FAR = 0.05, 150.0
+        try:
+            from beamngpy.sensors import Camera as _CalCam
+            with conn.io_lock:
+                cam_cal = _CalCam(f"{name}_depthcal", conn.bng, conn.vehicle,
+                                  requested_update_time=0.05, pos=CAMERA_POS,
+                                  dir=cam_dir, up=(0.0, 0.0, 1.0),
+                                  resolution=(width, height),
+                                  field_of_view_y=CAMERA_FOV_DEG,
+                                  near_far_planes=(_NEAR, _FAR),
+                                  is_using_shared_memory=False,
+                                  is_render_colours=True,
+                                  is_render_annotations=True,
+                                  is_render_depth=True, is_visualised=False,
+                                  integer_depth=False)
+                try:
+                    cal_data = {}
+                    for _cal_try in range(6):
+                        with conn.io_lock:
+                            conn.bng.control.step(3)
+                            cal_data = cam_cal.poll() or {}
+                            _candidate = np.asarray(cal_data.get("depth"), dtype=float)
+                            # Some BeamNGpy/non-shared-memory combinations return
+                            # the processed dict with an empty depth while the raw
+                            # float buffer is available. Decode that raw channel
+                            # explicitly instead of silently calling it unavailable.
+                            if not _candidate.size:
+                                try:
+                                    _raw_cal = cam_cal.poll_raw() or {}
+                                    _raw_depth = _raw_cal.get("depth")
+                                    if isinstance(_raw_depth, str):
+                                        _raw_depth = _raw_depth.encode()
+                                    if _raw_depth:
+                                        _candidate = np.frombuffer(
+                                            _raw_depth, dtype=np.float32).reshape(
+                                                int(height), int(width))
+                                except Exception:
+                                    pass
+                        if _candidate.size:
+                            break
+                    _ndc = _candidate if "_candidate" in locals() else np.asarray([], dtype=float)
+                finally:
+                    try:
+                        cam_cal.remove()
+                    except Exception:                          # noqa: BLE001
+                        pass
+            _ndc_max = (float(_ndc.max()) if _ndc.size else float("nan"))
+            if _ndc.size and 0.0 < _ndc_max <= 1.5:
+                depth_cal_m = ndc_depth_to_meters(_ndc, near=_NEAR, far=_FAR)
+                np.savez_compressed(
+                    out_dir / f"{tag}_depthcal.npz",
+                    depth_ndc=np.ascontiguousarray(_ndc, dtype=np.float32),
+                    depth_m=np.ascontiguousarray(depth_cal_m, dtype=np.float32),
+                    near=_NEAR, far=_FAR,
+                    camera_json=json.dumps(frames[-1]["camera"] if frames else {}))
+                depth_cal_stats = {"ndc_max": round(_ndc_max, 4),
+                                   "m_min": round(float(depth_cal_m.min()), 3),
+                                   "m_median": round(float(np.median(depth_cal_m)), 3),
+                                   "m_max": round(float(depth_cal_m.max()), 3)}
+            else:
+                depth_cal_stats = {"skipped": "ndc_depth_unavailable",
+                                   "ndc_keys": sorted(str(k) for k in cal_data.keys()),
+                                   "ndc_types": {str(k): type(v).__name__ for k, v in cal_data.items()},
+                                   "ndc_shapes": {str(k): (list(np.asarray(v).shape) if v is not None else None)
+                                                  for k, v in cal_data.items()},
+                                   "ndc_max": (None if not _ndc.size
+                                               else round(_ndc_max, 4))}
+        except Exception as _cal_e:                          # noqa: BLE001
+            depth_cal_stats = {"error": f"{type(_cal_e).__name__}: {_cal_e}"}
     finally:
         try:
             with conn.io_lock:
                 cam.remove()
         except Exception:                                    # noqa: BLE001
             pass
-    return frames, palette, {"depth_raw": depth_raw_stats}
+    return frames, palette, {"depth_raw": depth_raw_stats,
+                             "depth_cal": depth_cal_stats,
+                             "annotation_palette": palette}
 
 
 def run_scene(conn, probe, *, name: str, site: dict, rec: dict, truth_points: list,
-              n_frames: int, width: int, height: int, out_dir: Path,
+              map_name: str = "italy", n_frames: int, width: int, height: int, out_dir: Path,
               step_m: float = 0.0) -> dict:
     """一个站点的完整流程：teleport → 采帧 → 两种证据校验 → 记录。"""
     # 站点对齐的朝向（与生成时的 ego 朝向同一约定）
     heading = math.atan2(site["dir"][1], site["dir"][0])
     mid = site["mid"]
-    conn.safe_teleport(float(mid[0]), float(mid[1]),
-                       heading_deg=math.degrees(heading))
+    try:
+        _ground_before = conn.ground_z_at(float(mid[0]), float(mid[1]))
+    except Exception:
+        _ground_before = None
+    _teleport_ok = conn.safe_teleport(float(mid[0]), float(mid[1]),
+                                      heading_deg=math.degrees(heading))
+    try:
+        _state_after_teleport = conn.get_state()
+        _actual_after_teleport = [float(v) for v in _state_after_teleport.pos]
+    except Exception:
+        _actual_after_teleport = None
+    site["teleport_alignment"] = {
+        "safe_teleport_ok": bool(_teleport_ok),
+        "ground_z_before": (None if _ground_before is None else float(_ground_before)),
+        "requested_mid_z": float(mid[2]),
+        "actual_pos_after": _actual_after_teleport,
+        "actual_minus_requested_z": (
+            None if _actual_after_teleport is None else
+            float(_actual_after_teleport[2] - float(mid[2]))) }
     # 驻车 + **显式挂前进挡**：实测（2026-09-27）场景里的玩家车 spawn 后挡位
     # 停在 R（NPC 是 N），teleport 与驻车指令都不改挡位——不显式选前进挡，
     # 留给人的就是一台挂着倒挡的车（用户实测反馈"卡在倒车档"）。
@@ -1022,7 +1551,7 @@ def run_scene(conn, probe, *, name: str, site: dict, rec: dict, truth_points: li
         fr["truth_points"] = [dict(p) for p in truth_points]
     batch = {
         "frames": frames,
-        "scene": {"map": "italy", "segment": rec.get("road_id", ""),
+        "scene": {"map": str(map_name), "segment": rec.get("road_id", ""),
                   "run_id": f"m5_controlled_{name}",
                   "scene_seed": 0, "game_version": "beamng_tech",
                   "renderer": "beamng_tech",
@@ -1035,7 +1564,7 @@ def run_scene(conn, probe, *, name: str, site: dict, rec: dict, truth_points: li
         "palette": palette,
         "generator": {"name": "m5_controlled_scenes.py",
                       "version": GENERATOR_VERSION},
-        "asset": {"map": "italy", "materials": dict(rec.get("materials") or {})},
+        "asset": {"map": str(map_name), "materials": dict(rec.get("materials") or {})},
         "run": {"id": f"m5_controlled_{name}", "scene_seed": 0,
                 "game_version": "beamng_tech", "renderer": "beamng_tech"},
     }
@@ -1150,9 +1679,31 @@ def run_scene(conn, probe, *, name: str, site: dict, rec: dict, truth_points: li
         "truth_contract": TRUTH_CONTRACT, "verifier_version": VERIFIER_VERSION,
         "generated": rec,
         "camera_meta": cam_meta,
+        "annotation_palette": palette,
         "verification_appearance": rep_app,
         "verification_annotation": rep_ann,
     }
+
+
+def prepare_initial_scene(conn, *, attach: bool) -> None:
+    """Fresh launches need a scenario before any current-vehicle RPC."""
+    print(f"[scenes] startup: opening connection (attach={attach})", flush=True)
+    conn.open(launch=not attach)
+    print("[scenes] startup: connection ready", flush=True)
+    if not attach:
+        print("[scenes] startup: loading initial scenario", flush=True)
+        conn.load_scenario()
+    else:
+        try:
+            conn.attach_vehicle(already_open=True)
+        except Exception:                                    # noqa: BLE001
+            print("[scenes] startup: attach unavailable; loading scenario", flush=True)
+            conn.load_scenario()
+        if getattr(conn, "vehicle", None) is None:
+            conn.load_scenario()
+    if getattr(conn, "vehicle", None) is None:
+        raise RuntimeError("initial scenario has no connected vehicle")
+    print("[scenes] startup: initial vehicle ready", flush=True)
 
 
 def main() -> int:
@@ -1166,6 +1717,8 @@ def main() -> int:
     ap.add_argument("--mat-blue", default=None, help="覆盖蓝线材质名")
     ap.add_argument("--mat-pave", default=None, help="覆盖铺装材质名")
     ap.add_argument("--mat-gravel", default=None, help="覆盖碎石材质名")
+    ap.add_argument("--line-width", type=float, default=None,
+                    help="覆盖生成线宽（米）；默认取地图档案（east 0.40，其余 0.15）")
     ap.add_argument("--scenes", nargs="*", default=list(SCENES),
                     help="要跑的场景（默认全部五类）")
     ap.add_argument("--frames", type=int, default=2,
@@ -1195,6 +1748,10 @@ def main() -> int:
                     help="跳过前 K 个合格锚点（R3 要用**没进过训练/开发集**的"
                          "新路段；pick_anchors 是确定性的，不跳过就会重复采同一批）")
     ap.add_argument("--spacing-m", type=float, default=SITE_SPACING_M)
+    ap.add_argument("--line-span-m", type=float, default=None,
+                    help="贴花纵向延伸（米，自站点 mid 起算）。默认 "
+                         f"{LINE_NODE_SPAN_M:.0f}：46 m 的线在 7 m/s 下 "
+                         "6.6 s 就走完，闭环持续巡航验收要把它放大")
     args = ap.parse_args()
 
     global LINE_CONVENTION
@@ -1205,9 +1762,11 @@ def main() -> int:
              if LINE_CONVENTION == "measured" else ""), flush=True)
     profile = apply_map_profile(str(args.map), overrides={
         "white": args.mat_white, "yellow": args.mat_yellow, "blue": args.mat_blue,
-        "pave": args.mat_pave, "gravel": args.mat_gravel})
+        "pave": args.mat_pave, "gravel": args.mat_gravel,
+        "line_width": args.line_width})
     print(f"[scenes] 地图档案 {args.map}: 铺装={profile['pave']} 白={profile['white']} "
-          f"黄={profile['yellow']} 蓝={profile['blue']} 碎石={profile['gravel']}",
+          f"黄={profile['yellow']} 蓝={profile['blue']} 碎石={profile['gravel']} "
+          f"线宽={profile['line_width']}m",
           flush=True)
     probe = _load_probe()
     out = Path(args.out) if args.out else (
@@ -1228,17 +1787,10 @@ def main() -> int:
         close_started_game, game_pids)
     _pids_before = game_pids()
     _launched_after = time.time()
-    conn.open(launch=not args.attach)
     try:
-        # 规划站点要读 road network，需要先有**已加载的地图 + 一辆车**：
-        # 新启动的实例只有空场景，attach 会失败——失败就自己加载一次
-        # （italy 默认出生点），之后再换成我们生成的受控场景。
-        try:
-            conn.attach_vehicle(already_open=True)
-        except Exception:                                    # noqa: BLE001
-            conn.load_scenario()
-        if getattr(conn, "vehicle", None) is None:
-            conn.load_scenario()
+        # Fresh launches start at the menu. Do not issue GetCurrentVehicles
+        # there: load the requested map first. Opening is inside cleanup too.
+        prepare_initial_scene(conn, attach=bool(args.attach))
         # 站点：先挑锚点（互不相邻的路段），每个锚点沿其道路链布站；
         # 五类场景按顺序轮转，所以每个锚点都覆盖全部五类（§4.4：先加路段，
         # 再加近邻帧；帧数只是预算规划，不是质量门）。
@@ -1286,24 +1838,68 @@ def main() -> int:
             raise RuntimeError("没有布出任何站点")
         report["sites"] = sites
         report["scene_types"] = scene_types
-        scen, rec = build_scenario(conn, sites, scene_types=scene_types,
-                                   scene_names=scene_names)
-        report["scenario"] = {"name": scen.name, "level": str(scen.level),
-                              "vehicles": rec["vehicles"],
-                              "materials": {n: rec["sites"][n]["materials"]
-                                            for n in rec["sites"]}}
-        with conn.io_lock:
-            scen.make(conn.bng)
-            conn.bng.scenario.load(scen)
-            conn.bng.scenario.start()
-        time.sleep(2.0)
-        try:
-            conn.attach_vehicle(already_open=True)
-        except Exception:                                    # noqa: BLE001
-            pass
+        _align_sites_to_ground(conn, sites, str(args.map))
+        report["sites_after_ground_alignment"] = sites
+        # 2026-11-02 起全部地图走每站 Scenario：单 Scenario 多路对象会让后建
+        # 贴花路渲染截断（utah 探针 2026-10-29 判决；east 的 a2 right 0.4216
+        # 同签名）。GROUND_ALIGN_MAPS 的加载后 ground 重检下沉到每站循环。
+        report["scenario"] = {"mode": "per_site", "level": str(args.map),
+                              "why": "单 Scenario 多路对象会让后建贴花路渲染截断"
+                                     "（utah 探针 2026-10-29：每站 2 路实测全跨）"}
         for k, name in enumerate(scene_names):
             site = sites[k]
-            rec_site = rec["sites"][name]
+            # 每站一个 Scenario（2 条线）——探针实测该结构全跨渲染
+            scen_k, rec_k = build_scenario(
+                conn, [site], map_name=str(args.map),
+                scene_types=[scene_types[k]], scene_names=[name],
+                line_span_m=args.line_span_m)
+            with conn.io_lock:
+                scen_k.make(conn.bng)
+                conn.bng.scenario.load(scen_k)
+                conn.bng.scenario.start()
+            time.sleep(2.0)
+            try:
+                conn.attach_vehicle(already_open=True)
+            except Exception:                                    # noqa: BLE001
+                pass
+            rec_site = rec_k["sites"][name]
+            # GROUND_ALIGN_MAPS 的 road-network z 在初始 map load 与受控
+            # Scenario load 之间曾出现数十米差异（west_coast ~69m、east ~28m）。
+            # 每站加载后重测该站 ground；偏离 >2 m 则重对齐该站并重建/重载，
+            # 让节点、truth points 与实际地面共享最终 z。
+            if str(args.map) in GROUND_ALIGN_MAPS:
+                try:
+                    _gz = conn.ground_z_at(float(site["mid"][0]),
+                                           float(site["mid"][1]))
+                except Exception:                                # noqa: BLE001
+                    _gz = None
+                _delta = (None if _gz is None else
+                          float(_gz) - float(site["mid"][2]))
+                report.setdefault("post_load_ground_recheck", []).append(
+                    {"scene": name, "road_z": float(site["mid"][2]),
+                     "ground_z_after_load": _gz, "delta_m": _delta})
+                if _delta is not None and abs(_delta) > 2.0:
+                    _align_sites_to_ground(conn, [site], str(args.map))
+                    scen_k, rec_k = build_scenario(
+                        conn, [site], map_name=str(args.map),
+                        scene_types=[scene_types[k]], scene_names=[name],
+                        line_span_m=args.line_span_m)
+                    with conn.io_lock:
+                        scen_k.make(conn.bng)
+                        conn.bng.scenario.load(scen_k)
+                        conn.bng.scenario.start()
+                    time.sleep(2.0)
+                    try:
+                        conn.attach_vehicle(already_open=True)
+                    except Exception:                            # noqa: BLE001
+                        pass
+                    rec_site = rec_k["sites"][name]
+                    report.setdefault(
+                        "sites_after_ground_alignment_reload", []).append(
+                            {"scene": name, "mid_z": float(site["mid"][2])})
+            report.setdefault("scenarios", []).append(
+                {"name": name, "scenario": scen_k.name,
+                 "materials": rec_site["materials"]})
             truth: list[dict] = []
             for inst in rec_site["lines"]:
                 truth += inst["truth_points"]
@@ -1317,7 +1913,8 @@ def main() -> int:
                               "class": 1, "role": None})
             try:
                 res = run_scene(conn, probe, name=name, site=site, rec=rec_site,
-                                truth_points=truth, n_frames=int(args.frames),
+                                map_name=str(args.map), truth_points=truth,
+                                n_frames=int(args.frames),
                                 width=int(args.width), height=int(args.height),
                                 out_dir=out / "frames",
                                 step_m=float(args.step_m or 0.0))
@@ -1425,7 +2022,8 @@ def main() -> int:
         # tests/test_seg_collect_unattended.py 的资源门打红（"采集前没有游戏进程"
         # 断言失败），也会像 2026-09-25 那次一样拖慢后续实验。复用采集侧同一
         # 助手：只杀"本次新起 + 创建时间可验证"的 pid，不碰别人的会话。
-        _ga = close_started_game(_pids_before, launched_after=_launched_after)
+        _ga = close_started_game(_pids_before, launched_after=_launched_after,
+                                 verify_timeout_s=10.0)
         print(f"[scenes] 收尾关游戏：closed={_ga.get('closed')} "
               f"killed={_ga.get('killed')} "
               f"{_ga.get('reason') or _ga.get('note') or ''}")

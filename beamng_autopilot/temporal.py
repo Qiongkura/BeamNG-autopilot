@@ -94,6 +94,31 @@ class TrackedObject:
     matches: int = 1
     lost: int = 0          # consecutive frames without a match
     category: str = "object"
+    since_match_s: float = 0.0   # dt covered since the last real match
+    #: Recent matched positions, newest last, at most ``PATH_HISTORY``.
+    #: Only a bounded window is kept: the hand-off aliasing this exists to
+    #: detect happens over a few frames, and an unbounded list on a track
+    #: that lives 30 s would make ``update`` quadratic.
+    path: list = field(default_factory=list)
+
+
+#: How many matched positions a track remembers.  A crossing vehicle needs
+#: at least three samples for ``eff`` to mean anything; more than six
+#: smooths a real lane change into "wandering" and starts suppressing it.
+PATH_HISTORY = 6
+
+#: Below this net/path ratio the recent track looks like it is oscillating
+#: in place rather than travelling.  Measured 2026-11-29 on the STEP3 runs:
+#: 87 roadside "ghost" tracks had ``eff`` p50 = 0.27 (a random walk over
+#: neighbouring clusters gives sqrt(N)/N), while every genuinely moving
+#: track measured 0.85-1.00.  The gap between the two populations is wide,
+#: so a mid-point threshold is deliberately conservative.
+EFF_MIN = 0.55
+
+#: A track needs this many matched positions before ``eff`` is consulted.
+#: With two points ``eff`` is identically 1.0 (a straight line), so a lower
+#: minimum would never fire.
+EFF_MIN_SAMPLES = 4
 
 
 class WorldObjectTracker:
@@ -102,16 +127,73 @@ class WorldObjectTracker:
     New detections are matched to the nearest existing track within
     ``match_m`` and the track's velocity is smoothed; unmatched tracks
     age out (``lost`` counter) and are pruned after ``max_lost``.
+
+    Three properties of the association matter for what the risk layer
+    consumes, and each was measured wrong on the 2026-11-29 STEP3 runs
+    (87 roadside tracks graded ``braking_obstacle`` while the car drove
+    past them):
+
+    * **Velocity uses the time since the last real match.**  A track
+      re-matched after ``lost`` frames was divided by one frame's ``dt``
+      even though it had gone unmatched for several, inflating the speed.
+    * **Categories must agree.**  A LiDAR and a raycast return describing
+      the same hedge are two measurements of one object, and swapping
+      between them produced a step the differencer read as motion.
+    * **Association is globally nearest-first.**  Iterating tracks in
+      creation order let an older track claim the detection a newer one
+      was sitting on, so one physical tree could be handed to a
+      neighbour and back - the identity hand-off behind ``eff`` = 0.27.
     """
 
     def __init__(self, match_m: float = 2.5, max_lost: int = 4,
-                 max_speed: float = 40.0, dt_default: float = 0.1):
+                 max_speed: float = 40.0, dt_default: float = 0.1,
+                 eff_min: float = EFF_MIN,
+                 path_history: int = PATH_HISTORY):
         self.match_m = float(match_m)
         self.max_lost = int(max_lost)
         self.max_speed = float(max_speed)
         self.dt_default = float(dt_default)
+        self.eff_min = float(eff_min)
+        self.path_history = max(2, int(path_history))
         self.tracks: list[TrackedObject] = []
         self._next_id = 1
+
+    # ------------------------------------------------------------------
+    def _pairs(self, dets) -> list[tuple[float, int, int]]:
+        """Every (distance, track_idx, det_idx) inside ``match_m``.
+
+        Same-category only: a track does not get re-identified as a
+        different sensor's view of a neighbouring object.  Sorted by
+        distance first, then by index so the order is deterministic -
+        the point is that the CLOSEST pair wins regardless of which track
+        happened to be created first.
+        """
+        pairs = []
+        for ti, tr in enumerate(self.tracks):
+            for di, (x, y, cat) in enumerate(dets):
+                if str(cat) != tr.category:
+                    continue
+                d = math.hypot(tr.x - float(x), tr.y - float(y))
+                if d < self.match_m:
+                    pairs.append((d, ti, di))
+        pairs.sort()
+        return pairs
+
+    def _eff(self, tr: TrackedObject) -> float:
+        """Net displacement over path length across the recent history."""
+        if len(tr.path) < EFF_MIN_SAMPLES:
+            return 1.0
+        pts = np.asarray(tr.path[-self.path_history:], dtype=float)
+        net = float(np.linalg.norm(pts[-1] - pts[0]))
+        path = float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+        if path <= 1e-9:
+            return 1.0
+        return net / path
+
+    def _remember(self, tr: TrackedObject) -> None:
+        tr.path.append((tr.x, tr.y))
+        if len(tr.path) > self.path_history:
+            del tr.path[:-self.path_history]
 
     # ------------------------------------------------------------------
     def update(self, detections, dt: float | None = None) -> list[TrackedObject]:
@@ -119,52 +201,69 @@ class WorldObjectTracker:
         existing tracks and return the active track list."""
         dt = self.dt_default if dt is None else max(1e-3, float(dt))
         dets = list(detections)
+        n_tracks = len(self.tracks)
+        matched: dict[int, int] = {}
+        taken = [False] * len(dets)
+        for _d, ti, di in self._pairs(dets):
+            if ti in matched or taken[di]:
+                continue
+            matched[ti] = di
+            taken[di] = True
 
         active = []
-        assigned = [False] * len(dets)
-        for tr in self.tracks:
-            best_i = -1
-            best_d = self.match_m
-            for i, (x, y, cat) in enumerate(dets):
-                if assigned[i]:
-                    continue
-                d = math.hypot(tr.x - float(x), tr.y - float(y))
-                if d < best_d:
-                    best_d = d
-                    best_i = i
-            if best_i >= 0:
-                x, y, cat = dets[best_i]
-                assigned[best_i] = True
-                # velocity
-                vx = (float(x) - tr.x) / dt
-                vy = (float(y) - tr.y) / dt
-                spd = math.hypot(vx, vy)
-                # cap absurd teleports as new object without fake velocity
-                if spd <= self.max_speed:
-                    k = 0.5
-                    tr.vx = (1.0 - k) * tr.vx + k * vx
-                    tr.vy = (1.0 - k) * tr.vy + k * vy
-                tr.x, tr.y = float(x), float(y)
-                tr.category = str(cat)
-                tr.age_s += dt
-                tr.matches += 1
-                tr.lost = 0
-                active.append(tr)
-            else:
+        for ti, tr in enumerate(self.tracks):
+            di = matched.get(ti)
+            if di is None:
                 tr.lost += 1
                 if tr.lost <= self.max_lost:
                     # keep the track a few frames even when briefly missed
                     tr.age_s += dt
+                    tr.since_match_s += dt
                     active.append(tr)
+                continue
+            x, y, cat = dets[di]
+            self._on_match(tr, float(x), float(y), cat, dt)
+            active.append(tr)
 
         # new detections -> new tracks
         for i, (x, y, cat) in enumerate(dets):
-            if not assigned[i]:
-                self._next_id += 1
-                tr = TrackedObject(track_id=self._next_id,
-                                   x=float(x), y=float(y),
-                                   category=str(cat))
-                active.append(tr)
+            if taken[i]:
+                continue
+            self._next_id += 1
+            tr = TrackedObject(track_id=self._next_id,
+                               x=float(x), y=float(y),
+                               category=str(cat))
+            self._remember(tr)
+            active.append(tr)
 
         self.tracks = active
         return active
+
+    def _on_match(self, tr: TrackedObject, x: float, y: float,
+                  cat: str, dt: float) -> None:
+        """Fold one matched detection into ``tr`` (position, velocity, eff)."""
+        # Real elapsed time since the last match, not one frame: a track
+        # that was unmatched for three frames moved over four.
+        span = max(1e-3, tr.since_match_s + dt)
+        vx = (x - tr.x) / span
+        vy = (y - tr.y) / span
+        tr.x, tr.y = x, y
+        tr.category = str(cat)
+        tr.age_s += dt
+        tr.since_match_s = 0.0
+        tr.matches += 1
+        tr.lost = 0
+        self._remember(tr)
+        # cap absurd teleports as new object without fake velocity
+        if math.hypot(vx, vy) <= self.max_speed:
+            k = 0.5
+            tr.vx = (1.0 - k) * tr.vx + k * vx
+            tr.vy = (1.0 - k) * tr.vy + k * vy
+        # An oscillating history means the "motion" is the track being
+        # handed between neighbouring clusters, not an object moving: drop
+        # the reported velocity rather than let the risk layer extrapolate
+        # it into the corridor.  The POSITION is kept - grading still sees
+        # the return exactly where it is.
+        if self._eff(tr) < self.eff_min:
+            tr.vx = 0.0
+            tr.vy = 0.0

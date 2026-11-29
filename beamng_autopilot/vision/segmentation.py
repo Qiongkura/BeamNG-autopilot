@@ -34,6 +34,15 @@ _INFER_W, _INFER_H = 536, 403  # 训练分辨率
 # 在 536x403 上至少 ~150 px；远距离细线也能到几十 px，但形态细长，
 # 由 max(cw, ch) >= 24 分支保留）。
 _LINE_MIN_AREA_PX = 150
+
+# 2026-11-19 预注册 T16_REALROAD_FARFIELD_GATE_PREREG：无 learned 支撑
+# 候选的旋转不变形状判据（斜向细线用 bbox 长宽比会被误判 blob）。
+_LINE_PCA_RATIO_MIN = 8.0
+_LINE_POLYLINE_MIN_M = 3.0
+#: 补洞路面口径下 on_road 的保留阈值（预注册 T16_REALROAD_ONROAD_PREREG）：
+#: 实测真远场线 0.387–0.531，真·路外线恒 0.000；旧口径仍用 0.5。
+_LINE_CAND_ONROAD_ALIGNED_MIN = 0.35
+
 #: 同侧候选合并的最大横向间距（米）。**实测选定 1.0**（6 个 arm 全表，2026-09-30，
 #: T16 §20）：1.0 m 下 **6/6 arm 过 0.70 角色门**（0.790…0.886），代价是身份率
 #: 比关闭时低 0.011…0.034（而身份率在两种设置下都远低于 0.60 门，见 §18.5 的
@@ -57,6 +66,16 @@ _SOIL_VAL_MIN = 60
 # measured paved frame (0.752, a 14k px shoulder patch) strippable - a 0.80
 # floor silently kept exactly the frames this exists for.
 _SOIL_STRIP_MIN_PAVED_FRAC = 0.70
+#: 亮度分段后处理的两条边界（预注册 T16_LIGHT_BANDING_POSTPROC_PREREG）。
+#: ``_LIGHT_BAND_HIGH`` 是恒等式：1.20 * 212.5 = 255，相对外观判据在 8 位
+#: 图像上不可能触发。``_LIGHT_BAND_LOW`` 来自预注册 1 判据 1/2 的实测区间。
+_LIGHT_BAND_LOW = 170.0
+_LIGHT_BAND_HIGH = 212.5
+#: 低光新增组件的亮度对比下限（预注册 T16_LOWLIGHT_NEWCOMP_REL_PREREG）。
+#: 组件亮度中位 / 路面亮度中位 低于此值即删（只作用于分段新放行的组件）。
+#: 1.40 由 S8（训练站）选定：假线 100% 清除、真线保留 99.8%，且落在
+#: 真线 p10(1.46) 与假线 p90(1.34) 之间的空隙里。
+_REL_MIN_REF = 20.0
 
 
 def snow_or_soil_mask(frame_rgb: np.ndarray) -> np.ndarray:
@@ -120,6 +139,25 @@ def iou_from_accum(inter: np.ndarray, union: np.ndarray) -> np.ndarray:
     ious = np.zeros_like(inter)
     ious[present] = inter[present] / union[present]
     return ious
+
+
+def prob_average(prob_a: np.ndarray, prob_b: np.ndarray) -> np.ndarray:
+    """两路同形状概率图的平均（TTA / 同折多种子集成的公共算子）。
+
+    概率在 softmax 之后平均、再 argmax，避免把两路的硬掩码做多数投票
+    （硬投票会丢掉置信度，且在细线上放大量化误差）。形状不一致直接
+    报错，不做静默广播。
+    """
+    a = np.asarray(prob_a, dtype=np.float32)
+    b = np.asarray(prob_b, dtype=np.float32)
+    if a.shape != b.shape:
+        raise ValueError(f"概率图形状不一致: {a.shape} vs {b.shape}")
+    return 0.5 * (a + b)
+
+
+def tta_flip_average(prob_a: np.ndarray, prob_b: np.ndarray) -> np.ndarray:
+    """水平翻转 TTA 的概率平均（同上算子的具名入口，保留兼容）。"""
+    return prob_average(prob_a, prob_b)
 
 
 def fill_interior_holes(mask: np.ndarray) -> np.ndarray:
@@ -291,6 +329,34 @@ def constrain_line_to_road(line: np.ndarray, road: np.ndarray,
     return keep_ids[labels]
 
 
+class _Adapter(nn.Module):
+    """零初始化的低秩旁路（Stage 4h，预注册
+    T16_P4_TRAINING_STAGE4H_PREREG_20261115）。
+
+    并联在编码器 block 的**第一个** 3×3 卷积旁：``x + up(down(x)) * scale``。
+    第二层权重零初始化 ⇒ ``scale=0`` 或初始状态下输出**逐位等于**原 block，
+    所以旧 checkpoint 照旧能加载、默认行为不变。
+
+    为什么需要：proving 池线宽中位 12.0 px、utah_late 留出 27.5 px，
+    混练让模型把"画宽"先验外溢到宽线域（B 折 precision −3.0 pp、
+    recall 持平、预测线像素 1.14–1.43× 真值）。把 proving 侧的尺度
+    修正隔离在低秩旁路里，原权重路径保持原域行为。
+    """
+
+    def __init__(self, cin: int, cout: int, rank: int = 4):
+        super().__init__()
+        r = max(1, int(rank))
+        self.down = nn.Conv2d(cin, r, 1, bias=False)
+        self.up = nn.Conv2d(r, cout, 3, padding=1, bias=False)
+        nn.init.zeros_(self.up.weight)
+        self.scale = 1.0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.scale == 0.0:
+            return x
+        return x + self.up(self.down(x)) * float(self.scale)
+
+
 class SegUNet(nn.Module):
     """Lightweight UNet: 3 encoder blocks + skip connections (~1.3M params).
 
@@ -298,18 +364,38 @@ class SegUNet(nn.Module):
     数据因子与训练预算都已测到回报边界，剩下的模型侧变量就是容量/结构）。
     **``width=1.0`` 与原版逐位一致**（同样的层名与通道数），所以已有
     checkpoint 照旧能加载；这就是默认值，不改变任何现有行为。
+
+    ``adapters=True``（Stage 4h，默认关闭）：在编码器 e1/e2/e3 的第一个
+    3×3 卷积后并联零初始化低秩旁路。关闭时**不创建任何新参数**，
+    状态字典与旧 checkpoint 完全一致。
     """
 
     def __init__(self, in_channels: int = 3, n_classes: int = N_CLASSES,
-                 width: float = 1.0):
+                 width: float = 1.0, arch: str = "plain",
+                 adapters: bool = False, adapter_rank: int = 4):
         super().__init__()
         self.width = float(width)
+        self.arch = str(arch or "plain")
+        self.use_adapters = bool(adapters)
+        if self.arch not in ("plain", "strip"):
+            raise ValueError(f"未知 SegUNet arch: {self.arch!r}")
 
         def _c(base: int) -> int:
             # 通道数必须是整数：取整后下限 8，避免小宽度把通道压到 0
             return max(8, int(round(base * self.width)))
 
         def _blk(cin, cout):
+            if self.arch == "strip":
+                # 条带先验（轻量版）：3×3 后接 1×k / k×1 非对称卷积，
+                # 沿行/列方向聚合细长结构（车道线/护栏），感受野各向异性
+                # 且参数只多 ~6%（9+5+5 vs 9+9 个权重/通道对）。
+                return nn.Sequential(
+                    nn.Conv2d(cin, cout, 3, padding=1), nn.BatchNorm2d(cout),
+                    nn.ReLU(inplace=True),
+                    nn.Conv2d(cout, cout, (1, 5), padding=(0, 2)),
+                    nn.BatchNorm2d(cout), nn.ReLU(inplace=True),
+                    nn.Conv2d(cout, cout, (5, 1), padding=(2, 0)),
+                    nn.BatchNorm2d(cout), nn.ReLU(inplace=True))
             return nn.Sequential(
                 nn.Conv2d(cin, cout, 3, padding=1), nn.BatchNorm2d(cout),
                 nn.ReLU(inplace=True),
@@ -328,11 +414,30 @@ class SegUNet(nn.Module):
         self.up0 = nn.ConvTranspose2d(_c(32), _c(16), 2, stride=2)
         self.d0 = _blk(_c(16) + _c(32), _c(32))    # up0 + skip e1
         self.head = nn.Conv2d(_c(32), n_classes, 1)
+        # Stage 4h：编码器旁路（零初始化 ⇒ 初始输出逐位等于原模型）。
+        # 输入是 block **输出**（不是原始图像），所以第一层通道数用 cout。
+        if self.use_adapters:
+            self.ad_e1 = _Adapter(_c(32), _c(32), adapter_rank)
+            self.ad_e2 = _Adapter(_c(64), _c(64), adapter_rank)
+            self.ad_e3 = _Adapter(_c(128), _c(128), adapter_rank)
+
+    def set_adapter_scale(self, scale: float) -> None:
+        """按域切换旁路强度（0 = 完全走原权重路径）。"""
+        for name in ("ad_e1", "ad_e2", "ad_e3"):
+            mod = getattr(self, name, None)
+            if mod is not None:
+                mod.scale = float(scale)
 
     def forward(self, x):
         x1 = self.e1(x)
+        if self.use_adapters:
+            x1 = self.ad_e1(x1)
         x2 = self.e2(self.pool(x1))
+        if self.use_adapters:
+            x2 = self.ad_e2(x2)
         x3 = self.e3(self.pool(x2))
+        if self.use_adapters:
+            x3 = self.ad_e3(x3)
         m = self.mid(self.pool(x3))
         # 上采样结果对齐 skip 连接尺寸（输入奇数尺寸时池化会差 1px）
         u2 = F.interpolate(self.up2(m), size=x3.shape[-2:],
@@ -362,7 +467,12 @@ def set_active_map(name: str | None) -> None:
 
 
 def default_model_path() -> Path | None:
-    """按地图专家模型优先（by_map/<map>/best.pt），回退基础 best.pt。"""
+    """按地图专家模型优先（by_map/<map>/best.pt），回退基础 best.pt。
+
+    不静默回退到任何研究 checkpoint：部署权重缺失必须 fail-closed
+    （Segmenter 抛 FileNotFoundError → 感知禁用），否则一次文件丢失就会
+    让全部默认路径悄悄换成一个未过晋级门的模型（2026-11-05 复核）。
+    """
     base = config.LOGS_DIR / "m5_seg" / "seg_model"
     if _ACTIVE_MAP:
         by_map = base / "by_map" / _ACTIVE_MAP / "best.pt"
@@ -524,6 +634,33 @@ def scope_lateral_candidates(markings, *, pos=None, heading=None,
     return out, info
 
 
+def _cand_pca_ratio(pixels) -> float:
+    """像素点云的旋转不变长细比 ``sqrt(λ1/λ2)``。
+
+    2026-11-19 预注册 T16_REALROAD_FARFIELD_GATE_PREREG：轴对齐 bbox
+    长宽比对斜向细线（真实车道线常见）近似为 1，会把 25–34 m 的真线
+    误判成 blob。点云 <3 个时返回 1.0（按不合格处理）。
+    """
+    p = np.asarray(pixels, dtype=float)
+    if p.ndim != 2 or p.shape[1] < 2 or len(p) < 3:
+        return 1.0
+    q = p[:, :2] - p[:, :2].mean(axis=0)
+    cov = q.T @ q / max(1, len(q) - 1)
+    ev = np.maximum(np.linalg.eigvalsh(cov), 1e-9)
+    return float(np.sqrt(float(ev[-1]) / float(ev[0])))
+
+
+def _cand_polyline_len(world) -> float:
+    """世界折线长度（米）；坏数据返回 0.0（按不合格处理）。"""
+    w = np.asarray(world, dtype=float)
+    if w.ndim != 2 or w.shape[1] < 2 or len(w) < 2:
+        return 0.0
+    w = w[:, :2]
+    if not np.isfinite(w).all():
+        return 0.0
+    return float(np.linalg.norm(np.diff(w, axis=0), axis=1).sum())
+
+
 def gate_line_candidates(markings, line_mask, road_mask,
                          *, gate_on: bool | None = None,
                          surface_gate: bool | None = None):
@@ -535,16 +672,33 @@ def gate_line_candidates(markings, line_mask, road_mask,
     ENGINE's own annotation (20 real frames): 40-85% of the union
     candidates lay off the pavement and none of them on labelled paint.
 
-    A candidate the LEARNED mask supports is kept as is - the mask is the
-    trusted arm, and applying the elongation rule to everything deleted
-    all 100 mask-backed candidates on an urban junction (the paint there
-    is a zebra crossing: wide blocks, aspect < 2.5).  The gate therefore
-    applies to the candidates with NO learned-mask support: those must be
-    elongated AND lie on the published pavement.  Returns
-    ``(kept, dropped_by_reason, gate_on)``.
+       A candidate the LEARNED mask supports is kept as is - the mask is the
+       trusted arm, and applying the elongation rule to everything deleted
+       all 100 mask-backed candidates on an urban junction (the paint there
+       is a zebra crossing: wide blocks, aspect < 2.5).  The gate therefore
+       applies to the candidates with NO learned-mask support: those must be
+       elongated AND lie on the published pavement.
+
+       2026-11-19（预注册 T16_REALROAD_FARFIELD_GATE_PREREG）：无支撑候选
+       的"细长"判据默认改为旋转不变——PCA 长细比 ≥8 且世界折线 ≥3 m；
+       bbox 长宽比 ≥2.5 仍然接受（向后兼容）。``BEAMNG_LINE_CAND_GATE=0``
+       关闭整门，``=legacy`` 只保留旧的 bbox 判据（消融用）。
+
+       同日预注册 T16_REALROAD_ONROAD_PREREG：``on_road`` 默认在
+       ``fill_interior_holes + dilate(7)`` 的补洞路面上计算（与
+       ``constrain_line_to_road`` 同口径）；``BEAMNG_LINE_CAND_ONROAD=raw``
+       恢复原始掩码口径（消融用）。
+
+       Returns ``(kept, dropped_by_reason, gate_on)``.
     """
     if gate_on is None:
-        gate_on = os.environ.get("BEAMNG_LINE_CAND_GATE", "1") != "0"
+        _gate_mode = os.environ.get("BEAMNG_LINE_CAND_GATE", "1").lower()
+        gate_on = _gate_mode not in ("0", "off")
+        # 旧判据消融（预注册 T16_REALROAD_FARFIELD_GATE_PREREG §2）：
+        # legacy = 只用轴对齐 bbox 长宽比，恢复 2026-11-19 之前的行为。
+        legacy_shape = _gate_mode == "legacy"
+    else:
+        legacy_shape = False
     #: 可选收紧（**默认关闭**）：连 learned-backed 候选也要求落在**模型自己的
     #: 路面掩码**上（`road_mask`）。为什么不是"路面 ∪ 线掩码"：本函数里的
     #: ``line`` 就是模型自己的线掩码，而 ``learned`` 正是"像素在 line 里的占比"，
@@ -558,6 +712,26 @@ def gate_line_candidates(markings, line_mask, road_mask,
         surface_gate = os.environ.get("BEAMNG_LINE_CAND_SURFACE_GATE", "0") != "0"
     line = np.asarray(line_mask, dtype=bool)
     road = None if road_mask is None else np.asarray(road_mask, dtype=bool)
+    # 2026-11-19 预注册 T16_REALROAD_ONROAD_PREREG：on_road 默认在
+    # "补洞 + 膨胀"的路面掩码上计算，与 constrain_line_to_road 同一口径——
+    # 模型把白漆判为非路面，标线自己的像素就是路面掩码里的洞；用原始掩码
+    # 会把真实远场车道线判成 off_pavement（实测 raw=0.000，补洞后 0.387–0.531）。
+    # ``BEAMNG_LINE_CAND_ONROAD=raw`` 恢复旧口径（消融）。
+    _onroad_mode = os.environ.get("BEAMNG_LINE_CAND_ONROAD", "aligned").lower()
+    road_judge = road
+    if road is not None and _onroad_mode != "raw":
+        try:
+            _rf = fill_interior_holes(road).astype(np.uint8)
+            _rf = cv2.dilate(_rf, cv2.getStructuringElement(
+                cv2.MORPH_RECT, (7, 7))).astype(bool)
+            # 补洞后仍几乎没有路面证据时不判（未知≠不合格），与原
+            # constrain_line_to_road 的"无路面证据→不约束"一致。
+            if float(_rf.mean()) >= LINE_ROAD_MIN_MASK_FRAC:
+                road_judge = _rf
+        except (TypeError, ValueError, cv2.error):
+            road_judge = road
+    _onroad_min = (0.5 if road_judge is road
+                   else _LINE_CAND_ONROAD_ALIGNED_MIN)
     kept: list = []
     dropped: dict = {}
     for mk in markings or ():
@@ -568,8 +742,8 @@ def gate_line_candidates(markings, line_mask, road_mask,
         ui = np.clip(pix[:, 0].astype(int), 0, line.shape[1] - 1)
         vi = np.clip(pix[:, 1].astype(int), 0, line.shape[0] - 1)
         learned = float(np.count_nonzero(line[vi, ui])) / len(pix)
-        on_road = (None if road is None else
-                   float(np.count_nonzero(road[vi, ui])) / len(pix))
+        on_road = (None if road_judge is None else
+                   float(np.count_nonzero(road_judge[vi, ui])) / len(pix))
         # 铺装面 = 路面 ∪ 线掩码；road 缺失时保持 None（未知≠不合格）
         surface = (None if road is None else
                    float(np.count_nonzero(line[vi, ui] | road[vi, ui]))
@@ -593,10 +767,25 @@ def gate_line_candidates(markings, line_mask, road_mask,
                 continue
             kept.append(mk)
             continue
-        if aspect < 2.5:
+        # 无 learned 支撑的候选必须像"细长笔画"而不是路面纹理块。
+        # 2026-11-19（预注册 T16_REALROAD_FARFIELD_GATE_PREREG）：bbox 长宽比
+        # 是**轴对齐**量，斜向细线（真实车道线常见）bbox 近似正方形，
+        # 实测把 25–34 m 的真线判成 blob（bbox 1.11–2.04，PCA 23–33）。
+        # 默认改用旋转不变判据：PCA 长细比 ≥8 且世界折线 ≥3 m。
+        # ``BEAMNG_LINE_CAND_GATE=legacy`` 恢复旧的 bbox-only 判据做消融。
+        shape_ok = aspect >= 2.5
+        if not shape_ok and not legacy_shape:
+            _pca = _cand_pca_ratio(pix)
+            _plen = _cand_polyline_len(getattr(mk, "world", None))
+            shape_ok = (_pca >= _LINE_PCA_RATIO_MIN
+                        and _plen >= _LINE_POLYLINE_MIN_M)
+            if getattr(mk, "meta", None) is not None:
+                mk.meta.update({"pca_ratio": round(_pca, 3),
+                                "polyline_m": round(_plen, 3)})
+        if not shape_ok:
             dropped["blob"] = dropped.get("blob", 0) + 1
             continue
-        if on_road is not None and on_road < 0.5:
+        if on_road is not None and on_road < _onroad_min:
             dropped["off_pavement"] = dropped.get("off_pavement", 0) + 1
             continue
         kept.append(mk)
@@ -608,7 +797,12 @@ class Segmenter:
 
     def __init__(self, model_path=None, device=None, use_half: bool = True,
                  temporal_smooth: bool = False, line_road_keep_frac=None,
-                 line_road_elongated_frac=None, line_road_ksize=None):
+                 line_road_elongated_frac=None, line_road_ksize=None,
+                 post_norm_width: int | None = None,
+                 line_gate_road: str = "stripped",
+                 appearance_gate_rel: bool = False,
+                 post_light_banding: bool = True,
+                 lowlight_new_comp_rel: float | None = None):
         path = Path(model_path) if model_path else default_model_path()
         if path is None:
             raise FileNotFoundError(
@@ -625,6 +819,41 @@ class Segmenter:
             else float(line_road_elongated_frac))
         self.line_road_ksize = (None if line_road_ksize is None
                                 else int(line_road_ksize))
+        # 研究臂 P1（预注册 T16_POST_NORM_PREREG，默认 None = 现行行为）：
+        # 后处理在固定宽度上运行，核大小不再随输入分辨率漂移。
+        self.post_norm_width = (None if post_norm_width is None
+                                else int(post_norm_width))
+        # 标线"必须在路面上"约束用哪一份路面掩码（预注册
+        # T16_NIGHT_SOIL_STRIP_PREREG，默认 "stripped" = 现行行为）：
+        # "stripped" 用剥土后的（夜间路面整块落进土色窗口 → 路面剩 4% →
+        # 标线全被删）；"raw" 用模型原始路面预测，土肩假线交给形状门与
+        # 外观门兜底。可行驶路面掩码两种取值都一样（仍是剥过土的）。
+        if line_gate_road not in ("stripped", "raw"):
+            raise ValueError(
+                f"line_gate_road 只能是 'stripped' 或 'raw'，收到 "
+                f"{line_gate_road!r}")
+        self.line_gate_road = line_gate_road
+        # 低光外观门（预注册 T16_APPEARANCE_GATE_LOWLIGHT_PREREG，默认
+        # False = 现行绝对判据）：绝对亮度下限 mx>=185 是白天标定的，
+        # 低光下真值漆线的通过率是 0.000，整条感知链在 dawn/dusk/night
+        # 输出 0 个标线像素。开启后额外接受"相对路面亮度够亮"的暖白像素。
+        self.appearance_gate_rel = bool(appearance_gate_rel)
+        # 亮度分段后处理（预注册 T16_LIGHT_BANDING_POSTPROC_PREREG；
+        # 部署决策 T16_LIGHT_BANDING_DEPLOY_DECISION，**默认 True**）：
+        # 按本帧路面亮度选择两个实验开关的组合。
+        # 四臂分解实测：100–154.2 档假线增量全来自外观门、154.2–212.5 档
+        # 全来自路面约束，所以两者应在不同亮度区间生效。
+        # 为什么默认开：现行链在 dawn/dusk/night 输出 0 条标线（结构性
+        # 失效），而模型 raw argmax 在真低光已有 0.60–0.72 IoU——是后处理
+        # 删光的。开启后真低光四格 0 → 0.3863/0.5953/0.7444/0.5365。
+        # 已知代价：W 折低光档精度 −6.60/−6.78pp（判据 3 限 6.0pp，未通过）；
+        # W 折整折 IoU 仍为 +0.17/+0.11pp，8/8 折次为正、中位 +10.52pp。
+        # 回滚条件见部署决策 §7（改回 False 即可，无需重训）。
+        self.post_light_banding = bool(post_light_banding)
+        # 低光新增组件的亮度对比下限（预注册 T16_LOWLIGHT_NEWCOMP_REL_PREREG，
+        # 默认 None = 不启用）：只删"分段相对现行新放行"的暗组件。
+        self.lowlight_new_comp_rel = (None if lowlight_new_comp_rel is None
+                                      else float(lowlight_new_comp_rel))
         # Which checkpoint is loaded decides how every map behaves, so it
         # is kept on the instance: an unpinned run must be attributable
         # instead of silently using whatever happens to be deployed.
@@ -638,9 +867,17 @@ class Segmenter:
         # 与老 checkpoint 逐位一致。
         arch_args = (ckpt.get("train_args") or {}).get("arch_args") or {}
         self.width = float(arch_args.get("width") or 1.0)
+        # 架构变体同样从 checkpoint 读（strip 臂的键与 plain 不同，按默认
+        # 架构建模型会 size mismatch；缺字段时按 plain 处理，老 checkpoint 不变）。
+        self.arch = str(arch_args.get("arch") or "plain")
+        # Stage 4h：旁路开关必须从 checkpoint 读（带旁路的权重缺键装不进
+        # 默认结构；不带旁路的旧 checkpoint 读成 False，逐位不变）
+        self.use_adapters = bool(arch_args.get("adapters") or False)
+        self.adapter_rank = int(arch_args.get("adapter_rank") or 4)
         self.model = SegUNet(
             n_classes=int(ckpt.get("n_classes", N_CLASSES)),
-            width=self.width)
+            width=self.width, arch=self.arch,
+            adapters=self.use_adapters, adapter_rank=self.adapter_rank)
         got = self.model.load_state_dict(ckpt["state_dict"])
         if got.missing_keys or got.unexpected_keys:
             raise RuntimeError(
@@ -699,9 +936,60 @@ class Segmenter:
         pred = cv2.resize(pred, (w, h), interpolation=cv2.INTER_NEAREST)
         return pred == self._road_idx, pred == self._line_idx
 
+    def probability_maps_small(self, frame_rgb: np.ndarray) -> np.ndarray:
+        """Softmax 概率图（模型推理分辨率，未 resize、未后处理）。
+
+        供 TTA / 多种子集成在**同一分辨率**上做概率平均：先平均再 argmax，
+        避免两路各自 resize 后硬掩码投票的信息损失。
+        """
+        logits = self._infer_logits(frame_rgb)
+        return torch.softmax(logits.float(), dim=1)[0].cpu().numpy()
+
+    def masks_from_model_probs(self, frame_rgb: np.ndarray,
+                               probs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """模型分辨率的（可能已平均的）概率 -> 与 predict 相同的后处理管线。
+
+        argmax 在模型分辨率进行、最近邻放大到帧分辨率——与
+        ``_argmax_masks`` 完全一致；随后走 ``_postprocess``，保证集成/TTA
+        与单模型路径的差异只来自概率本身。
+        """
+        pred = np.asarray(probs).argmax(axis=0).astype(np.uint8)
+        h, w = frame_rgb.shape[:2]
+        pred = cv2.resize(pred, (w, h), interpolation=cv2.INTER_NEAREST)
+        road = pred == self._road_idx
+        line = pred == self._line_idx
+        return self._postprocess(frame_rgb, road, line)
+
     def predict(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return (road_mask, line_mask) at the input frame resolution."""
         road, line, _ = self._predict_timed(frame_rgb, with_probs=False)
+        return road, line
+
+    def predict_tta(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """水平翻转 TTA：两路概率平均后再 argmax，其余管线与 predict 相同。
+
+        动机：标线识别在阴影/逆光/单侧标线下存在左右不对称的失败模式
+        （east 右线阴影定因），镜像视图能让模型从另一侧的纹理证据补票。
+        概率在 softmax 之后平均（不是硬掩码投票），argmax 之后走与
+        ``predict`` 完全相同的后处理（形态学、路面约束、外观门），所以
+        两种入口的差异只来自概率平均本身。
+
+        成本 = 2 次前向（约 2× 推理时延）。是否进部署链由固定 4 折的
+        配对评测决定，本方法默认不改变 ``predict`` 的行为。
+        """
+        logits = self._infer_logits(frame_rgb)
+        prob_a = torch.softmax(logits.float(), dim=1)[0].cpu().numpy()
+        mirrored = np.ascontiguousarray(frame_rgb[:, ::-1])
+        logits_f = self._infer_logits(mirrored)
+        prob_b = torch.softmax(logits_f.float(), dim=1)[0].cpu().numpy()
+        prob_b = prob_b[:, :, ::-1]          # 翻转回原方向
+        probs = tta_flip_average(prob_a, prob_b)
+        pred = probs.argmax(axis=0).astype(np.uint8)
+        h, w = frame_rgb.shape[:2]
+        pred = cv2.resize(pred, (w, h), interpolation=cv2.INTER_NEAREST)
+        road = pred == self._road_idx
+        line = pred == self._line_idx
+        road, line = self._postprocess(frame_rgb, road, line)
         return road, line
 
     def _predict_timed(self, frame_rgb: np.ndarray, *, with_probs: bool):
@@ -745,12 +1033,40 @@ class Segmenter:
             timing["total"] = (time.perf_counter() - started) * 1000.0
 
     def _postprocess(self, frame_rgb: np.ndarray, road, line):
+        """后处理入口：可选分辨率归一（研究臂 P1，默认 None=现行行为）。
+
+        536 原生输入下，后处理的像素固定核会把细黄线删掉（重采样域对照
+        实测 post 黄召回 0.10 vs 池域 0.73）。``post_norm_width`` 指定时，
+        先把掩码与帧缩到该宽度跑同一套后处理，再把结果放大回原分辨率；
+        核大小与阈值语义因此不随输入分辨率变化。
+        """
+        target = getattr(self, "post_norm_width", None)
+        h, w = frame_rgb.shape[:2]
+        if not target or int(target) <= 0 or int(target) == int(w):
+            return self._postprocess_core(frame_rgb, road, line)
+        tw = int(target)
+        th = max(1, int(round(h * (tw / float(w)))))
+        frame_s = cv2.resize(frame_rgb, (tw, th),
+                             interpolation=cv2.INTER_AREA)
+        road_s = cv2.resize(road.astype(np.uint8), (tw, th),
+                            interpolation=cv2.INTER_NEAREST).astype(bool)
+        line_s = cv2.resize(line.astype(np.uint8), (tw, th),
+                            interpolation=cv2.INTER_NEAREST).astype(bool)
+        road_s, line_s = self._postprocess_core(frame_s, road_s, line_s)
+        road_o = cv2.resize(road_s.astype(np.uint8), (w, h),
+                            interpolation=cv2.INTER_NEAREST).astype(bool)
+        line_o = cv2.resize(line_s.astype(np.uint8), (w, h),
+                            interpolation=cv2.INTER_NEAREST).astype(bool)
+        return road_o, line_o
+
+    def _postprocess_core(self, frame_rgb: np.ndarray, road, line):
         """The existing mask pipeline: soil, morphology, hysteresis, gates."""
         # 铺装路面约束：模型会把铺装路两侧的土肩也判成路面（实测最坏一帧
         # 掩码里 24.8% 是土、单块 1.4 万像素且与主路面连通）。车必须待在
         # 铺装面上，所以在"确实是铺装路"时把土色像素从可行驶掩码里去掉；
         # 全土路（剥完不足 80%）保持原样 —— 那里土就是路面。见
         # ``strip_soil_from_road``。
+        road_raw = road
         road = strip_soil_from_road(
             road, frame_rgb,
             route_is_dirt=self.route_is_dirt)
@@ -780,11 +1096,102 @@ class Segmenter:
             _kw["elongated_frac"] = self.line_road_elongated_frac
         if self.line_road_ksize is not None:
             _kw["ksize"] = self.line_road_ksize
-        line = constrain_line_to_road(line, road, **_kw)
+        # 约束输入的选择见 ``line_gate_road``（默认用剥土后的路面）。
+        # 夜间路面 HSV 落在土色窗口内，剥土会删掉 95%+ 的路面，再用它
+        # 约束就把标线整段删光（P/night 实测 line IoU 0.0000 → 0.3175）。
+        #
+        # ``post_light_banding`` 开启时按路面亮度分段选臂（预注册
+        # T16_LIGHT_BANDING_POSTPROC_PREREG）：低光两个开关都开、过渡档
+        # 只开外观门、高亮档保持现行。分段只改**本帧**的局部取值，不动
+        # 实例属性（避免跨帧状态泄漏）。
+        gate_mode = self.line_gate_road
+        gate_rel = getattr(self, "appearance_gate_rel", False)
+        band = "high"
+        if getattr(self, "post_light_banding", False):
+            band = self._light_band(road_raw, frame_rgb)
+            if band == "low":
+                gate_mode, gate_rel = "raw", True
+            elif band == "mid":
+                gate_mode, gate_rel = "stripped", True
+            else:
+                gate_mode, gate_rel = "stripped", False
+        gate_road = road if gate_mode == "stripped" else road_raw
+        line = constrain_line_to_road(line, gate_road, **_kw)
         line = filter_line_shape(line)
-        line = self._appearance_gate_line(line, frame_rgb)
+        line = self._appearance_gate_line(line, frame_rgb, road_raw,
+                                          rel=gate_rel)
+        # 低光新增组件的亮度对比过滤（预注册
+        # T16_LOWLIGHT_NEWCOMP_REL_PREREG，默认 None = 不启用）。
+        # 只删"分段相对现行新放行"的暗组件：低光下漆线被前照灯直照、
+        # 路面是漫反射暗背景，真线 rel 分布与假线不重叠（S8 实测
+        # 真线 p10=1.46 / 假线 p90=1.34）。
+        rel_min = getattr(self, "lowlight_new_comp_rel", None)
+        if rel_min is not None and band == "low":
+            line = self._drop_dim_new_components(
+                line, frame_rgb, road_raw, float(rel_min), **_kw)
         line = self._dilate_line(line)
         return road, line
+
+    def _drop_dim_new_components(self, line, frame_rgb, road_raw, rel_min,
+                                 **_kw):
+        """删掉"分段新放行且亮度对比不足"的连通域（只删不加）。
+
+        现行实现的候选在本帧内重算（stripped 路面 + 绝对外观门），
+        与 ``line`` 的差集就是"新增"。只有这些新增组件受 ``rel_min``
+        约束——现行原本保留的组件一个都不动，所以原域指标结构上不会
+        变差。
+        """
+        m = np.asarray(line, dtype=bool)
+        if not m.any():
+            return m
+        road_b = np.asarray(road_raw, dtype=bool)
+        if not road_b.any():
+            return m
+        mx = np.asarray(frame_rgb)[:, :, :3].max(axis=2)
+        ref = float(np.median(mx[road_b]))
+        if ref < _REL_MIN_REF:
+            return m
+        # 现行实现的候选：同一帧、stripped 路面、绝对门、不开相对门。
+        road_stripped = strip_soil_from_road(
+            road_b, frame_rgb, route_is_dirt=self.route_is_dirt)
+        base = constrain_line_to_road(m, road_stripped, **_kw)
+        base = filter_line_shape(base)
+        base = self._appearance_gate_line(base, frame_rgb, road_b, rel=False)
+        new = m & ~base
+        if not new.any():
+            return m
+        n, labels, _stats, _ = cv2.connectedComponentsWithStats(
+            new.astype(np.uint8), 8)
+        if n <= 1:
+            return m
+        # 每个新增组件的亮度中位 / 路面亮度基准，一次算完（不逐块扫全帧）。
+        flat_lab = labels.ravel()
+        flat_mx = mx.ravel().astype(np.float64)
+        sums = np.bincount(flat_lab, weights=flat_mx, minlength=n)
+        cnts = np.bincount(flat_lab, minlength=n)
+        means = np.divide(sums, np.maximum(cnts, 1))
+        dim = (means < rel_min * ref)
+        dim[0] = False
+        return m & ~dim[labels]
+
+    def _light_band(self, road_raw, frame_rgb) -> str:
+        """本帧路面亮度分档：``low``(<170) / ``mid``(<212.5) / ``high``。
+
+        阈值来源（预注册 §1）：212.5 是恒等式边界
+        （``1.20 * 212.5 = 255``，相对判据在 8 位图像上不可能触发）；
+        170 来自预注册 1 判据 1/2 已实测的区间。无路面证据时返回
+        ``high``（= 现行行为，不启用任何实验开关）。
+        """
+        road_b = np.asarray(road_raw, dtype=bool)
+        if not road_b.any():
+            return "high"
+        mx = np.asarray(frame_rgb)[:, :, :3].max(axis=2)
+        med = float(np.median(mx[road_b]))
+        if med < _LIGHT_BAND_LOW:
+            return "low"
+        if med < _LIGHT_BAND_HIGH:
+            return "mid"
+        return "high"
 
     def _dilate_line(self, line):
         """掩码膨胀（单因子开关，默认 0 = 关）。
@@ -809,7 +1216,8 @@ class Segmenter:
         return cv2.dilate(m.astype(np.uint8),
                           np.ones((2 * k + 1, 2 * k + 1), np.uint8)).astype(bool)
 
-    def _appearance_gate_line(self, line, frame_rgb):
+    def _appearance_gate_line(self, line, frame_rgb, road=None, *,
+                              rel=None):
         """掩码侧**外观门**（单因子开关，默认关）：标线像素必须像漆。
 
         为什么（2026-10-04 实测，R3-b + dev）：剩余未过的门是**像素精度**
@@ -824,6 +1232,12 @@ class Segmenter:
         阈值只一份（`vision.paint_appearance`）。默认关：`BEAMNG_PROTOCOL=v8`
         才启用（掩码口径属冻结范围，改默认要走协议新版本）；单项 env
         `BEAMNG_LINE_APPEARANCE_GATE` 优先，供单因子测量。
+
+        ``appearance_gate_rel=True`` 时再 OR 一条**低光相对判据**（预注册
+        T16_APPEARANCE_GATE_LOWLIGHT_PREREG，默认 False）：绝对下限
+        mx>=185 是白天标定的，低光真值漆线 mx p50 只有 107–122，通过率
+        0.000（dawn/dusk/night 全灭）。参考亮度取 ``road`` 内的 mx 中位，
+        由调用方传入原始路面掩码。
         """
         from beamng_autopilot.vision import line_scope
         if not line_scope.appearance_gate_enabled():
@@ -832,7 +1246,15 @@ class Segmenter:
         if not m.any():
             return m
         from beamng_autopilot.vision.paint_appearance import paint_like_mask
-        return m & paint_like_mask(frame_rgb)
+        ref = None
+        want_rel = (getattr(self, "appearance_gate_rel", False)
+                    if rel is None else bool(rel))
+        if want_rel and road is not None:
+            road_b = np.asarray(road, dtype=bool)
+            if road_b.any():
+                mx = np.asarray(frame_rgb)[:, :, :3].max(axis=2)
+                ref = float(np.median(mx[road_b]))
+        return m & paint_like_mask(frame_rgb, reference_mx=ref)
 
     # ------------------------------------------------------------------
     # The post-processing STAGES as named functions (review handoff P0-3).
@@ -884,6 +1306,8 @@ class Segmenter:
         maps_small = softmax_maps(probs, line_index=self._line_idx,
                                   road_index=self._road_idx,
                                   background_index=self._bg_idx)
+        if maps_small.road is None or maps_small.line is None:
+            raise ValueError("probability API requires road and line channels")
         out = {}
         for name in ("line", "road", "background"):
             m = getattr(maps_small, name)
@@ -894,11 +1318,10 @@ class Segmenter:
                                    interpolation=cv2.INTER_LINEAR)
         maps = type(maps_small)(
             line=out["line"], road=out["road"], background=out["background"])
-        raw_road = maps.road >= maps.line
-        raw_line = maps.line >= maps.road
-        if maps.background is not None:
-            raw_road = raw_road & (maps.road >= maps.background)
-            raw_line = raw_line & (maps.line >= maps.background)
+        # Match ordinary predict EXACTLY: argmax before nearest-neighbour
+        # resizing. Interpolated probabilities are deliberately a separate
+        # signal; ties and interpolated boundaries cannot redefine the raw mask.
+        raw_road, raw_line = self._argmax_masks(logits, frame_rgb)
         return maps, raw_road, raw_line
 
     def predict_with_probs(self, frame_rgb: np.ndarray):
@@ -935,38 +1358,19 @@ class Segmenter:
         # An explicit (possibly empty) mask is authoritative: do not run
         # inference again or discard the head's temporal fusion.
         if line_mask is None:
-            _, line = self.predict(frame_rgb)
+            predicted_road, line = self.predict(frame_rgb)
+            if road_mask is None:
+                road_mask = predicted_road
         else:
             line = np.asarray(line_mask, dtype=bool)
             if line.shape != frame_rgb.shape[:2]:
                 raise ValueError("line_mask shape must match image shape")
-        # Classic-CV bright-stroke recovery, contrast-based: on a light
-        # concrete road the absolute brightness of the paint and the
-        # pavement are both high, so a global threshold fires on the whole
-        # frame.  The paint is still BRIGHTER than the pavement around it,
-        # so compare each pixel against its local neighbourhood mean.
-        gray = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2GRAY)
-        hsv = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2HSV)
-        sat = hsv[:, :, 1]
-        hue = hsv[:, :, 0]
-        val = hsv[:, :, 2]
-        local = cv2.blur(gray, (9, 9))
-        bright = gray > local + 12
-        # White paint: brighter than the neighbourhood and low saturation.
-        cv_white = bright & (sat <= WHITE_SAT_MAX)
-        # Yellow paint (left edge / centre line): yellowish hue, not too
-        # saturated (sun-bleached paint reads as low-sat yellow).
-        cv_yellow = ((hue >= 12) & (hue <= 45) & (sat >= 30)
-                     & (val >= 100) & bright)
-        # The HSV yellow prior (looser than cv_yellow - it catches the
-        # bleached centre paint the learned mask absorbed).  Its pixels
-        # must NOT stay in the white mask, or the centre paint is
-        # re-labelled white and the RHT centre-line policy never fires
-        # (live east_coast 2026-09-19: 'dashed/white' centre, mirror won).
-        from beamng_autopilot.vision.yellow_line_mask import yellow_line_mask
-        ym = yellow_line_mask(frame_rgb)
-        cv_yellow = cv_yellow | ym
-        cv_white = cv_white & ~ym
+        if road_mask is not None:
+            road_mask = np.asarray(road_mask, dtype=bool)
+            if road_mask.shape != frame_rgb.shape[:2]:
+                raise ValueError("road_mask shape must match image shape")
+        cv_white, cv_yellow, ym = self._classic_cv_line_masks(
+            frame_rgb, line, WHITE_SAT_MAX, debug=debug)
         # Optional appearance refinement of the mask the CANDIDATES are
         # built from (T11/T08).  Default OFF: measured on dev scenes the
         # polarity-agnostic outlier test is a clean win on one scene
@@ -987,7 +1391,7 @@ class Segmenter:
         if white_mask.any():
             _white = _mask_to_markings(
                 white_mask, "white", cam_model, pos, heading,
-                ground_z=ground_z, rotation=rotation)
+                ground_z=ground_z, rotation=rotation, component_roi=True)
             _kept, _dropped, _gate_on = gate_line_candidates(
                 _white, line, road_mask)
             out.extend(_kept)
@@ -1083,7 +1487,165 @@ class Segmenter:
             out, pos=pos, heading=heading, debug=debug)
         return _merged
 
+    @staticmethod
+    def _classic_cv_line_masks(frame_rgb: np.ndarray, line: np.ndarray,
+                               white_sat_max: int, *,
+                               debug: dict | None = None):
+        """Classic-CV bright-stroke recovery (white & yellow paint masks)."""
+        from beamng_autopilot.vision.yellow_line_mask import yellow_line_mask
+        gray = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2GRAY)
+        hsv = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2HSV)
+        sat = hsv[:, :, 1]
+        hue = hsv[:, :, 0]
+        val = hsv[:, :, 2]
+        # 研究臂 I1（预注册 T16_YELLOW_LINE_SPAN，默认关）：候选提取前做
+        # CLAHE 局部对比归一（只影响本函数输入，不改任何默认阈值）。
+        _clahe_on = os.environ.get("BEAMNG_CAND_CLAHE", "0") == "1"
+        if _clahe_on:
+            _cl = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            gray = _cl.apply(gray)
+            val = _cl.apply(val)
+        local = cv2.blur(gray, (9, 9))
+        bright = gray > local + 12
+        # 研究臂 Y1（默认关）：黄线相对阈值（白线阈值保持不变）
+        _yrel = os.environ.get("BEAMNG_YELLOW_GATE", "abs") == "rel"
+        _ybright = gray > local + (8 if _yrel else 12)
+        cv_white = bright & (sat <= white_sat_max)
+        if _yrel:
+            cv_yellow = ((hue >= 12) & (hue <= 45) & (sat >= 22)
+                         & (val >= 85) & _ybright)
+        else:
+            cv_yellow = ((hue >= 12) & (hue <= 45) & (sat >= 30)
+                         & (val >= 100) & _ybright)
+        ym = yellow_line_mask(frame_rgb)
+        cv_yellow = cv_yellow | ym
+        cv_white = cv_white & ~ym
+        # 研究臂（默认 "1"=现行为）：关掉经典亮度臂的白漆恢复（BEAMNG_CV_WHITE=0）。
+        _cv_white_off = os.environ.get("BEAMNG_CV_WHITE", "1") == "0"
+        if _cv_white_off:
+            cv_white = np.zeros_like(cv_white)
+        if debug is not None:
+            debug["mask_counts"] = {
+                "line_px": int(np.count_nonzero(line)),
+                "bright_px": int(np.count_nonzero(bright)),
+                "cv_white_px": int(np.count_nonzero(cv_white)),
+                "cv_yellow_px": int(np.count_nonzero(cv_yellow)),
+                "yellow_prior_px": int(np.count_nonzero(ym)),
+                "yellow_gate_rel": bool(_yrel),
+                "clahe": bool(_clahe_on),
+                "cv_white_off": bool(_cv_white_off),
+            }
+        return cv_white, cv_yellow, ym
+
     def offroad_mask(self, frame_rgb: np.ndarray) -> np.ndarray:
         """True where the frame is NOT asphalt (feeds edge extraction)."""
         road, _ = self.predict(frame_rgb)
         return ~road
+
+
+class EnsembleSegmenter:
+    """双模型概率集成（部署候选，默认不启用；预注册 T16_ENSEMBLE_DEPLOY）。
+
+    与 :class:`Segmenter` 同一接口子集（predict / detect_lines / reset /
+    model_path）。概率在模型分辨率平均后 argmax，再走与单模型**完全相同**的
+    后处理（``masks_from_model_probs``），因此唯一差异是概率本身。
+
+    fail-closed：任一成员抛异常则整体抛出（由调用方转 perception-unavailable
+    → 刹停），绝不"一个成功就用一个"地静默降级。
+    """
+
+    def __init__(self, model_paths: list[str] | None = None, *,
+                 segmenters: list | None = None, device=None,
+                 use_half: bool = True, post_norm_width: int | None = None,
+                 weights: list[float] | None = None,
+                 line_gate_road: str = "stripped",
+                 appearance_gate_rel: bool = False,
+                 post_light_banding: bool = True,
+                 lowlight_new_comp_rel: float | None = None):
+        if segmenters is None:
+            if not model_paths or len(model_paths) < 2:
+                raise ValueError("EnsembleSegmenter 需要至少两个模型")
+            segmenters = [
+                Segmenter(model_path=p, device=device, use_half=use_half,
+                          post_norm_width=post_norm_width,
+                          line_gate_road=line_gate_road,
+                          appearance_gate_rel=appearance_gate_rel,
+                          post_light_banding=post_light_banding,
+                          lowlight_new_comp_rel=lowlight_new_comp_rel)
+                for p in model_paths]
+        self.segmenters = list(segmenters)
+        if len(self.segmenters) < 2:
+            raise ValueError("EnsembleSegmenter 需要至少两个成员")
+        # 等权是默认；加权仅用于预注册实验（T16_ENSEMBLE_WEIGHTED），
+        # 权重和归一化，非法输入直接拒绝（不静默兜底）。
+        if weights is None:
+            _w = [1.0] * len(self.segmenters)
+        else:
+            _w = [float(x) for x in weights]
+            if len(_w) != len(self.segmenters):
+                raise ValueError("weights 数量必须与成员数一致")
+            if any(x < 0 for x in _w) or sum(_w) <= 0:
+                raise ValueError("weights 必须非负且和 >0")
+        _tot = sum(_w)
+        self.weights = [x / _tot for x in _w]
+        names = "+".join(str(getattr(s, "model_path", "?"))
+                         for s in self.segmenters)
+        self.model_path = f"ensemble[{names}]"
+        self.device = getattr(self.segmenters[0], "device", None)
+        self.temporal_smooth = bool(
+            getattr(self.segmenters[0], "temporal_smooth", False))
+        self.post_norm_width = getattr(
+            self.segmenters[0], "post_norm_width", None)
+        self.line_gate_road = getattr(
+            self.segmenters[0], "line_gate_road", "stripped")
+        self.appearance_gate_rel = bool(
+            getattr(self.segmenters[0], "appearance_gate_rel", False))
+        self.post_light_banding = bool(
+            getattr(self.segmenters[0], "post_light_banding", False))
+        self.lowlight_new_comp_rel = getattr(
+            self.segmenters[0], "lowlight_new_comp_rel", None)
+        self.last_timing_ms: dict = {}
+        self.last_reset_errors: list[str] = []
+        self.route_is_dirt = False
+
+    def predict(self, frame_rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        probs = None
+        for w, seg in zip(self.weights, self.segmenters):
+            p = np.asarray(seg.probability_maps_small(frame_rgb),
+                           dtype=np.float32) * float(w)
+            probs = p if probs is None else probs + p
+        return self.segmenters[0].masks_from_model_probs(frame_rgb, probs)
+
+    def detect_lines(self, frame_rgb, cam_model, pos, heading,
+                     ground_z: float | None = None, *,
+                     line_mask: np.ndarray | None = None,
+                     road_mask: np.ndarray | None = None,
+                     rotation=None, debug: dict | None = None):
+        if line_mask is None or road_mask is None:
+            road, line = self.predict(frame_rgb)
+            road_mask = road if road_mask is None else road_mask
+            line_mask = line if line_mask is None else line_mask
+        return self.segmenters[0].detect_lines(
+            frame_rgb, cam_model, pos, heading, ground_z,
+            line_mask=line_mask, road_mask=road_mask,
+            rotation=rotation, debug=debug)
+
+    def predict_proba(self, frame_rgb, *, _logits=None):
+        raise NotImplementedError(
+            "EnsembleSegmenter 不提供概率图 API；请用 predict()/detect_lines()")
+
+    def predict_with_probs(self, frame_rgb):
+        raise NotImplementedError(
+            "EnsembleSegmenter 不提供概率图 API；请用 predict()/detect_lines()")
+
+    def reset(self) -> None:
+        # reset 发生在 tick 出错后的恢复路径上：一个成员失败不得阻断其余
+        # 成员，也不能静默吞掉——把失败记在实例上供诊断（2026-11-05 复核）。
+        self.last_reset_errors: list[str] = []
+        for seg in self.segmenters:
+            try:
+                seg.reset()
+            except (OSError, RuntimeError, ValueError, TypeError,
+                    AttributeError, AssertionError) as exc:
+                self.last_reset_errors.append(
+                    f"{type(seg).__name__}: {type(exc).__name__}: {exc}")

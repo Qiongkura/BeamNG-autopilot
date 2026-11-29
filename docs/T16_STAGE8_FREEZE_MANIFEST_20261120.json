@@ -1,0 +1,115 @@
+{
+ "stage": "stage8_realfull",
+ "status": "FROZEN",
+ "frozen_at": "2026-11-20",
+ "prereg_doc": "docs/T16_STAGE8_PREREG_REALFULL_20261120.md",
+ "prereg_sha256": "d4f91ba79c6d263649f07d239c1545d9d3a1dbd377717e8da03538628379ac46",
+ "code_hashes": {
+  "road_perception/splits.py": "fafa88e87861a8a6d5bafd2f3511aa98135986a0f0247ea5ecf4da34fc7ee4f3",
+  "scripts/train_road_perception.py": "fc6f7ff5bbc7830a2b3b4b1a88ab039cfccf85a990f42ddcbb60bb2e90874357",
+  "tests/test_stage8_splits.py": "25d070d8b2350592bac448ddf6645d3352e1c08d3f4fe7c2ade8465faa51093e"
+ },
+ "data_hashes": {
+  "sampling": {
+   "path": "I:/projects/tmp_stage3p/stage8_sampling_20261120_v2.json",
+   "sha256": "2c8586cdb3c77e74877f40c9fc54569434235e589ae9277ee56f438cb0d3b842",
+   "train_selection_canonical_sha256": "7ada9b85f8e15b4e20667ac53afcb47d70711d5aa588576e8f700ab7b5bf7e4e",
+   "holdout_selection_canonical_sha256": "f69876a7bb4fd1e5f864061aa6181750eae77b9b50998b2c7014f7ab13f3cbeb"
+  },
+  "comma_train_download": {
+   "path": "I:/projects/stage8_comma_train_20261120_01/download_manifest.json",
+   "sha256": "a143ff2765b18647aafdd786f9858427595f2f828bef1a1cf1ea7edc55779a3a",
+   "n_ok": 2400,
+   "n_failed": 0,
+   "period_counts": {"day": 1350, "night": 1050},
+   "distinct_image_hashes": 2400
+  },
+  "comma_holdout_download": {
+   "path": "I:/projects/stage8_comma_holdout_20261120_01/download_manifest.json",
+   "sha256": "8c7660650598a9e1d21ad4c4dae99c03219a0723f9e265897f4694cde110bff2",
+   "n_ok": 200,
+   "n_failed": 0,
+   "period_counts": {"day": 100, "night": 100},
+   "distinct_image_hashes": 200,
+   "sealed": true
+  },
+  "comma_ceiling": {
+   "path": "I:/projects/tmp_stage3p/stage8_comma_ceiling_20261120.json",
+   "sha256": "2c46e8f8ca1f015cb0d4be6903706b72909fbcaabc4b4ac220120d1d9443c35a",
+   "line_ceiling_iou_mean": 0.9599734996684517,
+   "line_ceiling_iou_median": 0.9760693398053037,
+   "line_ceiling_iou_p10": 0.9210718463305759,
+   "line_width_px_median": 9.993799209594727,
+   "frames_with_line": 178,
+   "frames_without_line": 22,
+   "method": "area down + bilinear up at 448x448"
+  }
+ },
+ "dataset_layout": "data/real_datasets/stage8_realfull/",
+ "dataset_counts": {
+  "comma10k/train": 2400,
+  "comma10k_holdout/val": 200,
+  "bdd100k_seg/train": 6580,
+  "bdd100k_seg/val": 760
+ },
+ "license_posture": {
+  "comma10k": "publisher-issued MIT LICENSE at pinned commit (instrument verified)",
+  "bdd100k_official": "Regents research/non-profit license on official archive",
+  "rlmd": "NO rights-holder instrument; excluded from training, evaluation only"
+ },
+ "frozen_parameters": {
+  "mode": "real_only",
+  "backbone": "segformer_b2",
+  "fpn_channels": 128,
+  "init_source": "imagenet",
+  "init_repo": "nvidia/mit-b2",
+  "init_sha256": "4500b5665471b593e6757e15bcca5034f433fe3902fe8ec2b7230774a57f264f",
+  "train_h": 448,
+  "train_w": 448,
+  "batch": 8,
+  "lr": 0.00035,
+  "epochs": 30,
+  "steps_per_epoch": 200,
+  "total_steps": 6000,
+  "quotas": {"real_comma": 0.65, "real_bdd": 0.35, "real_rlmd": 0.0, "sim_beamng": 0.0},
+  "seeds": [42, 43, 44],
+  "group_split": true,
+  "internal_val_frac": 0.12,
+  "compliant_only": true,
+  "collapse_guard": true,
+  "collapse_guard_params": {"empty_rate_cap": 0.35, "line_iou_floor": 0.01},
+  "whiten_p": 0.0
+ },
+ "evaluation": {
+  "threshold": 0.54,
+  "infer_long_side": 768,
+  "E1": "comma holdout 200 (day/night split + pooled), line micro IoU vs ceiling 0.960, PR-AUC, empty rate, road IoU, offroad_fp_rate",
+  "E2": "BDD val 760, road IoU, curb IoU, offroad line false-positive rate",
+  "E3": "RLMD val 100 zero-shot, longitudinal white/yellow/all IoU with ignore-framing, fp=count(pred & sub==0)",
+  "E4": "compare vs Stage 6 imagenet sim_only and Stage 4 CQ arms (in-domain caveat MANDATORY)",
+  "forbidden": [
+   "stage6_holdout_comma_20261120_01 (15 extra passes in screening)",
+   "final set (unopened)",
+   "IoU computed as pred & bmask (FP forced to 0)",
+   "subtracting RLMD zero-shot from Stage 4 in-domain numbers without labelling the difference"
+  ]
+ },
+ "decision_rule": {
+  "pass": "mean over 3 seeds of E1 line IoU >= 0.45 AND >= 47% of 0.960 ceiling AND night subset >= 0.35",
+  "partial": "mean >= 0.30 AND >= 31% of ceiling",
+  "falsified": "mean < 0.30 OR any seed empty rate > 0.50 OR BDD road IoU < 0.60"
+ },
+ "milestone5_branch": {
+  "selection": "highest internal-val score seed",
+  "maps": ["west_coast_usa", "east_coast_usa", "utah"],
+  "config": {"speed": 7, "seconds": 45},
+  "branch_A": ">=2 maps detect lines, unlock placement, drive >=20 m with zero line crossings -> close out",
+  "branch_B": "add ONE joint arm Stage8_Joint_s42 with sim_beamng quota 0.15 using Fold A 168 frames (native west pool PROVEN insufficient in M1)"
+ },
+ "notes": [
+  "whiten_p fixed at 0.0: real data carries genuine white and yellow paint",
+  "internal validation uses group-aware split only; comma holdout 200 and BDD val 760 are never used for model selection",
+  "BDD carries NO lane-marking class; it cannot raise the line metric and is never claimed to",
+  "comma ceiling 0.960 and RLMD ceiling 0.816 are different denominators and must not be mixed"
+ ]
+}

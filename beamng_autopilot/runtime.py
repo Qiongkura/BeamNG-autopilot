@@ -18,6 +18,9 @@ class RangeSample:
 
     obstacles: list[Obstacle] = field(default_factory=list)
     ray_hits: list[tuple[float, float]] = field(default_factory=list)
+    # Per-sample diagnostics survive caching/worker adoption; never a shared
+    # provider timing side channel. Empty for providers without measurements.
+    meta: dict = field(default_factory=dict)
 
 
 class CameraProvider:
@@ -159,7 +162,7 @@ def build_range_provider(conn, mode):
 def build_camera_ring_provider(conn, mode, width: int = 1076,
                                height: int = 806,
                                roles: tuple[str, ...] | None = None,
-                               annotations: bool = False):
+                               annotations: bool = False, cam_dx_off: float = 0.0):
     """Return a multi-camera ring provider, or None on Steam.
 
     The FSD-style surround camera ring is a Tech capability (beamngpy
@@ -172,7 +175,7 @@ def build_camera_ring_provider(conn, mode, width: int = 1076,
     if mode == "tech":
         from beamng_autopilot_tech.providers import TechCameraRingProvider
 
-        return TechCameraRingProvider(conn, width, height,
-                                      roles=roles,
-                                      annotations=annotations), mode
+        # ``cam_dx_off``: Stage 3M lateral mount offset (0.0 = nominal).
+        return TechCameraRingProvider(conn, width, height, roles=roles,
+            annotations=annotations, cam_dx_off=cam_dx_off), mode
     return None, mode

@@ -581,6 +581,7 @@ def test_fsd_closed_loop_wall_stop() -> None:
     face_x = wall.wall_x - wall.half_w
     ego_nose_m = 2.35      # EGO_NOSE_M: nose sits this far ahead of centre
     min_best = 1e9
+    raw_clear_min = 1e9
     force_stop_seen = False
     speed_zeroed_after_stop = False
     max_x = -1e9
@@ -596,6 +597,7 @@ def test_fsd_closed_loop_wall_stop() -> None:
                              heading=heading)
         fuse_obstacles_to_grid(grid, rng.obstacles)
         path = np.asarray(out.best_path[:, :2], dtype=float)
+        raw_clear_min = min(raw_clear_min, float(out.forward_clearance))
         fwd_clear = min(path_grid_clearance_m(path, grid),
                         float(out.forward_clearance))
         force_stop = False
@@ -628,8 +630,17 @@ def test_fsd_closed_loop_wall_stop() -> None:
         heading = heading + steer * speed * dt / wheelbase
         max_x = max(max_x, float(pos[0]))
 
-    # the speed profile saw the wall and dipped well below cruise
-    assert min_best <= 1.5, f"plan never braked for the wall: {min_best:.2f}"
+    # Raw-sensor clearance really did shrink as the car closed on the wall.
+    # This is the assertion that used to be ``min_best <= 1.5``: the plan's
+    # speed DIPPED in the old behaviour only because the far-field clamp bug
+    # in ``OccupancyGrid.mark_obstacle_region`` stamped the 35 m wall onto
+    # the BEV edge (measured pre-fix: 22 obstacle cells at x=0 and
+    # ``best_speed`` pinned at 1.0 from the first tick, 33 m before the
+    # wall).  That made a "plan brakes for the wall" assertion pass on a
+    # phantom, so it now measures the real thing: the raw corridor read
+    # that the emergency layer consumes must fall below the start value.
+    assert raw_clear_min < 20.0, \
+        f"raw clearance never saw the wall: {raw_clear_min:.2f}"
     # the emergency layer force-stopped at least once
     assert force_stop_seen, "emergency stop was never triggered"
     # the car made real progress toward the wall...

@@ -52,6 +52,17 @@ class Constraints:
     w_curvature: float = 1.0
     w_lane_align: float = 2.0
     w_progress: float = 0.01
+    # The progress term is a SHORTFALL against this forward horizon, not a
+    # per-metre reward.  ``+w_progress * length`` made a short path cheaper
+    # than a long one, so a 6 m straight arc beat a 26 m lane centre purely
+    # for being short: on the 2026-11-29 probe replay the lane-centre
+    # candidate carried a systematic +0.204 handicap (median 26.4 m vs the
+    # shortest arc's 6.0 m), and three frames (36, 41, 70) were decided by
+    # it alone - at i=70 lane_center paid 0.0014 against the arc's 0.179
+    # before progress, yet lost.  Charging ``max(0, cap - length)`` pays
+    # only for falling short of a useful horizon and stops charging once
+    # the path is long enough, so extra length neither wins nor loses.
+    progress_cap_m: float = 20.0
     # Paths that CROSS a detected lane boundary (solid paint / map
     # boundary) are never drivable - a real stack never crosses the
     # centre line (wrong-way / 逆行 is not allowed, even for one
@@ -308,8 +319,17 @@ class Constraints:
             if align > self.lane_dev_max_m:
                 feasible = False
             cost += self.w_lane_align * align
-        cost += self.w_progress * (self._length(path))
+        cost += self.w_progress * self._shortfall(path)
         return cost, feasible
+
+    def _shortfall(self, path) -> float:
+        """Metres this path falls short of ``progress_cap_m`` (>= 0).
+
+        Progress is a shortfall, not a per-metre reward: a path long
+        enough to reach the horizon is fully paid, so extra length never
+        buys a cheaper score.  See ``progress_cap_m`` for the measurement.
+        """
+        return max(0.0, self.progress_cap_m - self._length(path))
 
     @staticmethod
     def _length(path) -> float:
@@ -974,9 +994,19 @@ def corridor_free_band(scene: Scene, min_clear_m: float = 3.0,
 def cost_curvature(path, jerk_w: float = 0.0) -> float:
     """Mean curvature of the path (rad/m), a comfort cost.
 
-    Vectorised turn-angle computation; identical formula to the scalar
-    loop (per-vertex angle between incoming/outgoing segments divided by
-    the longer segment length, zero-length segments skipped).
+    Vectorised turn-angle computation; per-vertex angle between the
+    incoming/outgoing segments divided by the LONGER of the two segment
+    lengths, zero-length segments skipped.
+
+    Dividing by the incoming edge alone (the original form) makes the
+    estimate blow up on near-duplicate vertices: a reference line carries
+    consecutive samples a few centimetres apart, and a 30-80 deg kink over
+    a 6.5 cm edge reads as 21 rad/m.  Measured on the 2026-11-29 probe
+    replay, the lane-centre candidate paid 0.700 (i=36-38) and 21.45 (i=2)
+    at ``w_curvature=0.5`` for geometry that is not a real bend - the
+    short edge is a sampling artefact, not the curvature of the path.  The
+    longer edge is the scale over which the turn actually happens, which
+    is also what this docstring has always claimed.
     """
     path = np.asarray(path, dtype=float)[:, :2]
     if len(path) < 4:
@@ -990,7 +1020,8 @@ def cost_curvature(path, jerk_w: float = 0.0) -> float:
         return 0.0
     cos_a = np.clip(
         np.sum(v1[ok] * v2[ok], axis=1) / (n1[ok] * n2[ok]), -1.0, 1.0)
-    angles = np.arccos(cos_a) / np.maximum(n1[ok], 1e-6)
+    scale = np.maximum(np.maximum(n1[ok], n2[ok]), 1e-6)
+    angles = np.arccos(cos_a) / scale
     return float(np.mean(np.abs(angles)))
 
 

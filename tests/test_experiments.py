@@ -213,6 +213,27 @@ def test_two_controllers_cannot_run_at_once(tmp_path) -> None:
         "acquired"] is True, "持有者死后必须能接管（断电恢复）"
 
 
+def test_alive_tells_a_dead_process_from_a_live_one() -> None:
+    """活性探测必须能说"死了"：否则崩溃后单实例锁永远拿不回来。
+
+    2026-10-20 实测：旧实现只读 ``tasklist``，受限令牌下它直接
+    ``ERROR: Access denied``，而"rc 非 0 → 按活着"就把断电恢复变成了死代码。
+    """
+    import os
+
+    from beamng_autopilot.experiments.controller import _alive
+
+    assert _alive(os.getpid()) is True
+    holder = subprocess.Popen([sys.executable, "-c",
+                               "import time; time.sleep(30)"])
+    try:
+        assert _alive(holder.pid) is True
+    finally:
+        holder.terminate()
+        holder.wait(timeout=15)
+    assert _alive(holder.pid) is False, "已退出的进程不能判成活着"
+
+
 def test_the_resource_gate_blocks_on_budget_and_vram() -> None:
     from beamng_autopilot.experiments.controller import (
         LoopConfig, ResourceState, resource_gate)
@@ -992,3 +1013,37 @@ def test_the_calibrated_candidate_gates_only_bite_when_declared():
     from beamng_autopilot.experiments.protocol import CANDIDATE_GATES
     assert "HAVE a line reference" in CANDIDATE_GATES["coverage_denominator"]
     assert CANDIDATE_GATES["candidate_reference_coverage_min"] == 0.80
+
+
+def test_paired_compare_flags_collapse_seeds_additively():
+    """崩坏种子诊断（剂量扫描实证）：verdict/mean_delta 口径冻结不动。
+
+    候选侧一个崩坏种子（0.170，臂中位 0.439）会把配对均值从 +0.037 拖成
+    -0.024——诊断字段把它摊开：排除后均值另行给出，读者自会判断。
+    """
+    from beamng_autopilot.experiments.gates import paired_compare
+    r = paired_compare("line_iou",
+                       [0.4548, 0.4773, 0.3055, 0.4390, 0.4390],
+                       [0.4758, 0.5163, 0.3829, 0.4484, 0.1703])
+    # mean_delta 与 verdict 口径不变（冻结）：崩坏种子撑大 CI，原始口径
+    # 只能给 inconclusive——排除后的均值翻正在诊断字段里可见。
+    assert r["mean_delta"] == -0.02438
+    assert r["verdict"] == "inconclusive"
+    # 诊断：候选侧 index 4 是崩坏种子；排除后均值翻正并可见
+    c = r["collapse"]
+    assert c["candidate_indices"] == [4] and c["champion_indices"] == []
+    assert c["excluded_pairs"] == [4]
+    assert c["mean_delta_excluding_collapse"] == 0.0367
+    assert "0.5 x own-arm median" in c["rule"]
+
+
+def test_paired_compare_no_collapse_reports_empty_diagnostic():
+    from beamng_autopilot.experiments.gates import paired_compare
+
+    r = paired_compare("line_iou", [0.45, 0.48, 0.46], [0.49, 0.52, 0.51])
+    c = r["collapse"]
+    assert c["excluded_pairs"] == []
+    assert c["mean_delta_excluding_collapse"] == r["mean_delta"]
+    # n=2 不判崩坏（中位数本身不稳）
+    r2 = paired_compare("line_iou", [0.1, 0.5], [0.5, 0.6])
+    assert r2["collapse"]["excluded_pairs"] == []

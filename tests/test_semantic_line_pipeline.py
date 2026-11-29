@@ -123,6 +123,40 @@ def test_explicit_mask_must_match_image_shape():
                          line_mask=np.zeros((20, 20), bool))
 
 
+@pytest.mark.parametrize("explicit_road", [False, True])
+def test_self_prediction_passes_same_call_road_to_candidate_gate(monkeypatch, explicit_road):
+    from beamng_autopilot.vision import segmentation, lanes
+    seg = _segmenter()
+    road = np.ones((40, 40), bool)
+    line = np.zeros((40, 40), bool)
+    line[10:25, 20:23] = True
+    supplied = np.zeros_like(road) if explicit_road else None
+    calls, seen = [], []
+    def predict(frame):
+        calls.append(frame)
+        return road, line
+    def gate(markings, learned, road_mask):
+        seen.append(road_mask)
+        return [], {}, True
+    seg.predict = predict
+    monkeypatch.setattr(lanes, "_mask_to_markings", lambda *a, **k: [])
+    monkeypatch.setattr(lanes, "recover_dashed_boundaries", lambda *a, **k: [])
+    monkeypatch.setattr(segmentation, "gate_line_candidates", gate)
+    ctx = _ctx()
+    seg.detect_lines(ctx.frame_rgb, None, ctx.pos, ctx.heading, road_mask=supplied)
+    assert len(calls) == 1 and len(seen) == 1
+    assert seen[0] is (supplied if explicit_road else road)
+
+
+@pytest.mark.parametrize("line_provided", [False, True])
+def test_mismatched_road_shape_rejects_both_prediction_paths(line_provided):
+    seg, ctx = _segmenter(), _ctx()
+    with pytest.raises(ValueError, match="road_mask shape"):
+        seg.detect_lines(ctx.frame_rgb, None, ctx.pos, ctx.heading,
+                         road_mask=np.zeros((20, 20), bool),
+                         line_mask=np.zeros((40, 40), bool) if line_provided else None)
+
+
 def test_head_uses_observation_timestamp_and_resets_history():
     class Evidence:
         def __init__(self):
@@ -440,6 +474,71 @@ class TestLineCandidateGate:
         kept, dropped, _ = gate_line_candidates(
             [empty], np.zeros((10, 10), dtype=bool), None)
         assert kept == [] and dropped.get("no_pixels") == 1
+
+    def _mk_world(self, pixels, world, **kw):
+        from beamng_autopilot.vision.lanes import LaneMarking
+        import numpy as np
+        return LaneMarking(world=np.asarray(world, dtype=float),
+                           pixels=np.asarray(pixels, dtype=float),
+                           color=kw.get("color", "white"),
+                           kind=kw.get("kind", "thin"),
+                           confidence=1.0)
+
+    def test_a_diagonal_thin_stroke_is_kept_by_the_rotation_invariant_rule(self):
+        """斜向细线：bbox 近似正方形（aspect≈1），但点云是直线、世界 6 m。
+
+        预注册 T16_REALROAD_FARFIELD_GATE_PREREG 的主用例：
+        2026-11-19 真实道路实测有 25–34 m 真线就因为这个被删。
+        """
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((80, 80), dtype=bool)
+        road = np.ones((80, 80), dtype=bool)
+        diag = self._mk_world(
+            [[10 + i, 10 + i] for i in range(30)],
+            [[float(i) * 0.2, 0.0] for i in range(31)])
+        kept, dropped, _ = gate_line_candidates([diag], line, road)
+        assert kept == [diag], "diagonal stroke must survive the blob gate"
+        assert kept[0].meta["aspect"] < 2.5
+        assert kept[0].meta["pca_ratio"] > 8.0
+        assert kept[0].meta["polyline_m"] >= 3.0
+
+    def test_a_short_high_pca_fragment_is_still_dropped(self):
+        """高 PCA 但世界长度只有 1.2 m 的碎段必须仍被拒。"""
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((80, 80), dtype=bool)
+        road = np.ones((80, 80), dtype=bool)
+        frag = self._mk_world(
+            [[10 + i, 10 + i] for i in range(20)],
+            [[float(i) * 0.06, 0.0] for i in range(21)])
+        kept, dropped, _ = gate_line_candidates([frag], line, road)
+        assert kept == [] and dropped.get("blob") == 1
+
+    def test_a_low_pca_unsupported_blob_is_still_dropped(self):
+        """方形纹理块：bbox aspect≈1、PCA≈1，即使世界折线够长也拒。"""
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        line = np.zeros((80, 80), dtype=bool)
+        road = np.ones((80, 80), dtype=bool)
+        blob = self._mk_world(
+            [[20 + (i % 6), 20 + (i // 6)] for i in range(36)],
+            [[float(i) * 0.3, 0.0] for i in range(36)])
+        kept, dropped, _ = gate_line_candidates([blob], line, road)
+        assert kept == [] and dropped.get("blob") == 1
+
+    def test_legacy_mode_restores_the_bbox_only_rule(self, monkeypatch):
+        """BEAMNG_LINE_CAND_GATE=legacy：同一条斜线恢复被删（消融臂）。"""
+        import numpy as np
+        from beamng_autopilot.vision.segmentation import gate_line_candidates
+        monkeypatch.setenv("BEAMNG_LINE_CAND_GATE", "legacy")
+        line = np.zeros((80, 80), dtype=bool)
+        road = np.ones((80, 80), dtype=bool)
+        diag = self._mk_world(
+            [[10 + i, 10 + i] for i in range(30)],
+            [[float(i) * 0.2, 0.0] for i in range(31)])
+        kept, dropped, _ = gate_line_candidates([diag], line, road)
+        assert kept == [] and dropped.get("blob") == 1
 
 
 class TestLineMaskRefine:

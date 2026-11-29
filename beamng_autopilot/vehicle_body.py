@@ -42,6 +42,14 @@ SWEPT_STEP_M = HALF_LENGTH_M / 3.0
 SWEEP_NEAR_M = HALF_LENGTH_M
 SWEEP_FAR_M = 15.0
 
+# How close to an interior vertex a projection must be for the vertex
+# slack to apply.  The slack exists so a path cutting a boundary exactly
+# at a bend is still punished; it must NOT apply to a point sitting on a
+# segment's infinite extension metres past the paint.  Measured
+# 2026-11-29 (STEP4 r3 i=68): the false positives sat 1.5-6.9 m from the
+# nearest vertex while legitimate bend crossings sit within 1.1-1.5 m.
+VERTEX_SLACK_M = 2.0
+
 # Lateral detection margin added to the body half-width whenever a
 # module asks "does this cell intrude into the corridor the car is
 # about to drive through?".  The corridor is always a *superset* of the
@@ -69,6 +77,45 @@ def footprint_corners(centre, heading: float,
         p - half_len * fwd + half_width * lft,
         p - half_len * fwd - half_width * lft,
     ])
+
+
+def _vertex_slack_applies(pts, best_k: int, best_t: float,
+                          wx: float, wy: float) -> bool:
+    """Whether the endpoint slack extends coverage past the best segment.
+
+    Only the FIRST/LAST vertex of the whole polyline is a true line end
+    (paint stops at an intersection / lane change); an *interior* vertex
+    is just a bend of the same boundary, and a crossing exactly at that
+    bend must be caught too - otherwise a path that cuts the line at a
+    corner is not punished (``cross_right`` vertex repro 2026-08-22).
+
+    Two things make this subtle, both measured on the 2026-11-29 STEP4
+    replay:
+
+    * ``best_t`` is the UNCLIPPED projection parameter, so it also fires
+      for a point on the segment's infinite EXTENSION - t=32 and t=41
+      read ``lat=-6.547`` / ``-7.004`` off a 0.13 m paint band, turning a
+      stationary car on pavement into 6 m of "off road".  The slack
+      means "hugging the vertex", so it is bounded by the DISTANCE to
+      that vertex, not by ``t``.
+    * an interior bend legitimately reads ``t`` a hair past 1 (measured
+      1.0026-1.0078 at 0.3 m out of a 15 degree bend), so the band must
+      not be clamped to ``t <= 1.0`` - doing that dropped every corner
+      cutting a bend.
+
+    Which vertex?  The NEAREST end of the best segment, MEASURED, not
+    inferred from the sign of ``t``: a corner 0.2 m outside a bend
+    projects onto the outgoing segment at t=0.001, and the vertex it
+    hugs is that segment's start (the bend), 0.2 m away - not its far
+    end 10 m away.
+    """
+    d_k = math.hypot(wx - pts[best_k][0], wy - pts[best_k][1])
+    d_k1 = math.hypot(wx - pts[best_k + 1][0], wy - pts[best_k + 1][1])
+    if min(d_k, d_k1) > VERTEX_SLACK_M:
+        return False
+    if best_t >= 0.98 and best_k < len(pts) - 2:
+        return True
+    return bool(best_t <= 0.02 and best_k > 0)
 
 
 def boundary_lateral(wx, wy, ref, fwd):
@@ -106,17 +153,7 @@ def boundary_lateral(wx, wy, ref, fwd):
             best_k = k
             best_t = t
     if best_k is not None and not covered:
-        # The nearest point lies at an endpoint of the best segment.
-        # Only the FIRST/LAST vertex of the whole polyline is a true
-        # line end (paint stops at an intersection / lane change); an
-        # *interior* vertex is just a bend of the same boundary, and a
-        # crossing exactly at that bend must be caught too - otherwise
-        # a path that cuts the line at a corner is not punished
-        # (cross_right vertex repro 2026-08-22).
-        if best_t <= 0.02 and best_k > 0:
-            covered = True
-        elif best_t >= 0.98 and best_k < len(pts) - 2:
-            covered = True
+        covered = _vertex_slack_applies(pts, best_k, best_t, wx, wy)
     # No fwd-based sign flip: the boundary polylines are stored in
     # their own travel direction (map prior near->far, sensor lanes
     # along the ego's forward at capture time).  A lane crossing is a

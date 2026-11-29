@@ -46,7 +46,11 @@ from beamng_autopilot.planning.constraints import (
 from beamng_autopilot.planning.lateral_ref import (
     REF_NONE, REF_SENSOR, lateral_reference,
 )
-from beamng_autopilot.obstacle_risk import assess_obstacles
+from beamng_autopilot.obstacle_risk import (
+    assess_obstacles,
+    risk_debug_rows,
+    threat_closest_m,
+)
 from beamng_autopilot.vehicle_body import (
     CORRIDOR_HALF_WIDTH_M,
     HALF_LENGTH_M,
@@ -474,6 +478,8 @@ class SafetyVerdict:
     first_crossing_distance_m: float | None = None
     crossing_path_index: int | None = None
     crossing_boundary_side: str = ""
+    assessment_geometry: dict | None = None
+    assessment_geometry_ms: float | None = None
     # Obstacle risk grading (plan phase C3): the worst class seen this
     # tick, the closest confirmed time-to-collision, and the distance of
     # the nearest graded obstacle.  ``risk_kind`` is "" when no track was
@@ -488,6 +494,25 @@ class SafetyVerdict:
     risk_n_braking: int = 0
     risk_n_roadside: int = 0
     risk_n_unknown: int = 0
+    # Stage 23B forensics (read-only): the nearest THREAT distance, which
+    # excludes RISK_ROADSIDE - ``risk_closest_m`` minimises over every class
+    # and read 0.02 m on 22 frames of the 2026-11-28 xy6 run while the
+    # class that actually capped the speed was RISK_BRAKING mid-lane.  The
+    # per-obstacle rows say WHY each braking grade happened; both are
+    # derived from the verdict that was already returned and are published
+    # only when something graded as RISK_BRAKING.  Nothing here feeds a
+    # decision.
+    #
+    # ``compare=False`` keeps them out of equality: two verdicts that took
+    # the same decision are the same verdict, and a caller (or a test)
+    # comparing verdicts must not be told otherwise because a diagnostic
+    # list differs.  ``repr=False`` keeps them out of log lines - the rows
+    # are already published through the telemetry row, and a 20-field
+    # dict per obstacle in every repr is pure noise.
+    threat_closest_m: float | None = field(
+        default=None, repr=False, compare=False)
+    risk_debug: list[dict] | None = field(
+        default=None, repr=False, compare=False)
 
     @property
     def safe(self) -> bool:
@@ -786,7 +811,9 @@ class SafetyMonitor:
                  corridor_open_floor_frac: float = 0.55,
                  road_lost_degrade_s: float = ROAD_LOST_DEGRADE_S,
                  road_lost_stop_s: float = ROAD_LOST_STOP_S,
-                 road_surface_gate: bool | None = None):
+                 road_surface_gate: bool | None = None,
+                 capture_geometry: bool = False):
+        self.capture_geometry = bool(capture_geometry)
         self.occ_degrade = occ_fraction_degrade
         self.occ_stop = occ_fraction_stop
         self.lane_degrade_m = lane_dev_degrade_m
@@ -1027,6 +1054,16 @@ class SafetyMonitor:
             v.risk_n_unknown = int(risk.n_unknown)
             v.risk_closest_m = (None if not math.isfinite(risk.closest_m)
                                 else float(risk.closest_m))
+            if risk.n_braking > 0:
+                # Stage 23B forensics.  Both values are DERIVED from the
+                # verdict above; nothing downstream of this block reads them,
+                # so the grading, the cap and the stop decision are the same
+                # with or without it (prereg F-V).
+                v.threat_closest_m = threat_closest_m(risk)
+                v.risk_debug = risk_debug_rows(
+                    risk, tracks, scene.pos, float(scene.heading),
+                    corridor_half_m=EASE_CORRIDOR_HALF_WIDTH_M,
+                    grid=getattr(scene, "grid", None))
         if v.level == "minimal_risk":
             return v
         if risk.stop:
@@ -1274,6 +1311,22 @@ class SafetyMonitor:
             v.first_crossing_distance_m = float(body_cross)
             v.crossing_path_index = int(cross_idx)
             v.crossing_boundary_side = str(cross_side)
+        if self.capture_geometry:
+            _capture_t0 = time.perf_counter()
+            try:
+                from .geometry_probe import capture_safety_assessment
+                v.assessment_geometry = capture_safety_assessment(
+                    scene, path, half_len=HALF_LENGTH_M + BODY_CROSS_MARGIN_M,
+                    half_width=HALF_WIDTH_M + BODY_CROSS_MARGIN_M,
+                    max_cross_m=0.05, path_source="held" if served is not None else "input",
+                    checks={key: getattr(v, key) for key in
+                            ("body_cross_current", "body_cross_planned",
+                             "first_crossing_distance_m", "crossing_path_index",
+                             "crossing_boundary_side")})
+            except Exception as exc:
+                v.assessment_geometry = {"error": str(exc)}
+            finally:
+                v.assessment_geometry_ms = 1000.0 * (time.perf_counter() - _capture_t0)
 
         v.rules_evaluated.append("stale_sensor_planner")
         if stale_sensor or stale_planner:

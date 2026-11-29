@@ -62,12 +62,17 @@ from beamng_autopilot.vision.segmentation import (
     SegUNet, N_CLASSES, CLASS_NAMES, iou_from_accum,
 )
 from beamng_autopilot.experiments.checkpoint import checkpoint_extras, file_sha16
+from beamng_autopilot.experiments.credentials import read_dir_credentials
+from beamng_autopilot.experiments.labels import audit_label
 from beamng_autopilot.vision.dataset_split import (
     FrameRef, coverage_digest, cross_view_leak, frame_refs_from_meta,
     leak_check, select_weak_lines, split_audit, split_by_group,
 )
 from beamng_autopilot.vision.sampling import (
     QuotaSampler, frame_identity, plan_epochs,
+)
+from beamng_autopilot.vision.seg_losses import (
+    WHITE_LINE_FRAME_MIN_FRAC, WHITE_MX_MIN, WHITE_RB_MAX,
 )
 
 
@@ -121,6 +126,107 @@ def _run_key(rd: Path) -> str:
         return p.as_posix()
 
 
+def _channel_qualification(run_dir: Path, label: np.ndarray) -> dict:
+    """Resolve per-frame channel statuses without upgrading UNKNOWN to PASS.
+
+    A credential's explicit ``channels`` map is authoritative.  Legacy human
+    pools have no channel map, so ROAD/LINE are derived from the existing label
+    audit while SHOULDER/ROLE remain UNKNOWN.  The returned object travels with
+    the frame tuple and is consumed by both loss and metric denominators.
+    """
+    cred = read_dir_credentials(run_dir)
+    # No credential means a legacy/unversioned training directory.  Preserve
+    # the historical loader semantics (and do not invent a channel status);
+    # explicit credentials with missing channels still fall through to the
+    # conservative UNKNOWN derivation below.
+    if cred is None:
+        return None
+    blob = None
+    if cred and cred.get("path"):
+        try:
+            blob = json.loads(Path(cred["path"]).read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            blob = None
+    raw = (blob or {}).get("channels") if isinstance(blob, dict) else None
+    if not isinstance(raw, dict) and isinstance(blob, dict):
+        prov = blob.get("truth_provenance") or {}
+        labels = prov.get("labels") if isinstance(prov, dict) else None
+        raw = (labels or {}).get("channel_valid_area") \
+            if isinstance(labels, dict) else None
+    if isinstance(raw, dict):
+        statuses = {}
+        for name in ("LINE", "ROAD", "SHOULDER", "ROLE"):
+            value = raw.get(name)
+            statuses[name] = (str(value.get("status") or "unknown")
+                              if isinstance(value, dict)
+                              else str(value or "unknown"))
+        return {"channels": statuses,
+                "source": str((blob or {}).get("label_source") or "")}
+    source = str((cred or {}).get("label_source") or "engine_annotation")
+    try:
+        q = audit_label(label, paint_source=source, credential=cred)
+        statuses = {
+            "LINE": "measured" if q.paint.valid else
+                    ("unverified_labels" if q.paint.usable else "unknown"),
+            "ROAD": "measured" if q.road.valid else
+                    ("unverified_labels" if q.road.usable else "unknown"),
+            "SHOULDER": "measured" if q.road_type_px else "unknown",
+            "ROLE": "unknown",
+        }
+    except Exception:  # noqa: BLE001
+        statuses = {name: "unknown" for name in
+                    ("LINE", "ROAD", "SHOULDER", "ROLE")}
+    return {"channels": statuses, "source": source}
+
+
+def _frame_qualification(frame) -> dict | None:
+    if isinstance(frame, (tuple, list)) and len(frame) >= 3 \
+            and isinstance(frame[2], dict):
+        return frame[2]
+    if isinstance(frame, dict) and isinstance(frame.get("qualification"), dict):
+        return frame["qualification"]
+    return None
+
+
+def _qualification_mask(batch, ys: torch.Tensor):
+    """Build per-sample class masks from LINE/ROAD/SHOULDER/ROLE status.
+
+    The current network has ROAD(class 1) and LINE(class 2) outputs; SHOULDER
+    and ROLE are still carried in the qualification contract and reported, but
+    have no output channel in this 3-class model.  Any non-``measured`` status
+    masks its represented class from both loss and metric denominators.
+    """
+    quals = [_frame_qualification(f) for f in batch]
+    if not any(quals):
+        return ys, None, {"frames": 0, "masked": 0, "statuses": {}}
+    y_eval = ys.clone()
+    cmask = torch.ones((ys.shape[0], N_CLASSES), dtype=torch.bool,
+                       device=ys.device)
+    statuses: dict[str, dict[str, int]] = {}
+    masked_frames = 0
+    class_map = {"ROAD": 1, "LINE": 2}
+    for b, qual in enumerate(quals):
+        channels = (qual or {}).get("channels") or {}
+        frame_masked = False
+        for channel, class_id in class_map.items():
+            status = str(channels.get(channel) or "unknown")
+            bucket = statuses.setdefault(channel, {})
+            bucket[status] = bucket.get(status, 0) + 1
+            if status == "measured":
+                continue
+            frame_masked = True
+            cmask[b, class_id] = False
+            y_eval[b][ys[b] == class_id] = 255
+        # Preserve visibility of the non-output channels in the report.
+        for channel in ("SHOULDER", "ROLE"):
+            status = str(channels.get(channel) or "unknown")
+            bucket = statuses.setdefault(channel, {})
+            bucket[status] = bucket.get(status, 0) + 1
+        masked_frames += int(frame_masked)
+    return y_eval, cmask, {"frames": len(quals), "masked": masked_frames,
+                            "statuses": statuses}
+
+
 def line_supervision_flags(ys, paint_source: str) -> list:
     """逐样本判断：这一帧的 **line 通道**有没有可信真值。
 
@@ -159,7 +265,7 @@ def load_frames(
     run_dirs: list[Path], min_line_frac: float = 0.0,
     line_only_dirs: set[str] | None = None,
     thin_line: int = 0,
-) -> tuple[list[tuple[np.ndarray, np.ndarray]], dict]:
+) -> tuple[list[tuple[np.ndarray, np.ndarray, dict]], dict]:
     """读取所有 npz 帧，按文件名排序（时间序）。
 
     ``min_line_frac > 0`` 时丢弃标线像素占比低于阈值的帧。返回
@@ -225,7 +331,12 @@ def load_frames(
             n_run += 1
             if min_line_frac > 0 and (label == 2).mean() < min_line_frac:
                 continue
-            frames.append((colour, label))
+            channel_qualification = _channel_qualification(rd, label)
+            channel_counts = rec.setdefault("channel_status_counts", {})
+            for _ch, _st in ((channel_qualification or {}).get("channels") or {}).items():
+                channel_counts.setdefault(_ch, {})[_st] = (
+                    channel_counts.setdefault(_ch, {}).get(_st, 0) + 1)
+            frames.append((colour, label, channel_qualification))
             # kept so the weak/faded-line band can be selected for real
             # (plan E7) instead of inferred from the run average
             rec.setdefault("fracs", []).append(float((label == 2).mean()))
@@ -266,7 +377,8 @@ def median_freq_weights(labels: list[np.ndarray],
                        line_weight: float = 2.0) -> torch.Tensor:
     """Median frequency balancing：权重与类别频率成反比。"""
     hist = np.zeros(N_CLASSES, dtype=np.float64)
-    for _, lab in labels:
+    for frame in labels:
+        lab = frame[1]
         known = np.asarray(lab).ravel()
         known = known[known < N_CLASSES]
         hist += np.bincount(known, minlength=N_CLASSES)
@@ -749,8 +861,92 @@ def _write_train_hist(out_dir, hist: dict) -> None:
         json.dumps(hist, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
+def _lowlight_remap(colour: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """把整帧归一到真低光的天空亮度区间（预注册 §1.1 第 1 条）。
+
+    真低光与"白天压暗"的区别在**天空也暗**：S8 实测真夜间天空 p90=86，
+    而原池白天暗路面天空 p90=203-214。单纯乘系数会同时压暗天空和路面，
+    但保留了两者的比值；这里按天空锚点做仿射映射，让天空落到目标区间，
+    路面随之落到真低光的相对位置。
+    """
+    h = colour.shape[0]
+    top = colour[:max(h // 4, 1)].max(axis=2).astype(np.float32)
+    sky = float(np.percentile(top, 90))
+    if sky < 1.0:
+        return colour
+    target = float(rng.uniform(80.0, 120.0))
+    gain = target / sky
+    return np.clip(colour.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+
+
+def _headlight_cone(colour: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """叠加前照灯径向增益（预注册 §1.1 第 2 条）。
+
+    源点在画面底部中心，近场增益高、远场趋零——这是车灯在路面上的
+    真实分布。只在低光帧上有意义（白天开灯不影响成像），所以由调用方
+    决定是否调用。
+    """
+    h, w = colour.shape[:2]
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    cy, cx = float(h) * 0.98, float(w) * 0.5
+    r = np.sqrt(((yy - cy) / max(h, 1)) ** 2 + ((xx - cx) / max(w, 1)) ** 2)
+    r = r / max(float(r.max()), 1e-6)
+    near = float(rng.uniform(0.30, 0.60))
+    gain = 1.0 + near * np.clip(1.0 - r * 2.2, 0.0, 1.0) ** 1.5
+    out = colour.astype(np.float32) * gain[..., None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
+def _lowlight_noise(colour: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """低光噪声：暗区噪声更大（预注册 §1.1 第 3 条）。
+
+    高 ISO 下噪声方差与信号成反比（暗区增益更高）。用与亮度成反比的
+    σ 生成高斯噪声，比均匀噪声更接近真实传感器行为。
+    """
+    f = colour.astype(np.float32)
+    lum = f.max(axis=2, keepdims=True) / 255.0
+    sigma = float(rng.uniform(2.0, 6.0)) * (1.0 - lum) + 0.5
+    noise = rng.normal(0.0, 1.0, f.shape).astype(np.float32) * sigma
+    return np.clip(f + noise, 0, 255).astype(np.uint8)
+
+
+def _augment_lowlight(colour: np.ndarray,
+                      rng: np.random.Generator) -> np.ndarray:
+    """真低光增强三项串联（预注册 §1.1）。
+
+    只在 ``--aug-lowlight`` 打开时由 ``_augment`` 调用。三项各自独立
+    掷骰，允许部分组合（例如只有噪声、没有光锥）。
+    """
+    if rng.random() < 0.85:
+        colour = _lowlight_remap(colour, rng)
+    if rng.random() < 0.70:
+        colour = _headlight_cone(colour, rng)
+    if rng.random() < 0.80:
+        colour = _lowlight_noise(colour, rng)
+    return colour
+
+
+def _white_line_pixels(colour: np.ndarray, label: np.ndarray) -> np.ndarray:
+    """白线像素的 bool 掩码（numpy 版，与 ``seg_losses.white_line_mask`` 同口径）。
+
+    材质平衡 M2/M3 用。口径见 ``T16_MATERIAL_BALANCE_PREREG_20261116.md`` §2：
+    ``label==2 & (R-B <= 10) & (max(R,G,B) >= 150)``。注解调色板不区分
+    白/黄（west 左右线都是 ``SOLID_LINE``），所以只能从 RGB 推。
+    """
+    line = np.asarray(label) == 2
+    if not line.any():
+        return line
+    px = np.asarray(colour).astype(np.int16)[line]
+    rb = px[:, 0] - px[:, 2]
+    mx = px.max(axis=1)
+    out = np.zeros_like(line)
+    out[line] = (rb <= WHITE_RB_MAX) & (mx >= WHITE_MX_MIN)
+    return out
+
+
 def _augment(frame, rng: np.random.Generator,
-            line_morph: bool = False):
+            line_morph: bool = False, scale_jitter: float = 0.0,
+            lowlight: bool = False, white_line_aug: float = 0.0):
     """在线数据增强（colour/label 同步变换），提升路段泛化。
 
     关键：色相/饱和度扰动 + 模糊，逼模型学"标线结构"而不是记住
@@ -762,7 +958,7 @@ def _augment(frame, rng: np.random.Generator,
     """
     import cv2
 
-    colour, label = frame
+    colour, label = frame[:2]
     if rng.random() < 0.5:                      # 水平翻转
         colour = np.fliplr(colour).copy()
         label = np.fliplr(label).copy()
@@ -789,6 +985,32 @@ def _augment(frame, rng: np.random.Generator,
     if rng.random() < 0.35:                     # 模糊（模拟行驶运动模糊）
         k = int(rng.integers(3, 8)) | 1
         colour = cv2.GaussianBlur(colour, (k, k), 0)
+    if scale_jitter > 0 and rng.random() < 0.5:
+        # 多尺度抖动（2026-11-02 代码臂）：模拟相机高度/焦距与目标距离差异。
+        # colour 线性缩放、label 最近邻（类号不变），再随机裁剪或边缘复制
+        # 补齐回原尺寸（不引入 255 ignore 语义，label 值域保持 0/1/2）。
+        s = 1.0 + float(rng.uniform(-scale_jitter, scale_jitter))
+        oh, ow = colour.shape[:2]
+        nh = max(16, int(round(oh * s)))
+        nw = max(16, int(round(ow * s)))
+        colour = cv2.resize(colour, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        label = cv2.resize(label, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        if nh >= oh:
+            y0 = int(rng.integers(0, nh - oh + 1))
+            colour, label = colour[y0:y0 + oh], label[y0:y0 + oh]
+        else:
+            py_t = (oh - nh) // 2
+            pad = (py_t, oh - nh - py_t)
+            colour = np.pad(colour, (pad, (0, 0), (0, 0)), mode="edge")
+            label = np.pad(label, (pad,), mode="edge")
+        if nw >= ow:
+            x0 = int(rng.integers(0, nw - ow + 1))
+            colour, label = colour[:, x0:x0 + ow], label[:, x0:x0 + ow]
+        else:
+            px_t = (ow - nw) // 2
+            pad = (px_t, ow - nw - px_t)
+            colour = np.pad(colour, ((0, 0), pad, (0, 0)), mode="edge")
+            label = np.pad(label, ((0, 0), pad), mode="edge")
     if rng.random() < 0.7:                      # 随机裁剪后缩放回原尺寸
         h, w = colour.shape[:2]
         ch, cw = int(h * 0.85), int(w * 0.85)
@@ -798,6 +1020,26 @@ def _augment(frame, rng: np.random.Generator,
                             interpolation=cv2.INTER_AREA)
         label = cv2.resize(label[y0:y0 + ch, x0:x0 + cw], (w, h),
                            interpolation=cv2.INTER_NEAREST)
+    if lowlight:
+        # 放在几何增强之后：几何变换不改变亮度统计，先做完再按天空锚点
+        # 重映射，避免裁剪改变天空区域导致增益算错。
+        colour = _augment_lowlight(colour, rng)
+    if white_line_aug > 0.0 and rng.random() < 0.5:
+        # 材质平衡 M3（预注册 T16_MATERIAL_BALANCE_PREREG_20261116）：
+        # 只对**白线像素**做亮度/对比抖动，逼模型不依赖白线的绝对亮度。
+        # 与全局亮度扰动（上面那条 0.6–1.4 增益）的区别：那条对所有像素
+        # 同增益，白线与路面的**对比度**不变；这里单独改白线，直接改变
+        # 对比度，针对的正是"白线对比低 -> 模型学成低置信"的机制。
+        # 只改像素值，**不改标签**。
+        wm = _white_line_pixels(colour, label)
+        if wm.any():
+            lo = 1.0 - float(white_line_aug)
+            hi = 1.0 + float(white_line_aug)
+            gain = float(rng.uniform(lo, hi))
+            offset = float(rng.uniform(-40.0, 40.0)) * float(white_line_aug)
+            c = colour.astype(np.float32)
+            c[wm] = np.clip(c[wm] * gain + offset, 0, 255)
+            colour = c.astype(np.uint8)
     if line_morph and rng.random() < 0.45 and (label == 2).any():
         # 标线形态扰动：模拟远距离细线/断线/磨损，逼模型学标线结构
         # 而不是记住粗线。粗线->弥合（dilate），细线->收缩（erode），
@@ -821,7 +1063,75 @@ def _augment(frame, rng: np.random.Generator,
                 ww = int(rng.integers(2, 12))
                 erase[ys:ys + hh, xs:xs + ww] = True
             label[erase & line.astype(bool)] = 1
-    return colour, label
+    qualification = frame[2] if isinstance(frame, (tuple, list)) \
+        and len(frame) >= 3 else None
+    return ((colour, label, qualification)
+            if qualification is not None else (colour, label))
+
+
+def orig_pool_frames(train_frames: list, train_bounds: list[tuple[int, int]],
+                     per_run: dict, n_orig_runs: int) -> list:
+    """从**混练**训练帧里切出原池那部分（Stage 4f 锚定用）。
+
+    ``--runs`` 里原池目录在前、proving 池由驱动脚本追加在末尾，``per_run``
+    与 ``train_bounds`` 都按同一顺序排列，所以前 ``n_orig_runs`` 段就是原池。
+    直接拿 ``train_frames`` 锚定会把 proving 帧一起算进去——那等于把统计
+    锚到混合域，Stage 4f 首臂实测 foldW 只回到 0.4662（要 ≥0.5530），
+    正是这个缺陷。
+
+    ``n_orig_runs <= 0`` 时返回全部（纯原池训练，没有 proving）。
+    """
+    if n_orig_runs <= 0 or n_orig_runs >= len(train_bounds):
+        return list(train_frames)
+    out: list = []
+    for s, e in train_bounds[:int(n_orig_runs)]:
+        out.extend(train_frames[max(0, s):max(0, e)])
+    return out
+
+
+def bn_anchor_orig(model, frames, to_tensor, device, *, max_frames: int = 400,
+                   batch: int = 8) -> dict:
+    """把 BN running stats 精确重估到**原池**帧上（Stage 4f，默认不调用）。
+
+    为什么需要：训练批次是 proving 与原池混采，BN 在 train 模式用批内统计
+    归一化、running stats 因此永远是两域的混合值；评测走 running stats，
+    原域留出就被 proving 的外观推偏。Stage 4f 只读诊断实测：混练臂
+    （ratio 0.5）相对基线的 BN 均值漂移 0.85 sd（最大 2.40 sd），在 foldW
+    训练侧帧上重估后 foldW line IoU 0.3928 → 0.4991、foldC 0.5584 →
+    0.6426，而 P 折仍 0.5189（门 +5 pp）。见
+    ``docs/T16_P4_TRAINING_STAGE4F_PREREG_20261114.md``。
+
+    ``momentum=None`` + ``reset_running_stats()`` 让 PyTorch 用累积平均，
+    结果精确等于全量统计（不是动量近似）。只读前向，不改权重。
+    """
+    import torch as _torch
+
+    mods = [m for m in model.modules()
+            if isinstance(m, _torch.nn.BatchNorm2d)]
+    if not mods:
+        return {"applied": False, "why": "no BatchNorm2d"}
+    saved = [(m.momentum, m.training) for m in mods]
+    for m in mods:
+        m.reset_running_stats()
+        m.momentum = None
+    model.train()
+    n = 0
+    limit = min(len(frames), int(max_frames))
+    try:
+        with _torch.no_grad():
+            for i in range(0, limit, int(batch)):
+                chunk = frames[i:min(i + int(batch), limit)]
+                if not chunk:
+                    break
+                xs = _torch.stack([to_tensor(f, device)[0] for f in chunk])
+                model(xs)
+                n += len(chunk)
+    finally:
+        for m, (mom, was_training) in zip(mods, saved):
+            m.momentum = mom
+            m.train(was_training)
+    return {"applied": True, "frames": int(n),
+            "method": "reset_running_stats+momentum=None"}
 
 
 def refuse_silent_overwrite(out_dir, *, resume: bool,
@@ -918,6 +1228,30 @@ def main() -> None:
                     help="line-channel Tversky term weight (FN>FP, thin-line "
                          "recall); 0 disables and falls back to pure "
                          "weighted CE")
+    ap.add_argument("--line-boundary-weight", type=float, default=0.0,
+                    help="边界带 Dice 权重（预注册 T16_TRAINING_SIDE_LOWLIGHT，"
+                         "固定 0.5，不扫参）。默认 0 = 关闭，逐位保持既有行为")
+    ap.add_argument("--band-loss-weight", type=float, default=1.0,
+                    help="行带损失加权乘子（Stage 5a W1，预注册 "
+                         "T16_STAGE5A_PREREG_20261115）。默认 1.0 = 关闭，"
+                         "逐位保持既有行为。作用于带内**全部像素**（空间先验）")
+    ap.add_argument("--band-loss-lo", type=float, default=0.35,
+                    help="加权行带下界（归一化画面高度，默认 0.35）")
+    ap.add_argument("--band-loss-hi", type=float, default=0.60,
+                    help="加权行带上界（归一化画面高度，默认 0.60）")
+    ap.add_argument("--white-line-weight", type=float, default=1.0,
+                    help="白线像素 CE 加权乘子（材质平衡 M1，预注册 "
+                         "T16_MATERIAL_BALANCE_PREREG_20261116）。默认 1.0 = "
+                         "关闭，逐位保持既有行为。只作用于白线像素"
+                         "（R-B<=10 且 mx>=150），不改类权重/空间权重/区域损失。"
+                         "与 --band-loss-weight 互斥")
+    ap.add_argument("--white-line-oversample", type=int, default=0,
+                    help="白线帧过采样倍数（材质平衡 M2）。默认 0 = 关闭。"
+                         "按白线像素占比取前一半帧重复 N 次；与 "
+                         "--weak-line-oversample 的区别是选帧依据为白线占比")
+    ap.add_argument("--white-line-aug", type=float, default=0.0,
+                    help="白线区域亮度/对比抖动幅度（材质平衡 M3）。默认 0 = "
+                         "关闭。只改训练期像素值，不改标签")
     ap.add_argument("--line-cldice-weight", type=float, default=1.0,
                     help="line-channel soft-clDice term weight (keeps the "
                          "predicted line connected); 0 disables")
@@ -941,9 +1275,39 @@ def main() -> None:
                     help="best_task.pt 的准入门槛：成对率再高，若该轮的 in-lane "
                          "低于 F 也不选（可用率与横向正确性在 epoch 间互相交换，"
                          "只按成对率会选中「配对多但中心错」的权重，默认 0.20）")
+    ap.add_argument("--aug-scale", type=float, default=0.0, metavar="S",
+                    help="多尺度抖动幅度（0.15=±15%% 缩放；0 关闭，默认）。"
+                         "colour 线性/label 最近邻，随机裁或边缘复制回原尺寸")
     ap.add_argument("--line-morph", action="store_true",
                     help="enable line morphology augmentation (default "
                          "off: v7 ablation showed it hurts line IoU)")
+    ap.add_argument("--aug-lowlight", action="store_true",
+                    help="真低光增强（预注册 T16_TRAINING_SIDE_LOWLIGHT）："
+                         "天空锚点光照再映射 + 前照灯光锥 + 低光噪声。"
+                         "默认关闭，逐位保持既有行为")
+    ap.add_argument("--bn-anchor-orig", action="store_true",
+                    help="训练收尾时用**原池训练帧**精确重估 BN running "
+                         "stats 再落盘（Stage 4f，预注册 "
+                         "T16_P4_TRAINING_STAGE4F_PREREG_20261114）。混练把 "
+                         "BN 统计推离原域，评测走 running stats 时原域留出"
+                         "因此回归；本开关把它复位。默认关闭=逐位保持既有"
+                         "行为")
+    ap.add_argument("--bn-anchor-frames", type=int, default=400,
+                    help="--bn-anchor-orig 的重估帧数上限（默认 400）")
+    ap.add_argument("--orig-runs-count", type=int, default=0, metavar="N",
+                    help="--runs 里前 N 个目录属于**原池**（其余是 proving 等"
+                         "追加池）。--bn-anchor-orig 只锚定原池帧；0=全部视作"
+                         "原池")
+    ap.add_argument("--proving-adapters", action="store_true",
+                    help="Stage 4h：在编码器 e1/e2/e3 后并联零初始化低秩"
+                         "旁路，且**只在 proving 帧上启用**（原池帧 scale=0）。"
+                         "默认关闭=逐位保持既有行为")
+    ap.add_argument("--adapter-rank", type=int, default=4,
+                    help="旁路低秩维度（默认 4）")
+    ap.add_argument("--encoder-lr-scale", type=float, default=1.0,
+                    help="Stage 4h 方案 B：编码器（e1/e2/e3/mid）学习率"
+                         "相对 --lr 的倍数（1.0=单组 Adam，历史行为逐位"
+                         "不变；0.1=编码器慢十倍）")
     ap.add_argument("--no-amp", action="store_true",
                     help="disable mixed-precision (AMP) training")
     ap.add_argument("--out", default=str(config.LOGS_DIR / "m5_seg" / "seg_model"))
@@ -993,6 +1357,9 @@ def main() -> None:
                          "use_deterministic_algorithms + CUBLAS workspace）："
                          "T14 要求『中断续训≈未中断』可验证；默认关闭，因为"
                          "它会让训练变慢，且部分算子没有确定性实现会直接报错")
+    ap.add_argument("--arch", choices=("plain", "strip"), default="plain",
+                    help="SegUNet 架构变体：plain=原版；strip=条带先验"
+                         "（非对称 1×k/k×1 卷积，细长结构感受野各向异性）")
     ap.add_argument("--width", type=float, default=1.0,
                     help="模型通道宽度倍数（容量对照用）：1.0 = 原版（与原"
                          "checkpoint 逐位一致），2.0 = 通道翻倍（参数约 4 倍）。"
@@ -1002,6 +1369,10 @@ def main() -> None:
                          "headroom for the running game so its rendering "
                          "never starves (white windows)")
     args = ap.parse_args()
+    from beamng_autopilot.experiments.reproducibility import source_snapshot
+    source_before = source_snapshot(config.PROJECT_ROOT)
+    if not source_before["complete"]:
+        raise SystemExit("训练源码摘要不完整：" + "; ".join(source_before["errors"]))
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1199,12 +1570,46 @@ def main() -> None:
                   f"时间尾切分（这是 temporal-tail 开发验证，不是 episode/组"
                   f"隔离；要组隔离请用 holdout_groups）-> "
                   f"{_leak['leaked_groups'][:6]}", flush=True)
+    # 材质平衡的**设计有效性检查**（T16_MATERIAL_BALANCE_REDESIGN_PREREG_20261116
+    # §4/§5 判据 5）：训练侧白线帧数必须 >= 60，否则该轮作废。
+    # 上一轮 W 折的失败正是这个数实际为 0（italy 6 帧被 --split tail 划到验证侧），
+    # 而当时没有任何日志能看出这一点——所以这里主动打印，不靠事后推断。
+    #
+    # 口径必须与预注册 §2 一致：**白线像素占该帧 line 像素 >= 0.30** 才算
+    # "白线帧"。不能用 `.any()`（只要有一个白线像素就算）——两者在实测里差
+    # 95 帧 vs 64 帧（2026-11-16），用错口径会让判据 5 变成空过。
+    #
+    # **必须在过采样之前数**（2026-11-25 修）：判据 5 问的是"训练集里有多少
+    # 帧白线原料"，不是"采样后出现多少次"。原先这段在下面两个 `oversample`
+    # 块的 `extend` 之后统计，`extend(_pick)` 会把同一帧复制 N 份、被分开计数，
+    # 于是 `--white-line-oversample 20` 能把 3 个不同帧数成 60，判据 5 自证。
+    # 历史 redesigned 两臂 `oversample` 都是 0，未受污染；但 M2 臂一旦启用就是
+    # 空过。现在提前到 `weak_line_oversample` / `white_line_oversample` 之前。
+    if args.white_line_weight != 1.0 or args.white_line_oversample > 0 \
+            or args.white_line_aug > 0.0:
+        def _is_white_frame(_f):
+            _m = _white_line_pixels(_f[0], _f[1])
+            _line = np.asarray(_f[1]) == 2
+            if not _line.any():
+                return False
+            return float(_m.sum()) / float(_line.sum()) >= WHITE_LINE_FRAME_MIN_FRAC
+        _tw = sum(1 for _f in train_frames if _is_white_frame(_f))
+        _vw = sum(1 for _f in val_frames if _is_white_frame(_f))
+        print(f"[train] 白线帧（占比>={WHITE_LINE_FRAME_MIN_FRAC}）: "
+              f"训练侧 {_tw} / 验证侧 {_vw}"
+              f"（材质平衡判据 5 要求训练侧 >= 60）", flush=True)
+        if _tw < 60:
+            print(f"[train] 警告：训练侧白线帧只有 {_tw} < 60，"
+                  f"该轮按预注册 §6 作废", flush=True)
     # 弱线增补（--weak-line-oversample）追加的重复帧：按内容身份自然继承来源
     # （见 build_sampler_pool），这里不再单独记录位置
     if args.weak_line_oversample > 0 and train_frames:
+        # 帧元组可能是 2 元（colour,label）或 3 元（+annotation_raw）——
+        # 按索引取 label，不做定长解包（2026-11-02 实测 3 元帧在
+        # --weak-line-oversample 下 ValueError: too many values to unpack）。
         _refs = [FrameRef(index=i, run="", t=float(i),
-                          line_frac=float((lb == 2).mean()))
-                 for i, (_img, lb) in enumerate(train_frames)]
+                          line_frac=float((frame[1] == 2).mean()))
+                 for i, frame in enumerate(train_frames)]
         _weak = select_weak_lines(_refs, low=args.weak_line_low,
                                   high=args.weak_line_high)
         if _weak:
@@ -1217,6 +1622,44 @@ def main() -> None:
         else:
             print(f"[train] weak-line band {args.weak_line_low}.."
                   f"{args.weak_line_high}: 没有符合条件的帧", flush=True)
+    if args.white_line_oversample > 0 and train_frames:
+        # 材质平衡 M2（预注册 T16_MATERIAL_BALANCE_PREREG_20261116 §11.2）：
+        # 按**绝对阈值**选帧，不是"取前一半"。实测白线占比是双峰的
+        # （真正的白线场景 0.43–0.82，其余 ≤0.03），取前一半会把零星
+        # 白线像素的帧也选进来。0.30 落在两峰之间的空档。
+        # 与 --weak-line-oversample 的区别：后者按 line 像素**总占比**选
+        # "弱线"，本开关按**白线**占比选"白线场景"，针对的是材质。
+        _wfrac = []
+        for _i, _frame in enumerate(train_frames):
+            _lab = _frame[1]
+            _col = _frame[0]
+            _line = _lab == 2
+            if not _line.any():
+                continue
+            _px = _col.astype(np.int16)[_line]
+            _rb = _px[:, 0] - _px[:, 2]
+            _mx = _px.max(axis=1)
+            _w = int(((_rb <= WHITE_RB_MAX) & (_mx >= WHITE_MX_MIN)).sum())
+            _f = _w / float(_line.sum())
+            if _f >= WHITE_LINE_FRAME_MIN_FRAC:
+                _wfrac.append((_f, _i))
+        if _wfrac:
+            _wfrac.sort(reverse=True)
+            _pick = [train_frames[i] for _f, i in _wfrac]
+            for _ in range(int(args.white_line_oversample)):
+                train_frames.extend(_pick)
+            print(f"[train] white-line oversample: {len(_pick)} 帧 x"
+                  f"{int(args.white_line_oversample)} 已加入训练集"
+                  f"（白线占比 >= {WHITE_LINE_FRAME_MIN_FRAC}；"
+                  f"占比范围 {_wfrac[-1][0]:.3f}–{_wfrac[0][0]:.3f}）",
+                  flush=True)
+            if len(_pick) <= 8:
+                print(f"[train] 警告：只有 {len(_pick)} 帧满足白线阈值，"
+                      f"过采样倍数 {args.white_line_oversample} 会显著过拟合"
+                      f"这些帧；结果解读需按预注册 §11.2 的限定", flush=True)
+        else:
+            print(f"[train] white-line oversample: 没有白线占比 >= "
+                  f"{WHITE_LINE_FRAME_MIN_FRAC} 的帧", flush=True)
     train_bounds = train_run_bounds(
         frames, per_run, args.split, args.val_frac,
         train_only_runs=train_only_runs)
@@ -1303,19 +1746,52 @@ def main() -> None:
     # --- init v1 谱系（T16 §3.3）：只加载权重（优化器从头）-----------------
     # 没给 --init 时也是显式记录：随机初始化本身就是完整谱系的根。
     init_block = random_init_block()
-    model = SegUNet(width=float(args.width)).to(device)
+    model = SegUNet(width=float(args.width), arch=str(args.arch),
+                    adapters=bool(args.proving_adapters),
+                    adapter_rank=int(args.adapter_rank)).to(device)
     if args.init:
         # 先做架构/谱系核对再加载：不一致就不该有任何权重被读进来
         init_ckpt = torch.load(args.init, map_location=device,
                                weights_only=False)
         init_block = init_provenance(args.init, init_ckpt,
                                      width=float(args.width))
-        model.load_state_dict(init_ckpt["state_dict"])
+        if args.proving_adapters:
+            # Stage 4h：init 是不带旁路的旧 checkpoint，只加载主干；旁路
+            # 保持零初始化（这正是"初始状态等价于原模型"的前提）。
+            _miss = model.load_state_dict(init_ckpt["state_dict"],
+                                          strict=False)
+            _bad = [k for k in _miss.unexpected_keys]
+            _bad += [k for k in _miss.missing_keys
+                     if not k.startswith("ad_e")]
+            if _bad:
+                raise SystemExit(
+                    f"--init 与带旁路的结构不匹配（非旁路键差异）: {_bad[:5]}")
+            print(f"[train] 旁路零初始化（init 无旁路键 "
+                  f"{len(_miss.missing_keys)} 个，全部为 ad_e*）", flush=True)
+        else:
+            model.load_state_dict(init_ckpt["state_dict"])
         print(f"[train] 初始化模型权重: {args.init}（优化器从头开始；"
               f"init_source={init_block['init_source']}, "
               f"provenance_complete={init_block['provenance_complete']}）",
               flush=True)
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr)
+    # Stage 4h 方案 B：编码器分层学习率。编码器（e1/e2/e3/mid）用
+    # lr × encoder_lr_scale，解码器与 head 保持 args.lr。scale=1.0 时
+    # 等价于单组 Adam(model.parameters())——历史行为逐位不变。
+    _enc_scale = float(args.encoder_lr_scale)
+    if _enc_scale != 1.0:
+        _enc_names = ("e1.", "e2.", "e3.", "mid.")
+        _enc_params, _rest_params = [], []
+        for _name, _p in model.named_parameters():
+            (_enc_params if _name.startswith(_enc_names)
+             else _rest_params).append(_p)
+        opt = torch.optim.Adam(
+            [{"params": _enc_params, "lr": args.lr * _enc_scale},
+             {"params": _rest_params, "lr": args.lr}], lr=args.lr)
+        print(f"[train] 编码器分层 lr：编码器 {len(_enc_params)} 张量 "
+              f"lr={args.lr * _enc_scale:g}，其余 {len(_rest_params)} 张量 "
+              f"lr={args.lr:g}", flush=True)
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=args.lr)
     # 预算模式按**步**调度（T_max=N），legacy 仍按 epoch 调度（T_max=epochs）
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt, budget if budget_mode else args.epochs)
@@ -1326,10 +1802,23 @@ def main() -> None:
                        w_tversky=args.line_tversky_weight,
                        w_cldice=args.line_cldice_weight,
                        tversky_alpha=args.line_tversky_alpha,
-                       tversky_beta=args.line_tversky_beta)
-    if args.line_tversky_weight > 0 or args.line_cldice_weight > 0:
+                       tversky_beta=args.line_tversky_beta,
+                       w_boundary=args.line_boundary_weight,
+                       band_weight=args.band_loss_weight,
+                       band_range=(args.band_loss_lo, args.band_loss_hi),
+                       white_weight=args.white_line_weight)
+    if args.white_line_weight != 1.0:
+        print(f"[train] 白线材质加权: weight={args.white_line_weight} "
+              f"（材质平衡 M1；只作用于白线像素的 CE）", flush=True)
+    if args.band_loss_weight != 1.0:
+        print(f"[train] 行带损失加权: band=({args.band_loss_lo},"
+              f"{args.band_loss_hi}) weight={args.band_loss_weight} "
+              f"（Stage 5a W1；空间先验，带内全部像素）", flush=True)
+    if (args.line_tversky_weight > 0 or args.line_cldice_weight > 0
+            or args.line_boundary_weight > 0):
         print(f"[train] line region loss: tversky={args.line_tversky_weight} "
-              f"cldice={args.line_cldice_weight}", flush=True)
+              f"cldice={args.line_cldice_weight} "
+              f"boundary={args.line_boundary_weight}", flush=True)
     if args.ignore_line_class:
         print(f"[train] --ignore-line-class：paint_source={args.paint_source}；"
               f"审计判为不可信的帧其 line 类被整通道屏蔽（整批屏蔽时区域项"
@@ -1338,7 +1827,7 @@ def main() -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     def to_tensor(frame, dev):
-        colour, label = frame
+        colour, label = frame[:2]
         # All sources must share one batch shape: Tech captures are
         # 536x403 while the user's manual line frames are 400x300.
         # Resize RGB smoothly and labels with nearest-neighbour so class
@@ -1361,6 +1850,7 @@ def main() -> None:
                  "steps_per_epoch": 0}
     # 被整通道屏蔽的帧数（证据：这一轮到底有没有真的屏蔽掉 line 监督）
     _IGN = {"frames": 0}
+    _QUAL = {"frames": 0, "masked_frames": 0, "statuses": {}}
 
     def monitor_step(batch_i: int, ep: int, *, loss_v: float, acc_v: float,
                      lr_v: float, step_s: float) -> None:
@@ -1389,13 +1879,29 @@ def main() -> None:
             raise SystemExit(f"--run-weights 解析失败: {_part!r}")
     if run_weights:
         print(f"[train] run 采样权重: {run_weights}"
-              + ("（balance_runs 先按等量采样，权重不再叠加）"
+              + ("（balance_runs 先按等量采样，下游权重不再叠加）"
                  if args.balance_runs else "（总帧数不变）"), flush=True)
+
+    # Stage 4h：原池帧掩码（按 train_bounds 前 N 段）。旁路只在 proving
+    # 帧上启用，原池帧走 scale=0 的原权重路径——这就是"把 proving 的
+    # 线宽尺度先验隔离在旁路里"的实现。
+    _orig_mask = np.zeros(len(train_frames), dtype=bool)
+    if args.proving_adapters:
+        _n_orig = int(args.orig_runs_count or 0)
+        if _n_orig <= 0 or _n_orig >= len(train_bounds):
+            _orig_mask[:] = True
+        else:
+            for _s, _e in train_bounds[:_n_orig]:
+                _orig_mask[max(0, _s):max(0, _e)] = True
+        print(f"[train] --proving-adapters：原池帧 {int(_orig_mask.sum())} / "
+              f"proving 帧 {int((~_orig_mask).sum())}（旁路仅在后者启用）",
+              flush=True)
 
     def run_epoch(fr, train: bool, ep: int = 0, balance_runs: bool = False,
                   run_bounds: list[tuple[int, int]] | None = None, *,
                   sampler: QuotaSampler | None = None, step_base: int = 0,
-                  skip_steps: int = 0, max_steps: int | None = None):
+                  skip_steps: int = 0, max_steps: int | None = None,
+                  domain_mask: np.ndarray | None = None):
         """跑一轮训练或验证；返回 ``(loss, acc, ious, present, steps)``。
 
         ``steps`` = 这一轮**实际**执行的 ``optimizer.step()`` 次数（验证轮 0）
@@ -1462,25 +1968,62 @@ def main() -> None:
                         [int(args.seed), 0x5EED, int(step_base) + steps])
                 else:
                     _arng = rng
-                batch = [_augment(f, _arng, line_morph=args.line_morph)
+                batch = [_augment(f, _arng, line_morph=args.line_morph,
+                                    scale_jitter=float(args.aug_scale),
+                                    lowlight=bool(args.aug_lowlight),
+                                    white_line_aug=float(args.white_line_aug))
                          for f in batch]
             xs = torch.stack([to_tensor(f, device)[0] for f in batch])
             ys = torch.stack([to_tensor(f, device)[1] for f in batch])
             if train:
                 opt.zero_grad()
+            # Stage 4h：批内按域拆开前向（原池 scale=0 / proving scale=1），
+            # 再按样本顺序拼回 logits。批内单域时只有一次前向，与关闭旁路
+            # 时的计算图完全相同。
+            _dom_split = None
+            if args.proving_adapters and domain_mask is not None:
+                _flags = [bool(domain_mask[int(j)]) for j in idx]
+                if any(_flags):
+                    _dom_split = _flags
             # Validation must not build autograd graphs: it halves the
             # peak VRAM and keeps a concurrently running game rendering.
             with torch.set_grad_enabled(train), \
                     torch.autocast("cuda", enabled=use_amp):
-                logits = model(xs)
-                ys_eval = ys
-                cmask = None
+                if _dom_split is None:
+                    logits = model(xs)
+                else:
+                    _parts = []
+                    _orig_i = [i for i, f in enumerate(_dom_split) if f]
+                    _prov_i = [i for i, f in enumerate(_dom_split) if not f]
+                    if _orig_i:
+                        model.set_adapter_scale(0.0)
+                        _parts.append((_orig_i, model(xs[_orig_i])))
+                    if _prov_i:
+                        model.set_adapter_scale(1.0)
+                        _parts.append((_prov_i, model(xs[_prov_i])))
+                    logits = torch.empty((xs.shape[0], N_CLASSES,
+                                          xs.shape[2], xs.shape[3]),
+                                         device=_parts[0][1].device,
+                                         dtype=_parts[0][1].dtype)
+                    for _ii, _lg in _parts:
+                        logits[_ii] = _lg
+                    model.set_adapter_scale(1.0)
+                ys_eval, cmask, _qrep = _qualification_mask(batch, ys)
+                if _qrep["frames"]:
+                    _QUAL["frames"] += int(_qrep["frames"])
+                    _QUAL["masked_frames"] += int(_qrep["masked"])
+                    for _ch, _counts in _qrep["statuses"].items():
+                        dst = _QUAL["statuses"].setdefault(_ch, {})
+                        for _st, _n in _counts.items():
+                            dst[_st] = dst.get(_st, 0) + int(_n)
                 if args.ignore_line_class:
                     flags = line_supervision_flags(ys, args.paint_source)
                     if not all(flags):
-                        ys_eval = ys.clone()
-                        cmask = torch.ones((ys.shape[0], N_CLASSES),
-                                           dtype=torch.bool, device=device)
+                        if cmask is None:
+                            cmask = torch.ones((ys.shape[0], N_CLASSES),
+                                               dtype=torch.bool, device=device)
+                        if ys_eval is ys:
+                            ys_eval = ys.clone()
                         for _b, _ok in enumerate(flags):
                             if _ok:
                                 continue
@@ -1489,7 +2032,7 @@ def main() -> None:
                             ys_eval[_b][ys[_b] == 2] = 255
                             cmask[_b, 2] = False
                         _IGN["frames"] += sum(1 for _ok in flags if not _ok)
-                loss = crit(logits, ys_eval, class_mask=cmask)
+                loss = crit(logits, ys_eval, class_mask=cmask, rgb=xs)
             if train:
                 scaler.scale(loss).backward()
                 # 梯度范数要在 unscale 之后算：AMP 下 .backward() 的梯度带了
@@ -1675,6 +2218,15 @@ def main() -> None:
         print(f"[train] 指标 -> {_mstore.path}（逐 step；硬件每 "
               f"{args.monitor_interval:g}s 采样）", flush=True)
 
+    if not bool(torch.isfinite(weights).all()):
+        _bad_weights = FloatingPointError(
+            f"非有限类别权重 weights={weights.tolist()}：按 T14 §4 立即失败")
+        # MetricsStore is initialized above when --metrics-run is used, so the
+        # failure is visible to the unattended dashboard rather than being a
+        # bare process exit with no terminal task record.
+        record_training_failure(_bad_weights)
+        raise _bad_weights
+
     # 恢复的 checkpoint 已经跑满预算时，循环一次都不进——停止原因要按事实写，
     # 不能因为没进循环就落成默认的 epochs
     stopped_by = ("step_budget"
@@ -1694,6 +2246,8 @@ def main() -> None:
             sampling = "legacy_epoch"
         return {
             "total_steps": int(budget),
+            "source_sha256": source_before["sha256"],
+            "source_commit": source_before["commit"],
             "steps_done": int(steps_done),
             "steps_in_epoch": int(steps_in_epoch),
             "stopped_by": str(stopped_by),
@@ -1717,7 +2271,8 @@ def main() -> None:
             balance_runs=args.balance_runs, run_bounds=train_bounds,
             sampler=sampler, step_base=int(steps_done), skip_steps=_skip,
             max_steps=((int(budget) - int(steps_done))
-                       if budget_mode else None))
+                       if budget_mode else None),
+            domain_mask=(_orig_mask if args.proving_adapters else None))
         steps_done += int(ep_steps)
         if budget_mode:
             # 预算到点后记下"这一轮做到第几步"：恰好做完一整轮就归零，
@@ -1748,6 +2303,11 @@ def main() -> None:
         if args.ignore_line_class:
             hist.setdefault("line_ignored_frames", []).append(
                 int(_IGN["frames"]))
+        hist["channel_qualification"] = {
+            "frames": int(_QUAL["frames"]),
+            "masked_frames": int(_QUAL["masked_frames"]),
+            "statuses": {k: dict(v) for k, v in _QUAL["statuses"].items()},
+        }
         hist.setdefault("val_line_iou", []).append(
             None if line_iou_ep is None else round(line_iou_ep, 4))
         if mon["store"] is not None:
@@ -1849,6 +2409,15 @@ def main() -> None:
                 "line_weight": args.line_weight,
                 "line_tversky_weight": args.line_tversky_weight,
                 "line_cldice_weight": args.line_cldice_weight,
+                "line_boundary_weight": args.line_boundary_weight,
+                "band_loss_weight": args.band_loss_weight,
+                "band_loss_range": [args.band_loss_lo, args.band_loss_hi],
+                # 材质平衡三臂（M1/M2/M3）。必须落盘：否则各臂 checkpoint
+                # 无法区分，事后无法证明某臂真的开了开关（2026-11-16 实测
+                # 五个臂的 train_args 里都查不到这三个值）。
+                "white_line_weight": args.white_line_weight,
+                "white_line_oversample": args.white_line_oversample,
+                "white_line_aug": args.white_line_aug,
                 "line_tversky_alpha": args.line_tversky_alpha,
                 "line_tversky_beta": args.line_tversky_beta,
                 "line_morph": args.line_morph,
@@ -1856,12 +2425,25 @@ def main() -> None:
                 "ignore_line_class": bool(args.ignore_line_class),
                 "paint_source": args.paint_source,
                 "line_ignored_frames": int(_IGN["frames"]),
+                "channel_qualification": {
+                    "frames": int(_QUAL["frames"]),
+                    "masked_frames": int(_QUAL["masked_frames"]),
+                    "statuses": {k: dict(v)
+                                  for k, v in _QUAL["statuses"].items()},
+                },
                 "amp": use_amp,
                 "epochs": args.epochs,
                 "batch": args.batch,
                 "lr": args.lr,
+                # Stage 4h 方案 B：编码器分层 lr 倍数（1.0=历史行为）
+                "encoder_lr_scale": float(args.encoder_lr_scale),
                 "val_frac": args.val_frac,
                 "seed": args.seed,
+                # Stage 4f：BN 锚定**请求**状态（实际应用结果见
+                # train_hist.json 的 bn_anchor_orig 与 out_dir/bn_anchor.json；
+                # 锚定发生在训练结束后，循环内落盘的 checkpoint 还没锚定，
+                # 所以这里只记请求，不谎报已应用）
+                "bn_anchor_orig_requested": bool(args.bn_anchor_orig),
                 "runs": [str(p) for p in args.runs],
                 "split": args.split,
                 "min_line_frac": args.min_line_frac,
@@ -1872,7 +2454,15 @@ def main() -> None:
                 "run_weights": dict(run_weights),
                 # ---- 迭代深度学习的关键超参（复现/解释一轮训练必需）----
                 "arch": type(model).__name__,
-                "arch_args": {"width": float(getattr(model, "width", 1.0))},
+                "arch_args": {"width": float(getattr(model, "width", 1.0)),
+                                  "arch": str(getattr(model, "arch", "plain")),
+                                  # Stage 4h：旁路开关必须进 checkpoint，
+                                  # 否则带旁路的权重装不进评估链
+                                  "adapters": bool(getattr(model,
+                                                           "use_adapters",
+                                                           False)),
+                                  "adapter_rank": int(getattr(
+                                      model, "adapter_rank", 4))},
                 "input_size": [536, 403],
                 "n_params": int(sum(_p.numel() for _p in model.parameters())),
                 "scheduler": {
@@ -1976,6 +2566,37 @@ def main() -> None:
     # 不给 --total-steps 时也写——legacy 也必须有可读的"实际步数/停止原因"，
     # 只是值描述旧协议（total_steps=0、stopped_by=epochs、sampler_report=None，
     # 因为 legacy 不逐帧记账，用池大小冒充 unique_seen 是明令禁止的）。
+    bn_anchor = {"applied": False, "why": "not requested"}
+    if args.bn_anchor_orig:
+        # 循环内已落盘的 best.pt/checkpoint_last.pt 带的是**未锚定**统计，
+        # 所以这里重估后必须把两份文件的 state_dict 一起改写（其余字段与
+        # 落盘时完全相同），否则评测读到的还是漂移值。
+        _anchor_frames = orig_pool_frames(
+            train_frames, train_bounds, per_run,
+            int(args.orig_runs_count or 0))
+        bn_anchor = bn_anchor_orig(model, _anchor_frames, to_tensor, device,
+                                   max_frames=int(args.bn_anchor_frames),
+                                   batch=int(args.batch))
+        bn_anchor["orig_runs_count"] = int(args.orig_runs_count or 0)
+        bn_anchor["candidate_frames"] = len(_anchor_frames)
+        print(f"[train] --bn-anchor-orig：BN 统计已锚定到原池训练帧 "
+              f"({bn_anchor.get('frames')} / {len(_anchor_frames)} 帧)",
+              flush=True)
+        for _name in ("checkpoint_last.pt", "best.pt"):
+            _p = out_dir / _name
+            if not _p.is_file():
+                continue
+            _doc = torch.load(_p, map_location="cpu", weights_only=False)
+            _doc["state_dict"] = model.state_dict()
+            _ta = dict(_doc.get("train_args") or {})
+            _ta["bn_anchor_orig"] = dict(bn_anchor)
+            _doc["train_args"] = _ta
+            torch.save(_doc, _p)
+            print(f"[train]   已回写 {_p.name}（锚定后 state_dict）",
+                  flush=True)
+    (out_dir / "bn_anchor.json").write_text(
+        json.dumps(bn_anchor, ensure_ascii=False, indent=1), encoding="utf-8")
+    hist["bn_anchor_orig"] = dict(bn_anchor)
     hist["steps_done"] = int(steps_done)
     hist["total_steps"] = int(budget)
     hist["stopped_by"] = str(stopped_by)
@@ -1987,8 +2608,14 @@ def main() -> None:
         hist.setdefault("sampler_report", None)
         hist.setdefault("sampler_state_digest", None)
     hist["init"] = dict(init_block)
+    hist["source_before"] = source_before
+    hist["source_after"] = source_snapshot(config.PROJECT_ROOT)
+    hist["source_unchanged"] = (hist["source_after"]["complete"]
+                                and hist["source_after"]["sha256"] == source_before["sha256"])
     (out_dir / "train_hist.json").write_text(
         json.dumps(hist, ensure_ascii=False, indent=1), encoding="utf-8")
+    if not hist["source_unchanged"]:
+        raise SystemExit("训练期间源码发生变化：保留产物，本轮不允许晋级")
     try:
         import matplotlib
         matplotlib.use("Agg")
@@ -2019,6 +2646,13 @@ def main() -> None:
             "train_args": {"line_weight": args.line_weight,
                            "line_tversky_weight": args.line_tversky_weight,
                            "line_cldice_weight": args.line_cldice_weight,
+                           "line_boundary_weight": args.line_boundary_weight,
+                           "band_loss_weight": args.band_loss_weight,
+                           "band_loss_range": [args.band_loss_lo,
+                                               args.band_loss_hi],
+                           "white_line_weight": args.white_line_weight,
+                           "white_line_oversample": args.white_line_oversample,
+                           "white_line_aug": args.white_line_aug,
                            "line_tversky_alpha": args.line_tversky_alpha,
                            "line_tversky_beta": args.line_tversky_beta,
                            "line_morph": args.line_morph,

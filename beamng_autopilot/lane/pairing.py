@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import dataclass
 
 import numpy as np
@@ -27,6 +28,7 @@ from .constants import (
     LANE_PAIR_NEAR_MAX_M,
     LANE_PAIR_OVERLAP_M,
     LANE_PAIR_WIDTH_MIN_M,
+    LANE_PAIR_WIDTH_NEAR_M,
     LANE_RIDING_LINE_MAX_M,
     LANE_SINGLE_MIRROR_MAX_M,
     LANE_SINGLE_MED_MIN_M,
@@ -41,6 +43,35 @@ from .constants import (
     MARKING_ALIGNMENT_MIN,
 )
 from beamng_autopilot.vision.lanes import LaneMarking
+
+
+@dataclass(frozen=True)
+class PairingResearchPolicy:
+    """研究臂开关（预注册 T16_LANE_PAIRING_ROBUSTNESS_PREREG_20261104）。
+
+    默认全部 False = **现行行为**，生产路径与安全检查语义不变。放行逻辑
+    只在研究臂实验中接线；在此之前它们仅作为探针的运行记录（policy
+    provenance），不改变任何配对决策。
+    """
+
+    far_thin_allow: bool = False         # H1: 远场 thin+thin 对按几何自洽放行
+    thin_near_relax: bool = False        # H2: 细线近场站点计数放宽
+    mirror_road_center_ok: bool = False  # H3: 镜像中心与路面中心一致时放行
+    width_near_allow: bool = False       # 试车场：世界宽度只取近场站点
+
+    def as_dict(self) -> dict:
+        return {
+            "far_thin_allow": bool(self.far_thin_allow),
+            "thin_near_relax": bool(self.thin_near_relax),
+            "mirror_road_center_ok": bool(self.mirror_road_center_ok),
+            "width_near_allow": bool(self.width_near_allow),
+        }
+
+    def is_default(self) -> bool:
+        return not any(self.as_dict().values())
+
+
+DEFAULT_PAIRING_RESEARCH = PairingResearchPolicy()
 
 
 @dataclass
@@ -173,6 +204,79 @@ class _LineCandidate:
     world: np.ndarray | None = None   # (M, 2) original world polyline
 
 
+def _merge_thin_fragments(markings, pos, fwd, left, need_span: float,
+                          debug: dict | None = None) -> list:
+    """研究臂：把同侧、共线、间隙 ≤2m 的 thin 碎段合并后重算 span。
+
+    只处理 span < need_span 的 thin marking；同侧=近场横向同号，
+    共线=横向中位差 ≤0.15m，纵向间隙 ≤2m（投影 s 区间）。
+    合并后的世界折线重新投影并重算 span；仍不足则丢弃。
+    返回可追加到候选列表的 ``_LineCandidate``（研究开关默认关）。
+    """
+    pos = np.asarray(pos, dtype=float)[:2]
+    frags = []
+    for mk in markings:
+        if getattr(mk, "kind", "") != "thin":
+            continue
+        try:
+            world = np.asarray(mk.world, dtype=float)[:, :2]
+        except (TypeError, ValueError, IndexError):
+            continue
+        if len(world) < 2:
+            continue
+        proj = _boundary_projection(world, pos, fwd, left)
+        span = float(proj[-1, 0] - proj[0, 0])
+        if span >= need_span:
+            continue
+        frags.append({"mk": mk, "world": world, "proj": proj})
+    if len(frags) < 2:
+        return []
+    used: set[int] = set()
+    out = []
+    for i, fi in enumerate(frags):
+        if i in used:
+            continue
+        la = float(np.median(fi["proj"][:, 1]))
+        cluster = [i]
+        for j in range(i + 1, len(frags)):
+            if j in used:
+                continue
+            fj = frags[j]
+            lb = float(np.median(fj["proj"][:, 1]))
+            if np.sign(la) != np.sign(lb):
+                continue
+            if abs(la - lb) > 0.15:
+                continue
+            a0, a1 = fi["proj"][0, 0], fi["proj"][-1, 0]
+            b0, b1 = fj["proj"][0, 0], fj["proj"][-1, 0]
+            gap = max(0.0, max(a0, b0) - min(a1, b1))
+            if gap > 2.0:
+                continue
+            cluster.append(j)
+        if len(cluster) < 2:
+            continue
+        for k in cluster:
+            used.add(k)
+        world = np.vstack([frags[k]["world"] for k in cluster])
+        proj = _boundary_projection(world, pos, fwd, left)
+        span = float(proj[-1, 0] - proj[0, 0])
+        if span < need_span:
+            continue
+        med = float(np.median(proj[:, 1]))
+        if abs(med) > LANE_EDGE_MAX_M:
+            continue
+        mk0 = frags[cluster[0]]["mk"]
+        out.append(_LineCandidate(
+            proj=proj, span=span,
+            conf=float(np.mean([frags[k]["mk"].confidence
+                                for k in cluster])),
+            kind="thin", color=str(getattr(mk0, "color", "")),
+            med_lat=med, score=_marking_score(mk0, span), world=world))
+    if debug is not None and out:
+        debug["merged_thin_spans"] = [round(float(c.span), 2) for c in out]
+    return out
+
+
 def _collect_candidates(markings, pos: np.ndarray, fwd: np.ndarray,
                         min_span: float,
                         debug: dict | None = None) -> list[_LineCandidate]:
@@ -245,7 +349,14 @@ def _collect_candidates(markings, pos: np.ndarray, fwd: np.ndarray,
             _drop(mk, "proj")
             continue
         span = float(proj[-1, 0] - proj[0, 0])
-        if span < _boundary_min_span(mk, min_span):
+        # 研究臂 S1（默认关）：thin 的最小跨度 1.5m -> 1.0m
+        _span_need = _boundary_min_span(mk, min_span)
+        _span_mode = os.environ.get("BEAMNG_THIN_SPAN", "abs")
+        if _span_mode in ("relax", "relax2") and getattr(mk, "kind", "") == "thin":
+            # relax=1.0m；relax2=0.8m（仅研究/合成试车场：无其他漆源，
+            # span 门的幻影风险为零；不用于真实道路默认）
+            _span_need = min(_span_need, 1.0 if _span_mode == "relax" else 0.8)
+        if span < _span_need:
             _drop(mk, "span", span=span, align=align)
             continue
         med_lat = float(np.median(proj[:, 1]))
@@ -276,6 +387,15 @@ def _collect_candidates(markings, pos: np.ndarray, fwd: np.ndarray,
             proj=proj, span=span, conf=float(mk.confidence),
             kind=mk.kind, color=cand_color, med_lat=med_lat,
             score=_marking_score(mk, span), world=world[:, :2]))
+    # 研究臂（默认关）：thin 共线碎段合并（预注册 T16_THIN_MERGE）
+    if os.environ.get("BEAMNG_THIN_MERGE", "0") == "1":
+        try:
+            cands.extend(_merge_thin_fragments(
+                markings, pos, fwd, left, LANE_BOUNDARY_SPAN_M, debug))
+        except (TypeError, ValueError, IndexError, AttributeError) as _exc:
+            # 研究臂失败不影响默认行为；失败原因留在 debug 里（不静默）。
+            if debug is not None:
+                debug["thin_merge_error"] = f"{type(_exc).__name__}: {_exc}"
     return cands
 
 
@@ -470,6 +590,44 @@ def _cand_side(c: _LineCandidate) -> float:
     return float(c.med_lat)
 
 
+def _thin_near_ok(c: "_LineCandidate") -> bool:
+    """H2：thin 线在 0–8m 窗口至少 1 个可信站点即视为“有近场”。"""
+    try:
+        proj = np.asarray(c.proj, dtype=float)
+        near = proj[(proj[:, 0] >= -1.0)
+                    & (proj[:, 0] <= LANE_SINGLE_NEAR_REQUIRE_M)]
+        return bool(len(near) >= 1 and np.isfinite(near[:, 1]).any())
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def _far_thin_pair_ok(l: "_LineCandidate", r: "_LineCandidate") -> bool:
+    """H1：双侧远场 thin 对按几何自洽放行。
+
+    条件（预注册）：重叠 ≥4m、隐含车道宽 2.5–4.5m、间距标准差 ≤0.35m。
+    """
+    try:
+        p1 = np.asarray(l.proj, dtype=float)
+        p2 = np.asarray(r.proj, dtype=float)
+        if len(p1) < 2 or len(p2) < 2:
+            return False
+        lo = max(float(p1[0, 0]), float(p2[0, 0]))
+        hi = min(float(p1[-1, 0]), float(p2[-1, 0]))
+        if hi - lo < 4.0:
+            return False
+        stations = np.linspace(lo, hi, 24)
+        a = _interp_lat(p1, stations)
+        b = _interp_lat(p2, stations)
+        ok = np.isfinite(a) & np.isfinite(b)
+        if int(ok.sum()) < 8:
+            return False
+        w = a[ok] - b[ok]          # left - right（左正）
+        width = float(np.median(w))
+        return 2.5 <= width <= 4.5 and float(np.std(w)) <= 0.35
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
 def _near_stats(c: _LineCandidate) -> tuple[int, float | None]:
     """Number of valid near points and their median lateral offset.
 
@@ -549,11 +707,51 @@ def _pair_perspective_valid(left_proj: np.ndarray,
     return True, "ok"
 
 
+def _resolve_pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
+                                 pos: np.ndarray, fwd: np.ndarray,
+                                 station_step: float, max_stations: int,
+                                 default_width: float, *,
+                                 near_width: bool = False,
+                                 debug: dict | None = None):
+    """Build world-space pair geometry and refine width when valid.
+
+    ``near_width`` is the explicit research-policy arm; the legacy
+    ``BEAMNG_PAIR_WIDTH_NEAR=1`` env switch stays supported so existing
+    capture/probe invocations keep their behavior.
+    """
+    if not (l.world is not None and r.world is not None
+            and len(l.world) >= 2 and len(r.world) >= 2):
+        return None, default_width
+    geom = _pair_world_geometry(l, r, pos, fwd, station_step, max_stations)
+    if geom is None:
+        return None, default_width
+    gs, _cw, lw, rw, vg = geom
+    if int(np.sum(vg)) < 3:
+        return None, default_width
+    dw = np.linalg.norm(lw - rw, axis=1)
+    if near_width or os.environ.get("BEAMNG_PAIR_WIDTH_NEAR", "0") == "1":
+        _nm = vg & (np.asarray(gs, dtype=float) <= LANE_PAIR_WIDTH_NEAR_M)
+        _idx = np.flatnonzero(_nm)
+        if len(_idx) < 3:
+            _vidx = np.flatnonzero(vg)
+            if len(_vidx) >= 3:
+                _order = np.argsort(np.asarray(gs, dtype=float)[_vidx])
+                _idx = _vidx[_order[:3]]
+        if len(_idx) >= 3:
+            width = float(np.median(dw[_idx]))
+            if debug is not None:
+                debug["pair_width_near_m"] = round(float(width), 3)
+                debug["pair_width_near_n"] = int(len(_idx))
+            return geom, width
+    return geom, float(np.median(dw[vg]))
+
+
 def _best_vision_pair(cands: list[_LineCandidate],
                       axes: list[_LineCandidate],
                       pos: np.ndarray, fwd: np.ndarray,
                       station_step: float, max_stations: int,
-                      debug: dict | None = None):
+                      debug: dict | None = None,
+                      research: "PairingResearchPolicy | None" = None):
     """Choose the most plausible single-lane boundary pair.
 
     Every left/right candidate combination is checked for a lane-like
@@ -577,6 +775,7 @@ def _best_vision_pair(cands: list[_LineCandidate],
     road station in world space (``_pair_world_geometry``) so it follows
     the bend, otherwise the car-frame straight reconstruction is used.
     """
+    pol = research or DEFAULT_PAIRING_RESEARCH
     left_pool = [c for c in cands if _cand_side(c) > 0.08]
     left_pool += [a for a in axes if _cand_side(a) >= 0.0]
     right_pool = [c for c in cands if _cand_side(c) < -0.08]
@@ -600,13 +799,20 @@ def _best_vision_pair(cands: list[_LineCandidate],
         ln, _ = left_near[id(l)]
         for r in right_pool:
             rn, _ = right_near[id(r)]
+            if pol.thin_near_relax:
+                # H2：thin 线近场像素稀疏时按“≥1 站点”计有近场
+                if ln < 2 and l.kind == "thin" and _thin_near_ok(l):
+                    ln = 2
+                if rn < 2 and r.kind == "thin" and _thin_near_ok(r):
+                    rn = 2
             if ln < 2 and rn < 2:
                 # Two far thin lines are usually roadside / pavement
                 # fragments, not a real lane pair: pairing them gives a
                 # phantom centre that can drag the car across the road.
                 if l.kind == "thin" and r.kind == "thin":
-                    rejects['near_combo'] = rejects.get('near_combo', 0) + 1
-                    continue
+                    if not (pol.far_thin_allow and _far_thin_pair_ok(l, r)):
+                        rejects['near_combo'] = rejects.get('near_combo', 0) + 1
+                        continue
                 # A wide lane whose centre line and right edge only become
                 # visible ahead is still a real two-sided lane.  Without
                 # this, run 84 mirrored the right edge and steered beside
@@ -717,25 +923,9 @@ def _best_vision_pair(cands: list[_LineCandidate],
             if score > best_score:
                 best_score = score
                 best_spread = _wspread
-                geom = None
-                if (l.world is not None and r.world is not None
-                        and len(l.world) >= 2 and len(r.world) >= 2):
-                    geom = _pair_world_geometry(
-                        l, r, pos, fwd, station_step, max_stations)
-                    if geom is not None:
-                        _, cw, lw, rw, vg = geom
-                        if int(np.sum(vg)) < 3:
-                            # Too little overlapping arc (e.g. run 84's
-                            # short far centre line): keep the car-frame
-                            # reconstruction that the old code produced.
-                            geom = None
-                        else:
-                            # The frame width is the physical distance
-                            # between the matched boundaries (3.5 m for a
-                            # painted pair); the car-frame lateral read
-                            # widens on a bend and must not leak out.
-                            dw = np.linalg.norm(lw - rw, axis=1)
-                            width = float(np.median(dw[vg]))
+                geom, width = _resolve_pair_world_geometry(
+                    l, r, pos, fwd, station_step, max_stations, width,
+                    near_width=pol.width_near_allow, debug=debug)
                 best = (l, r, stations, valid, width, center, span,
                         avg_conf, score, geom)
     if debug is not None:
@@ -1000,6 +1190,22 @@ def _centre_line_own_lane(cand, pos, fwd, lane_width: float,
                      inferred=True)
 
 
+def _cand_summary(c: _LineCandidate) -> dict:
+    near = c.proj[c.proj[:, 0] <= 6.0]
+    return {
+        "med_lat": round(float(c.med_lat), 2),
+        "span": round(float(c.span), 1),
+        "conf": round(float(c.conf), 2),
+        "kind": c.kind,
+        "color": c.color,
+        "score": round(float(c.score), 3),
+        "start_s": round(float(c.proj[0, 0]), 1),
+        "near_n": int(len(near)),
+        "near_med": (round(float(np.median(near[:, 1])), 2)
+                     if len(near) else None),
+    }
+
+
 def pair_lane_markings(
     markings,
     pos,
@@ -1010,6 +1216,7 @@ def pair_lane_markings(
     station_step: float = 1.5,
     max_stations: int = 18,
     debug: dict | None = None,
+    research: "PairingResearchPolicy | None" = None,
 ) -> LaneFrame | None:
     """Pair detected markings into a lane frame and return its centre.
 
@@ -1039,25 +1246,11 @@ def pair_lane_markings(
     axes = _axis_candidates(cands, station_step, max_stations,
                             debug=debug)
     if debug is not None:
-        def _cand_summary(c) -> dict:
-            near = c.proj[c.proj[:, 0] <= 6.0]
-            return {
-                "med_lat": round(float(c.med_lat), 2),
-                "span": round(float(c.span), 1),
-                "conf": round(float(c.conf), 2),
-                "kind": c.kind,
-                "color": c.color,
-                "score": round(float(c.score), 3),
-                "start_s": round(float(c.proj[0, 0]), 1),
-                "near_n": int(len(near)),
-                "near_med": (round(float(np.median(near[:, 1])), 2)
-                             if len(near) else None),
-            }
-
         debug["cands"] = [_cand_summary(c) for c in cands]
         debug["axes"] = [_cand_summary(a) for a in axes]
     pair = _best_vision_pair(cands, axes, pos, fwd,
-                             station_step, max_stations, debug=debug)
+                             station_step, max_stations, debug=debug,
+                             research=research)
     if pair is not None:
         l, r, stations, valid, width, center, span, avg_conf, _, geom = pair
         left_lat = _interp_lat(l.proj, stations)

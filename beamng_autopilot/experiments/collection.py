@@ -25,8 +25,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -71,29 +73,57 @@ class CollectSpec:
         return blob
 
 
+def _shell() -> str | None:
+    """PowerShell 7 优先，其次 Windows PowerShell；都没有返回 ``None``。"""
+    return shutil.which("pwsh") or shutil.which("powershell")
+
+
+def _process_table() -> dict | None:
+    """``{pid: 进程名}``；探测失败返回 ``None``（不确定 ≠ 没在跑）。
+
+    为什么不再用 ``tasklist``（2026-10-20 本机实测）：受限令牌下
+    ``tasklist`` 直接 ``ERROR: Access denied``（rc=1），于是"游戏是否在跑"
+    永远判成不确定，采集收尾的所有权证明永远给不出——**闸门是对的，工具
+    自己瘸了**。``Get-Process`` 走 .NET 进程枚举，不需要额外权限。
+    """
+    shell = _shell()
+    if not shell:
+        return None
+    try:
+        r = subprocess.run(
+            [shell, "-NoProfile", "-Command",
+             "Get-Process | ForEach-Object { $_.Id.ToString() + ',' + "
+             "$_.ProcessName }"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=30)
+    except Exception:                            # noqa: BLE001
+        return None
+    if r.returncode != 0:
+        return None
+    table: dict = {}
+    for line in (r.stdout or "").splitlines():
+        pid_s, _, name = line.strip().partition(",")
+        if pid_s.isdigit() and name.strip():
+            table[int(pid_s)] = name.strip()
+    return table or None
+
+
+def _image_stems(images: tuple) -> set:
+    """``Get-Process`` 的 ``ProcessName`` 不带 ``.exe``；比较前统一去后缀。"""
+    return {str(img).lower().removesuffix(".exe") for img in images}
+
+
 def game_running_probe(images: tuple = GAME_IMAGES) -> bool | None:
     """游戏是否在运行：``True`` / ``False`` / ``None``（探测不确定）。
 
-    ``None`` 不是 ``False``：中文 Windows 的 ``tasklist`` 输出不是 UTF-8，
-    读取失败会让输出变空，把"输出为空"当成"没在跑"就会去踩正在驾驶的会话
-    （``controller._alive`` 上踩过同一个坑）。所以显式 ``errors="replace"``，
-    并且**只有**返回码 0 且能看清输出时才敢说 ``False``。
+    ``None`` 不是 ``False``：探测工具自己失败时（例如进程枚举被权限拒绝）
+    把"看不清"当成"没在跑"，就会去踩正在驾驶的会话。
     """
-    for img in images:
-        try:
-            out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {img}",
-                                  "/NH"],
-                                 capture_output=True, text=True,
-                                 encoding="utf-8", errors="replace",
-                                 timeout=20)
-        except Exception:                        # noqa: BLE001
-            return None
-        if out.returncode != 0:
-            return None
-        stdout = (out.stdout or "")
-        if img.lower() in stdout.lower():
-            return True
-    return False
+    table = _process_table()
+    if table is None:
+        return None
+    wanted = _image_stems(images)
+    return any(str(name).lower() in wanted for name in table.values())
 
 
 def collector_python(root: str | Path, *, configured: str = "") -> tuple:
@@ -181,42 +211,50 @@ def _created_unix(ticks) -> float | None:
 
 
 def game_pids(images: tuple = GAME_IMAGES) -> set | None:
-    out: set = set()
-    for img in images:
-        try:
-            r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {img}",
-                                "/NH"],
-                               capture_output=True, text=True,
-                               encoding="utf-8", errors="replace",
-                               timeout=20)
-        except Exception:                            # noqa: BLE001
-            return None
-        if r.returncode != 0:
-            return None
-        for line in (r.stdout or "").splitlines():
-            low = line.lower()
-            if img.lower() not in low:
-                continue
-            parts = line.split()
-            if len(parts) >= 2 and parts[1].isdigit():
-                out.add(int(parts[1]))
-    return out
+    """游戏进程 pid 集合；探测失败返回 ``None``（不猜、不乱杀）。"""
+    table = _process_table()
+    if table is None:
+        return None
+    wanted = _image_stems(images)
+    return {int(pid) for pid, name in table.items()
+            if str(name).lower() in wanted}
+
+
+def _ownership_unknown_cleanup() -> dict:
+    return {"closed": False, "killed": [], "unverified": [
+        {"why": "launched_after missing: ownership unproven"}],
+        "reason": "缺少任务启动时刻，拒绝按 PID 差集清理"}
+
+
+def _owned_started_pids(started, images, launched_after):
+    """Legacy timestamp filter; it does NOT prove process ownership.
+
+    A user may start a game after this task begins. PID difference and creation
+    time alone cannot distinguish it from a child launched by this task.
+    Do not use this helper as an ownership authority in new collection paths.
+    """
+    # A newer PID could belong to another user-started game; even a later PID
+    # lookup followed by taskkill has a reuse race. Without an owned OS handle
+    # there is no authority to terminate any candidate.
+    return [], [{"pid": pid, "why": "ownership unproven: no owned process handle"}
+                for pid in started]
 
 
 def close_started_game(pids_before, *, images: tuple = GAME_IMAGES,
                        timeout_s: int = 30,
-                       launched_after: float | None = None) -> dict:
-    """结束**本次采集期间新出现**的游戏进程；已存在的会话一律不碰。
+                       launched_after: float | None = None,
+                       verify_timeout_s: float = 0.0) -> dict:
+    """核对采集期间新出现的游戏进程；无可信句柄时不结束任何进程。
 
-    实测缺陷（2026-09-25）：无人值守采集结束后游戏还在跑——采集器只关了连接，
-    进程留着。后果两条：① 它一直占 GPU，而"游戏时间"只在采集那几分钟记账，
-    后面的实验都在被污染的机器上跑；② 第 3 轮那批推理 p95（10.6–80.2 ms，
-    7.6 倍漂移）就是它在跑的时候测的。所以采集收尾必须把**自己起的**游戏关掉。
-    只杀 ``after - before`` 的差集：用户自己开着的会话不在差集里，永远不会被误杀。
+    创建时间和 PID 差集不足以证明归属：用户可能在此期间另开游戏，且
+    进程可能在检查与终止之间复用 PID。未证实对象保留并标记 unverified；
+    必须由调用方证明其启动链已结束并独立核对，不能据此声称无人控制冲突。
     """
     if pids_before is None:
         return {"closed": False, "killed": [],
                 "reason": "采集前没能可靠列出游戏进程：不猜、不乱杀"}
+    if launched_after is None:
+        return _ownership_unknown_cleanup()
     after = game_pids(images)
     if after is None:
         return {"closed": False, "killed": [],
@@ -225,31 +263,12 @@ def close_started_game(pids_before, *, images: tuple = GAME_IMAGES,
     # 所有权校验（方案 G06）：新出现的 pid 还要能证明“是这次任务起的”——
     # 创建时间晚于我们启动采集的时刻。拿不到创建时间、或创建时间早于启动时刻
     # （PID 复用），一律**不关**，只报 unverified 让人看清。
-    unverified: list = []
-    if started and launched_after is not None:
-        procs = game_procs(images)
-        verified: list = []
-        for pid in started:
-            created = (procs or {}).get(pid)
-            cu = _created_unix(created) if created is not None else None
-            if cu is None:
-                unverified.append({"pid": pid,
-                                   "why": "no usable creation time: "
-                                          "ownership unproven"})
-                continue
-            if cu + 5.0 < float(launched_after):
-                unverified.append({"pid": pid,
-                                   "why": "created before this task started "
-                                          "(pid reuse)"})
-                continue
-            verified.append(pid)
-        started = verified
-    if not started:
-        return {"closed": True, "killed": [],
-                "unverified": unverified,
-                "note": ("采集没有留下新的游戏进程"
-                         + ("（有进程无法证明归属，未动）"
-                            if unverified else ""))}
+    started, unverified = _owned_started_pids(
+        started, images, launched_after) if started else ([], [])
+    if not started and not unverified:
+        return {"closed": False, "killed": [], "unverified": [],
+                "verification_unknown": True,
+                "reason": "未证明启动链已结束；单次空枚举不能确认清理完成"}
     killed, failed = [], []
     for pid in started:
         try:
@@ -262,12 +281,26 @@ def close_started_game(pids_before, *, images: tuple = GAME_IMAGES,
             failed.append(pid)
             _ = exc
     left = game_pids(images)
-    still = sorted((set(int(p) for p in left) if left is not None else set())
-                   & set(started))
-    return {"closed": not still, "killed": killed, "failed": failed,
+    # taskkill can return before process teardown is visible to tasklist;
+    # a child can also disappear while its creation time is being read.
+    # Wait for authoritative absence, never reclassify that race as ownership
+    # and never kill a process whose creation time was unavailable.
+    verify_end = time.monotonic() + max(0.0, float(verify_timeout_s))
+    before_set = set(int(p) for p in pids_before)
+    while (left is None or set(left) - before_set) and time.monotonic() < verify_end:
+        time.sleep(0.25)
+        left = game_pids(images)
+    still = sorted(set(left) - before_set) if left is not None else []
+    vanished = [u for u in unverified if left is not None and u["pid"] not in left]
+    unverified = [u for u in unverified if left is None or u["pid"] in left]
+    return {"closed": False,
+            "killed": killed, "failed": failed,
             "unverified": unverified, "still_running": still,
-            "reason": ("" if not still else
-                       f"仍在运行：{still}（GPU 仍在被占用，后续计时会被污染）")}
+            "vanished_before_verification": vanished,
+            "verification_unknown": left is None or not still,
+            "reason": ("收尾后进程状态 UNKNOWN" if left is None else
+                       f"仍在运行：{still}（GPU 仍在被占用，后续计时会被污染）"
+                       if still else "启动链结束未证明，清理状态 UNKNOWN")}
 
 
 def preflight(*, spec: CollectSpec, game_running: bool | None,
