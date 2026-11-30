@@ -24,6 +24,8 @@ Precedence, highest first:
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 REF_SENSOR = "sensor"
@@ -136,6 +138,48 @@ def near_lat(ref, pos, heading: float, within_m: float = 20.0
     return float(((near - p) @ left).mean())
 
 
+def _reanchor_at_ego(ref, pos, heading: float):
+    """Re-anchor a HELD reference at the current ego pose.
+
+    A held reference is the polyline published on an earlier tick, so as
+    the car advances its first vertex falls BEHIND the car.  Every
+    downstream consumer expects a reference that starts at (or just
+    ahead of) the ego: ``Constraints._has_forward_progress`` declines a
+    candidate whose first point is further than ``starts_near_m`` (3 m)
+    from the car, so a stale anchor kills an otherwise valid 20 m lane
+    (live s25 r1: first vertices 3.47 / 3.73 / 7.16 m behind the car
+    turned ``lane_center`` infeasible, the hysteresis then held a
+    kinematic arc and the car drifted out of its lane).
+
+    Vertices behind the car (``(p - pos) @ fwd < -0.5``) are dropped; if
+    the surviving first vertex is still more than 2 m away, the ego
+    position itself is prepended so the polyline starts at the car.
+    Returns ``None`` when fewer than 2 vertices survive - the caller must
+    then release the hold instead of publishing an unscoreable line.
+    """
+    arr = np.asarray(ref, dtype=float)[:, :2]
+    p = np.asarray(pos, dtype=float)[:2]
+    if len(arr) < 2 or p.size < 2 or not np.isfinite(p).all():
+        return None
+    h = float(heading)
+    fwd = np.array([math.cos(h), math.sin(h)])
+    keep = (arr - p) @ fwd >= -0.5
+    trimmed = arr[keep]
+    if len(trimmed) < 2:
+        return None
+    if np.linalg.norm(trimmed[0] - p) > 2.0:
+        return np.vstack([p, trimmed])
+    return trimmed
+
+
+def _held_geometry(prev_ref, new_ref, pos, heading, hold_t):
+    """The held reference re-anchored at the ego, or new_ref if the
+    trim leaves fewer than two vertices (a one-vertex line is unscoreable,
+    so releasing the hold beats publishing it)."""
+    held = _reanchor_at_ego(prev_ref, pos, heading)
+    return (new_ref, 0.0) if held is None else (held, float(hold_t))
+
+
 def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
                          pos, heading: float,
                          max_jump_m: float = LANE_REF_SLEW_MAX_M,
@@ -149,6 +193,10 @@ def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
     ``max_jump_m`` at the current pose is rejected in favour of ``prev``
     until ``hold_max_s`` has elapsed, after which the new one is accepted
     (a real change).  ``prev`` None (first tick / after a reset) accepts.
+
+    A held ``prev`` is re-anchored at the ego pose (see ``_held_geometry``):
+    the decision to hold is unchanged, only the GEOMETRY published starts
+    at the car.
     """
     new_ref = _as_ref(new)
     if new_ref is None:
@@ -161,9 +209,8 @@ def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
         return new_ref, 0.0
     if abs(jump[0] - jump[1]) <= float(max_jump_m):
         return new_ref, 0.0
-    if prev_hold_t and (float(now) - float(prev_hold_t)) <= float(hold_max_s):
-        return prev_ref, float(prev_hold_t)
-    if not prev_hold_t:
-        return prev_ref, float(now)
+    if not prev_hold_t or (float(now) - float(prev_hold_t)) <= float(hold_max_s):
+        return _held_geometry(prev_ref, new_ref, pos, heading,
+                              prev_hold_t or now)
     return new_ref, 0.0
 
