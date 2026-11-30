@@ -155,6 +155,34 @@ class TestRejectionAttribution:
         assert best is not None
         assert not meta.get("rejects")
 
+    def test_a_partially_declined_tick_still_reports_why(self):
+        """部分候选被拒时，拒绝原因也必须可见。
+
+        s25 r1 i=22：`n_candidates=13`、`n_eval=1`、`plan_rejects=null`
+        ——12 个候选为什么不可行，遥测里一个字都没有。原因是 ``rejects``
+        只在 ``n_eval == 0`` 路径发布，成功路径把它丢了。
+
+        这里构造「一个可行 + 一个无几何」的候选集，断言接受路径仍然
+        带着拒绝计数。只测诊断，不测任何阈值。
+        """
+        from beamng_autopilot.planning import Constraints, select_trajectory
+        from beamng_autopilot.planning.trajectory import Candidate
+
+        grid = OccupancyGrid(60, 60, 0.5)
+        grid.drivable[:] = 1
+        grid.observed[:] = 1
+        path = np.column_stack([np.arange(21.0), np.zeros(21)])
+        scene = Scene(pos=np.zeros(2), heading=0.0, grid=grid,
+                      lane_ref=path, strict_perception=True)
+        cands = CandidateSet(reference=path)
+        cands.candidates.append(Candidate(path=np.zeros((1, 2))))
+        cons = Constraints()
+        best, meta = select_trajectory(scene, cands, cons)
+
+        assert best is not None, "至少一个候选必须可行"
+        assert meta.get("rejects"), "被拒候选的原因不得在成功路径上丢失"
+        assert meta["rejects"].get("no_path_geometry") == 1
+
 
 def test_missing_speed_profile_is_recorded_not_swallowed(monkeypatch):
     """纵向剖面是可选增强：算不出来不能丢轨迹，但也不能静默。
