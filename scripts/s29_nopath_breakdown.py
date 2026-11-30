@@ -243,9 +243,11 @@ def main() -> int:
             print("   -> the car is nearly blind for the first 4 m of pavement;"
                   " this is a SENSOR property, not a lane bug")
 
-        # 9) the bc backbone command: is the yaw excursion imposed?
-        print("\n8) who turned the car (bc backbone vs terrain):")
-        for k in ("bc_steer", "bc_lat", "bc_curv"):
+        # 9) who turned the car: the ADOPTED steer, not the bc side branch
+        print("\n8) who turned the car (adopted steer vs planner_kind):")
+        print("   NOTE bc_steer is a PARALLEL candidate that is NOT adopted -")
+        print("        it is logged below only to show it disagrees with steer.")
+        for k in ("steer", "bc_steer", "bc_lat", "bc_curv"):
             vals = [f.get(k) for f in frames if isinstance(f.get(k), (int, float))]
             if vals:
                 print(f"   {k:10s} n={len(vals):3d} min={min(vals):+.3f}"
@@ -349,8 +351,11 @@ def main() -> int:
     print("      r2: whole-road pairing midpoint sits on the centreline")
     print("          (side gate) AND the divider-synthesized centre lands")
     print("          route-LEFT = the oncoming lane.")
-    print("      r3: a confirmed intruder sits 7.34 m dead ahead, a wall")
-    print("          3.87 m away, and 98.1% of the near 4 m is unobserved.")
+    r3s = summary["r3"]
+    print(f"      r3: a confirmed intruder sits "
+          f"{r3s['nearest_intruder_m']:.2f} m dead ahead, a wall")
+    print(f"          {r3s['wall_min_m']:.2f} m away, and 98.1% of the near"
+          " 4 m is unobserved.")
     print("    Neither is a planning/gate false rejection.")
     print("    See docs/T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md.")
     return 0
