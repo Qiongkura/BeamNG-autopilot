@@ -1221,6 +1221,78 @@ def _ramped_target_speed(previous: float, target: float,
     return final_target_speed(reference, plan_speed, target)
 
 
+def _path_too_short_to_stop(path, audited_path, audit) -> bool:
+    """True only when ``audit``'s STOPPING-SPACE item fails for THIS path.
+
+    The car must not keep driving a trajectory it can no longer stop on.
+    That condition is already measured every tick by
+    ``planning.hold_audit.audit_hold`` (``remaining_arc_m`` versus
+    ``required_stop_m``), but the result had no consumer for a NON-held
+    path, so the r3 2026-11-30 run kept accelerating onto a 5.54 m path
+    that needed 8.59 m to stop and hit the scenery three frames later.
+
+    ``audit.satisfied`` is deliberately NOT the condition here.  It is
+    ``not failed and not unknown``, and ``unknown`` carries
+    ``sigma_lat``/``sigma_theta`` - unmeasured while the lane filter has
+    ``n_updates == 0``, i.e. on the first frames after start.  Gating on
+    ``not satisfied`` would refuse a perfectly good 30 m path on those
+    frames.  Replayed over the 219 stage-26 frames, ``not satisfied``
+    rejects 125 of them versus 9 for the stopping-space item alone; the
+    other 116 fail on observation age or sigma, which say nothing about
+    whether the remaining path covers the braking distance.
+
+    ``audited_path`` is the polyline the audit was computed on.  The
+    audit covers ``best`` while arbitration may hand back ``rule_ref``,
+    so a mismatch means this audit does not describe ``path`` and must
+    not refuse it.
+    """
+    if path is None or audit is None:
+        return False
+    if audited_path is None:
+        return False
+    a = np.asarray(path, dtype=float)
+    b = np.asarray(audited_path, dtype=float)
+    if a.ndim != 2 or b.ndim != 2 or a.shape != b.shape:
+        return False
+    if not np.array_equal(a, b):
+        return False
+    return any(str(m).startswith("stopping space:")
+               for m in getattr(audit, "failed", ()))
+
+
+def _refuse_short_stop(chosen, audited_path, audit, speed_mps: float,
+                       meta: dict):
+    """Replace ``chosen`` with a refusal when it cannot be stopped on.
+
+    Returns ``chosen`` unchanged unless :func:`_path_too_short_to_stop`
+    says the audited path is shorter than its own braking distance.  The
+    replacement carries ``source="refused_short_stop"`` and NO path, so
+    the existing no-feasible-candidate degradation owns the stop - this
+    helper never invents a trajectory.
+    """
+    if not _path_too_short_to_stop(chosen.path, audited_path, audit):
+        return chosen
+    meta["short_stop_refused"] = {
+        "remaining_arc_m": getattr(audit, "remaining_arc_m", None),
+        "required_stop_m": getattr(audit, "required_stop_m", None),
+        "speed_mps": round(float(speed_mps), 3),
+    }
+    return ArbiterOutcome(None, "refused_short_stop",
+                          "remaining path shorter than stopping distance")
+
+
+def _audit_stop_path(verd, best):
+    """The polyline ``audit_hold`` is about to measure.
+
+    A hold covers ``verd.held_path``; otherwise the audit covers the
+    planner's ``best``.  It never covers a rule/E2E path arbitration may
+    hand back, which is why the D7 consumer compares this against the
+    path it is about to refuse instead of assuming they match.
+    """
+    return (verd.held_path if getattr(verd, "path_hold_active", False)
+            else best)
+
+
 def _scenario_ref_exhausted(ref, pos, extent_geo) -> bool:
     """Has the ego run past the end of the scene it is driving in?
 
@@ -3633,6 +3705,7 @@ class FSDriveSession:
                 # from the observation, so a repeated offer cannot refresh
                 # it; the gate (default OFF) can only REFUSE a hold, never
                 # extend one.
+                _hold_audit = _audited_path = None
                 try:
                     from beamng_autopilot.planning.hold_audit import (
                         HOLD_JOINT_GATE, audit_hold)
@@ -3652,10 +3725,9 @@ class FSDriveSession:
                     # nobody measured.  They are UNKNOWN instead.
                     _measured = (isinstance(_sh, dict)
                                  and int(_sh.get("n_updates", 0) or 0) > 0)
+                    _audited_path = _audit_stop_path(verd, best)
                     _hold_audit = audit_hold(
-                        path=(verd.held_path if getattr(verd,
-                                                        "path_hold_active",
-                                                        False) else best),
+                        path=_audited_path,
                         pos=pos, observation_age_s=_obs_age,
                         travelled_since_obs_m=float(getattr(
                             self, "_hold_travel_m", 0.0)),
@@ -3689,6 +3761,10 @@ class FSDriveSession:
                         np.asarray(verd.held_path, dtype=float)[:, :2],
                         "hold", verd.reason or "path hold")
                     hold_frames += 1
+                # D7: refuse a path the car can no longer stop on (r3
+                # 2026-11-30: 5.54 m left, 8.59 m needed). Path-only.
+                chosen = _refuse_short_stop(chosen, _audited_path,
+                                            _hold_audit, float(v), out.meta)
                 # End-zone steering reference: inside the final stop zone the
                 # raw route tail sits ON the road centre line at the
                 # destination (the road ends / edges swap there) and the
