@@ -155,15 +155,19 @@ i=15..20 的 `steer == ff_steer == 0.0`，一度被当作缺陷。**重新核对
 
 ### 3.2 层 B：2.51 m 的漆片换来完整双侧权限
 
-i=21 / i=22 的配对：
+**只有 i=21 是那一帧配对。** i=22 的 `pair` 已经变成 `mirror_left`
+（本帧 fresh 视觉 conf 0.29 被判 unusable，参考是从 i=21 保持下来的）。
+两个帧的候选表不同，必须分开读：
 
-| 项 | 值 |
-|---|---|
-| 左候选 | `med_lat=3.39`，**span=2.5 m**，yellow，solid，conf 0.95 |
-| 右候选 | `med_lat=−1.58`，span=35.5 m，white，solid，conf 0.91 |
-| 配对宽度 | 4.68 m，`width_spread=0.63` |
-| 配对跨度 | **2.51 m** |
-| 结果 | `paired=true, inferred=false, confidence=0.579` |
+| | i=21（配对成立） | i=22（保持参考） |
+|---|---|---|
+| `mode` | `pair` | `mirror_left` |
+| 左候选 | `med_lat=3.39`，**span=2.5 m**，yellow solid，conf 0.95，`near_n=21` | `med_lat=3.9`，span=35.8，yellow solid |
+| 右候选 | `med_lat=−1.58`，span=35.5，white solid，conf 0.91，`near_n=47` | `med_lat=−1.45`，span=33.5，yellow solid |
+| 结果 | `paired=true, inferred=false, conf=0.579, span=2.51, width=4.68` | `paired=false, inferred=true, conf=0.29, span=35.78, width=3.5` |
+
+所以"2.51 m 取得双侧权限"这件事**发生在 i=21**；i=22 只是把它当
+`fresh_obs=0` 的保持参考继续用。
 
 它通过了现有的每一道门：
 
@@ -174,13 +178,62 @@ i=21 / i=22 的配对：
 | conf 门槛 | 0.52 | 0.579 | 通过 |
 | `LANE_VISION_PAIR_WIDTH_MAX_M` | 6.5 m | 4.68 m | 通过 |
 
-**一条 2.5 m 的黄色漆片 + 一条 35.5 m 的白线，被认定为"双侧实测"。**
-而且 i=22 时它已经是 `fresh_obs=0` 的**保持**参考，本帧 fresh 视觉
-已被判 `unusable`——参考活过了探测失效。
+**一条 2.5 m 的黄色漆片 + 一条 35.5 m 的白线，在 i=21 被认定为"双侧实测"。**
+随后 i=22 本帧 fresh 视觉被判 `unusable`（conf 0.29），但配对结果作为
+`fresh_obs=0` 的**保持**参考继续被使用——参考活过了探测失效。
+
+#### 已定位：放行它的是 `lane_frame_usable` 的路口 carve-out
+
+`beamng_autopilot/lane/tracking.py:332-348`：
+
+```python
+min_span = (LANE_PAIRED_VISION_MIN_SPAN_M      # 6.0
+            if frame.paired and (frame.sources == ("vision",) ...)
+            else LANE_FRAME_MIN_SPAN_M)
+# "A real US junction can expose both painted edges for only 2-3 m while
+#  the car is already inside the lane."
+if (frame.paired and frame.sources == ("vision",)
+        and frame.left_kind in ("solid", "dashed", "thin")
+        and frame.right_kind in ("solid", "dashed", "thin")
+        and (frame.left_kind != "thin" or frame.right_kind != "thin")
+        and frame.confidence >= 0.52):
+    min_span = min(min_span, LANE_SHORT_PAIRED_SPAN_M)   # 1.5
+```
+
+逐条对照本帧（数值全部取自遥测，逐项可复算）：
+
+| carve-out 条件 | 本帧 | 结果 |
+|---|---|---|
+| `frame.paired` 且 `sources == ("vision",)` | true | 满足 |
+| `left_kind` ∈ solid/dashed/thin | `solid` | 满足 |
+| `right_kind` ∈ solid/dashed/thin | `solid` | 满足 |
+| 非两侧皆 `thin` | solid+solid | 满足 |
+| `confidence >= 0.52` | **0.578** | 满足 |
+| → `min_span` 降到 | **1.5 m** | 触发 |
+| 实际 span | 2.51 m | **通过** |
+
+复算 conf：`(0.55 + 0.25·min(1, 2.51/14)) · (0.6 + 0.4·0.93) = 0.5782`，
+与遥测 `0.579` 一致（`pairing.py` 的公式）。
+
+**若没有这个 carve-out，span 2.51 < 6.0，这一帧根本不会是 two-sided**——
+它会落到单侧镜像路径，得到 `inferred=True`，进而按 `REF_STABILITY` 只有
+`limited` 转向权限。
+
+这条 carve-out 的注释写明它的意图是"车已经在一个路口里"。
+**本帧不是路口**：车在 east_coast 的直路上，`route_bear = −179.1°`、
+`intent = straight`，没有任何转弯意图。左候选 `near_n = 21`（近场采样
+充足）却被判 `span = 2.5`——即它**在整条可见范围内**只有 2.5 m 长，
+不是"车已进路口所以只剩 2–3 m"。carve-out 的注释描述的正是后一种情形，
+本帧属于前一种。
+
+**待裁问题（不在此处改阈值）**：carve-out 只检查"长度够不够"，
+不检查"这条短边是不是真的是本车道边界"。本帧把它当成了左侧边界，
+而它其实是一条 35 m 外的黄色中心线在近场的一段。**是否需要区分
+"短覆盖"与"短漆线"，属于判据设计问题，须先写勘误再裁定。**
 
 对照：s24s9 三次 run 里 span<6 m 的双侧帧共 12 帧，全部 `side_off ≤ −2.1`
-（即虽然短，但位置对）。**短跨度本身不等于错，但"2.5 m 就能取得完整
-双侧权限"是这层能错的机制。**
+（即虽然短，但位置对）。**短跨度本身不等于错，错的是短跨度 + 位置也错了
+却仍取得完整双侧权限。**
 
 **新增定量证据（本轮补做）**：这个 2.51 m 配对让 `ref_lat` 从
 i=20 的 +0.261 跳到 i=21 的 **+0.704**，`ref_side` 第一次变成
