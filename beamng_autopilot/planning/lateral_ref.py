@@ -141,21 +141,15 @@ def near_lat(ref, pos, heading: float, within_m: float = 20.0
 def _reanchor_at_ego(ref, pos, heading: float):
     """Re-anchor a HELD reference at the current ego pose.
 
-    A held reference is the polyline published on an earlier tick, so as
-    the car advances its first vertex falls BEHIND the car.  Every
-    downstream consumer expects a reference that starts at (or just
-    ahead of) the ego: ``Constraints._has_forward_progress`` declines a
-    candidate whose first point is further than ``starts_near_m`` (3 m)
-    from the car, so a stale anchor kills an otherwise valid 20 m lane
-    (live s25 r1: first vertices 3.47 / 3.73 / 7.16 m behind the car
-    turned ``lane_center`` infeasible, the hysteresis then held a
-    kinematic arc and the car drifted out of its lane).
-
-    Vertices behind the car (``(p - pos) @ fwd < -0.5``) are dropped; if
-    the surviving first vertex is still more than 2 m away, the ego
-    position itself is prepended so the polyline starts at the car.
-    Returns ``None`` when fewer than 2 vertices survive - the caller must
-    then release the hold instead of publishing an unscoreable line.
+    A held reference was published on an earlier tick, so as the car
+    advances its first vertex falls BEHIND it.  ``_has_forward_progress``
+    declines any candidate whose first point is further than
+    ``starts_near_m`` (3 m), so a stale anchor kills an otherwise valid
+    20 m lane (s25 r1: 3.47 / 3.73 / 7.16 m behind, ``lane_center`
+    infeasible, hysteresis held an arc, the car drifted out of lane).
+    Vertices behind the car are dropped; a surviving first vertex still
+    beyond ``starts_near_m`` gets the ego prepended.  ``None`` means fewer
+    than 2 vertices survive - release the hold, do not publish a stub.
     """
     arr = np.asarray(ref, dtype=float)[:, :2]
     p = np.asarray(pos, dtype=float)[:2]
@@ -167,7 +161,11 @@ def _reanchor_at_ego(ref, pos, heading: float):
     trimmed = arr[keep]
     if len(trimmed) < 2:
         return None
-    if np.linalg.norm(trimmed[0] - p) > 2.0:
+    # The prepend threshold tracks Constraints.starts_near_m (3.0):
+    # a first vertex beyond it is declined outright, so anything that
+    # close already passes and needs no extra vertex (which would also
+    # change the geometry other consumers compare against).
+    if np.linalg.norm(trimmed[0] - p) > 3.0:
         return np.vstack([p, trimmed])
     return trimmed
 
@@ -187,16 +185,12 @@ def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
                          ) -> tuple[np.ndarray | None, float]:
     """Return ``(reference_to_publish, hold_started_at)``.
 
-    ``prev`` is the previously published reference and ``prev_hold_t`` the
-    time the current hold started (0.0 when not holding).  A new reference
-    that disagrees laterally with the previous one by more than
-    ``max_jump_m`` at the current pose is rejected in favour of ``prev``
-    until ``hold_max_s`` has elapsed, after which the new one is accepted
-    (a real change).  ``prev`` None (first tick / after a reset) accepts.
-
-    A held ``prev`` is re-anchored at the ego pose (see ``_held_geometry``):
-    the decision to hold is unchanged, only the GEOMETRY published starts
-    at the car.
+    ``prev`` is the previously published reference, ``prev_hold_t`` when its
+    hold started.  A new reference that disagrees laterally with it by more
+    than ``max_jump_m`` at the current pose keeps ``prev`` until ``hold_max_s`
+    elapses, after which the new one is a real change and is accepted.  A
+    held ``prev`` is re-anchored at the ego (see ``_held_geometry``): the
+    decision to hold is unchanged, only the published GEOMETRY moves.
     """
     new_ref = _as_ref(new)
     if new_ref is None:
