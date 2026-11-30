@@ -2364,7 +2364,16 @@ class FSDStack:
                            if scene_lane_ref is not None
                            else candidate_ref
                            if candidate_src in REF_PERCEPTION else None)
-        if lane_center_ref is not None and len(lane_center_ref) >= 4:
+        # The lane centre is a candidate whenever the lateral policy
+        # published a reference.  The bar is 3 points, matching
+        # ``lane/reference.py``'s ``publishable_sensor`` (``len >= 3``):
+        # upstream already decided this line is publishable, so a stricter
+        # 4-point bar here silently dropped a valid lane from the fan.
+        # s25 r1 i=22: the measured reference was 3 points (2.54 m), the
+        # fan carried ONLY kinematic arcs, and the single feasible arc
+        # pointed 44.9 deg off the lane bearing.  Scoring that same line
+        # as ``lane_center`` gives cost 0.175 at 0.00 deg error.
+        if lane_center_ref is not None and len(lane_center_ref) >= 3:
             fans.add(np.asarray(lane_center_ref, dtype=float)[:, :2],
                      "lane_center", offset=0.0)
         out.n_candidates = len(fans.candidates)
