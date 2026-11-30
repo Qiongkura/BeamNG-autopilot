@@ -280,6 +280,13 @@ i=22 的 `plan_rejects` 是 `null`。该字段只在 `n_eval == 0` 时发布
 把 `rejects` 无条件发布到 `planner` meta 里。它属于 3.3 的前置条件，
 不是 3.3 的结论。
 
+**已修（`planning/selector.py`）**：`meta` 现在无条件带 `"rejects"`。
+新单测 `test_a_partially_declined_tick_still_reports_why` 钉住它，
+变异检验：回退该行 → 该测试 RED，恢复 → GREEN。债务门保持 OK
+（函数行数零增长，新键并与 `n_eval` 同一行）。
+
+**下一次实跑就能回答"12 个候选为什么不可行"**——这一次不能。
+
 ---
 
 ## 4. V-25 判据判定
