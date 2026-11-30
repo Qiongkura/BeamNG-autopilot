@@ -250,7 +250,35 @@ i=22 `n_eval=1`、`best_bear=−131.5` vs `lane_bear=−176.4`。
 `pp_tgt` 在该帧投到车体系是 **纵向 6.52 m、横向 +4.79 m、角度 36.3°**
 ——纯追踪被要求左转 36°。这是 `lane_center` 候选消失后唯一剩下的 `arc`。
 
-为什么直行候选全部不可行、只剩一条左偏 45° 的弧——**未定位。**
+#### 已知：候选塌缩的时序
+
+| i | `cand_reason` | `cand_switch` | `n_eval` | `planner_kind` |
+|---|---|---|---|---|
+| 14 | `cost_margin`（保持） | 0 | 6 | `lane_center` |
+| 15 | `previous_infeasible` | 1 | 6 | `arc` |
+| 16 | `min_dwell` | 0 | 3 | `arc` |
+| 17–20 | `cost_margin`（保持） | 0 | 5,5,5,5 | `arc` |
+| 21 | `previous_infeasible` | 1 | 2 | `lane_center` |
+| **22** | `previous_infeasible` | 1 | **1** | `arc` |
+| 23 | `previous_infeasible` | 1 | 3 | `arc` |
+| 24 | `previous_infeasible` | 1 | 3 | `arc` |
+
+**`n_candidates` 一直是 13–14，`n_eval` 却塌到 1**——即 12 个候选
+被 `Constraints.score` 判为不可行。
+
+#### 未能定位：被拒原因不可复核
+
+i=22 的 `plan_rejects` 是 `null`。该字段只在 `n_eval == 0` 时发布
+（i=25 才出现 `{"strict_no_perception_lane": 13}`）；`n_eval >= 1` 时
+`reject_counts` 虽然被 `selector.py:159` 读进局部变量，却**没有写进
+`out.meta`**。
+
+所以"12 个候选为什么全部不可行"在本 run 的遥测里**无法回答**——
+不是没定位，是数据没留。
+
+**这本身是一个可修的诊断缺口**（不改任何判据、不改任何阈值）：
+把 `rejects` 无条件发布到 `planner` meta 里。它属于 3.3 的前置条件，
+不是 3.3 的结论。
 
 ---
 
