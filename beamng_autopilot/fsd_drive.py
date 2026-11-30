@@ -90,7 +90,7 @@ from beamng_autopilot.vehicle_body import (
     footprint_corners,
 )
 from beamng_autopilot.planning.longitudinal import (
-    LongitudinalPlanner,
+    LongitudinalPlanner, horizon_speed_cap,
 )
 from beamng_autopilot.planning.local_route import (
     map_lane_edges, local_route_with_flag, _project_arc, _route_turn_deg,
@@ -1291,6 +1291,44 @@ def _audit_stop_path(verd, best):
     """
     return (verd.held_path if getattr(verd, "path_hold_active", False)
             else best)
+
+
+def _horizon_cap(path, audited_path, audit, meta: dict) -> float | None:
+    """D8: the highest speed still stoppable on the audited path, or None.
+
+    Prevention, not enforcement: the audit already publishes
+    ``remaining_arc_m`` every tick, and ``horizon_speed_cap`` inverts the
+    SAME ``stopping_margin_m`` the audit charges, so the speed layer and
+    D7 cannot drift onto two braking models.  The caller may only
+    ``min()`` with this - it never raises a target.
+
+    ``None`` (abstain) whenever the audit does not describe ``path``:
+    unknown arc, or the D7 provenance mismatch where the audit covers
+    ``best`` but arbitration handed back a different polyline.  Absent
+    evidence must not invent a speed restriction.
+    """
+    if audit is None or path is None or audited_path is None:
+        return None
+    a = np.asarray(path, dtype=float)
+    b = np.asarray(audited_path, dtype=float)
+    if a.ndim != 2 or b.ndim != 2 or a.shape != b.shape:
+        return None
+    if not np.array_equal(a, b):
+        return None
+    cap = horizon_speed_cap(getattr(audit, "remaining_arc_m", None))
+    if cap is not None:
+        meta["horizon_cap"] = {
+            "cap_mps": round(float(cap), 3),
+            "remaining_arc_m": getattr(audit, "remaining_arc_m", None),
+        }
+    return cap
+
+
+def _horizon_target(target, path, audited_path, audit, meta: dict):
+    """Shrink ``target`` to the horizon cap; abstain leaves it untouched."""
+    cap = _horizon_cap(path, audited_path, audit, meta)
+    return (target if cap is None
+            else min(target, _SpeedCap(cap, "horizon")))
 
 
 def _scenario_ref_exhausted(ref, pos, extent_geo) -> bool:
@@ -3772,11 +3810,10 @@ class FSDriveSession:
                 # following it parked the car ON the line (opt17: lat_left
                 # 0.00 -> +0.97 inside oncoming -> parked lat_left 0.00).
                 # The stop reference is therefore a STRAIGHT ray whose
-                # LATERAL anchor comes from the perceived painted line
-                # (own-lane centre - perception only, no nav-route offset),
-                # and which falls back to holding the current heading when
-                # no line is visible, so the car brakes to a stop centred
-                # in its lane instead of turning onto the line.
+                # LATERAL anchor is the perceived painted line (own-lane
+                # centre - perception only, no nav-route offset), falling
+                # back to holding the current heading when no line is
+                # visible, so the car brakes to a stop centred in its lane.
                 steer_path = chosen.path
                 _end_replaced = False   # end zone rewrote the steering path
                 _end_ref = 0  # 0=straight hold 1=last-good perception hold
@@ -4481,15 +4518,13 @@ class FSDriveSession:
                     clear_valid = bool(getattr(out, "ray_hits", None))
                     clear_age = _perception_age_s(out, ("range_s",))
                 # Temporal guard (``planning.clearance_guard``): the raw
-                # reading above is instantaneous, so one anomalous frame
-                # replaces last tick's verdict outright.  Town run
-                # 2026-09-20 accelerated through a 1.20 m reading (inside
-                # the 3.5 m/s braking reserve) and hit at -0.25 m, and 31
-                # recorded single-frame steps take the reading from below
-                # 2 m to above 8 m.  The guard lets a DECREASE through
-                # immediately but bounds an INCREASE by the last few
-                # frames' minimum, latching a jump until it is
-                # corroborated.  It never raises the value.
+                # reading is instantaneous, so one anomalous frame replaces
+                # last tick's verdict.  Town run 2026-09-20 accelerated
+                # through a 1.20 m reading (inside the 3.5 m/s reserve) and
+                # hit at -0.25 m; 31 recorded single-frame steps take it
+                # from below 2 m to above 8 m.  A DECREASE passes
+                # immediately; an INCREASE is bounded by the last few
+                # frames' minimum until corroborated.  Never raises.
                 clear_read = clear_guard.update(
                     fwd_clear, now_t, valid=clear_valid, age_s=clear_age)
                 fwd_clear_guarded = float(clear_read.value)
@@ -4499,6 +4534,9 @@ class FSDriveSession:
                     force_stop = bool(force_stop or clearance_stop)
                     target = min(target, _SpeedCap(cap if not force_stop else 0.0, "clearance"))
                 _tgt_who, target = getattr(target, "who", "?"), float(target)  # unwrap: type() stays float
+                # D8: shrink target to what the path can still stop on (pure min; abstains on unknown). D7 unchanged.
+                target = _horizon_target(target, chosen.path, _audited_path,
+                                        _hold_audit, out.meta)
                 # Smooth the effective target: ramp toward the raw plan at a
                 # bounded rate (sim time), so the corner governor stepping the
                 # plan from 6 to 3.2 m/s in one tick cannot flip the pedals.
