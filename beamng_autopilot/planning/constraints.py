@@ -175,6 +175,15 @@ class Constraints:
         return bool(float(fwd.max()) >= float(self.progress_min_m
                                               if min_m is None else min_m))
 
+    def _count_reject(self, reason: str) -> None:
+        """Tally one rejection without touching the returned cost.
+
+        ``_reject`` both counts and returns ``(1e9, False)``; gates that
+        already computed a real cost need the tally alone, so the count
+        lives here and ``_reject`` reuses it.
+        """
+        self.reject_counts[reason] = self.reject_counts.get(reason, 0) + 1
+
     def _reject(self, reason: str) -> tuple[float, bool]:
         """Count one rejection and return the (cost, feasible) pair.
 
@@ -183,7 +192,7 @@ class Constraints:
         attributed to a boundary gate, a drivability gate or a blind-
         evidence gate.  The tally is per tick and reset by the selector.
         """
-        self.reject_counts[reason] = self.reject_counts.get(reason, 0) + 1
+        self._count_reject(reason)
         return 1e9, False
 
     def score(self, scene: Scene, candidate) -> tuple[float, bool]:
@@ -316,8 +325,8 @@ class Constraints:
         cost += self.w_curvature * cost_curvature(path)
         if _has_lane_reference(scene):
             align = cost_lane_align(scene, path)
-            if align > self.lane_dev_max_m:
-                feasible = False
+            if align > self.lane_dev_max_m:   # tally, no 1e9 (verdict stays)
+                self._count_reject('lane_dev'); feasible = False
             cost += self.w_lane_align * align
         cost += self.w_progress * self._shortfall(path)
         return cost, feasible
