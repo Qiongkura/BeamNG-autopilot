@@ -208,7 +208,7 @@ def select_trajectory(scene, candidate_set, constraints, *,
         "cost": float(cost),
         "kind": best.meta.get("kind", "?"),
         "why": "best-of-N",
-        "n_eval": len(feasible),
+        "n_eval": len(feasible), "rejects": rejects,
     }
     if hyst_info is not None:
         meta["hysteresis"] = hyst_info
