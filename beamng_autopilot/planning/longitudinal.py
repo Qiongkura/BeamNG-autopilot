@@ -36,7 +36,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from beamng_autopilot.obstacle_risk import ttc_speed_cap
+from beamng_autopilot.obstacle_risk import (
+    RISK_BRAKE_DECEL_MPS2, ttc_speed_cap)
 from beamng_autopilot.planning.speed_profile import COMFORT_LAT
 
 LONG_MAX_ACCEL_MPS2 = 1.2
@@ -51,6 +52,49 @@ LONG_RESPONSE_TAU_S = 0.6
 # Speed scale at ZERO confidence (low confidence slows, it never stops on
 # its own - the safety monitor owns stopping).
 LONG_CONFIDENCE_FLOOR = 0.6
+
+# Horizon speed cap (stage 28, D8): the latency and extra margin are the
+# SAME numbers the hold audit charges in ``stopping_margin_m``.  They live
+# here as defaults rather than being re-declared so the two cannot drift:
+# the audit decides "is there room to stop at THE CURRENT speed", this cap
+# decides "what is the highest speed that still has room".  One formula,
+# inverted - see ``horizon_speed_cap``.
+HORIZON_LATENCY_S = 0.35
+HORIZON_EXTRA_MARGIN_M = 0.5
+
+
+def horizon_speed_cap(remaining_arc_m: float | None, *,
+                      latency_s: float = HORIZON_LATENCY_S,
+                      a_min_mps2: float | None = None,
+                      extra_margin_m: float = HORIZON_EXTRA_MARGIN_M
+                      ) -> float | None:
+    """Highest speed whose stopping margin still fits ``remaining_arc_m``.
+
+    Exact inverse of :func:`obstacle_risk.stopping_margin_m` (``v*lat +
+    v^2/(2a) + extra``): ``v = -a*lat + sqrt((a*lat)^2 + 2*a*room)`` where
+    ``room = max(0, arc - extra)``.  Stage 28 D8.  ``None`` = UNKNOWN, so
+    callers must not invent a cap; ``arc <= extra`` gives 0.0 (stop).
+    NOT ``ttc_speed_cap``: it omits the latency term and charges
+    ``RISK_STOP_MARGIN_M`` instead (Antigravity 2026-11-30).
+    """
+    if remaining_arc_m is None:
+        return None
+    try:
+        arc = float(remaining_arc_m)
+        lat = float(latency_s)
+        extra = max(0.0, float(extra_margin_m))
+        a = (RISK_BRAKE_DECEL_MPS2 if a_min_mps2 is None
+             else float(a_min_mps2))
+    except (TypeError, ValueError):
+        return None
+    if not all(map(math.isfinite, (arc, lat, extra, a))) \
+            or a <= 0.0 or lat < 0.0:
+        return None
+    room = arc - extra
+    if room <= 0.0:
+        return 0.0
+    b = a * lat
+    return float(-b + math.sqrt(b * b + 2.0 * a * room))
 
 
 @dataclass
