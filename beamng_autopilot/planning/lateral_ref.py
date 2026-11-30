@@ -170,12 +170,36 @@ def _reanchor_at_ego(ref, pos, heading: float):
     return trimmed
 
 
-def _held_geometry(prev_ref, new_ref, pos, heading, hold_t):
+def _held_geometry(prev_ref, new_ref, pos, heading, hold_t, jump_m=None):
     """The held reference re-anchored at the ego, or new_ref if the
     trim leaves fewer than two vertices (a one-vertex line is unscoreable,
-    so releasing the hold beats publishing it)."""
+    so releasing the hold beats publishing it).
+
+    ``jump_m`` is the lateral disagreement between ``new_ref`` and
+    ``prev_ref`` that triggered the hold (``abs(near_lat(new) -
+    near_lat(prev))``).  When the re-anchored hold is FURTHER from the new
+    observation than ``prev_ref`` itself was, holding has made the
+    reference worse than the jump it was meant to damp - release it.
+
+    Measured 2026-11-30 (stage 30, s28 r3 i=5): the fresh paired read sat
+    1.262 m right of the ego, the previous tick's mirror read sat 2.062 m
+    right, so the 0.8004 m disagreement barely crossed the 0.8 m bound and
+    started a hold.  Re-anchoring that held polyline after an 8.74 deg yaw
+    put its first vertex 1.893 m right while the ego advanced 2.85 m, so
+    the published reference disagreed with the live observation by
+    0.9605 m - 0.16 m WORSE than the jump being suppressed.  The
+    controller chased it with +0.307 steer, left the pavement and stopped.
+    """
     held = _reanchor_at_ego(prev_ref, pos, heading)
-    return (new_ref, 0.0) if held is None else (held, float(hold_t))
+    if held is None:
+        return new_ref, 0.0
+    if jump_m is not None:
+        new_lat = near_lat(new_ref, pos, heading)
+        held_lat = near_lat(held, pos, heading)
+        if (new_lat is not None and held_lat is not None
+                and abs(new_lat - held_lat) > float(jump_m)):
+            return new_ref, 0.0
+    return held, float(hold_t)
 
 
 def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
@@ -205,6 +229,7 @@ def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
         return new_ref, 0.0
     if not prev_hold_t or (float(now) - float(prev_hold_t)) <= float(hold_max_s):
         return _held_geometry(prev_ref, new_ref, pos, heading,
-                              prev_hold_t or now)
+                              prev_hold_t or now,
+                              jump_m=abs(jump[0] - jump[1]))
     return new_ref, 0.0
 

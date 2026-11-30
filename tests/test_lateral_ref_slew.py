@@ -5,8 +5,8 @@ from __future__ import annotations
 import numpy as np
 
 from beamng_autopilot.planning.lateral_ref import (
-    LANE_REF_SLEW_HOLD_MAX_S, LANE_REF_SLEW_MAX_M, limit_reference_slew,
-    near_lat,
+    LANE_REF_SLEW_HOLD_MAX_S, LANE_REF_SLEW_MAX_M, _reanchor_at_ego,
+    limit_reference_slew, near_lat,
 )
 
 POS = np.array([0.0, 0.0, 0.0])
@@ -69,3 +69,172 @@ def test_bound_is_the_documented_measured_scale():
     """The bound must sit above the stable reference and below the jumps."""
     from beamng_autopilot.planning.lateral_ref import LANE_REF_SLEW_MAX_M
     assert 0.41 <= LANE_REF_SLEW_MAX_M < 2.20
+
+
+# --- stage 30: a hold that makes the reference WORSE must be released ------
+#
+# Recorded case (s28 r3 i=5, 2026-11-30).  Between two ticks the ego moved
+# 2.847 m and yawed 8.743 deg.  The previous tick's published reference was
+# a right-side mirror read (`two_sided=0`, `inferred=1`); the new tick's
+# paired read (`two_sided=1`) runs 1.262 m right at 20 m.  At the new pose
+# the OLD polyline reads 2.062 m right, so the disagreement is 0.8004 m -
+# barely over the 0.8 m bound.  Re-anchoring that old polyline (its first
+# vertex has fallen behind, so it is trimmed) leaves a first vertex 1.893 m
+# right and 2.656 m ahead: the published reference then disagrees with the
+# live read by 0.9605 m, i.e. 0.16 m WORSE than the jump it suppresses.
+# The controller chased it with +0.307 (right) steer and left the pavement.
+#
+# Both arrays are the RECORDED world-frame vertices from the run - do not
+# regenerate them from ego-frame offsets, they will not reproduce.
+
+R3_POS = np.array([-170.825, 922.337])
+R3_HEADING = 3.1073  # 178.035 deg
+
+#: the reference published on the PREVIOUS tick (r3 i=4), 14 vertices
+R3_PREV = np.array([
+    [-167.97972059994936, 922.2194373877719],
+    [-172.62187868717763, 924.2931155345622],
+    [-174.0729258788211, 924.4674516127338],
+    [-175.5239730704646, 924.6417876909056],
+    [-176.9835232624036, 924.771151453132],
+    [-178.4553630910892, 924.835515402655],
+    [-179.9272029197748, 924.8998793521781],
+    [-181.39904274846043, 924.964243301701],
+    [-182.87088257714603, 925.0286072512241],
+    [-184.3427224058317, 925.0929712007472],
+    [-185.8145622345173, 925.1573351502702],
+    [-187.2864020632029, 925.2216990997932],
+    [-188.7582418918885, 925.2860630493163],
+    [-190.23008172057413, 925.3504269988393],
+])
+
+#: the fresh paired read OF THIS TICK (r3 i=5), ego-prepended, 15 vertices
+R3_NEW = np.array([
+    [-170.825, 922.337],
+    [-177.44215569627735, 924.1529974927869],
+    [-177.47348240855047, 924.1206149313628],
+    [-177.89654141081948, 924.057829725609],
+    [-180.32016150576015, 924.1380399092292],
+    [-182.75844920350642, 924.1625784352024],
+    [-185.19673690125308, 924.1871169611757],
+    [-187.63502459899968, 924.2116554871488],
+    [-190.06843287740247, 924.1926442400488],
+    [-192.50125432124364, 924.1683953795764],
+    [-194.9340757650844, 924.1441465191041],
+    [-197.36689720892542, 924.1198976586318],
+    [-199.7997186527663, 924.0956487981593],
+    [-202.23254009660718, 924.0713999376871],
+    [-204.66536154044803, 924.0471510772147],
+])
+
+
+def test_recorded_r3_hold_is_released_because_it_amplifies_the_jump():
+    """V-30-1 on the recorded geometry: the hold must be released."""
+    # preconditions that make this the recorded failure, not a lookalike
+    prev_lat = near_lat(R3_PREV, R3_POS, R3_HEADING)
+    new_lat = near_lat(R3_NEW, R3_POS, R3_HEADING)
+    assert abs(abs(new_lat - prev_lat) - 0.8004) < 1e-3   # just over 0.8
+    held = _reanchor_at_ego(R3_PREV, R3_POS, R3_HEADING)
+    assert held is not None
+    assert abs(np.linalg.norm(held[0] - R3_POS) - 2.656) < 1e-3
+    assert abs(near_lat(held, R3_POS, R3_HEADING) - new_lat) > abs(new_lat -
+                                                                 prev_lat)
+
+    ref, hold = limit_reference_slew(
+        R3_PREV, 0.0, R3_NEW, 10.0, R3_POS, R3_HEADING)
+    assert hold == 0.0                       # released
+    assert np.allclose(ref, R3_NEW)          # the fresh observation wins
+    # V-30-1 (after errata E-30-1): 3 m near field passes through the car
+    # and the first vertex sits under it.  The 20 m window is NOT the
+    # criterion - it reads -1.06 / -1.45 on HEALTHY r1 frames.
+    near3 = near_lat(ref, R3_POS, R3_HEADING, within_m=3.0)
+    assert near3 is not None and abs(near3) < 0.05
+    assert np.linalg.norm(ref[0] - R3_POS) < 0.01
+
+
+def test_hold_is_the_invariant_never_worse_than_the_jump():
+    """V-30-3: whatever the branch returns, its lateral disagreement with
+    the new observation must not exceed the disagreement that triggered
+    the hold."""
+    new_lat = near_lat(R3_NEW, R3_POS, R3_HEADING)
+    prev_lat = near_lat(R3_PREV, R3_POS, R3_HEADING)
+    jump = abs(new_lat - prev_lat)
+    ref, _hold = limit_reference_slew(
+        R3_PREV, 0.0, R3_NEW, 10.0, R3_POS, R3_HEADING)
+    out_lat = near_lat(ref, R3_POS, R3_HEADING)
+    assert abs(out_lat - new_lat) <= jump + 1e-9
+
+
+def test_hold_that_still_helps_is_kept():
+    """V-30-2 / V-30-5: a real reference flip must still be held.
+
+    Recorded s28 r1 i=40: the previous reference read 0.398 m left, the
+    fresh paired read 1.458 m right, 1.0601 m apart.  Re-anchoring the
+    hold brings it to ~0.50 m left, i.e. 0.96 m from the new read - it
+    IMPROVES on the 1.06 m jump, so the hold must survive."""
+    prev = np.array([
+        [0.0, 0.0], [8.0, 0.40], [16.0, 0.80], [24.0, 1.20],
+    ])
+    new = np.array([
+        [0.0, -1.46], [8.0, -1.60], [16.0, -1.74], [24.0, -1.88],
+    ])
+    ref, hold = limit_reference_slew(prev, 0.0, new, 10.0, POS, HEADING)
+    assert hold == 10.0                      # still held
+    assert np.allclose(ref, prev)
+
+
+def test_healthy_reference_is_not_treated_as_a_jump():
+    """The r1 shape: the 20 m window reads -1.06 because the reference
+    bends, but its FIRST vertex sits under the car, so the 3 m near field
+    is ~0.  ``_ref()`` cannot express that (it is a constant-offset
+    straight line), so build the bending shape explicitly."""
+    along = np.array([0.0, 5.0, 10.0, 15.0, 20.0])
+    lat = np.array([0.0, -0.55, -1.06, -1.35, -1.50])
+    healthy = np.column_stack([along, lat])
+    base, hold = limit_reference_slew(None, 0.0, healthy, 10.0, POS, HEADING)
+    assert hold == 0.0
+    assert abs(near_lat(base, POS, HEADING, within_m=3.0)) < 1e-6
+    # ...while the wider window sees the bend, which is why it is not the
+    # anchoring criterion
+    assert near_lat(base, POS, HEADING) < -0.5
+
+
+def test_hold_is_the_invariant_never_worse_than_the_jump():
+    """V-30-3: whatever the branch returns, its lateral disagreement with
+    the new observation must not exceed the disagreement that triggered
+    the hold."""
+    prev_lat = near_lat(R3_PREV, R3_POS, R3_HEADING)
+    new_lat = near_lat(R3_NEW, R3_POS, R3_HEADING)
+    jump = abs(new_lat - prev_lat)
+    ref, _hold = limit_reference_slew(
+        R3_PREV, 0.0, R3_NEW, 10.0, R3_POS, R3_HEADING)
+    out_lat = near_lat(ref, R3_POS, R3_HEADING)
+    assert abs(out_lat - new_lat) <= jump + 1e-9
+
+
+def test_hold_that_still_helps_is_kept():
+    """A real reference flip must still be held (protection not weakened).
+
+    Recorded s28 r1 i=40: the previous reference read 0.398 m left, the
+    fresh paired read 1.458 m right, 1.0601 m apart.  Re-anchoring the
+    hold brings it to 0.498 m left - 0.96 m from the new read, i.e. it
+    IMPROVES on the 1.06 m jump, so the hold must survive."""
+    prev = np.array([
+        [0.0, 0.0], [8.0, 0.30], [16.0, 0.60], [24.0, 0.90],
+    ])
+    new = np.array([
+        [0.0, 1.46], [8.0, 1.60], [16.0, 1.74], [24.0, 1.88],
+    ])
+    ref, hold = limit_reference_slew(prev, 0.0, new, 10.0, POS, HEADING)
+    assert hold == 10.0                     # held
+    assert np.allclose(ref, prev)           # (already ahead of the ego)
+
+
+def test_release_criterion_does_not_fire_without_amplification():
+    """Guards the change itself: when the hold genuinely damps a jump it
+    must survive, so the release condition cannot be a constant False."""
+    prev = _ref(0.0)
+    new = _ref(-1.2)
+    ref, hold = limit_reference_slew(prev, 0.0, new, 10.0, POS, HEADING)
+    assert hold == 10.0 and np.allclose(ref, prev)
+
