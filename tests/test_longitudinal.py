@@ -310,3 +310,22 @@ def test_compose_leaves_the_lateral_term_infinite_when_unmeasured() -> None:
     terms = p.compose(plan_speed=7.0, radius_m=30.0)
     assert terms.lateral == float("inf")
     assert terms.digest()["lat"] is None
+
+
+def test_lateral_cap_fires_on_rate_alone_inside_the_deadband() -> None:
+    """A small but fast-moving error must still cap.
+
+    Isolation test for the rate term: ``err=0.20`` is well inside the
+    0.45 m deadband, so the MAGNITUDE term contributes nothing.  Only the
+    reference sliding at 3 m/s does.  Without this case a mutation that
+    dropped the rate term survived every other test, because those all had
+    a magnitude large enough to trigger on its own.
+    """
+    from beamng_autopilot.planning.longitudinal import (
+        LAT_ERR_DEADBAND_M, lateral_error_speed_cap)
+    assert 0.20 < LAT_ERR_DEADBAND_M
+    assert lateral_error_speed_cap(
+        0.20, lat_rate_mps=0.0, speed_mps=6.0) is None
+    cap = lateral_error_speed_cap(0.20, lat_rate_mps=3.0, speed_mps=6.0)
+    assert cap is not None
+    assert cap < 6.0
