@@ -850,3 +850,83 @@ def test_the_stage10_crawl_is_reproducible_from_the_cap() -> None:
         thr, brk = ctrl.update(1.0, 1.5, dt=0.25)
     assert thr < 0.01, f"target=1.0 v=1.5 应无油门，实得 {thr:.3f}"
     assert 0.05 < brk < 0.10, f"实测刹车 0.074..0.083，实得 {brk:.3f}"
+
+
+# --- stage 33: the lateral-error cap's drive-loop glue ---------------------
+
+def test_lat_err_cap_step_returns_no_cap_without_a_measurement():
+    """No ``ref_lat_m`` published -> an infinite cap, never a guess."""
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
+    meta = {}
+    cap = _lat_err_cap_step(meta, 100.0, 5.0, LongitudinalPlanner())
+    assert float(cap) == float("inf")
+    assert cap.who == "lat_err"
+    assert meta["lat_err_cap"] is None
+    assert meta["_lat_err_prev_m"] is None
+
+
+def test_lat_err_cap_step_caps_on_a_measured_departure():
+    """r1 i=15's reading: -1.408 m at 6.02 m/s must produce a real cap."""
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
+    meta = {"ref_lat_m": -1.408}
+    cap = _lat_err_cap_step(meta, 100.0, 6.02, LongitudinalPlanner())
+    assert float(cap) < 6.02
+    assert meta["lat_err_cap"] == round(float(cap), 3)
+    assert meta["_lat_err_prev_m"] == -1.408
+    assert meta["_lat_err_prev_t"] == 100.0
+
+
+def test_lat_err_cap_step_forms_the_rate_across_two_ticks():
+    """The second tick knows where the reference came from, so it caps harder."""
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
+    planner = LongitudinalPlanner()
+    meta = {"ref_lat_m": -0.2}
+    first = _lat_err_cap_step(meta, 100.0, 6.0, planner)
+    meta["ref_lat_m"] = -1.408
+    second = _lat_err_cap_step(meta, 100.5, 6.0, planner)
+    assert float(first) == float("inf"), "a healthy 0.2 m reading must not cap"
+    assert float(second) < 6.0
+
+
+def test_lat_err_cap_step_clears_the_rate_across_a_perception_gap():
+    """A stale pair must not fabricate a rate over a missing frame."""
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
+    planner = LongitudinalPlanner()
+    meta = {"ref_lat_m": -0.9}
+    _lat_err_cap_step(meta, 100.0, 5.0, planner)
+    del meta["ref_lat_m"]
+    cap = _lat_err_cap_step(meta, 100.5, 5.0, planner)
+    assert float(cap) == float("inf")
+    assert meta["_lat_err_prev_m"] is None
+    assert meta["_lat_err_prev_t"] is None
+    # and the NEXT measured frame starts a fresh pair rather than diffing
+    # against the pre-gap value
+    meta["ref_lat_m"] = -0.4
+    cap2 = _lat_err_cap_step(meta, 101.0, 5.0, planner)
+    assert float(cap2) == float("inf")
+
+
+def test_lat_err_cap_step_can_cap_on_rate_alone():
+    """Inside the deadband, a fast-sliding reference must still cap.
+
+    The earlier rate tests all moved far enough that the MAGNITUDE term
+    fired on its own, so a mutation dropping the rate survived.  Keep the
+    error small (0.20 m) and move it fast (0.20 m in 0.1 s = 2 m/s).
+    """
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import (
+        LAT_ERR_DEADBAND_M, LongitudinalPlanner)
+    assert 0.20 < LAT_ERR_DEADBAND_M
+    planner = LongitudinalPlanner()
+    meta = {"ref_lat_m": 0.0}
+    first = _lat_err_cap_step(meta, 100.0, 6.0, planner)
+    assert float(first) == float("inf")
+    meta["ref_lat_m"] = 0.20
+    second = _lat_err_cap_step(meta, 100.1, 6.0, planner)
+    assert float(second) < 6.0, (
+        "a 2 m/s lateral slide inside the deadband must still cap; without "
+        "it the rate term is doing no work at the drive-loop level")
