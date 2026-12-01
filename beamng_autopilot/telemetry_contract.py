@@ -114,6 +114,19 @@ LATERAL_FIELD_SPECS: dict[str, dict] = {
                 "rejects it (limit -0.2 m)",
         "none": "no measurable overlap between lane centre and route",
     },
+    "lat_err_cap": {
+        "reference": "the accepted lateral reference's own offset "
+                     "(ref_lat_m), never a planned candidate's deviation",
+        "frame": "speed cap",
+        "sign": "unsigned - it is a ceiling, not a direction",
+        "unit": "m/s",
+        "coverage": "frames where a lateral offset was measured this tick "
+                    "(the rate additionally needs the previous tick)",
+        "zero": "n/a - the cap is a speed",
+        "none": "no measurement, or the error is inside the 0.45 m "
+                "deadband; UNKNOWN means NO cap, never a guessed one "
+                "(stage 33)",
+    },
     "lane_dev_m": {
         "reference": "the accepted lateral reference (perception lane)",
         "frame": "magnitude - no side information",
