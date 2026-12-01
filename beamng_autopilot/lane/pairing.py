@@ -513,6 +513,76 @@ def _axis_candidates(cands: list[_LineCandidate], station_step: float,
     return axes
 
 
+def _polyline_arc_length(pts: np.ndarray) -> float:
+    """Total arc length of a 2-D polyline (0.0 for a degenerate one)."""
+    p = np.asarray(pts, dtype=float)
+    if p.ndim != 2 or p.shape[0] < 2:
+        return 0.0
+    return float(np.sum(np.linalg.norm(np.diff(p, axis=0), axis=1)))
+
+
+def _resample_polyline(pts: np.ndarray, step: float) -> np.ndarray:
+    """Resample a polyline at a uniform ARC-LENGTH step.
+
+    Vertex spacing in a detected marking is a property of the extractor,
+    not of the paint: a ``thin`` skeleton carries one vertex per 0.036 m
+    while a solid edge may carry one per 1.5 m.  Pairing two lines at
+    matching stations compares geometry, so both must first be expressed
+    on the same arc-length grid - otherwise a dense side's sub-pixel
+    wobble is promoted into a metre-scale apparent zigzag.
+
+    This is interpolation, not smoothing: a genuine bend is reproduced,
+    a per-vertex wobble is sampled away.  Duplicate points (zero-length
+    segments) are dropped first, since they would divide by a zero step
+    in the arc-length inversion.
+    """
+    p = np.asarray(pts, dtype=float)[:, :2]
+    if p.ndim != 2 or p.shape[0] < 2:
+        return p
+    keep = np.concatenate(
+        [[True], np.linalg.norm(np.diff(p, axis=0), axis=1) > 1e-9])
+    p = p[keep]
+    if len(p) < 2:
+        return p
+    seg = np.linalg.norm(np.diff(p, axis=0), axis=1)
+    total = float(np.sum(seg))
+    if total <= 0.0 or step <= 0.0:
+        return p
+    # Never explode the vertex count for a very long line, and never
+    # collapse a short one below the three stations the pairer needs.
+    n = int(min(400, max(3, round(total / float(step)) + 1)))
+    ticks = np.linspace(0.0, total, n)
+    arc = np.concatenate([[0.0], np.cumsum(seg)])
+    x = np.interp(ticks, arc, p[:, 0])
+    y = np.interp(ticks, arc, p[:, 1])
+    return np.column_stack([x, y])
+
+
+def _monotone_match(pts: np.ndarray, pos_along: np.ndarray) -> np.ndarray:
+    """Force a station-to-station match to advance along the line.
+
+    ``pts`` are the matched points and ``pos_along`` each match's
+    arc-length position on the other boundary.  A later reference station
+    matching an EARLIER point implies the matcher jumped to a different
+    branch of a noisy line; the fix is to hold the previous match until
+    the arc position genuinely passes it.
+
+    Each backward step is replaced by the previous point, so the output is
+    non-decreasing in ``pos_along`` and a genuinely monotone input is
+    returned unchanged.
+    """
+    p = np.asarray(pts, dtype=float)
+    if p.ndim != 2 or len(p) < 2:
+        return p
+    a = np.asarray(pos_along, dtype=float)
+    out = p.copy()
+    for k in range(1, len(out)):
+        if a[k] < a[k - 1]:
+            out[k] = out[k - 1]
+            a[k] = a[k - 1]
+    return out
+
+
 def _pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
                          pos: np.ndarray, fwd: np.ndarray,
                          station_step: float,
@@ -548,10 +618,32 @@ def _pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
     rw = np.asarray(r.world, dtype=float)[:, :2]
     if len(lw) < 2 or len(rw) < 2:
         return None
-    if len(lw) >= len(rw):
+    la = _polyline_arc_length(lw)
+    ra = _polyline_arc_length(rw)
+    if la <= 0.0 or ra <= 0.0:
+        return None
+    # Reference = the LONGER ARC.  Vertex COUNT used to decide this, and a
+    # thin skeleton (one vertex every 0.036 m) therefore beat a solid
+    # line twice its length: the short skeleton became the reference arc
+    # and the long painted edge got matched to it, inverting which side
+    # defines the stations (stage 31 U-31-3).
+    if la >= ra:
         ref, other, ref_is_left = lw, rw, True
     else:
         ref, other, ref_is_left = rw, lw, False
+    # Uniformly resample the REFERENCE only.  A skeleton's 0.036 m vertex
+    # spacing is finer than the segmentation noise, so without this the
+    # station grid would inherit that spacing and the matched polyline
+    # would carry a metre-scale zigzag the source line never had.  The
+    # ``other`` side deliberately keeps its ORIGINAL vertices: the match
+    # below is defined as the nearest point on that real polyline, and
+    # resampling it would only move the answer by an amount that depends
+    # on the resample phase.  The resample is an arc-length
+    # interpolation, not a smoothing filter: a real bend survives it
+    # (see tests/test_lane_pairing.py), a per-vertex wobble does not.
+    ref = _resample_polyline(ref, station_step)
+    if len(ref) < 2:
+        return None
     seg = np.linalg.norm(np.diff(ref, axis=0), axis=1)
     total = float(np.sum(seg))
     if total <= 0.0:
@@ -577,6 +669,14 @@ def _pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
     rows = np.arange(n)
     other_pts = proj[rows, bi]
     other_pos = oarc[bi] + t[rows, bi] * oseg[bi]
+    # Two boundaries of one lane are ordered along the road: as the
+    # reference station advances, its match on the other line must
+    # advance too.  An unconstrained argmin can walk BACKWARDS when two
+    # teeth of a noisy line are equally close, which is what turned the
+    # matched polyline into a sawtooth.  Enforce the order with a
+    # cumulative maximum on the matched arc position and re-point each
+    # station at the nearest vertex no earlier than its predecessor.
+    other_pts = _monotone_match(other_pts, other_pos)
     # Only stations whose nearest point really sits ON the other line
     # (inside its arc span) are a true two-sided read.
     keep = (other_pos >= 0.5) & (other_pos <= float(oarc[-1]) - 0.5)
