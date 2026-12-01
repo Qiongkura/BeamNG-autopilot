@@ -10,6 +10,9 @@ import numpy as np
 
 from .constants import (
     AXIS_MERGE_MAX_M,
+    LANE_BOUNDARY_JAG_MIN_DS_M,
+    LANE_BOUNDARY_JAG_WINDOW_M,
+    LANE_BOUNDARY_MAX_JAGGEDNESS,
     LANE_BOUNDARY_SPAN_M,
     LANE_EDGE_MAX_M,
     LANE_FAR_CENTER_PAIR_CONF_MAX,
@@ -277,6 +280,51 @@ def _merge_thin_fragments(markings, pos, fwd, left, need_span: float,
     return out
 
 
+def _boundary_jaggedness(proj: np.ndarray,
+                         window_m: float = LANE_BOUNDARY_JAG_WINDOW_M,
+                         min_ds_m: float = LANE_BOUNDARY_JAG_MIN_DS_M
+                         ) -> float | None:
+    """Median ``|dlat/ds|`` of a projected boundary beside the car.
+
+    Measures whether the boundary is a CONTINUOUS line in the car frame, or
+    a scatter of vertices that happen to be ordered along ``s``.  The stage
+    30 live runs exposed right boundaries whose lateral offset jumps 1.5-1.8
+    m between vertices 0.2-1.9 m apart; every existing gate passed them (the
+    length is fine, the endpoints are fine, and a one-line fit averages the
+    jitter away), and the pair midpoint - the published lane reference -
+    inherited the sawtooth.
+
+    A MEDIAN over segments at least ``min_ds_m`` long is deliberate: a max
+    would be dominated by a single 0.05 m segment, whose slope is really
+    sub-pixel quantisation divided by a tiny denominator.  Only the first
+    ``window_m`` of the line is measured because the far arc of a tight
+    bend legitimately sweeps sideways in the car frame and is not noise.
+
+    Returns ``None`` when there are too few usable segments to decide - the
+    caller must treat that as "not judged", never as "clean".
+    """
+    p = np.asarray(proj, dtype=float)
+    if p.ndim != 2 or p.shape[0] < 4 or p.shape[1] < 2:
+        return None
+    s = p[:, 0]
+    lat = p[:, 1]
+    order = np.argsort(s)
+    s = s[order]
+    lat = lat[order]
+    keep = s <= float(window_m)
+    s = s[keep]
+    lat = lat[keep]
+    if len(s) < 4:
+        return None
+    ds = np.diff(s)
+    dlat = np.diff(lat)
+    usable = ds >= float(min_ds_m)
+    if int(np.count_nonzero(usable)) < 2:
+        return None
+    slope = np.abs(dlat[usable]) / ds[usable]
+    return float(np.median(slope))
+
+
 def _collect_candidates(markings, pos: np.ndarray, fwd: np.ndarray,
                         min_span: float,
                         debug: dict | None = None) -> list[_LineCandidate]:
@@ -371,6 +419,25 @@ def _collect_candidates(markings, pos: np.ndarray, fwd: np.ndarray,
         if abs(side_lat) > LANE_EDGE_MAX_M:
             _drop(mk, "side", span=span, align=align, side=side_lat)
             continue
+        # A RIGHT boundary that is a scatter of vertices rather than a
+        # continuous line must not reach the pairer OR the single-side
+        # mirror tail: the mirror re-selects from the same candidate list,
+        # so dropping it here is the only place that closes both paths
+        # (stage 31; see LANE_BOUNDARY_MAX_JAGGEDNESS for the calibration).
+        # Gated on the right only - on the measured bad frames the LEFT
+        # boundary is the smooth one (0.053 vs 0.219 median), so a
+        # symmetric gate would keep the broken side and drop the good one.
+        if side_lat < 0.0:
+            _jag = _boundary_jaggedness(proj)
+            if _jag is not None and _jag > LANE_BOUNDARY_MAX_JAGGEDNESS:
+                _drop(mk, "jagged", span=span, align=align, side=side_lat)
+                if debug is not None:
+                    # a list, not a scalar: one frame can carry several bad
+                    # right fragments and the last-wins scalar recorded only
+                    # one of them.
+                    debug.setdefault("jagged_right_m", []).append(
+                        round(float(_jag), 3))
+                continue
         cand_color = str(getattr(mk, "color", "") or "")
         # A low-confidence short dashed white candidate exactly at the
         # ego's near centre is often the yellow centre paint after the

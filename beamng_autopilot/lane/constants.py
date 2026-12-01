@@ -98,6 +98,41 @@ LANE_FUSION_PAIRED_HOLD_FRAMES = 4
 LANE_FUSION_HOLD_NONE_FRAMES = int(
     os.environ.get("BEAMNG_LANE_HOLD_NONE_FRAMES", "4"))
 MARKING_ALIGNMENT_MIN = 0.65
+# --- boundary longitudinal continuity (stage 31) ---------------------------
+# A paired lane is only as good as its WORST boundary.  The 2026-11-30/12-01
+# stage-30 live runs exposed a right boundary that is not a continuous line:
+# its car-frame lateral offset jumps 1.5-1.8 m between vertices 0.2-1.9 m
+# apart, while the left boundary beside it is smooth.  The pair still passed
+# every existing gate (a 1.5-6.5 m width, a long span, and a one-line fit
+# that cannot see vertex-to-vertex jitter), so its midpoint - the published
+# lane reference - inherited the sawtooth and sat 0.95 m left of where the
+# healthy single-side read put it.  The controller chased it and the car
+# stopped.
+#
+# Measured over the three s30 runs (158 telemetry frames; the independent
+# quality label is ref_lat, and only frames whose probe carried a real right
+# boundary are counted):
+#
+#   group                    side   n    p50    p90    max
+#   healthy |ref_lat|<=0.25   R      6  0.135  0.182  0.223
+#   bad     ref_lat<=-0.8     R     23  0.773  2.112  2.113
+#   healthy |ref_lat|<=0.25   L      4  0.219  0.234  0.239
+#   bad     ref_lat<=-0.8     L     20  0.053  0.123  0.141
+#
+# The metric is the MEDIAN of |dlat/ds| over segments at least
+# LANE_BOUNDARY_JAG_MIN_DS_M long, measured only within
+# LANE_BOUNDARY_JAG_WINDOW_M of the ego.  A median (not a max) keeps pixel
+# quantisation on unevenly spaced vertices from dominating; the ds floor
+# stops a 0.05 m segment from dividing a sub-pixel wobble into a huge slope;
+# the 12 m window keeps the far arc of a tight bend - which legitimately
+# sweeps sideways in the car frame - out of the statistic.
+#
+# Only the RIGHT boundary is gated.  The left boundary reads LOWER on the
+# bad frames (0.053 vs 0.219), so a symmetric gate would reject exactly the
+# healthy side and keep the broken one.
+LANE_BOUNDARY_MAX_JAGGEDNESS = 0.45
+LANE_BOUNDARY_JAG_WINDOW_M = 12.0
+LANE_BOUNDARY_JAG_MIN_DS_M = 0.25
 LIDAR_MAX_DIST_M = 24.0
 LIDAR_STATION_M = 1.5
 LIDAR_MAX_LAT_M = 6.0
