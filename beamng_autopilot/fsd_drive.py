@@ -310,6 +310,68 @@ REF_STABILITY_LIMITED_STEER = 0.15
 HEADING_DEV_FULL_DEG = 40.0
 HEADING_DEV_CAP_MPS = 5.0
 HEADING_DEV_FLOOR_MPS = 1.5
+
+
+def _lat_err_from_meta(meta, prev_err_m, now_s, prev_t_s, speed_mps):
+    """The lateral measurement the lateral-error speed cap consumes.
+
+    Reads ONLY what perception published this tick: the accepted
+    reference's own lateral offset (``ref_lat_m``).  The stated deviation
+    of a PLANNED candidate (``lane_dev_m``) is deliberately not used - it
+    describes where a path sits, not where the car sits, and the cap exists
+    to bound the car's recovery from the lane centre.
+
+    The rate is a finite difference against the previous measured value,
+    so it needs two consecutive frames.  Anything missing returns ``None``
+    for that field, which ``lateral_error_speed_cap`` treats as
+    UNRESTRICTING: no measurement means no cap, never a guessed one.
+    """
+    if not isinstance(meta, dict):
+        return None
+    try:
+        err = meta.get("ref_lat_m")
+        err = None if err is None else float(err)
+    except (TypeError, ValueError):
+        return None
+    if err is None:
+        return None
+    rate = None
+    if prev_err_m is not None and prev_t_s is not None:
+        dt = float(now_s) - float(prev_t_s)
+        if 1e-3 < dt < 5.0:
+            rate = (err - float(prev_err_m)) / dt
+    from beamng_autopilot.planning.longitudinal import LatErr
+    return LatErr(err_m=err, rate_mps=rate, speed_mps=speed_mps)
+
+
+def _lat_err_cap_step(meta, now_s, speed_mps, planner):
+    """One tick of the lateral-error cap; returns a ``_SpeedCap`` for min().
+
+    State lives in ``meta`` (``_lat_err_prev_m`` / ``_lat_err_prev_t``)
+    rather than in the drive loop's locals: the loop is this file's longest
+    function and the debt gate forbids growing it, and the previous
+    measurement is telemetry anyway.  When the measurement drops out both
+    are cleared, so a rate is never formed across a perception gap.
+    """
+    prev_m = meta.get("_lat_err_prev_m") if isinstance(meta, dict) else None
+    prev_t = meta.get("_lat_err_prev_t") if isinstance(meta, dict) else None
+    lat = _lat_err_from_meta(meta, prev_m, now_s, prev_t, speed_mps)
+    if lat is None:
+        if isinstance(meta, dict):
+            meta["lat_err_cap"] = None
+            meta["_lat_err_prev_m"] = None
+            meta["_lat_err_prev_t"] = None
+        return _SpeedCap(float("inf"), "lat_err")
+    terms = planner.compose(plan_speed=float(speed_mps), lat=lat)
+    cap = float(terms.lateral)
+    if isinstance(meta, dict):
+        meta["lat_err_cap"] = (None if not math.isfinite(cap)
+                               else round(cap, 3))
+        meta["_lat_err_prev_m"] = lat.err_m
+        meta["_lat_err_prev_t"] = now_s
+    return _SpeedCap(cap, "lat_err")
+
+
 # Off-road recovery is PERCEPTION ONLY.  ``_perception_off_road_m``
 # measures how far the ego BODY sticks out past a boundary the vision /
 # LiDAR chain detected this tick.  The old map guard (nav centreline +
@@ -4406,8 +4468,8 @@ class FSDriveSession:
                     PLAN_UP_RATE_MPS2 * dt))
                 plan_sm = float(plan_sm + _dplan)
                 plan_speed = plan_sm
-                target = min(_SpeedCap(verd.target_speed, "monitor"), _SpeedCap(plan_speed, "plan"),
-                             _SpeedCap(float(args.speed), "args_speed"), _SpeedCap(dqn_cap, "dqn"))
+                target = min(_SpeedCap(verd.target_speed, "monitor"), _SpeedCap(plan_speed, "plan"), _SpeedCap(float(args.speed), "args_speed"),
+                             _SpeedCap(dqn_cap, "dqn"), _lat_err_cap_step(out.meta, now_t, v, long_planner))
                 if mode_policy is not None                         and np.isfinite(mode_policy.max_speed_mps):
                     # D5: CONTROLLED_STOP caps to zero, RECOVERY creeps
                     target = min(target, _SpeedCap(float(mode_policy.max_speed_mps), "mode_policy"))
@@ -5795,6 +5857,10 @@ class FSDriveSession:
             "pair_width_m": out.meta.get("pair_width_m"),
             "pair_span_m": out.meta.get("pair_span_m"),
             "pair_conf": out.meta.get("pair_conf"),
+            # Stage 33: the lateral-error speed cap actually applied this
+            # tick (None = unmeasured / inside the deadband), so "why did the
+            # car slow before the bend" is answerable from the log.
+            "lat_err_cap": out.meta.get("lat_err_cap"),
             "pair_paired": out.meta.get("pair_paired"),
             "pair_sources": out.meta.get("pair_sources"),
             "lane_marks_n": out.meta.get("lane_marks_n"),
