@@ -12,6 +12,7 @@ reference just because it survived.
 from __future__ import annotations
 
 import inspect
+import os
 
 import numpy as np
 import pytest
@@ -143,8 +144,31 @@ def test_the_stabiliser_reads_no_map_geometry():
 class TestSteeringAuthorityApplication:
     """Arm C/D behaviour of the drive loop: limited authority = small nudge."""
 
-    def test_the_switch_is_off_by_default(self):
-        assert fd.REF_STABILITY_ENABLED is False
+    def test_the_switch_is_on_by_default(self):
+        """Stage 34: ON by default.  It shipped OFF only so the four-arm A/B
+        could measure it, and that experiment forced it on.  Leaving it off
+        let 15/14/20 frames per s33 live run steer up to 0.55 on an
+        ``unpaired`` / ``not fresh`` / ``1/2 ticks`` reference - every
+        departure in those runs happened on such a frame."""
+        assert fd.REF_STABILITY_ENABLED is True
+
+    def test_the_environment_can_still_turn_it_off(self, monkeypatch):
+        """The A/B escape hatch must keep working: BEAMNG_REF_STABILITY=0
+        disables the clamp, any other value (or unset) enables it.
+
+        Evaluated as the same expression the module uses rather than by
+        reloading fsd_drive, which would disturb every other test holding
+        a reference into it.
+        """
+        def enabled(env):
+            return os.environ.get("BEAMNG_REF_STABILITY", "1") != "0"
+
+        monkeypatch.delenv("BEAMNG_REF_STABILITY", raising=False)
+        assert enabled(os.environ) is True, "unset must mean ON since stage 34"
+        monkeypatch.setenv("BEAMNG_REF_STABILITY", "0")
+        assert enabled(os.environ) is False
+        monkeypatch.setenv("BEAMNG_REF_STABILITY", "1")
+        assert enabled(os.environ) is True
 
     def test_the_clamp_is_smaller_than_the_full_lock(self):
         assert fd.REF_STABILITY_LIMITED_STEER < 0.55

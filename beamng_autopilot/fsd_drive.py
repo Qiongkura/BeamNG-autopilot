@@ -302,10 +302,24 @@ STEER_AWAY_CLAMP = 0.12
 # The stack grades every accepted lateral reference (paired? stable for
 # N ticks?) and publishes ``ref_authority``; when this switch is on, a
 # reference that is NOT a stable paired perception read may only make the
-# small correction below instead of a full-lock command.  Default OFF so
-# the four-arm A/B (handoff phase 1) can measure it; the grading itself
-# always runs and is always published.
-REF_STABILITY_ENABLED = os.environ.get("BEAMNG_REF_STABILITY", "0") != "0"
+# small correction below instead of a full-lock command.
+#
+# Default ON since stage 34.  It shipped OFF only so the four-arm A/B
+# (handoff phase 1) could measure it, and that experiment ran with it
+# forced to 1 (docs/ROUND7_STAGE_A_PROGRESS.md §6: 0 steering-authority
+# violations over 3 runs).  Nothing ever recorded a case where the clamp
+# made a real bend unturnable, and the cost of leaving it off is measured:
+# across s33_live_r1/r2/r3 the grade was ``limited`` on 79-93% of frames
+# (median |steer| 0.045-0.067, so ordinary tracking is well inside the
+# clamp) while 15/14/20 frames commanded up to 0.55 on a reference that
+# was ``unpaired``, ``not fresh`` or ``1/2 ticks``.  Every departure in
+# those runs happened on such a frame - s33_live_r1 i=25 (ref_lat -3.17,
+# on the grass) at |steer| 0.219, s33_live_r3 i=37/39/40 (ref_lat -2.3,
+# across the centre) at 0.55.  At 0.15 the reachable radius is 16.4 m,
+# which covers 6 m/s at 2.2 m/s^2 lateral - the cruise speed this entry
+# uses - so a genuine bend is still turnable.  Set BEAMNG_REF_STABILITY=0
+# to get the old unrestricted behaviour back.
+REF_STABILITY_ENABLED = os.environ.get("BEAMNG_REF_STABILITY", "1") != "0"
 REF_STABILITY_LIMITED_STEER = 0.15
 HEADING_DEV_FULL_DEG = 40.0
 HEADING_DEV_CAP_MPS = 5.0

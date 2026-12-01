@@ -422,8 +422,11 @@ def test_full_authority_is_not_clamped(monkeypatch, tmp_path):
 
 def test_without_the_switch_the_authority_is_only_recorded(
         monkeypatch, tmp_path):
-    """Default OFF: the grading is published, the wheel is untouched."""
-    assert fd.REF_STABILITY_ENABLED is False
+    """With the switch forced OFF the grading is published, the wheel is
+    untouched.  Since stage 34 the default is ON, so the switch has to be
+    disabled explicitly here - that is exactly the A/B escape hatch this
+    test protects."""
+    monkeypatch.setattr(fd, "REF_STABILITY_ENABLED", False)
     frames, _ = drive(monkeypatch, tmp_path, caps=(6.0,), lateral=1.2,
                       ref_authority="limited")
     frame = frames[0]
