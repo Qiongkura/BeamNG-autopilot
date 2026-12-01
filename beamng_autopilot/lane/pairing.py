@@ -521,6 +521,110 @@ def _polyline_arc_length(pts: np.ndarray) -> float:
     return float(np.sum(np.linalg.norm(np.diff(p, axis=0), axis=1)))
 
 
+#: A vertex further than this multiple of the median neighbour gap from
+#: every other vertex is a stray detection glued onto the marking, not a
+#: point of the paint.  Live evidence 2026-12-01 (s34_live_r2 i=13): one
+#: such point sat 3.46 m from the chain while every real vertex was within
+#: 1.71 m of its neighbour, and it alone made the published ``lane_left``
+#: non-monotonic along travel.
+STRAY_VERTEX_GAP_RATIO = 3.0
+#: Floor for the stray test so a tightly-sampled skeleton (thin lines
+#: arrive one vertex per 0.036 m) cannot turn ordinary 1.5 m spacing into
+#: a "stray".
+STRAY_VERTEX_MIN_GAP_M = 2.0
+
+
+def _drop_stray_vertices(pts: np.ndarray) -> np.ndarray:
+    """Remove vertices that belong to no part of the painted line.
+
+    A marking's ``world`` polyline is the union of everything a detector
+    called "this line", and occasionally that includes one reply glued on
+    from a neighbouring feature.  A single stray vertex is not harmless:
+    the caller measures the line's ARC LENGTH, so a point 3.5 m off to the
+    side adds 7 m of phantom length, and the nearest-neighbour reordering
+    then connects it to whichever end is closest - which is what made
+    ``boundary_lateral`` see a backwards segment and flip the sign of an
+    in-lane corner (T16_STAGE35_R2_OFFROAD_AUDIT_20261201 §2).
+
+    The test is a neighbour-gap test, not a distance-from-the-fit test:
+    a real line that curves hard still has each vertex close to the next.
+    Threshold is ``max(STRAY_VERTEX_MIN_GAP_M,
+    STRAY_VERTEX_GAP_RATIO * median_gap)``.
+
+    Returns the kept points, original order preserved.  Fewer than three
+    points, or no gap structure at all, is returned untouched - this must
+    never be the reason a short marking disappears.
+    """
+    p = np.asarray(pts, dtype=float)[:, :2]
+    if len(p) < 3:
+        return p
+    d = np.linalg.norm(p[:, None, :] - p[None, :, :], axis=2)
+    np.fill_diagonal(d, np.inf)
+    nearest = d.min(axis=1)
+    gaps = nearest[np.isfinite(nearest) & (nearest > 0.0)]
+    if len(gaps) < 2:
+        return p
+    limit = max(STRAY_VERTEX_MIN_GAP_M,
+                STRAY_VERTEX_GAP_RATIO * float(np.median(gaps)))
+    keep = nearest <= limit
+    # Never let this turn a marking into a stub: dropping MORE than half
+    # the vertices means the "stray" reading is wrong (e.g. two fragments
+    # of one line sampled far apart), so leave the input alone.
+    if int(np.count_nonzero(keep)) < 2 or np.count_nonzero(keep) * 2 < len(p):
+        return p
+    return p[keep]
+
+
+def _order_as_chains(lw: np.ndarray, rw: np.ndarray):
+    """Order both boundary polylines monotonically along their own axis.
+
+    Why not ``order_chain_points``: that helper is a greedy nearest-
+    neighbour walk started at the vertex closest to the ego.  When the ego
+    sits beside the MIDDLE of the paint, the walk reaches the near end
+    first, then has to come back past its own start to reach the far end -
+    leaving one step as long as the whole chain.  Measured on a 10-vertex
+    straight chain: a hint in the middle produced a 5.4 m step on a 0.9 m
+    grid.  It is the right tool for gluing fragments in image order, not
+    for metring a published boundary.
+
+    This orders by projection on the polyline's OWN principal axis.  A
+    painted line is a curve, not a cloud, so its principal axis is the
+    direction along the paint, and projection on it increases
+    monotonically vertex by vertex for both a straight edge and a gentle
+    bend.  No start point is involved, so the ego's position cannot flip
+    the result.
+
+    Ordering is a pure permutation: it never drops a vertex (that is
+    ``_drop_stray_vertices``' job, run before this one) and it never moves
+    one.  Which END comes first is irrelevant downstream - the pairer
+    matches by nearest point and ``_resample_polyline`` is
+    direction-agnostic.
+    """
+    out = []
+    for pts in (lw, rw):
+        p = np.asarray(pts, dtype=float)[:, :2]
+        if len(p) < 3:
+            out.append(p)
+            continue
+        centred = p - p.mean(axis=0)
+        # Principal axis of the point set; sign is arbitrary, which is
+        # fine (see docstring) but the sort must use it consistently.
+        evals, evecs = np.linalg.eigh(centred.T @ centred)
+        axis = evecs[:, int(np.argmax(evals))]
+        ordered = p[np.argsort(centred @ axis)]
+        out.append(ordered)
+    # ``eigh`` fixes each axis' SIGN independently, so the two boundaries
+    # can come out walking in opposite directions.  Downstream matches
+    # stations along the reference against arc positions on the other
+    # line and requires them to advance together, so put the second chain
+    # the same way round as the first.
+    a, b = out
+    if len(a) >= 2 and len(b) >= 2:
+        if float((b[-1] - b[0]) @ (a[-1] - a[0])) < 0.0:
+            b = b[::-1]
+    return a, b
+
+
 def _resample_polyline(pts: np.ndarray, step: float) -> np.ndarray:
     """Resample a polyline at a uniform ARC-LENGTH step.
 
@@ -614,10 +718,21 @@ def _pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
     axis built from the two edges of one straddled line); callers fall
     back to the car-frame reconstruction for those.
     """
-    lw = np.asarray(l.world, dtype=float)[:, :2]
-    rw = np.asarray(r.world, dtype=float)[:, :2]
+    lw = _drop_stray_vertices(np.asarray(l.world, dtype=float))
+    rw = _drop_stray_vertices(np.asarray(r.world, dtype=float))
     if len(lw) < 2 or len(rw) < 2:
         return None
+    # Walk each boundary as ONE chain before anything measures its arc
+    # length.  A marking's world points arrive in detector order, which is
+    # not order along the paint: the fragments of a chain are concatenated
+    # (`vision/segmentation.py` `merge_close_candidates`) and the point set
+    # keeps that arbitrary sequence.  Concatenating them left consecutive
+    # vertices metres apart in an order that ran BACKWARDS along travel,
+    # so ``_resample_polyline`` walked the same 3 m twice and the pairing
+    # inherited a fold.  Reusing ``order_chain_points`` (nearest-neighbour
+    # walk, already the chain builder in ``vision/lanes.py``) costs no
+    # vertex and makes the arc length the real one.
+    lw, rw = _order_as_chains(lw, rw)
     la = _polyline_arc_length(lw)
     ra = _polyline_arc_length(rw)
     if la <= 0.0 or ra <= 0.0:

@@ -10,6 +10,8 @@ import pytest
 from beamng_autopilot.lane import pair_lane_markings
 from beamng_autopilot.vision.lanes import LaneMarking
 from beamng_autopilot.lane.pairing import (
+    _drop_stray_vertices,
+    _order_as_chains,
     _pair_perspective_valid,
     _pair_world_geometry,
 )
@@ -611,3 +613,156 @@ def test_resample_keeps_a_real_bend_and_drops_vertex_wobble():
     sign_changes = int(np.sum(np.diff(np.sign(smooth[:, 1])) != 0))
     raw_changes = int(np.sum(np.diff(np.sign(wobble[:, 1])) != 0))
     assert sign_changes < raw_changes
+
+
+# --- stray-vertex removal + chain ordering (stage 35) ---------------------
+# Live evidence 2026-12-01: s34_live_r2 i=13 published a `lane_left` whose
+# points ran BACKWARDS along travel for 3.59 m, which made the car (stopped,
+# 0.002 m of motion) read as 0.291 m off its lane.  Cause: one vertex glued
+# on from a neighbouring feature, 3.46 m from the chain while every real
+# vertex sat within 1.71 m of its neighbour.
+
+
+def test_a_vertex_far_from_every_other_point_is_dropped():
+    """The stray in s34_live_r2 i=13: one point 3.46 m off the chain."""
+    chain = np.array([[-182.739, 921.939], [-182.603, 921.832],
+                      [-183.260, 921.922], [-186.818, 921.709],
+                      [-186.714, 921.686], [-187.370, 921.780]])
+    stray = np.array([[-179.147, 921.963]])          # 3.46 m from the chain
+    pts = np.vstack([chain[:1], stray, chain[1:]])   # detector order
+    out = _drop_stray_vertices(pts)
+    assert len(out) == len(chain), (
+        f"stray vertex survived: kept {len(out)} of {len(pts)}")
+    assert not np.any(np.all(np.isclose(out, stray), axis=1)), \
+        "the stray point is still in the chain"
+
+
+def test_tightly_sampled_line_keeps_every_vertex():
+    """A thin skeleton arrives one vertex per 0.036 m - nothing is stray."""
+    xs = np.arange(0.0, 3.0, 0.036)
+    pts = np.column_stack([xs, np.zeros_like(xs)])
+    out = _drop_stray_vertices(pts)
+    assert len(out) == len(pts), (
+        "a densely sampled straight line lost vertices")
+
+
+def test_a_hard_bend_is_not_mistaken_for_a_stray():
+    """A real bend keeps every vertex close to its neighbour."""
+    theta = np.linspace(0.0, 1.2, 30)
+    pts = np.column_stack([6.0 * np.sin(theta), 6.0 - 6.0 * np.cos(theta)])
+    out = _drop_stray_vertices(pts)
+    assert len(out) == len(pts), "a 69-degree bend lost vertices"
+
+
+def test_removal_never_strips_more_than_half_the_points():
+    """Two far-apart fragments of one line must not be read as strays."""
+    a = np.array([[0.0, 0.0], [0.1, 0.0], [0.2, 0.0]])
+    b = np.array([[9.0, 0.0], [9.1, 0.0], [9.2, 0.0]])
+    pts = np.vstack([a, b])
+    out = _drop_stray_vertices(pts)
+    assert len(out) == len(pts), (
+        "both fragments were treated as strays; the guard did not fire")
+
+
+def test_chain_ordering_makes_a_reversed_polyline_walk_forward():
+    """Detector order can run backwards; the chain must not.
+
+    Reproduces the -3.59 m step: points 0 and 1 were swapped relative to
+    the paint, so the polyline walked out and came back, doubling its arc
+    length (17.6 m measured against an 8.2 m span).
+    """
+    forward = np.column_stack([np.arange(10, dtype=float) * 0.9,
+                               np.zeros(10)])
+    # The live shape: the polyline walked to the FAR end first, came back,
+    # then continued.  That is what turned an 8.2 m span into 17.6 m of
+    # arc - three points of the near end appear after the far end.
+    scrambled = np.concatenate([forward[7:], forward[:7]])
+    arc_raw = float(np.sum(np.linalg.norm(np.diff(scrambled, axis=0), axis=1)))
+    arc_ok = float(np.sum(np.linalg.norm(np.diff(forward, axis=0), axis=1)))
+    assert arc_raw > arc_ok * 1.3, (
+        f"fixture does not reproduce the fold: {arc_raw:.2f} vs {arc_ok:.2f}")
+
+    left, _right = _order_as_chains(scrambled, forward)
+    steps = np.linalg.norm(np.diff(left, axis=0), axis=1)
+    # A chain ordered along the paint has uniform spacing; a fold shows up
+    # as one step several times the median.
+    assert steps.max() < 3.0 * np.median(steps), (
+        f"ordering left a folded step: max {steps.max():.2f} m "
+        f"vs median {np.median(steps):.2f} m")
+
+
+def test_the_real_in_lane_frame_reads_zero_after_the_fix():
+    """End-to-end on the recorded geometry: 0.291 m -> 0.0, and a real
+    crossing stays a real crossing.
+
+    Coordinates are quoted from ``logs/stage16/s34_live_r2`` frame 13
+    (``geometry_probe``): the car was stationary at (-174.971, 922.912)
+    facing 3.0285 rad, and its front-left corner at (-177.259, 922.266)
+    was 0.30 m INSIDE the left paint.  The recorded ``lane_left`` made
+    ``boundary_lateral`` report +0.291 because its first segment ran
+    backwards.
+    """
+    import math
+
+    from beamng_autopilot.vehicle_body import (boundary_lateral,
+                                              footprint_corners)
+
+    lane_left = np.array([[-182.739, 921.939], [-179.147, 921.963],
+                          [-182.603, 921.832], [-183.260, 921.922],
+                          [-186.818, 921.709], [-186.714, 921.686],
+                          [-187.370, 921.780], [-190.619, 919.846],
+                          [-190.824, 921.539], [-190.928, 921.576]])
+    car = np.array([-174.971, 922.912])
+    heading = 3.0285
+    fwd = np.array([math.cos(heading), math.sin(heading)])
+
+    def worst(poly):
+        out = 0.0
+        for c in footprint_corners(car, heading):
+            lat, cov = boundary_lateral(float(c[0]), float(c[1]), poly, fwd)
+            if cov and lat > out:
+                out = float(lat)
+        return out
+
+    # The defect: an in-lane car reads as 0.291 m outside the left paint.
+    assert worst(lane_left) > 0.25, (
+        "this fixture no longer reproduces the recorded false crossing")
+
+    fixed, _ = _order_as_chains(_drop_stray_vertices(lane_left), lane_left)
+    assert worst(fixed) < 1e-6, (
+        f"after ordering the in-lane corner still reads {worst(fixed):.3f} m")
+
+
+def test_a_real_crossing_is_not_removed_by_the_fix():
+    """Counter-example: s32_live_r1 i=16 must stay a crossing.
+
+    That frame's ``lane_left`` has three vertices, no stray, and the car's
+    front-left corner really is 0.135 m over the paint.  Removing strays
+    or reordering must not touch it - otherwise the fix would be loosening
+    a safety gate.
+    """
+    import math
+
+    from beamng_autopilot.vehicle_body import (boundary_lateral,
+                                              footprint_corners)
+
+    lane_left = np.array([[-189.735, 921.662], [-192.621, 921.197],
+                          [-195.542, 921.274]])
+    car = np.array([-189.522, 922.695])
+    heading = -2.8791
+    fwd = np.array([math.cos(heading), math.sin(heading)])
+
+    def worst(poly):
+        out = 0.0
+        for c in footprint_corners(car, heading):
+            lat, cov = boundary_lateral(float(c[0]), float(c[1]), poly, fwd)
+            if cov and lat > out:
+                out = float(lat)
+        return out
+
+    before = worst(lane_left)
+    fixed, _ = _order_as_chains(_drop_stray_vertices(lane_left), lane_left)
+    after = worst(fixed)
+    assert before > 0.05, f"fixture is not a crossing any more ({before:.3f})"
+    assert after == pytest.approx(before, abs=1e-9), (
+        f"the fix changed a real crossing: {before:.3f} -> {after:.3f}")
