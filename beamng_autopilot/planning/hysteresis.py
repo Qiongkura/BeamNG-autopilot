@@ -51,12 +51,33 @@ REASON_FIRST = "first_choice"
 REASON_GONE = "previous_infeasible"
 REASON_EMERGENCY = "emergency"
 REASON_DWELL = "min_dwell"
+REASON_DWELL_ESCAPE = "dwell_extreme_deviation"
 REASON_DEGRADED = "previous_degraded"
 REASON_IMPROVED = "cost_improved"
 REASON_MARGIN = "cost_margin"
 
 _SWITCH_REASONS = (REASON_FIRST, REASON_GONE, REASON_EMERGENCY,
-                   REASON_DEGRADED, REASON_IMPROVED)
+                   REASON_DWELL_ESCAPE, REASON_DEGRADED, REASON_IMPROVED)
+
+# A ``min_dwell`` hold exists to stop the planner flapping between
+# near-equal candidates - never to pin one that is metrically far from
+# the lane the constraints just approved.  Stage 31 live run r2 frame 18
+# held a candidate whose lane deviation was 2.86 m (best bearing 56
+# degrees off the lane bearing) for a full dwell tick while SIX better
+# candidates were already feasible; the car kept accelerating along it and
+# left the lane.  A hold is abandoned when BOTH of these hold:
+#
+#   * the held candidate's lane deviation is at least
+#     HYSTERESIS_ESCAPE_MIN_DEV_M, and
+#   * the best admissible candidate is better by at least
+#     HYSTERESIS_ESCAPE_IMPROVE_M.
+#
+# The deviation bar is well outside normal intra-lane motion (a healthy
+# reference reads |ref_lat| <= 0.25 m), and the improvement bar is larger
+# than the ordinary cost margin so a merely-tidy alternative cannot
+# override the dwell.
+HYSTERESIS_ESCAPE_MIN_DEV_M = 1.5
+HYSTERESIS_ESCAPE_IMPROVE_M = 0.5
 
 
 def candidate_key(candidate) -> tuple:
@@ -110,6 +131,89 @@ class HysteresisState:
         }
 
 
+def _lane_dev(candidate) -> float | None:
+    """Metres this candidate sits from the lane centre, if it was scored.
+
+    ``Constraints.score`` writes ``lane_dev_m`` while it evaluates a
+    candidate; a candidate built outside that path (a hold path, a unit
+    test stub) has no such key and must be treated as "unknown", never as
+    "well centred".
+    """
+    meta = getattr(candidate, "meta", None)
+    if not isinstance(meta, dict):
+        return None
+    value = meta.get("lane_dev_m")
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _decide(prev, entries, best_cost: float, now_s: float,
+            min_dwell_s: float, cost_margin: float, degrade_ratio: float,
+            state) -> tuple[str, tuple | None]:
+    """Which rule wins this tick, and the entry it selects (if not ``prev``).
+
+    Split out of :meth:`CandidateHysteresis.choose` so the rule ladder is
+    one readable list instead of being tangled with the state update.
+    ``prev`` is ``None`` when the previously chosen candidate is no longer
+    admissible.  The second return value is only meaningful for
+    ``REASON_DWELL_ESCAPE``.
+    """
+    if state.key is None:
+        return REASON_FIRST, None
+    if prev is None:
+        return REASON_GONE, None
+    holding = (state.chosen_at is not None
+               and now_s - state.chosen_at < min_dwell_s)
+    if holding:
+        # A dwell hold is a decision rule, not a safety rule: it may not
+        # pin a candidate that sits metres from the lane when a much
+        # better-centred one is already admissible THIS tick (U-31-4).
+        escaped, entry = _dwell_escape(prev[1], entries)
+        return (REASON_DWELL_ESCAPE if escaped else REASON_DWELL), entry
+    if float(prev[0]) > state.cost * degrade_ratio + cost_margin:
+        return REASON_DEGRADED, None
+    if float(best_cost) < float(prev[0]) - cost_margin:
+        return REASON_IMPROVED, None
+    return REASON_MARGIN, None
+
+
+def _dwell_escape(prev, entries) -> tuple[bool, object | None]:
+    """Whether a ``min_dwell`` hold should be abandoned, and for which entry.
+
+    See ``HYSTERESIS_ESCAPE_MIN_DEV_M``: a hold may only stand while the
+    candidate it protects is roughly where the lane says the car belongs.
+    Both the deviation and the improvement must clear their bars, and an
+    unknown deviation never escapes (it is not evidence of a bad hold).
+
+    The replacement is the admissible entry CLOSEST to the lane centre,
+    not merely the cheapest one: cost already weights collision and
+    progress, so the cheapest path can still be the one sitting furthest
+    from the lane - which is the whole failure this rule exists for.  The
+    chosen entry keeps its own cost, so the planner still drives the path
+    it evaluated.
+    """
+    prev_dev = _lane_dev(prev)
+    if prev_dev is None or prev_dev < HYSTERESIS_ESCAPE_MIN_DEV_M:
+        return False, None
+    best_entry = None
+    best_dev = prev_dev - HYSTERESIS_ESCAPE_IMPROVE_M
+    for cost, cand in entries:
+        if candidate_key(cand) == candidate_key(prev):
+            continue
+        dev = _lane_dev(cand)
+        if dev is None or dev > best_dev:
+            continue
+        best_dev = dev
+        best_entry = (float(cost), cand)
+    if best_entry is None:
+        return False, None
+    return True, best_entry
+
+
 @dataclass
 class CandidateHysteresis:
     """Keep the current candidate unless a rule says otherwise."""
@@ -138,26 +242,18 @@ class CandidateHysteresis:
                     prev = (float(cost), cand)
                     break
 
-        reason = None
-        if self.state.key is None:
-            reason = REASON_FIRST
-        elif prev is None:
-            reason = REASON_GONE
-        elif emergency:
-            reason = REASON_EMERGENCY
-        elif (self.state.chosen_at is not None
-              and now_s - self.state.chosen_at < self.min_dwell_s):
-            reason = REASON_DWELL
-        elif (float(prev[0]) > self.state.cost * self.degrade_ratio
-              + self.cost_margin):
-            reason = REASON_DEGRADED
-        elif float(best_cost) < float(prev[0]) - self.cost_margin:
-            reason = REASON_IMPROVED
-        else:
-            reason = REASON_MARGIN
+        reason, escape = _decide(prev, entries, best_cost, now_s,
+                                 self.min_dwell_s, self.cost_margin,
+                                 self.degrade_ratio, self.state)
+        if emergency and reason not in (REASON_FIRST, REASON_GONE):
+            # A caller-declared immediate hazard outranks every hold.
+            reason, escape = REASON_EMERGENCY, None
 
         if reason in _SWITCH_REASONS:
-            cost, cand = float(best_cost), best
+            if reason == REASON_DWELL_ESCAPE and escape is not None:
+                cost, cand = escape
+            else:
+                cost, cand = float(best_cost), best
             if self.state.chosen_at is not None:
                 self.state.last_switch_age_s = max(
                     0.0, float(now_s) - float(self.state.chosen_at))

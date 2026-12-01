@@ -183,3 +183,68 @@ def test_selector_holds_and_then_switches() -> None:
     assert meta["hysteresis"]["reason"] == REASON_IMPROVED
     assert meta["hysteresis"]["switch"] == 1
     assert meta["cost"] == pytest.approx(1.0)
+
+
+# --- U-31-4: a dwell hold may not pin an extreme candidate ---------------
+#
+# Stage 31 live run r2 frame 18: six candidates were feasible, the held
+# one sat 2.86 m from the lane centre (best bearing 56 deg off the lane
+# bearing), and ``min_dwell`` kept it for the full tick.  The car kept
+# accelerating along it and left the lane.  The hold is a decision rule,
+# not a safety rule.
+
+def test_dwell_releases_when_the_held_candidate_is_far_from_the_lane():
+    from beamng_autopilot.planning.hysteresis import REASON_DWELL_ESCAPE
+
+    h = CandidateHysteresis(min_dwell_s=5.0, cost_margin=0.1)
+    far = _cand("arc", steer=-0.25, lane_dev_m=2.86)
+    near = _cand("arc", steer=-0.10, lane_dev_m=0.30)
+    # Choose the deviated candidate, then offer a well-centred one on the
+    # very next tick while the dwell window is still open.
+    h.choose([(1.0, far)], now_s=0.0)
+    cost, picked, info = h.choose([(1.0, far), (1.05, near)], now_s=0.2)
+    assert info["reason"] == REASON_DWELL_ESCAPE
+    assert picked is near
+    assert info["switch"] == 1
+
+
+def test_dwell_still_holds_when_the_alternative_is_only_tidier():
+    """A small improvement is exactly what the dwell exists to reject."""
+    h = CandidateHysteresis(min_dwell_s=5.0, cost_margin=0.1)
+    prev = _cand("arc", steer=-0.25, lane_dev_m=1.8)
+    alt = _cand("arc", steer=-0.20, lane_dev_m=1.6)   # 0.2 m better
+    h.choose([(1.0, prev)], now_s=0.0)
+    cost, picked, info = h.choose([(1.0, prev), (1.02, alt)], now_s=0.2)
+    assert info["reason"] == REASON_DWELL
+    assert picked is prev
+
+
+def test_dwell_still_holds_a_well_centred_candidate():
+    h = CandidateHysteresis(min_dwell_s=5.0, cost_margin=0.1)
+    prev = _cand("arc", steer=-0.05, lane_dev_m=0.20)
+    alt = _cand("arc", steer=0.0, lane_dev_m=0.05)
+    h.choose([(1.0, prev)], now_s=0.0)
+    cost, picked, info = h.choose([(1.0, prev), (1.01, alt)], now_s=0.2)
+    assert info["reason"] == REASON_DWELL
+    assert picked is prev
+
+
+def test_unknown_deviation_never_escapes_the_dwell():
+    """A candidate the scorer never measured must not be assumed bad."""
+    h = CandidateHysteresis(min_dwell_s=5.0, cost_margin=0.1)
+    prev = _cand("arc", steer=-0.25)                  # no lane_dev_m
+    alt = _cand("arc", steer=-0.20, lane_dev_m=0.10)
+    h.choose([(1.0, prev)], now_s=0.0)
+    cost, picked, info = h.choose([(1.0, prev), (1.02, alt)], now_s=0.2)
+    assert info["reason"] == REASON_DWELL
+    assert picked is prev
+
+
+def test_dwell_escape_does_not_reach_across_the_dwell_window():
+    """Once the window has elapsed the ordinary cost rules take over."""
+    h = CandidateHysteresis(min_dwell_s=0.5, cost_margin=0.1)
+    prev = _cand("arc", steer=-0.25, lane_dev_m=2.86)
+    alt = _cand("arc", steer=-0.10, lane_dev_m=0.30)
+    h.choose([(1.0, prev)], now_s=0.0)
+    cost, picked, info = h.choose([(1.0, prev), (1.05, alt)], now_s=1.0)
+    assert info["reason"] != "min_dwell"

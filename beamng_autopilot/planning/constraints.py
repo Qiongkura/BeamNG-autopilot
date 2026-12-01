@@ -327,7 +327,7 @@ class Constraints:
             align = cost_lane_align(scene, path)
             if align > self.lane_dev_max_m:   # tally, no 1e9 (verdict stays)
                 self._count_reject('lane_dev'); feasible = False
-            cost += self.w_lane_align * align
+            _publish_lane_dev(candidate, align); cost += self.w_lane_align * align
         cost += self.w_progress * self._shortfall(path)
         return cost, feasible
 
@@ -712,6 +712,24 @@ def _scene_boundaries(scene: Scene):
             left = getattr(envelope, "left", None)
             right = getattr(envelope, "right", None)
     return left, right
+
+
+def _publish_lane_dev(candidate, align: float) -> None:
+    """Record how far this candidate sits from the lane centre.
+
+    ``Constraints.score`` already computes the deviation to price it; the
+    value is republished on the candidate so the hysteresis layer can tell
+    a hold that is merely "not yet re-scored" from one pinning an extreme
+    candidate the lane gate would rather not drive (stage 31 U-31-4: a
+    ``min_dwell`` hold kept a 2.86 m deviated candidate for a full tick
+    while six better ones were already feasible, and the car kept
+    accelerating along it).
+
+    A candidate without a ``meta`` dict (a bare stub) is left alone.
+    """
+    meta = getattr(candidate, "meta", None)
+    if isinstance(meta, dict):
+        meta["lane_dev_m"] = float(align)
 
 
 def _has_lane_reference(scene: Scene) -> bool:
