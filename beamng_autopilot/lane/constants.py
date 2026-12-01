@@ -87,6 +87,26 @@ LANE_VISION_MIRROR_CENTER_MAX_M = 1.0
 LANE_VISION_RIGHT_MIRROR_CENTER_MAX_M = 1.75
 LANE_VISION_RIGHT_MIRROR_CONF_MAX = 0.45
 LANE_FAR_MIRROR_CONF_MAX = 0.42
+# --- trusted thin single edge (stage 33) ------------------------------------
+# A ``thin`` skeleton is usually the outline of a dark pavement patch, not
+# paint, which is why the fusion single-edge branch whitelists only
+# ``solid``/``dashed``.  A LONG and CONFIDENT thin line is the exception: on
+# s32 live run r2 a 39.9 m thin line at confidence 0.64 sat beside the car
+# for 38 consecutive frames while fusion picked an unpaired LiDAR corridor
+# instead, and strict reference selection - which WOULD have accepted that
+# thin edge - never saw it because the fused frame carried no ``vision``
+# source.  The car was published as perception-unavailable for 38 frames
+# with a real painted boundary in view.
+#
+# The bars are deliberately set above "any thin frame" and below the
+# measured r2 shape (span 39.9 m, conf 0.64), so a short or marginal
+# skeleton still loses to the LiDAR corridor as before.  The 2026-09-11
+# measurement that put a single-edge right mirror's lateral-correct share
+# at ~11% was taken over TOWN frames, where the visible line starts a
+# median 3.76 m ahead and spans a few metres - exactly what these floors
+# keep rejecting.
+LANE_THIN_TRUST_MIN_SPAN_M = 10.0
+LANE_THIN_TRUST_MIN_CONF = 0.45
 LANE_FAR_CENTER_PAIR_CONF_MAX = 0.52
 LANE_FAR_CENTER_PAIR_MIN_WIDTH_M = 4.5
 LANE_FAR_START_MAX_M = 22.0

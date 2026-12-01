@@ -217,3 +217,218 @@ def test_fusion_reuses_the_tracking_helpers_instead_of_copies():
                  "_weighted_median", "_median_abs_diff"):
         assert getattr(fusion, name) is getattr(tracking, name), (
             f"{name} 在 fusion 里又是一份复制品")
+
+
+# --- stage 33: a LONG, CONFIDENT ``thin`` single edge may win fusion -------
+#
+# Measured on s32 live run r2 (docs/T16_STAGE33_AUDIT_STEP1_20261201.md §1.3):
+# 38 consecutive frames carried a thin right line, span 39.9 m, confidence
+# 0.64, with an unpaired LiDAR corridor beside it.  Fusion picked the LiDAR
+# frame, strict reference selection refuses a frame with no ``vision``
+# source, and the car was published as perception-unavailable for 38 frames
+# with a real painted boundary in view.
+
+def _thin_single(span_m=39.9, confidence=0.64, side="right",
+                 start_m=3.6, lat=2.2):
+    """A one-sided painted line of ``thin`` kind, in ego-relative metres.
+
+    Built the way ``_single_mirror_frame`` builds one: the measured edge on
+    one side, the other side inferred at the lane width (so the centre is
+    offset by half a lane), confidence/span carried as measured.  The edge
+    is DENSE (0.5 m vertices, like the real thin skeleton that measured
+    ``near_n=80``) so the near-field reading exists; a coarse polyline
+    would put fewer than two vertices inside the 6 m near band and the
+    measurability check would (correctly) refuse it.
+    """
+    from beamng_autopilot.lane.pairing import LaneFrame
+    n = max(6, int(round(span_m / 0.5)) + 1)
+    xs = np.linspace(start_m, start_m + span_m, n)
+    if side == "right":
+        edge = np.column_stack([xs, np.full(n, -lat)])
+        centre = np.column_stack([xs, np.full(n, -lat + 1.75)])
+        left, right = None, edge
+        left_kind, right_kind = None, "thin"
+    else:
+        edge = np.column_stack([xs, np.full(n, lat)])
+        centre = np.column_stack([xs, np.full(n, lat - 1.75)])
+        left, right = edge, None
+        left_kind, right_kind = "thin", None
+    return LaneFrame(center=centre, left=left, right=right, width=3.5,
+                     confidence=confidence, span_m=span_m,
+                     sources=("vision",), paired=False,
+                     left_kind=left_kind, right_kind=right_kind,
+                     inferred=True)
+
+
+def _unpaired_lidar(span_m=9.0, confidence=0.485):
+    from beamng_autopilot.lane.pairing import LaneFrame
+    n = 8
+    xs = np.linspace(1.5, 1.5 + span_m, n)
+    left = np.column_stack([xs, np.full(n, 4.5)])
+    right = np.column_stack([xs, np.full(n, -4.5)])
+    centre = np.column_stack([xs, np.zeros(n)])
+    return LaneFrame(center=centre, left=left, right=right, width=9.0,
+                     confidence=confidence, span_m=span_m,
+                     sources=("lidar", "right"), paired=False)
+
+
+def _unpaired_lidar_real(wall_m=4.5):
+    """The measured r2 LiDAR corridor: span 9.0 m, a lane-wide read.
+
+    ``lane_frame_usable`` rejects anything wider than ``LANE_WIDTH_MAX_M``
+    (6.5 m), so the corridor's longitudinal SPAN is 9 m while its WIDTH
+    stays a lane - that is the shape the live frames carried
+    (``pair_span_m=9.0``, ``pair_width_m=3.5``).  The physical walls sit
+    ``wall_m`` out on each side (the r2 telemetry measured
+    ``cls_wall_d=4.88``), i.e. well outside the painted line, which is the
+    relation ``_vision_edge_inside_lidar`` checks.
+    """
+    from beamng_autopilot.lane.pairing import LaneFrame
+    n = 8
+    xs = np.linspace(1.5, 10.5, n)
+    left = np.column_stack([xs, np.full(n, wall_m)])
+    right = np.column_stack([xs, np.full(n, -wall_m)])
+    centre = np.column_stack([xs, np.zeros(n)])
+    return LaneFrame(center=centre, left=left, right=right, width=3.5,
+                     confidence=0.485, span_m=9.0,
+                     sources=("lidar", "right"), paired=False)
+
+
+def test_long_confident_thin_beats_an_unpaired_lidar_corridor():
+    """The r2 shape: thin/39.9 m/0.64 must be chosen over unpaired LiDAR."""
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    thin = _thin_single()
+    lidar = _unpaired_lidar_real()
+    out = choose_sensor_lane(thin, lidar, pos, 0.0, state={})
+    assert out is not None
+    assert tuple(out.sources) == ("vision",), (
+        "a 39.9 m thin line at conf 0.64 lost to an unpaired LiDAR corridor; "
+        "strict reference selection will refuse that frame and the car will "
+        "be published as perception-unavailable")
+
+
+def test_short_thin_still_loses_to_the_lidar_corridor():
+    """span 4.0 m is the short-skeleton regime the 2026-09-11 trial rejected."""
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    thin = _thin_single(span_m=4.0, confidence=0.64)
+    lidar = _unpaired_lidar_real()
+    out = choose_sensor_lane(thin, lidar, pos, 0.0, state={})
+    assert out is not None
+    assert "lidar" in tuple(out.sources)
+
+
+def test_low_confidence_thin_still_loses_to_the_lidar_corridor():
+    """r3's shape: conf 0.29 is below LANE_MIN_CONF and must stay refused."""
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    thin = _thin_single(confidence=0.29)
+    lidar = _unpaired_lidar_real()
+    out = choose_sensor_lane(thin, lidar, pos, 0.0, state={})
+    assert out is not None
+    assert "lidar" in tuple(out.sources)
+
+
+def test_thin_outside_the_lidar_wall_does_not_win():
+    """A marking outside the physical wall is a far-road line, not ours."""
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    # Right edge at -5.5 m sits OUTSIDE the LiDAR right wall at -4.5 m.
+    thin = _thin_single(lat=5.5)
+    lidar = _unpaired_lidar_real()
+    out = choose_sensor_lane(thin, lidar, pos, 0.0, state={})
+    assert out is not None
+    assert "lidar" in tuple(out.sources)
+
+
+def test_paired_lidar_is_never_overridden_by_a_single_thin_edge():
+    """A two-sided physical corridor outranks one thin painted line."""
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    thin = _thin_single()
+    n = 8
+    xs = np.linspace(1.5, 10.5, n)
+    from beamng_autopilot.lane.pairing import LaneFrame
+    lidar = LaneFrame(
+        center=np.column_stack([xs, np.zeros(n)]),
+        left=np.column_stack([xs, np.full(n, 1.75)]),
+        right=np.column_stack([xs, np.full(n, -1.75)]),
+        width=3.5, confidence=0.6, span_m=9.0,
+        sources=("lidar",), paired=True)
+    out = choose_sensor_lane(thin, lidar, pos, 0.0, state={})
+    assert out is not None
+    assert tuple(out.sources) == ("lidar",)
+
+
+def test_solid_single_edge_keeps_its_existing_branch():
+    """Adding the thin branch must not reorder solid/dashed handling."""
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    thin = _thin_single()
+    thin.left_kind = "solid"
+    thin.right_kind = "thin"
+    lidar = _unpaired_lidar_real()
+    out = choose_sensor_lane(thin, lidar, pos, 0.0, state={})
+    assert out is not None
+    assert tuple(out.sources) == ("vision",)
+
+
+def test_thin_between_the_usable_and_trust_floors_still_loses():
+    """conf 0.38 clears LANE_MIN_CONF (0.30) but not the thin trust floor.
+
+    This is the gap a mutation exposed: with the confidence floor removed,
+    every test still passed because they only used 0.29 (below
+    ``LANE_MIN_CONF``, so ``vision_ok`` already refused it) and 0.64
+    (comfortably above).  The band in between is exactly where the extra
+    floor does its work.
+    """
+    from beamng_autopilot.lane.constants import LANE_MIN_CONF
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    assert LANE_MIN_CONF < 0.38 < 0.45
+    pos = np.array([0.0, 0.0])
+    thin = _thin_single(confidence=0.38)
+    lidar = _unpaired_lidar_real()
+    out = choose_sensor_lane(thin, lidar, pos, 0.0, state={})
+    assert out is not None
+    assert "lidar" in tuple(out.sources), (
+        "a thin line at conf 0.38 cleared LANE_MIN_CONF but must still lose "
+        "to the LiDAR corridor: the trust floor is a separate bar")
+
+
+def test_thin_that_starts_beyond_the_near_band_does_not_win():
+    """A line invisible in the near field is not evidence of THIS lane.
+
+    ``_vision_edge_inside_lidar`` passes when it cannot read the edge at
+    all, so without the explicit measurability check a thin line starting
+    20 m ahead would win on no near-field evidence.
+    """
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    thin = _thin_single(start_m=20.0)
+    lidar = _unpaired_lidar_real()
+    out = choose_sensor_lane(thin, lidar, pos, 0.0, state={})
+    assert out is not None
+    assert "lidar" in tuple(out.sources)
+
+
+def test_paired_lidar_still_wins_when_the_thin_edge_is_inside_its_wall():
+    """A two-sided corridor outranks one thin line even when it is inside.
+
+    The earlier version of this test used a paired LiDAR frame that was
+    accepted by the ``fused`` branch first, so removing the explicit
+    paired-LiDAR guard here changed nothing - a mutation survived.
+    """
+    from beamng_autopilot.lane.fusion import _trusted_thin_single
+    pos = np.array([0.0, 0.0])
+    thin = _thin_single()
+    n = 8
+    xs = np.linspace(1.5, 10.5, n)
+    from beamng_autopilot.lane.pairing import LaneFrame
+    lidar = LaneFrame(
+        center=np.column_stack([xs, np.zeros(n)]),
+        left=np.column_stack([xs, np.full(n, 4.5)]),
+        right=np.column_stack([xs, np.full(n, -4.5)]),
+        width=3.5, confidence=0.6, span_m=9.0,
+        sources=("lidar",), paired=True)
+    assert _trusted_thin_single(thin, lidar, True, pos, 0.0, None) is False

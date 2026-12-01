@@ -22,6 +22,8 @@ from .constants import (
     LANE_PAIR_OVERLAP_M,
     LANE_RIDING_LINE_MAX_M,
     LANE_SINGLE_NEAR_REQUIRE_M,
+    LANE_THIN_TRUST_MIN_CONF,
+    LANE_THIN_TRUST_MIN_SPAN_M,
     LANE_WIDTH_MIN_M,
     TRACK_STATION_M,
 )
@@ -30,8 +32,7 @@ from .tracking import (
     lane_frame_usable,
     _frame_near_lat,
     _boundary_near_lat,
-    _mirror_near_ok,
-    _mirror_right_ok,
+    _mirror_near_ok,    _mirror_right_ok,
     _fusion_center_unstable,
     # 2026-10-20：这 5 个 helper 曾是 tracking.py 的逐字复制（AST 比对确认
     # 函数体完全相同）。同一模块里两份实现，改一份忘一份就会让"融合"和
@@ -143,6 +144,79 @@ def _vision_edge_inside_lidar(vision_frame: LaneFrame | None,
             return False
     return True
 
+
+
+def _trusted_thin_single(vision_frame: LaneFrame | None,
+                         lidar_frame: LaneFrame | None,
+                         vision_ok: bool, pos, heading: float,
+                         fwd=None) -> bool:
+    """Whether a LONG, CONFIDENT ``thin`` single edge may win fusion.
+
+    ``thin`` is the skeleton of a painted line that segmentation resolved
+    to one-pixel width: geometrically a real marking, but undistinguishable
+    from the outline of a dark pavement patch on a SHORT or MARGINAL read.
+    The plain single-edge branch therefore only whitelists ``solid`` and
+    ``dashed``, and a thin frame falls through to ``lidar_ok`` - which is
+    the wrong authority when the thin line is demonstrably a road marking
+    (AGENTS.md「驾驶约束」: 标线 >> 路面边界 = 护墙 = 围栏).
+
+    Every condition here is about the thin frame's OWN evidence, never
+    about relaxing a downstream gate:
+
+    * ``vision_ok`` and not paired - it must already have cleared
+      ``lane_frame_usable`` at ``LANE_MIN_CONF``;
+    * carries a real ``thin`` kind on one side (``solid``/``dashed`` are
+      handled by the existing branch);
+    * ``span_m >= LANE_THIN_TRUST_MIN_SPAN_M`` and
+      ``confidence >= LANE_THIN_TRUST_MIN_CONF`` - both above the "short
+      skeleton" regime the 2026-09-11 town measurement found worthless;
+    * the LiDAR frame is absent or itself unpaired, so this never overrides
+      a two-sided physical corridor;
+    * the painted edge stays inside the same-side LiDAR wall when one
+      exists (``_vision_edge_inside_lidar``) - a line OUTSIDE the wall is a
+      far-road marking or a projection artefact.
+
+    Runs r1 (no vision frame) and r3 (conf 0.29, ``vision_ok`` False) fail
+    the first two conditions and keep their existing fail-closed behaviour,
+    which the stage-33 audit verified is correct.
+    """
+    if not vision_ok or vision_frame is None:
+        return False
+    if bool(getattr(vision_frame, "paired", False)):
+        return False
+    if "vision" not in tuple(getattr(vision_frame, "sources", ()) or ()):
+        return False
+    kinds = (getattr(vision_frame, "left_kind", None),
+             getattr(vision_frame, "right_kind", None))
+    if "thin" not in kinds:
+        return False
+    # solid/dashed already have their own branch below; taking them here
+    # too would silently change the order those frames are evaluated in.
+    if "solid" in kinds or "dashed" in kinds:
+        return False
+    if float(getattr(vision_frame, "span_m", 0.0) or 0.0) < \
+            LANE_THIN_TRUST_MIN_SPAN_M:
+        return False
+    if float(getattr(vision_frame, "confidence", 0.0) or 0.0) < \
+            LANE_THIN_TRUST_MIN_CONF:
+        return False
+    if lidar_frame is not None and bool(
+            getattr(lidar_frame, "paired", False)):
+        return False
+    # The painted edge must be MEASURABLE in the near field, not merely
+    # "not proven to be outside": ``_vision_edge_inside_lidar`` passes when
+    # ``_boundary_near_lat`` cannot read the edge at all (``v is None``),
+    # which is correct for its original callers (a far-only line still
+    # loses the right-mirror branch) but would let a thin line that starts
+    # beyond the near band win here on no evidence.  Stage 33 measured
+    # ``near_n=80`` on the r2 frames, so requiring a reading costs nothing
+    # on the case this branch exists for.
+    edge = (vision_frame.right if vision_frame.right is not None
+            else vision_frame.left)
+    if edge is not None and _boundary_near_lat(edge, pos, heading, fwd) is None:
+        return False
+    return _vision_edge_inside_lidar(
+        vision_frame, lidar_frame, pos, heading, fwd)
 
 
 def _pair_vision_lidar_edges(vision_frame: LaneFrame,
@@ -288,6 +362,85 @@ def _pair_vision_lidar_edges(vision_frame: LaneFrame,
 
 
 
+def _select_lane_source(vision_frame, lidar_frame, vision_ok: bool,
+                        lidar_ok: bool, pos, heading: float, fwd,
+                        last_frame=None) -> "LaneFrame | None":
+    """Pick this tick's lane source, strongest evidence first (no state).
+
+    Split out of :func:`choose_sensor_lane` so the SOURCE ORDER and the
+    anti-flicker hold state machine are two readable things instead of one
+    190-line block.  Nothing here reads or writes ``state``; the caller
+    owns the hold.
+
+    Order:
+
+    1. a two-sided vision pair;
+    2. a vision+LiDAR fusion that pairs paint with an opposite wall;
+    3. a single vision edge clear enough to mirror;
+    4. a LONG, CONFIDENT ``thin`` single edge (stage 33);
+    5. a strong single ``solid``/``dashed`` edge;
+    6. the LiDAR corridor;
+    7. nothing.
+    """
+    fused = None
+    if (vision_frame is not None and lidar_frame is not None
+            and pos is not None and not vision_frame.paired):
+        fused = _pair_vision_lidar_edges(
+            vision_frame, lidar_frame, pos, heading, fwd)
+    if vision_ok and vision_frame.paired:
+        return vision_frame
+    if fused is not None:
+        return fused
+    if (vision_ok
+            and (vision_frame.left is not None
+                 or vision_frame.right is not None)
+            and _mirror_near_ok(vision_frame, pos, heading, fwd)
+            and _vision_mirror_keeps_reference(
+                vision_frame, lidar_frame, last_frame, pos, heading, fwd)
+            and (vision_frame.right is None
+                 or (_mirror_right_ok(vision_frame, pos, heading, fwd)
+                     and _vision_edge_inside_lidar(
+                         vision_frame, lidar_frame, pos, heading, fwd)))):
+        # As long as a painted lane line is visible it is the primary
+        # boundary.  LiDAR only fills the missing opposite side; it must
+        # never override a real marking just because the laser corridor
+        # is also usable.
+        return vision_frame
+    if _trusted_thin_single(vision_frame, lidar_frame, vision_ok,
+                            pos, heading, fwd):
+        # Stage 33: a LONG, CONFIDENT ``thin`` edge is a real marking, and
+        # it must beat an unpaired LiDAR corridor.  The branch below only
+        # whitelists ``solid``/``dashed``, so a thin frame used to fall
+        # through to the LiDAR frame - which strict reference selection
+        # refuses (``_trusted_single_paint`` needs ``"vision"`` in
+        # sources), publishing perception-unavailable while a 39.9 m
+        # painted line at confidence 0.64 was in view.  Measured on s32
+        # live run r2: 38 consecutive frames, all of that shape.
+        #
+        # No existing gate is relaxed: ``LANE_RIGHT_MIRROR_NEAR_M`` (3.0 m,
+        # reverting an 8.0 m trial measured 2026-09-11) and
+        # ``LANE_MIN_CONF`` are untouched.  Only WHICH source wins when a
+        # long thin line and an unpaired LiDAR wall are both on offer
+        # changes - the painted line is the authority (AGENTS.md:
+        # 标线 >> 路面边界).
+        return vision_frame
+    if (vision_ok
+            and not vision_frame.paired
+            and "vision" in tuple(vision_frame.sources)
+            and float(vision_frame.confidence) >= 0.35
+            and (vision_frame.left_kind in ("solid", "dashed")
+                 or vision_frame.right_kind in ("solid", "dashed"))
+            and (lidar_frame is None
+                 or not bool(getattr(lidar_frame, "paired", False)))):
+        # A strong single painted edge is a valid strict perception fallback.
+        # Prefer it over an unpaired LiDAR wall/corridor: the latter has no
+        # lane identity and would be rejected by strict reference selection.
+        return vision_frame
+    if lidar_ok:
+        return lidar_frame
+    return None
+
+
 def choose_sensor_lane(vision_frame: LaneFrame | None,
                        lidar_frame: LaneFrame | None,
                        pos=None, heading: float = 0.0,
@@ -314,48 +467,10 @@ def choose_sensor_lane(vision_frame: LaneFrame | None,
     """
     vision_ok = lane_frame_usable(vision_frame, LANE_MIN_CONF)
     lidar_ok = lane_frame_usable(lidar_frame, 0.35)
-    fused = None
-    if (vision_frame is not None and lidar_frame is not None
-            and pos is not None and not vision_frame.paired):
-        fused = _pair_vision_lidar_edges(
-            vision_frame, lidar_frame, pos, heading, fwd)
-    if vision_ok and vision_frame.paired:
-        chosen = vision_frame
-    elif fused is not None:
-        chosen = fused
-    elif (vision_ok
-            and (vision_frame.left is not None
-                 or vision_frame.right is not None)
-            and _mirror_near_ok(vision_frame, pos, heading, fwd)
-            and _vision_mirror_keeps_reference(
-                vision_frame, lidar_frame,
-                state.get("last") if state is not None else None,
-                pos, heading, fwd)
-            and (vision_frame.right is None
-                 or (_mirror_right_ok(vision_frame, pos, heading, fwd)
-                     and _vision_edge_inside_lidar(
-                         vision_frame, lidar_frame, pos, heading, fwd)))):
-        # As long as a painted lane line is visible it is the primary
-        # boundary.  LiDAR only fills the missing opposite side; it must
-        # never override a real marking just because the laser corridor
-        # is also usable.
-        chosen = vision_frame
-    elif (vision_ok
-            and not vision_frame.paired
-            and "vision" in tuple(vision_frame.sources)
-            and float(vision_frame.confidence) >= 0.35
-            and (vision_frame.left_kind in ("solid", "dashed")
-                 or vision_frame.right_kind in ("solid", "dashed"))
-            and (lidar_frame is None
-                 or not bool(getattr(lidar_frame, "paired", False)))):
-        # A strong single painted edge is a valid strict perception fallback.
-        # Prefer it over an unpaired LiDAR wall/corridor: the latter has no
-        # lane identity and would be rejected by strict reference selection.
-        chosen = vision_frame
-    elif lidar_ok:
-        chosen = lidar_frame
-    else:
-        chosen = None
+    chosen = _select_lane_source(
+        vision_frame, lidar_frame, vision_ok, lidar_ok,
+        pos, heading, fwd,
+        last_frame=(state.get("last") if state is not None else None))
     if state is None:
         return chosen
     src = tuple(chosen.sources) if chosen is not None else None
