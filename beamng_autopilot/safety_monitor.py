@@ -834,6 +834,42 @@ def _planned_crossing_cap(min_risk_speed: float,
     return min(limit, ego)
 
 
+def _fresh_perception(lane_ref_src, stale_sensor: bool,
+                      stale_planner: bool) -> bool:
+    """A sensor-derived lane reference observed this tick, nothing stale.
+
+    The "positive, sensor-derived" predicate shared by the lane-boundary
+    recovery exception, the stationary-recentre creep and the planned-
+    crossing creep floor.  Stated once so the three cannot drift: a map
+    reference or a stale frame must never authorise motion here, and
+    ``_planned_crossing_cap``'s ``allow_creep`` is exactly this flag.
+    """
+    return bool(lane_ref_src == REF_SENSOR
+                and not stale_sensor and not stale_planner)
+
+
+def _stationary_recentre_applies(body_now_cross: bool, body_cross,
+                                 ego_speed_mps, fresh: bool) -> bool:
+    """The bounded stationary-recentre exception's full precondition.
+
+    A stationary car whose CURRENT body is inside the lane, whose planned
+    sweep crosses only at ``STATIONARY_RECENTRE_MIN_CLEAR_M`` or more
+    ahead, on a fresh sensor reference, may creep.  A current crossing, a
+    closer crossing, a non-perception reference or stale sensors all keep
+    the original hard stop, and the moment ``ego_speed_mps`` passes
+    ``STATIONARY_RECENTRE_MAX_SPEED_MPS`` the exception stops applying -
+    so it can never be used to drive through a crossing.
+    """
+    ego = 0.0 if ego_speed_mps is None else float(ego_speed_mps)
+    return bool(
+        STATIONARY_RECENTRE
+        and not body_now_cross
+        and body_cross > 0.0
+        and float(body_cross) >= STATIONARY_RECENTRE_MIN_CLEAR_M
+        and ego <= STATIONARY_RECENTRE_MAX_SPEED_MPS
+        and fresh)
+
+
 class SafetyMonitor:
     """Evaluate one planning tick; arbitrate speed / stop decision."""
 
@@ -1502,9 +1538,9 @@ class SafetyMonitor:
         # Keep the existing positive, sensor-derived convergence exception;
         # neither stale evidence nor a soft road/obstacle cap can authorize it.
         v.rules_evaluated.append("lane_boundary_recovery")
+        fresh = _fresh_perception(lane_ref_src, stale_sensor, stale_planner)
         recovery = bool(
-            body_now_cross and lane_ref_src == REF_SENSOR
-            and not stale_sensor and not stale_planner
+            body_now_cross and fresh
             and body_lane_cross_recovery(
                 scene, path,
                 half_len=HALF_LENGTH_M + BODY_CROSS_MARGIN_M,
@@ -1516,31 +1552,16 @@ class SafetyMonitor:
         far_crossing = bool(not body_now_cross and
                             body_cross >= config.FSD_PLANNED_CROSS_HARD_M)
         v.rules_evaluated.append("stationary_recentre")
-        _ego_speed = (0.0 if ego_speed_mps is None else float(ego_speed_mps))
-        stationary_recentre = bool(
-            STATIONARY_RECENTRE
-            and not body_now_cross
-            and body_cross > 0.0
-            and float(body_cross) >= STATIONARY_RECENTRE_MIN_CLEAR_M
-            and _ego_speed <= STATIONARY_RECENTRE_MAX_SPEED_MPS
-            and lane_ref_src == REF_SENSOR
-            and not stale_sensor and not stale_planner)
-        # Both booleans are decided BEFORE either cap runs, so the
-        # arbitration cannot depend on which branch happened to execute
-        # first.  It used to: ``far_crossing`` capped to ``min(4.0, ego)``
-        # and ``stationary_recentre`` then took ``min(that, 1.0)``, so the
-        # designed 1.0 m/s creep was eaten by a 0.012 m/s verdict and a
-        # further-away crossing (2.5 m) was allowed to move while a
-        # nearer-but-still-far one (5.0 m) was not - inverted monotonicity.
+        stationary_recentre = _stationary_recentre_applies(
+            body_now_cross, body_cross, ego_speed_mps, fresh)
+        # Both booleans are decided BEFORE either cap runs: arbitration must
+        # not depend on which branch executed first.  ``far_crossing`` used
+        # to cap to ``min(4.0, ego)`` and eat the designed creep, inverting
+        # monotonicity (a 2.5 m crossing moved, a 5.0 m one sat at zero).
         if far_crossing and not stationary_recentre:
-            # A fresh perception reference is the only thing that may lift
-            # the ceiling off the current speed: the creep exists to reach
-            # a crossing point the car can still see, and stale/perception-
-            # less frames must stay fail-closed at ``min(4.0, ego)``.
-            creep_ok = bool(lane_ref_src == REF_SENSOR
-                            and not stale_sensor and not stale_planner)
-            self._cap_verdict(v, _planned_crossing_cap(
-                self.min_risk_speed, ego_speed_mps, allow_creep=creep_ok),
+            self._cap_verdict(
+                v, _planned_crossing_cap(self.min_risk_speed, ego_speed_mps,
+                                         allow_creep=fresh),
                 "planned boundary crossing ahead")
         if stationary_recentre:
             self._cap_verdict(v, self.min_risk_speed * 0.5,
