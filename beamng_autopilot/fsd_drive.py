@@ -6472,11 +6472,17 @@ class FSDriveSession:
             stack.close()
         except Exception:
             pass
+        _close_rec: dict = {"closed": None}
         try:
-            conn.close()
+            _close_rec = conn.close() or {"closed": None}
         except Exception as _close_e:
             _run_record["connection_close_error"] = str(_close_e)
-        # 关掉本次自己起的游戏（只关差集 + 创建时间校验；--attach 不碰）
+        _run_record["connector_close"] = _close_rec
+        # 关掉本次自己起的游戏。`connector.close()` 现在会因为持有 beamngpy 自己
+        # 的 Popen 句柄而真正 quit+kill；这里再核对一遍差集，是为了**报告真相**：
+        # `close_started_game` 对未证明归属的 pid 一律不动手（方案 G06），所以它
+        # 的 `closed=False` 过去只说明「没杀」，并不说明「还在跑」。2026-12-01
+        # 实测三次实车每次残留 9 个 PID，根因是 connector 只断连接。
         if _pids_before is not None and _launch_t is not None:
             try:
                 from beamng_autopilot.experiments.collection import (
@@ -6486,8 +6492,9 @@ class FSDriveSession:
                                          launched_after=_launch_t,
                                          verify_timeout_s=10.0)
                 _run_record["cleanup"] = _gc
-                print(f"[fsd-drive] 收尾关游戏：closed="
-                      f"{_gc.get('closed')} killed={_gc.get('killed')} "
+                print(f"[fsd-drive] 收尾关游戏：connector_closed="
+                      f"{_close_rec.get('closed')} leftover={_gc.get('still_running')} "
+                      f"killed={_gc.get('killed')} "
                       f"{_gc.get('reason') or _gc.get('note') or ''}",
                       flush=True)
             except Exception as _gc_e:

@@ -538,6 +538,25 @@ def test_fsd_drive_cleanup_closes_the_game_it_started():
     assert i_fin > i_pids, "收尾关游戏在建立连接之后"
 
 
+def test_fsd_drive_records_the_connector_close_verdict():
+    """收尾必须记录连接层是否真的关掉了进程，而不是只看助手那行。
+
+    2026-12-01 实测三趟实车：`connector.close()` 只调 `bng.disconnect()`，
+    `close_started_game` 又对未证明归属的 pid 一律不动手，于是每趟残留
+    9 个 PID，而 `closed=False` 同时出现在「真的没关」和「关了但没证明」
+    两种情况下——报告读不出真相。连接层现在持有 beamngpy 的 Popen 句柄，
+    由它负责 quit+kill，并把结果写进 `connector_close`。
+    """
+    from pathlib import Path as _P
+    src = (_P(__file__).resolve().parents[1] / "beamng_autopilot"
+           / "fsd_drive.py").read_text(encoding="utf-8")
+    assert "_close_rec = conn.close()" in src, "要取连接层的收尾结果"
+    assert '_run_record["connector_close"] = _close_rec' in src,         "收尾结果必须落进 run record（否则报告无法区分两种 closed=False）"
+    i_close = src.index("_close_rec = conn.close()")
+    i_fin = src.index("close_started_game(_pids_before,")
+    assert i_close < i_fin, "先由连接层真正关进程，再用助手核对残留"
+
+
 def test_scene_frame_paths_excludes_float_depth_calibration_shots(tmp_path):
     """标定 depthcal npz 不是 RGB/annotation 帧，不能进入导出器主清单。"""
     mod = _load()
