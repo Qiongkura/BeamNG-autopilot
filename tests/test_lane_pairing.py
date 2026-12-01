@@ -117,6 +117,37 @@ def test_centre_dash_under_the_car_wins_over_mirror_right():
     assert frame.paired is True
 
 
+def test_right_of_car_dashed_is_never_a_centre_line():
+    """Live 2026-12-01 s33_live_r1 i=25: the four candidates were
+
+        dashed yellow  med -1.97  conf 0.94  span 39.9
+        solid  yellow  med +2.79  conf 1.00  span 32.7
+        thin   white   med +0.98  conf 0.76  span 29.9
+        solid  yellow  med -3.76  conf 0.46  span  3.1
+
+    The dashed pass reached to med >= -2.5, so the line at -1.97 m was
+    taken as the centre divider; half a lane was added on its far side
+    and the published reference landed at -3.17 m - on the grass - with
+    paired=True at confidence 0.83.  The car steered right onto it.
+    A centre line the car builds a lane from is never to its right.
+    """
+    debug = {}
+    frame = pair_lane_markings([
+        _line(-1.97, x0=4.0, x1=44.0, kind="dashed", color="yellow"),
+        _line(2.79, x0=4.0, x1=37.0, kind="solid", color="yellow"),
+        _line(0.98, x0=4.0, x1=34.0, kind="thin", color="white"),
+        _line(-3.76, x0=14.0, x1=17.0, kind="solid", color="yellow"),
+    ], np.zeros(3), 0.0, debug=debug)
+
+    assert debug.get("mode") != "centre_line_own_lane", (
+        "a dashed line 1.97 m to the RIGHT of the car is not a centre "
+        "divider; taking it there fabricates a reference on the grass")
+    if frame is not None and frame.center is not None and len(frame.center):
+        assert float(np.median(frame.center[:, 1])) > -2.5, (
+            "published reference must not sit beyond the dashed line "
+            "that used to be mistaken for the divider")
+
+
 def test_pair_with_centre_paint_and_right_edge_is_the_own_lane():
     """Paint at +0.6 and right edge at -1.88 pair into the correct own
     lane (midpoint -0.64) - the pair path beats both the centre fallback

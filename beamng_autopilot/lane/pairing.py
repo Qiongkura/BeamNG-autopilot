@@ -1511,7 +1511,7 @@ def pair_lane_markings(
             _is_yellow = str(getattr(c, "color", "")) == "yellow"
             _is_dash = str(getattr(c, "kind", "")) == "dashed"
             if ((_is_yellow and _m >= -0.25 and abs(_m) <= 2.5)
-                    or (_is_dash and -2.5 <= _m <= 1.2)):
+                    or (_is_dash and _m >= -0.25 and _m <= 1.2)):
                 cfr = _centre_line_own_lane(
                     c, pos, fwd, lane_width, station_step, max_stations)
                 if cfr is not None:
