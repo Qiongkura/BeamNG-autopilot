@@ -1570,6 +1570,13 @@ class FSDriveSession:
         # run has no scenario file.  Set by ``_build_route``; the exhaustion
         # check reads it every tick.
         self._scenario_extent = None
+        # 实际生效的感知来源（学习分割 / 经典 CV + 原因）。`_setup_runtime`
+        # 写入，`run` 落进 session record 的 `segmentation` 键。默认 classic_cv
+        # 是诚实的：没有证据说明模型加载成功之前不声称用了模型。
+        # 与 `config.seg_model` 分开：后者为 null 只说「用户没指定」，不代表
+        # 模型加载成功（六趟实车全 null 却是经典 CV，见
+        # docs/T16_SEG_DEPLOY_AUDIT_20261201.md）。
+        self._seg_status: dict = {"loaded": False, "kind": "classic_cv", "reason": "runtime not initialised"}
 
     def _route_window(self, pos, heading, nav_route, nav_route_ref, args):
         """本帧的局部前向路线 + 它是不是真路几何。
@@ -1830,6 +1837,10 @@ class FSDriveSession:
         rule_planner = LocalPlanner()
         _post_norm = getattr(args, "seg_post_norm_width", None)
         _seg = None
+        # 本轮感知到底用了学习分割还是经典 CV，必须机器可读（2026-12-01 审计）：
+        # 六趟实车 config.seg_model 全为 null，报告里读作「用户没指定」，
+        # 实际是 Segmenter() 抛 FileNotFoundError 后退到经典 CV，而这只打印
+        # 一行。于是 s33/s34 的结果被当成「模型成绩」分析了一整轮。
         if getattr(args, "seg_model", None):
             try:
                 _seg2 = getattr(args, "seg_model2", None)
@@ -1844,9 +1855,11 @@ class FSDriveSession:
                     _seg = Segmenter(model_path=args.seg_model,
                                      post_norm_width=_post_norm)
                 print(f"[fsd-drive] segmentation model: {_seg.model_path}")
+                self._seg_status = {"loaded": True, "kind": "pinned", "path": str(_seg.model_path)}
             except Exception as _seg_e:
                 # fail-closed：集成构建失败 = 感知禁用（不静默退单模型）
                 print(f"[fsd-drive] segmentation model disabled: {_seg_e}")
+                self._seg_status = {"loaded": False, "kind": "classic_cv", "reason": str(_seg_e), "source": "pinned"}
         else:
             # No pin means the run uses whatever is deployed, and until it
             # said so out loud a map could be evaluated on a checkpoint
@@ -1859,8 +1872,10 @@ class FSDriveSession:
                 _seg = Segmenter(post_norm_width=_post_norm)
                 print("[fsd-drive] segmentation model (UNPINNED default): "
                       f"{_seg.model_path}")
+                self._seg_status = {"loaded": True, "kind": "default", "path": str(_seg.model_path)}
             except Exception as _seg_e:
                 print(f"[fsd-drive] segmentation model disabled: {_seg_e}")
+                self._seg_status = {"loaded": False, "kind": "classic_cv", "reason": str(_seg_e), "source": "default"}
         _line_seg = None
         _line_seg_path = getattr(args, "line_seg_model", None)
         if _line_seg_path:
@@ -2815,7 +2830,7 @@ class FSDriveSession:
             "placed": False, "placement_rc": None, "actual_pose": None,
             "drive_started": False, "drive_elapsed_s": 0.0,
             "exit_code": 2, "termination": "setup_failure",
-            "cleanup": None,
+            "cleanup": None, "segmentation": getattr(self, "_seg_status", None),
         }
         from beamng_autopilot.experiments.reproducibility import source_snapshot
         _run_record["source_before"] = source_snapshot(config.PROJECT_ROOT)

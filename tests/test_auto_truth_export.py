@@ -568,3 +568,26 @@ def test_scene_frame_paths_excludes_float_depth_calibration_shots(tmp_path):
     paths = mod.scene_frame_paths(tmp_path, "known_line_a0s0")
     assert [p.name for p in paths] == [
         "known_line_a0s0_00000.npz", "known_line_a0s0_00001.npz"]
+
+
+def test_the_session_records_which_perception_actually_ran():
+    """A run must say whether a learned segmenter or classic CV did the work.
+
+    Six live runs (s33 r1-3, s34 r1-3) recorded ``config.seg_model: null``,
+    which reads as "the user did not pin a model" - not as "no model loaded".
+    They were in fact 100% classic CV (``s34_mask_r3/*_line.npy`` 14/14 zero),
+    and a whole round of analysis treated those numbers as model results.
+    The session now carries a separate ``segmentation`` block.
+    """
+    from pathlib import Path as _P
+    src = (_P(__file__).resolve().parents[1] / "beamng_autopilot"
+           / "fsd_drive.py").read_text(encoding="utf-8")
+    assert '"segmentation": getattr(self, "_seg_status", None)' in src, \
+        "session record must carry the resolved perception source"
+    assert 'self._seg_status: dict = {"loaded": False, "kind": "classic_cv"' \
+        in src, "the default must be classic_cv until a model is proven loaded"
+    for kind in ('"kind": "pinned"', '"kind": "default"'):
+        assert kind in src, f"loaded path must record {kind}"
+    # both failure branches must keep the reason, not just print it
+    assert src.count('"kind": "classic_cv", "reason": str(_seg_e)') == 2, \
+        "both the pinned and unpinned failure paths must record the reason"
