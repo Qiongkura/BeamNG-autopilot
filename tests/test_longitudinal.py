@@ -180,3 +180,133 @@ def test_path_radius_matches_a_known_arc() -> None:
     got = _path_radius_m(arc, (0.0, 0.0, 0.0), 0.0)
     assert got is not None
     assert got == pytest.approx(r, rel=0.05), got
+
+
+# ---------------------------------------------------------------------------
+# lateral-error speed cap (stage 33)
+# ---------------------------------------------------------------------------
+#
+# docs/T16_STAGE33_AUDIT_STEP1_20261201.md §2.4: the four measured lateral
+# jumps and the speed each was carrying.  r3 had the steepest per-tick
+# lateral rate of the four and did NOT depart, so the predictor is the
+# error the car must absorb at the speed it carries - not the rate alone.
+
+_MEASURED = [
+    # run, |ref_lat| after the jump, rate, speed, must the cap engage?
+    ("r1 i=15", 1.408, -2.05, 6.02, True),
+    ("r2 i=12", 1.013, -1.69, 5.67, True),
+    ("r2 i=13", 2.111, -2.34, 6.54, True),
+    ("r3 i=8", 0.808, 2.53, 2.44, True),
+]
+
+
+def test_lateral_cap_engages_on_every_measured_departure_pair() -> None:
+    from beamng_autopilot.planning.longitudinal import (
+        lateral_error_speed_cap)
+    for name, err, rate, speed, _ in _MEASURED:
+        cap = lateral_error_speed_cap(err, lat_rate_mps=rate,
+                                      speed_mps=speed)
+        assert cap is not None, f"{name}: no cap on a real departure"
+        assert cap < speed, f"{name}: cap {cap} did not reduce {speed}"
+
+
+def test_lateral_cap_brings_the_three_departures_below_the_executable_speed() -> None:
+    """v^2/COMFORT_LAT > ~8.8 m is where the steering can no longer hold.
+
+    The three departures all needed 16-21 m of radius at the speed they were
+    carrying; the cap must bring them under the speed whose required radius
+    the documented 0.55 authority can still deliver.
+    """
+    from beamng_autopilot.planning.longitudinal import (
+        COMFORT_LAT, lateral_error_speed_cap)
+    executable_r = 8.8
+    v_ok = math.sqrt(executable_r * COMFORT_LAT)
+    assert 4.0 < v_ok < 4.4
+    for name in ("r1 i=15", "r2 i=12", "r2 i=13"):
+        err, rate, speed = next((e, r, s) for n, e, r, s, _ in _MEASURED
+                                if n == name)
+        assert speed > v_ok, f"{name}: {speed} was already under {v_ok}"
+        cap = lateral_error_speed_cap(err, lat_rate_mps=rate,
+                                      speed_mps=speed)
+        assert cap <= v_ok, (
+            f"{name}: cap {cap:.2f} still above the executable {v_ok:.2f}")
+
+
+def test_lateral_cap_is_gentle_when_the_car_is_already_slow() -> None:
+    """r3 carried the highest lateral rate and did not depart: stay gentle."""
+    from beamng_autopilot.planning.longitudinal import (
+        lateral_error_speed_cap)
+    err, rate, speed = 0.808, 2.53, 2.44
+    cap = lateral_error_speed_cap(err, lat_rate_mps=rate, speed_mps=speed)
+    assert cap is not None
+    assert cap > 2.0, f"r3 was slowed to {cap}: it did not depart"
+
+
+def test_lateral_cap_ignores_a_healthy_lateral_error() -> None:
+    from beamng_autopilot.planning.longitudinal import (
+        LAT_ERR_DEADBAND_M, lateral_error_speed_cap)
+    for err in (0.0, 0.10, 0.25, LAT_ERR_DEADBAND_M):
+        assert lateral_error_speed_cap(
+            err, lat_rate_mps=0.1, speed_mps=7.0) is None
+
+
+def test_unknown_lateral_error_never_caps() -> None:
+    """Absent evidence must not slow the car (same contract as radius/gap)."""
+    from beamng_autopilot.planning.longitudinal import (
+        lateral_error_speed_cap)
+    assert lateral_error_speed_cap(None) is None
+    assert lateral_error_speed_cap(None, lat_rate_mps=3.0) is None
+    assert lateral_error_speed_cap(float("nan")) is None
+
+
+def test_lateral_cap_never_exceeds_the_current_speed() -> None:
+    from beamng_autopilot.planning.longitudinal import (
+        lateral_error_speed_cap)
+    cap = lateral_error_speed_cap(1.2, lat_rate_mps=-2.0, speed_mps=1.0)
+    assert cap is not None
+    assert cap <= 1.0
+
+
+def test_lateral_cap_never_removes_more_than_the_removal_bound() -> None:
+    """One bad lateral sample must not command a full brake."""
+    from beamng_autopilot.planning.longitudinal import (
+        LAT_ERR_MAX_REMOVAL_MPS, lateral_error_speed_cap)
+    cap = lateral_error_speed_cap(6.0, lat_rate_mps=-9.0, speed_mps=8.0)
+    assert cap is not None
+    assert cap >= 8.0 - LAT_ERR_MAX_REMOVAL_MPS - 1e-9
+
+
+def test_lateral_cap_respects_its_floor() -> None:
+    from beamng_autopilot.planning.longitudinal import (
+        LAT_ERR_MIN_CAP_MPS, lateral_error_speed_cap)
+    from beamng_autopilot.planning.longitudinal import LatErrTuning
+    cap = lateral_error_speed_cap(
+        9.0, lat_rate_mps=-9.0, speed_mps=8.0,
+        tuning=LatErrTuning(max_removal_mps=100.0))
+    assert cap is not None
+    assert cap >= LAT_ERR_MIN_CAP_MPS - 1e-9
+
+
+def test_compose_takes_the_lateral_term_into_the_target() -> None:
+    """The new term must actually lower the composed target."""
+    from beamng_autopilot.planning.longitudinal import (
+        LongitudinalPlanner)
+    p = LongitudinalPlanner()
+    loose = p.compose(plan_speed=7.0, radius_m=30.0)
+    from beamng_autopilot.planning.longitudinal import LatErr
+    tight = p.compose(plan_speed=7.0, radius_m=30.0,
+                      lat=LatErr(err_m=1.408, rate_mps=-2.05,
+                                 speed_mps=6.02))
+    assert loose.lateral == float("inf")
+    assert tight.lateral < float("inf")
+    assert tight.target < loose.target
+    assert tight.digest()["lat"] == round(tight.lateral, 3)
+
+
+def test_compose_leaves_the_lateral_term_infinite_when_unmeasured() -> None:
+    from beamng_autopilot.planning.longitudinal import (
+        LongitudinalPlanner)
+    p = LongitudinalPlanner()
+    terms = p.compose(plan_speed=7.0, radius_m=30.0)
+    assert terms.lateral == float("inf")
+    assert terms.digest()["lat"] is None

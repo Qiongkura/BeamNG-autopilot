@@ -62,6 +62,217 @@ LONG_CONFIDENCE_FLOOR = 0.6
 HORIZON_LATENCY_S = 0.35
 HORIZON_EXTRA_MARGIN_M = 0.5
 
+# --- lateral-error speed cap (stage 33) ------------------------------------
+# The three curvature mechanisms already in the stack (the route profile,
+# the ``+gov`` hairpin cap and the BEV ``perception_curve_speed``) all take
+# their input from ROAD GEOMETRY.  Measured on s32 live runs, the two
+# high-speed departures had nothing wrong with the road: the route's own
+# curvature was a gentle R=24-32 m bend, which ``sqrt(1.3*R)`` correctly
+# answers with 5.6-6.4 m/s.  What failed was that the lateral reference
+# moved 1.0-1.2 m per control tick at 5.7-6.5 m/s, and the car needs
+# ``v^2 / COMFORT_LAT`` metres of radius to absorb that:
+#
+#   run        |ref_lat| after  v (m/s)  R needed = v^2/2.0   executable
+#   r1 i=15    1.408 m         6.02      18.1 m              no (8.8 m)
+#   r2 i=12    1.013 m         5.67      16.1 m              no
+#   r2 i=13    2.111 m         6.54      21.4 m              no
+#   r3 i=8     0.808 m         2.44       3.0 m              YES
+#
+# r3 had the highest per-tick lateral rate of the four (2.53 m/s) and did
+# NOT depart, because it was slow enough that the available steering could
+# still absorb it.  So the quantity that predicts a departure is not the
+# curvature ahead and not the error alone - it is the error the car has to
+# recover WITHIN ONE TICK, against the speed it is carrying.
+#
+# The cap is derived from a first-order lateral-recovery model: closing a
+# lateral error at rate ``e_dot`` while travelling at ``v`` needs a lateral
+# acceleration of roughly ``2 * e_dot * v / T`` to complete in ``T``
+# seconds, and the tyres can only supply ``LAT_ERR_RECOVER_LAT_MPS2``.
+# Inverting gives the speed at which the correction is still executable.
+# Everything is a pure function of measured perception quantities; nothing
+# here reads a map, a route or a fixed offset.
+LAT_ERR_DEADBAND_M = 0.45
+LAT_ERR_RECOVER_T_S = 1.5
+LAT_ERR_RECOVER_LAT_MPS2 = 2.0
+# Below this the cap is not worth engaging: it is the speed at which the
+# documented 0.55 steering authority (an ~8.8 m radius) can still hold
+# ``LAT_ERR_RECOVER_LAT_MPS2``.
+LAT_ERR_MIN_CAP_MPS = 1.5
+# Hard ceiling on how much the cap may remove in one tick, so a single
+# mis-measured lateral sample cannot command a full brake.
+LAT_ERR_MAX_REMOVAL_MPS = 3.0
+
+
+@dataclass(frozen=True)
+class LatErr:
+    """One measurement of the lateral error, as perception delivers it.
+
+    Grouped because the three travel together: a caller that knows the
+    error knows its sign and its rate, and a caller that does not must
+    pass ``None`` for all of them (``lateral_error_speed_cap`` treats any
+    missing piece as UNRESTRICTING).
+    """
+
+    err_m: float | None = None
+    rate_mps: float | None = None
+    speed_mps: float | None = None
+
+
+@dataclass(frozen=True)
+class LatErrTuning:
+    """The lateral cap's five bounds, grouped so the call site stays short.
+
+    Defaults are the module constants above.  A test or an A/B run can
+    substitute one field without restating the other four.
+    """
+
+    deadband_m: float = LAT_ERR_DEADBAND_M
+    recover_t_s: float = LAT_ERR_RECOVER_T_S
+    recover_lat_mps2: float = LAT_ERR_RECOVER_LAT_MPS2
+    min_cap_mps: float = LAT_ERR_MIN_CAP_MPS
+    max_removal_mps: float = LAT_ERR_MAX_REMOVAL_MPS
+
+
+def _lat_cap_inputs(lat_err_m, lat_rate_mps, deadband_m, recover_t_s,
+                    recover_lat_mps2, min_cap_mps, max_removal_mps) -> tuple | None:
+    """Sanitise the lateral cap's inputs; ``None`` when they are unusable.
+
+    ``lat_err_m`` is required (no error measured = no cap).  The rate is
+    optional: a caller with only a magnitude still gets the magnitude term.
+    Every scalar must be finite; a broken one is treated as absent rather
+    than as zero (zero would silently disable a bound).
+    """
+    if lat_err_m is None:
+        return None
+    try:
+        err = abs(float(lat_err_m))
+        deadband = max(0.0, float(deadband_m))
+        horizon = max(1e-3, float(recover_t_s))
+        lat_acc = max(1e-3, float(recover_lat_mps2))
+        floor = max(0.0, float(min_cap_mps))
+        removal = max(0.0, float(max_removal_mps))
+    except (TypeError, ValueError):
+        return None
+    if not all(map(math.isfinite,
+                   (err, deadband, horizon, lat_acc, floor, removal))):
+        return None
+    rate = None
+    if lat_rate_mps is not None:
+        try:
+            rate = abs(float(lat_rate_mps))
+        except (TypeError, ValueError):
+            rate = None
+        if rate is not None and not math.isfinite(rate):
+            rate = None
+    return err, rate, deadband, horizon, lat_acc, floor, removal
+
+
+def _lat_cap_clamp(cap: float, speed_mps, floor: float,
+                   removal: float) -> float:
+    """Keep a proposed lateral cap inside the speed it is measured against.
+
+    Three bounds, in this order: never ABOVE the current speed (a cap that
+    raises it is not a cap), never more than ``removal`` below it (one bad
+    lateral sample must not command a full brake), and never below
+    ``floor`` (a lateral nudge should not crawl the car to a standstill).
+    The floor itself is clamped to the current speed first - a car doing
+    1.0 m/s cannot be floored at 1.5.
+    """
+    v = None
+    if speed_mps is not None:
+        try:
+            v = float(speed_mps)
+        except (TypeError, ValueError):
+            v = None
+        if v is not None and not (math.isfinite(v) and v >= 0.0):
+            v = None
+    if v is None:
+        return float(max(cap, floor))
+    cap = min(cap, v)
+    cap = max(cap, v - removal)
+    return float(max(cap, min(floor, v)))
+
+
+def _lat_cap_need(err: float, rate: float | None, deadband: float,
+                  horizon: float) -> float | None:
+    """Lateral speed (m/s) the car must generate, or ``None`` if none.
+
+    ``None`` covers both "inside the deadband and not sliding outwards" and
+    "the computed need is zero": in either case there is nothing to absorb,
+    so the caller must not invent a cap.
+    """
+    excess = err - deadband
+    if excess <= 0.0 and (rate is None or rate <= deadband / horizon):
+        return None
+    need_mps = max(0.0, excess) / horizon
+    if rate is not None:
+        need_mps = max(need_mps, rate / 2.0)
+    return need_mps if need_mps > 0.0 else None
+
+
+def _lat_cap_value(inputs: tuple, speed_mps) -> float | None:
+    """Turn sanitised inputs into a cap, or ``None`` when nothing is owed.
+
+    Kept separate from :func:`lateral_error_speed_cap` so the public entry
+    point reads as "sanitise, then compute" instead of one long block.
+    """
+    err, rate, deadband, horizon, lat_acc, floor, removal = inputs
+    need_mps = _lat_cap_need(err, rate, deadband, horizon)
+    if need_mps is None:
+        return None
+    # ``v * need / horizon`` is the lateral acceleration demanded at speed
+    # ``v``; solve for the ``v`` that spends exactly ``lat_acc``.
+    return _lat_cap_clamp(lat_acc * horizon / need_mps, speed_mps,
+                          floor, removal)
+
+
+def _lat_cap_or_inf(lat: "LatErr | None") -> float:
+    """The lateral term for ``compose``: the cap, or ``inf`` when unmeasured."""
+    if lat is None:
+        return float("inf")
+    cap = lateral_error_speed_cap(lat.err_m, lat_rate_mps=lat.rate_mps,
+                                  speed_mps=lat.speed_mps)
+    return float("inf") if cap is None else float(cap)
+
+
+def _lat_cap_tuple(lat: "LatErr | None") -> tuple:
+    """Unpack ``LatErr`` for the internal helpers (``None`` stays ``None``)."""
+    if lat is None:
+        return (None, None, None)
+    return (lat.err_m, lat.rate_mps, lat.speed_mps)
+
+
+def lateral_error_speed_cap(lat_err_m: float | None, *,
+                            lat_rate_mps: float | None = None,
+                            speed_mps: float | None = None,
+                            tuning: "LatErrTuning | None" = None
+                            ) -> float | None:
+    """Highest speed at which the current lateral error can still be absorbed.
+
+    Stage 33.  ``lat_err_m`` is the measured distance from the ego lane
+    centre (``ref_lat_m`` / ``lane_dev_m``), ``lat_rate_mps`` its rate of
+    change and ``speed_mps`` the speed the cap is measured against.  Both
+    the error MAGNITUDE and its RATE cost lateral acceleration; the tighter
+    of the two inversions wins (see the ``LAT_ERR_*`` block above for the
+    four live measurements behind the constants).
+
+    ``None`` means UNRESTRICTING: no measured error, an error inside the
+    deadband, or unusable inputs.  A frame with no lane read is not
+    evidence to slow.  The result never exceeds ``speed_mps``, never falls
+    more than ``max_removal_mps`` below it and never below ``min_cap_mps``;
+    this proposes a cap - the caller owns the minimum, the safety monitor
+    still owns stopping.
+    """
+    if lat_err_m is None:
+        return None
+    tune = tuning if tuning is not None else LatErrTuning()
+    inputs = _lat_cap_inputs(lat_err_m, lat_rate_mps, tune.deadband_m,
+                             tune.recover_t_s, tune.recover_lat_mps2,
+                             tune.min_cap_mps, tune.max_removal_mps)
+    if inputs is None:
+        return None
+    return _lat_cap_value(inputs, speed_mps)
+
 
 def horizon_speed_cap(remaining_arc_m: float | None, *,
                       latency_s: float = HORIZON_LATENCY_S,
@@ -104,6 +315,7 @@ class LongitudinalTerms:
     plan: float = 0.0
     curvature: float = float("inf")
     obstacle: float = float("inf")
+    lateral: float = float("inf")
     confidence: float = 1.0
     target: float = 0.0
     reference: float = 0.0
@@ -119,6 +331,7 @@ class LongitudinalTerms:
             "plan": _f(self.plan),
             "curve": _f(self.curvature),
             "obs": _f(self.obstacle),
+            "lat": _f(self.lateral),
             "conf": round(float(self.confidence), 3),
             "target": _f(self.target),
             "ref": _f(self.reference),
@@ -144,7 +357,8 @@ class LongitudinalPlanner:
     def compose(self, *, plan_speed: float, radius_m: float | None = None,
                 gap_m: float | None = None, ttc_s: float | None = None,
                 road_conf: float | None = None,
-                line_conf: float | None = None) -> LongitudinalTerms:
+                line_conf: float | None = None,
+                lat: "LatErr | None" = None) -> LongitudinalTerms:
         """The tightest cap, scaled down by perception confidence."""
         terms = LongitudinalTerms(plan=max(0.0, float(plan_speed)))
         if radius_m is not None:
@@ -158,12 +372,17 @@ class LongitudinalPlanner:
             if ttc_s is not None and float(ttc_s) > 1e-6 and gap > 0.0:
                 closing = gap / float(ttc_s)
             terms.obstacle = ttc_speed_cap(gap, closing)
+        # Stage 33: the lateral error the car has to absorb THIS tick is a
+        # speed limit of its own.  Unknown leaves the term at inf - absent
+        # evidence never slows the car on its own.
+        terms.lateral = _lat_cap_or_inf(lat)
         confs = [float(c) for c in (road_conf, line_conf) if c is not None]
         if confs:
             conf = float(np.clip(min(confs), 0.0, 1.0))
             terms.confidence = (self.confidence_floor
                                 + (1.0 - self.confidence_floor) * conf)
-        terms.target = (min(terms.plan, terms.curvature, terms.obstacle)
+        terms.target = (min(terms.plan, terms.curvature, terms.obstacle,
+                            terms.lateral)
                         * terms.confidence)
         return terms
 
@@ -171,16 +390,16 @@ class LongitudinalPlanner:
     def update(self, *, speed_mps: float, dt: float, plan_speed: float,
                radius_m: float | None = None, gap_m: float | None = None,
                ttc_s: float | None = None, road_conf: float | None = None,
-               line_conf: float | None = None) -> LongitudinalTerms:
+               line_conf: float | None = None, lat: "LatErr | None" = None
+               ) -> LongitudinalTerms:
         """One limited step of the reference speed toward the target.
 
-        The reference never overshoots the target and stays within the
-        acceleration, deceleration and jerk bounds; ``dt`` is sanitized
-        so a bad period cannot emit NaN into a speed command.
+        Bounded by accel, decel and JERK; ``dt`` is sanitized so a bad
+        period cannot emit NaN into a speed command.
         """
         terms = self.compose(plan_speed=plan_speed, radius_m=radius_m,
-                             gap_m=gap_m, ttc_s=ttc_s,
-                             road_conf=road_conf, line_conf=line_conf)
+                             gap_m=gap_m, ttc_s=ttc_s, road_conf=road_conf,
+                             line_conf=line_conf, lat=lat)
         dt = float(dt)
         if not np.isfinite(dt):
             dt = 0.05
