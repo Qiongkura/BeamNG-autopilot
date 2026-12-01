@@ -797,6 +797,25 @@ def _modality_age(freshness: dict, snapshot_age_s: float | None) -> float:
     return max(vals)
 
 
+def _planned_crossing_cap(min_risk_speed: float,
+                          ego_speed_mps: float | None) -> float:
+    """Speed ceiling while the planned path crosses a lane boundary ahead.
+
+    "The course the planner just produced crosses a lane boundary a few
+    metres ahead" is a warning, and a warning may never authorise going
+    FASTER.  A flat cap of ``min_risk_speed * 2.0`` (4.0 m/s) sat ABOVE
+    the 3.0 m/s the car was already doing, so live run r2 frame 19 got
+    throttle 0.27 from a boundary-crossing verdict and accelerated to
+    3.87 m/s while still drifting outward (U-31-4).
+
+    The cap is therefore the slower of the flat limit and the current
+    speed: the car may hold its pace or slow, never speed up.  A missing
+    speed reads as 0.0, which only makes the cap stricter.
+    """
+    ego = 0.0 if ego_speed_mps is None else float(ego_speed_mps)
+    return min(float(min_risk_speed) * 2.0, ego)
+
+
 class SafetyMonitor:
     """Evaluate one planning tick; arbitrate speed / stop decision."""
 
@@ -1476,12 +1495,12 @@ class SafetyMonitor:
             self._cap_verdict(v, self.min_risk_speed * 0.5,
                               "lane boundary recovery")
         v.rules_evaluated.append("planned_boundary_crossing")
-        far_crossing = bool(
-            not body_now_cross
-            and body_cross >= config.FSD_PLANNED_CROSS_HARD_M)
+        far_crossing = bool(not body_now_cross and
+                            body_cross >= config.FSD_PLANNED_CROSS_HARD_M)
         if far_crossing:
-            self._cap_verdict(v, self.min_risk_speed * 2.0,
-                              "planned boundary crossing ahead")
+            self._cap_verdict(v, _planned_crossing_cap(
+                self.min_risk_speed, ego_speed_mps),
+                "planned boundary crossing ahead")
         v.rules_evaluated.append("stationary_recentre")
         _ego_speed = (0.0 if ego_speed_mps is None else float(ego_speed_mps))
         stationary_recentre = bool(

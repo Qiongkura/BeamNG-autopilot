@@ -843,3 +843,61 @@ def test_stationary_recentre_off_keeps_the_hard_stop(monkeypatch) -> None:
     assert v.level == "minimal_risk"
     assert v.target_speed == 0.0
     assert v.reason == "planned vehicle body crosses lane boundary"
+
+
+# --- U-31-4: a boundary-crossing warning must never authorise speeding up --
+#
+# Stage 31 live run r2 frame 19 recorded exactly this: verdict reason
+# "planned boundary crossing ahead", first_cross_m 4.63, ego speed 3.0
+# m/s - and throttle 0.27 on the next tick.  The flat cap was
+# ``min_risk_speed * 2.0`` = 4.0 m/s, i.e. ABOVE the speed already being
+# driven, so a warning raised the ceiling instead of lowering it.
+
+def _far_crossing_scene():
+    """Ego centred in an 8 m lane, planned path crossing the left line 6 m on.
+
+    The body is NOT currently over a boundary - that case is a hard stop
+    and would make this test pass for the wrong reason.  This isolates
+    the ``planned_boundary_crossing`` rule.
+    """
+    grid = OccupancyGrid(80, 80, 0.5)
+    left = np.array([[0., 8.], [40., 8.]])
+    right = np.array([[0., 0.], [40., 0.]])
+    scene = Scene(pos=np.array([10., 4.0]), heading=0.0, grid=grid,
+                  route=np.array([[0., 4.], [40., 4.]]),
+                  lane_ref=np.array([[0., 4.], [40., 4.]]),
+                  lane_left=left, lane_right=right, lane_width=8.)
+    scene.lane_ref_src = "sensor"
+    xs = np.linspace(10.0, 26.0, 17)
+    ys = 4.0 + np.clip((xs - 16.0) / 8.0, 0.0, 1.0) * 6.0
+    return scene, np.column_stack([xs, ys])
+
+
+def test_planned_boundary_crossing_never_caps_above_the_current_speed():
+    """The cap is min(flat limit, ego speed) - never a speed-up licence.
+
+    Recorded behaviour before the fix: ``min_risk_speed * 2.0`` = 4.0 m/s
+    regardless of what the car was doing, so at 3.0 m/s the verdict
+    ``planned boundary crossing ahead`` RAISED the ceiling and the live
+    run applied throttle 0.27 (r2 frame 19, U-31-4).
+    """
+    scene, path = _far_crossing_scene()
+    mon = SafetyMonitor(max_speed=8.0)
+    v1 = mon.evaluate(scene, path, ego_speed_mps=1.0)
+    v3 = mon.evaluate(scene, path, ego_speed_mps=3.0)
+    v5 = mon.evaluate(scene, path, ego_speed_mps=5.0)
+    assert v1.reason == "planned boundary crossing ahead"
+    assert v1.target_speed <= 1.0 + 1e-9
+    assert v3.target_speed <= 3.0 + 1e-9
+    # Above the flat limit the flat limit still binds.
+    assert v5.target_speed <= mon.min_risk_speed * 2.0 + 1e-9
+    assert v5.target_speed < 5.0
+
+
+def test_planned_boundary_crossing_still_permits_slowing_down():
+    """The cap must not become a stop - the car still has to move."""
+    scene, path = _far_crossing_scene()
+    mon = SafetyMonitor(max_speed=8.0)
+    v = mon.evaluate(scene, path, ego_speed_mps=3.0)
+    assert v.level == "degraded"
+    assert v.target_speed > 0.0
