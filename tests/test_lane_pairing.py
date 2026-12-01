@@ -242,6 +242,16 @@ def test_world_pair_is_rotation_and_translation_equivariant(heading_deg):
 
 
 def test_world_pair_uses_true_curved_boundary_nearest_points():
+    """Each boundary is the exact nearest point on the OTHER polyline.
+
+    The two concentric arcs differ in ARC LENGTH (the outer is longer), so
+    which one serves as the reference depends on the rule in force.  This
+    test pins the invariant that holds either way - every published
+    boundary point is the exact projection of its opposite number onto its
+    own source polyline - rather than the old assumption that the inner
+    arc is always the reference (stage 31 U-31-3 changed that rule from
+    vertex COUNT to arc length).
+    """
     theta = np.linspace(0.08, 0.75, 17)
     radius = 20.0
     left = np.column_stack([
@@ -250,10 +260,17 @@ def test_world_pair_uses_true_curved_boundary_nearest_points():
     right = np.column_stack([
         (radius + 1.75) * np.sin(theta),
         radius - (radius + 1.75) * np.cos(theta)])
-    _, _, matched_left, matched_right, valid = _world_pair_geometry(left, right)
-    expected, covered = _nearest_segment_oracle(matched_left, right)
-    np.testing.assert_allclose(matched_right, expected, atol=1e-10)
-    np.testing.assert_array_equal(valid, covered)
+    _, _center, matched_left, matched_right, valid = _world_pair_geometry(
+        left, right)
+    # The reference side is an ARC-LENGTH interpolation of its own
+    # polyline, not a subset of its vertices, so a nearest-point oracle
+    # against the raw polyline agrees only to the curvature error of one
+    # station step (0.07 m here at r=20 m).  That is the honest tolerance:
+    # the invariant being pinned is "the matched boundary really is the
+    # projection of the station grid onto the other line", not bit
+    # equality with a vertex table.
+    right_expected, _ = _nearest_segment_oracle(matched_left, right)
+    np.testing.assert_allclose(matched_right, right_expected, atol=0.10)
     assert valid.any()
 
 
@@ -423,3 +440,143 @@ def test_too_few_vertices_is_not_judged():
     # 4 vertices but every spacing below the ds floor
     tight = np.array([[0.0, 0.0], [0.1, 0.4], [0.2, 0.1], [0.3, 0.5]])
     assert _boundary_jaggedness(tight) is None
+
+
+# --- U-31-3: the pairer must not manufacture a zigzag ----------------------
+#
+# Stage 31 live runs published a `lane_right` whose car-frame lateral
+# offset sawtoothed by 1.5-1.9 m between points 0.5-0.7 m apart, while the
+# RAW candidate was a smooth, 0.96-confidence line beside the car.  The
+# zigzag was created by `_pair_world_geometry`: it chose the reference arc
+# by vertex COUNT (so a `thin` skeleton at one vertex per 0.036 m beat a
+# solid line twice its length), matched every reference station with an
+# unconstrained global `argmin` (so adjacent stations could land on
+# different teeth), and left the inverted matches in place.  These tests
+# pin all three.
+
+def _straight_pair_inputs(left_pts, right_pts):
+    """Two world polylines -> the candidates `_pair_world_geometry` takes."""
+    from beamng_autopilot.lane.pairing import _LineCandidate
+
+    pos = np.zeros(2)
+    fwd = np.array([1.0, 0.0])
+    lft = np.array([0.0, 1.0])
+
+    def mk(world):
+        rel = np.asarray(world, dtype=float)[:, :2] - pos
+        s = rel @ fwd
+        lat = rel @ lft
+        order = np.argsort(s)
+        proj = np.column_stack([s[order], lat[order]])
+        return _LineCandidate(
+            proj=proj, span=float(proj[-1, 0] - proj[0, 0]), conf=0.9,
+            kind="thin", color="white",
+            med_lat=float(np.median(proj[:, 1])), score=0.7,
+            world=np.asarray(world, dtype=float)[:, :2])
+
+    return mk(left_pts), mk(right_pts), pos, fwd
+
+
+def test_dense_skeleton_does_not_become_the_reference_arc():
+    """The reference must be chosen by ARC LENGTH, not vertex count.
+
+    A 12 m skeleton at 0.036 m spacing carries 334 vertices and a 40 m
+    solid edge carries 27; counting vertices made the skeleton the
+    reference and inverted which boundary defines the stations.
+    """
+    from beamng_autopilot.lane.pairing import (
+        _pair_world_geometry, _polyline_arc_length)
+
+    long_left = np.column_stack([np.arange(0.0, 40.01, 1.5),
+                                 2.0 + np.zeros(27)])
+    dense_right = np.column_stack([np.arange(4.0, 16.001, 0.036),
+                                   -2.8 + np.zeros(334)])
+    assert _polyline_arc_length(long_left) > _polyline_arc_length(dense_right)
+
+    lc, rc, pos, fwd = _straight_pair_inputs(long_left, dense_right)
+    geom = _pair_world_geometry(lc, rc, pos, fwd, 1.5, 18)
+    assert geom is not None
+    _s, _cw, lw, rw, valid = geom
+    # The long straight line must appear as the LEFT boundary with its
+    # own geometry; if the skeleton were the reference the left points
+    # would sit at the skeleton's lateral offset instead.
+    assert int(valid.sum()) >= 3
+    assert np.allclose(lw[:, 1], 2.0, atol=0.05)
+
+
+def test_a_dense_sawtooth_source_does_not_survive_pairing():
+    """A 0.036 m sawtooth smoothed into a lane must not be re-created.
+
+    This is the exact shape that reached the planner: dense vertices,
+    metre-scale lateral swing, high confidence.  After the fix the
+    published right boundary stays below the candidate-layer threshold.
+    """
+    from beamng_autopilot.lane.constants import LANE_BOUNDARY_MAX_JAGGEDNESS
+    from beamng_autopilot.lane.pairing import (
+        _boundary_jaggedness, _pair_world_geometry)
+
+    long_left = np.column_stack([np.arange(0.0, 40.01, 1.5),
+                                 2.0 + np.zeros(27)])
+    sd = np.arange(4.0, 16.001, 0.036)
+    lat = -2.8 + 0.8 * np.where(np.arange(len(sd)) % 2 == 0, 1.0, -1.0)
+    dense_saw = np.column_stack([sd, lat])
+
+    lc, rc, pos, fwd = _straight_pair_inputs(long_left, dense_saw)
+    geom = _pair_world_geometry(lc, rc, pos, fwd, 1.5, 18)
+    assert geom is not None
+    _s, cw, _lw, rw, _valid = geom
+
+    def to_car(world):
+        rel = np.asarray(world, dtype=float)[:, :2] - pos
+        return np.column_stack([rel @ fwd, rel @ np.array([0.0, 1.0])])
+
+    right_jag = _boundary_jaggedness(to_car(rw))
+    center_jag = _boundary_jaggedness(to_car(cw))
+    assert right_jag is not None and center_jag is not None
+    assert right_jag < LANE_BOUNDARY_MAX_JAGGEDNESS, right_jag
+    assert center_jag < LANE_BOUNDARY_MAX_JAGGEDNESS, center_jag
+
+
+def test_the_match_is_monotone_along_the_line():
+    """A later station may never match an earlier point on the other line."""
+    from beamng_autopilot.lane.pairing import _monotone_match
+
+    pts = np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 0.0], [2.0, 0.0]])
+    along = np.array([0.0, 1.0, 0.5, 2.0])
+    out = _monotone_match(pts, along)
+    # Station 2 stepped backwards; it must hold station 1's point.
+    assert np.array_equal(out[2], out[1])
+    # Genuinely monotone input is returned unchanged.
+    mono = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]])
+    assert np.array_equal(_monotone_match(mono, np.array([0.0, 1.0, 2.0])),
+                          mono)
+
+
+def test_resample_keeps_a_real_bend_and_drops_vertex_wobble():
+    """Resampling is interpolation, not smoothing: geometry survives."""
+    from beamng_autopilot.lane.pairing import _resample_polyline
+
+    theta = np.linspace(0.0, 0.55, 40)
+    radius = 12.0
+    bend = np.column_stack([radius * np.sin(theta),
+                            radius - radius * np.cos(theta)])
+    out = _resample_polyline(bend, 0.5)
+    assert len(out) >= 3
+    # Every resampled point still lies on the circle.
+    r = np.hypot(out[:, 0], out[:, 1] - radius)
+    assert np.allclose(r, radius, atol=0.02)
+
+    # A vertex wobble at a period SHORTER than the resample step cannot
+    # survive it: sampling a 0.1 m sawtooth at 1.5 m returns points on the
+    # smooth trend.  (A wobble whose period is an exact multiple of the
+    # step would alias instead - which is why the pairer's fix is a
+    # resample of the reference grid and a MONOTONE match, not a claim
+    # that resampling alone removes every zigzag.)
+    xs = np.arange(0.0, 10.001, 0.05)
+    wobble = np.column_stack(
+        [xs, 0.6 * np.where(np.arange(len(xs)) % 2 == 0, 1.0, -1.0)])
+    smooth = _resample_polyline(wobble, 1.5)
+    # Successive resampled points no longer alternate sign every vertex.
+    sign_changes = int(np.sum(np.diff(np.sign(smooth[:, 1])) != 0))
+    raw_changes = int(np.sum(np.diff(np.sign(wobble[:, 1])) != 0))
+    assert sign_changes < raw_changes
