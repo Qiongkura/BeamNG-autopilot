@@ -169,14 +169,34 @@ def _lat_cap_inputs(lat_err_m, lat_rate_mps, deadband_m, recover_t_s,
 
 def _lat_cap_clamp(cap: float, speed_mps, floor: float,
                    removal: float) -> float:
-    """Keep a proposed lateral cap inside the speed it is measured against.
+    """Keep a proposed lateral cap inside the two bounds that matter.
 
-    Three bounds, in this order: never ABOVE the current speed (a cap that
-    raises it is not a cap), never more than ``removal`` below it (one bad
-    lateral sample must not command a full brake), and never below
-    ``floor`` (a lateral nudge should not crawl the car to a standstill).
-    The floor itself is clamped to the current speed first - a car doing
-    1.0 m/s cannot be floored at 1.5.
+    ``cap`` is a CEILING on the speed at which the measured lateral error
+    can still be absorbed; it is not a command and it is not a verdict.
+    Two bounds, in this order: never more than ``removal`` below the
+    current speed (one bad lateral sample must not command a full brake),
+    and never below ``floor`` (a lateral nudge should not crawl the car to
+    a standstill).
+
+    Two further clamps used to sit here - ``cap = min(cap, v)`` and
+    ``min(floor, v)`` - on the reading that "a cap which raises the speed
+    is not a cap".  That duty belongs to the CALLER (``compose`` takes
+    ``plan_speed`` and ``min()``s it in as its own term; the drive loop
+    takes the final ``min()`` over every source), and repeating it here
+    destroyed the ceiling: for any ``v <= floor`` the two clamps pinned
+    the result to ``v``, so a stopped car with a 0.94 m lateral error
+    published a 0.001 m/s cap where the physical model says 9.2 m/s, and
+    the ``min()`` downstream read it as "may not accelerate this frame".
+    Measured on the three s35 runs: 36/37/45 of the frames that carried
+    a cap had ``cap == speed``, and the drive loop's target was pinned by
+    it on 29/34/36 frames.
+
+    Removing them makes this term mean the same thing as ``curvature``
+    (``sqrt(a_lat * R)``), ``ttc_speed_cap`` and ``horizon_speed_cap``: the
+    highest speed the CURRENT geometry allows, regardless of what the car
+    happens to be doing.  ``max_removal_mps`` still protects a high-speed
+    single-frame jump downward, and ``min_cap_mps`` still stops a lateral
+    correction from becoming a stop.
     """
     v = None
     if speed_mps is not None:
@@ -188,9 +208,8 @@ def _lat_cap_clamp(cap: float, speed_mps, floor: float,
             v = None
     if v is None:
         return float(max(cap, floor))
-    cap = min(cap, v)
     cap = max(cap, v - removal)
-    return float(max(cap, min(floor, v)))
+    return float(max(cap, floor))
 
 
 def _lat_cap_need(err: float, rate: float | None, deadband: float,
@@ -258,10 +277,20 @@ def lateral_error_speed_cap(lat_err_m: float | None, *,
 
     ``None`` means UNRESTRICTING: no measured error, an error inside the
     deadband, or unusable inputs.  A frame with no lane read is not
-    evidence to slow.  The result never exceeds ``speed_mps``, never falls
-    more than ``max_removal_mps`` below it and never below ``min_cap_mps``;
-    this proposes a cap - the caller owns the minimum, the safety monitor
-    still owns stopping.
+    evidence to slow.  The result is a CEILING - the highest speed the
+    measured error can still be absorbed at - and it may sit ABOVE
+    ``speed_mps`` when the car happens to be going slower than the
+    geometry forbids.  It never falls more than ``max_removal_mps`` below
+    ``speed_mps`` and never below ``min_cap_mps``; this proposes a cap -
+    the caller owns the minimum, the safety monitor still owns stopping.
+
+    It used to be clamped to ``speed_mps`` as well, on the reading that a
+    cap which raises the speed is not a cap.  That duty already belongs to
+    ``compose`` (which takes ``plan_speed`` as its own term) and to the
+    drive loop's final ``min()``; repeating it here pinned the value to
+    the current speed for every ``speed_mps <= min_cap_mps`` and turned
+    the term into "may not accelerate this frame" - see
+    :func:`_lat_cap_clamp`.
     """
     if lat_err_m is None:
         return None

@@ -982,3 +982,62 @@ def test_pp_alpha_is_wrapped_into_plus_minus_180():
     assert _pp_alpha_deg([-5.0, 0.0], [0.0, 0.0], 0.0) == pytest.approx(-180.0)
     assert _pp_alpha_deg([0.0, 5.0], [0.0, 0.0], 0.0) == pytest.approx(90.0)
     assert _pp_alpha_deg([0.0, -5.0], [0.0, 0.0], 0.0) == pytest.approx(-90.0)
+
+
+# --- the drive-loop lateral cap must not pin the target (s35) -------------
+# `_lat_err_cap_step` reads the drive loop's lateral speed ceiling.  It used
+# to equal the current speed on every capped frame - measured 36/37/45 of
+# the capped frames on s35 runs r1/r2/r3, with the loop's own `target`
+# pinned by it on 29/34/36 frames - so a car that had slowed for ANY reason
+# could never accelerate again while 0.45 m+ of lateral error remained.
+
+_S35_PINNED = (
+    # run, frame, speed_mps, ref_lat_m  (telemetry, logs/stage16)
+    ("s35 r1 i=6", 0.281, -0.456),
+    ("s35 r1 i=7", 0.046, -0.755),
+    ("s35 r1 i=8", 0.030, -0.670),
+    ("s35 r2 i=41", 0.001, -0.939),
+    ("s35 r2 i=43", 0.011, -0.935),
+    ("s35 r2 i=53", 0.028, 0.836),
+    ("s35 r3 i=9", 1.876, -1.055),
+)
+
+
+def test_lat_err_cap_step_does_not_pin_the_target_at_the_current_speed():
+    """Every recorded self-lock frame must publish a real ceiling now."""
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
+    for name, speed, err in _S35_PINNED:
+        planner = LongitudinalPlanner()
+        cap = _lat_err_cap_step(_tick(err), 100.0, speed, planner)
+        assert float(cap) > speed + 1e-6, (
+            f"{name}: cap {float(cap):.4f} still pinned at the current "
+            f"speed {speed} - the drive loop would refuse to accelerate")
+        # and it is the real ceiling: the error is outside the 0.45 m
+        # deadband, so the term must not be UNRESTRICTING either
+        assert math.isfinite(float(cap))
+
+
+def test_lat_err_cap_step_still_commands_a_real_slow_down():
+    """The other direction must not regress: a genuine cap still caps."""
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import (
+        LAT_ERR_MAX_REMOVAL_MPS, LongitudinalPlanner)
+    planner = LongitudinalPlanner()
+    # 8.0 m/s with a 1.408 m error and a 2.05 m/s closing rate: the model
+    # gives 2.5 m/s, and max_removal_mps bounds the single-frame drop.
+    cap = _lat_err_cap_step(_tick(-1.408), 100.0, 8.0, planner)
+    assert float(cap) < 8.0
+    assert float(cap) >= 8.0 - LAT_ERR_MAX_REMOVAL_MPS - 1e-9, (
+        f"one bad sample braked {8.0 - float(cap):.2f} m/s in one tick")
+
+
+def test_lat_err_cap_step_keeps_the_removal_bound_on_a_wild_sample():
+    """A 6 m error at 8 m/s must not command a full brake via the clamp."""
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import (
+        LAT_ERR_MAX_REMOVAL_MPS, LongitudinalPlanner)
+    planner = LongitudinalPlanner()
+    cap = _lat_err_cap_step(_tick(-6.0), 100.0, 8.0, planner)
+    assert float(cap) >= 8.0 - LAT_ERR_MAX_REMOVAL_MPS - 1e-9, (
+        f"removal bound broken: {8.0 - float(cap):.2f} m/s in one tick")
