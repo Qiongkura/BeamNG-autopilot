@@ -3,15 +3,16 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **539** 篇：交接 5 / 其它 129 / 协议 4 / 定因 7 / 审计 11 / 报告 13 / 状态 9 / 索引 1 / 结果 168 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 162；预注册↔结果已配对 **234** 篇；**48** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **542** 篇：交接 5 / 其它 130 / 协议 4 / 定因 7 / 审计 11 / 报告 13 / 状态 9 / 索引 1 / 结果 169 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 163；预注册↔结果已配对 **236** 篇；**49** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（432）
+## T16（435）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 6 |
+| 2026-12-01 | 其它 | [T16_STAGE31_DIAGNOSIS_STALL_20261201.md](T16_STAGE31_DIAGNOSIS_STALL_20261201.md) | 阶段 31 诊断：为什么 s30 三次实跑仍跑不满（U-31-1 / U-31-2） |  | 1 |
 | 2026-11-30 | 结果 | [T16_STAGE25_R1_RESULTS_20261130.md](T16_STAGE25_R1_RESULTS_20261130.md) | 阶段 25 实车 r1 结果与勘误（2026-11-30） |  | 1 |
 | 2026-11-30 | 预注册 | [T16_STAGE26_PREREG_20261130.md](T16_STAGE26_PREREG_20261130.md) | 阶段 26 预注册：参考几何的两个结构缺陷（2026-11-30） |  | 3 |
 | 2026-11-30 | 结果 | [T16_STAGE26_RESULTS_20261130.md](T16_STAGE26_RESULTS_20261130.md) | 阶段 26 结果：参考几何的两个结构缺陷（D1 / D2） |  | 1 |
@@ -21,6 +22,8 @@
 | 2026-11-30 | 结果 | [T16_STAGE28_RESULTS_20261130.md](T16_STAGE28_RESULTS_20261130.md) | 阶段 28 结果：D8 视距限速（2026-11-30） |  | 1 |
 | 2026-11-30 | 其它 | [T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md](T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md) | 阶段 29 诊断收尾：`no drivable path` 永久停机的根因归属（2026-11-30） |  | 0 |
 | 2026-11-30 | 其它 | [T16_STAGE30_DRAFT_U29_1_20261130.md](T16_STAGE30_DRAFT_U29_1_20261130.md) | 阶段 30 DRAFT：U-29-1 二分结论 = (A)，修复位置待最后一步证实 |  | 0 |
+| 2026-11-30 | 预注册 | [T16_STAGE30_PREREG_LANE_REF_HOLD_20261130.md](T16_STAGE30_PREREG_LANE_REF_HOLD_20261130.md) | 阶段 30 预注册：限幅器病态持锁的释放判据（U-29-1 收口） | ↔ T16_STAGE30_RESULT_LANE_REF_HOLD_20261130 | 1 |
+| 2026-11-30 | 结果 | [T16_STAGE30_RESULT_LANE_REF_HOLD_20261130.md](T16_STAGE30_RESULT_LANE_REF_HOLD_20261130.md) | 阶段 30 结果：限幅器病态持锁已修复（U-29-1 收口） | ↔ T16_STAGE30_PREREG_LANE_REF_HOLD_20261130 | 0 |
 | 2026-11-29 | 其它 | [T16_HISTORY_SQUASH_20261129.md](T16_HISTORY_SQUASH_20261129.md) | 历史压缩与推送记录（2026-11-29） |  | 0 |
 | 2026-11-29 | 其它 | [T16_STAGE24_AB_REVERT_20261129.md](T16_STAGE24_AB_REVERT_20261129.md) | 阶段 24 A/B 隔离实验结果：回滚两提交（s24s9，2026-11-29） |  | 0 |
 | 2026-11-29 | 其它 | [T16_STAGE24_CLOSEOUT_20261129.md](T16_STAGE24_CLOSEOUT_20261129.md) | 阶段 24 结案报告（2026-11-29） |  | 2 |
@@ -717,7 +720,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| — | 其它 | [ROUND6_P0_PROGRESS.md](ROUND6_P0_PROGRESS.md) | Round6 阶段 0 进展（回应 `HANDOFF_20260921_round5_REVIEW.md`） |  | 2 |
+| — | 其它 | [ROUND6_P0_PROGRESS.md](ROUND6_P0_PROGRESS.md) | Round6 阶段 0 进展（回应 `HANDOFF_20260921_round5_REVIEW.md`） |  | 3 |
 
 ## ROUND7（1）
 
@@ -761,7 +764,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 2 |
 
-## 无正文入口（48）
+## 无正文入口（49）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -781,6 +784,7 @@
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
 | 2026-11-30 | 其它 | [T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md](T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md) | 阶段 29 诊断收尾：`no drivable path` 永久停机的根因归属（2026-11-30） |
 | 2026-11-30 | 其它 | [T16_STAGE30_DRAFT_U29_1_20261130.md](T16_STAGE30_DRAFT_U29_1_20261130.md) | 阶段 30 DRAFT：U-29-1 二分结论 = (A)，修复位置待最后一步证实 |
+| 2026-11-30 | 结果 | [T16_STAGE30_RESULT_LANE_REF_HOLD_20261130.md](T16_STAGE30_RESULT_LANE_REF_HOLD_20261130.md) | 阶段 30 结果：限幅器病态持锁已修复（U-29-1 收口） |
 | 2026-11-29 | 其它 | [T16_HISTORY_SQUASH_20261129.md](T16_HISTORY_SQUASH_20261129.md) | 历史压缩与推送记录（2026-11-29） |
 | 2026-11-29 | 其它 | [T16_STAGE24_AB_REVERT_20261129.md](T16_STAGE24_AB_REVERT_20261129.md) | 阶段 24 A/B 隔离实验结果：回滚两提交（s24s9，2026-11-29） |
 | 2026-11-29 | 结果 | [T16_STAGE24_STEP8_RESULTS_20261129.md](T16_STAGE24_STEP8_RESULTS_20261129.md) | 阶段 24 步骤 8 结果：冻结现状下的 V-5 复现率测量（2026-11-29） |
