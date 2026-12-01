@@ -229,13 +229,22 @@ def test_hold_trace_keeps_hard_checks_after_its_soft_winner():
 
 def test_far_planned_crossing_degrades_instead_of_stopping() -> None:
     """A planned sweep crossing beyond the near/far bound caps the speed
-    and lets the next tick re-plan; it must not stand the car dead."""
+    and lets the next tick re-plan; it must not stand the car dead.
+
+    The cap is ``min(min_risk_speed * 2, ego_speed)`` - U-31-4b.  The flat
+    double floor sat ABOVE the speed the car was already doing, so the
+    "warning" authorised acceleration.  Evaluating with no speed passed is
+    the most conservative case (no evidence how fast the car is going ->
+    cap 0.0); at 3 m/s the cap must hold 3 m/s rather than lift it to the
+    flat 4.0.
+    """
     # boundary starts 10 m ahead; the ego's INFLATED body (half width
     # 0.9 + monitor margin 0.25 = 1.15) stays inside the 1.5 m boundary
     left = np.array([[10.0, 1.5], [30.0, 1.5]])
     scene = _scene(strict=False, left=left)
     path = _straight(y=0.55)   # body (half width 0.9) clips it out ahead
-    v = SafetyMonitor(max_speed=6.0).evaluate(scene, path)
+    mon = SafetyMonitor(max_speed=6.0)
+    v = mon.evaluate(scene, path)
     assert v.body_cross_current is False
     assert v.body_cross_planned is True
     assert v.first_crossing_distance_m is not None
@@ -244,7 +253,12 @@ def test_far_planned_crossing_degrades_instead_of_stopping() -> None:
     assert v.crossing_path_index is not None and v.crossing_path_index >= 0
     assert v.level == "degraded"
     assert v.reason == "planned boundary crossing ahead"
-    assert v.target_speed == pytest.approx(2.0 * 2.0)
+    # No speed passed: an unknown ego speed is never a licence to move.
+    assert v.target_speed == 0.0
+    # Doing 3 m/s: hold it there, never lift it toward the flat 4.0.
+    v3 = mon.evaluate(scene, path, ego_speed_mps=3.0)
+    assert v3.reason == "planned boundary crossing ahead"
+    assert v3.target_speed <= 3.0 + 1e-9
 
 
 def test_near_planned_crossing_still_stops() -> None:
