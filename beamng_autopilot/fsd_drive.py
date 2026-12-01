@@ -347,28 +347,31 @@ def _lat_err_from_meta(meta, prev_err_m, now_s, prev_t_s, speed_mps):
 def _lat_err_cap_step(meta, now_s, speed_mps, planner):
     """One tick of the lateral-error cap; returns a ``_SpeedCap`` for min().
 
-    State lives in ``meta`` (``_lat_err_prev_m`` / ``_lat_err_prev_t``)
-    rather than in the drive loop's locals: the loop is this file's longest
-    function and the debt gate forbids growing it, and the previous
-    measurement is telemetry anyway.  When the measurement drops out both
-    are cleared, so a rate is never formed across a perception gap.
+    The PREVIOUS measurement has to survive across ticks, and ``out.meta`` is
+    a brand-new empty dict every ``FSDStack.tick()`` (fsd_stack.py:638 and
+    :1695) - parking the state there silently disabled the rate term on the
+    car while unit tests that reused one dict stayed green.  It lives on the
+    long-lived ``planner`` instance instead; ``meta`` only carries this
+    tick's value for the telemetry record.  When the measurement drops out
+    the previous one is cleared, so a rate is never formed across a
+    perception gap.
     """
-    prev_m = meta.get("_lat_err_prev_m") if isinstance(meta, dict) else None
-    prev_t = meta.get("_lat_err_prev_t") if isinstance(meta, dict) else None
+    prev_m = getattr(planner, "_lat_err_prev_m", None)
+    prev_t = getattr(planner, "_lat_err_prev_t", None)
     lat = _lat_err_from_meta(meta, prev_m, now_s, prev_t, speed_mps)
     if lat is None:
         if isinstance(meta, dict):
             meta["lat_err_cap"] = None
-            meta["_lat_err_prev_m"] = None
-            meta["_lat_err_prev_t"] = None
+        planner._lat_err_prev_m = None
+        planner._lat_err_prev_t = None
         return _SpeedCap(float("inf"), "lat_err")
     terms = planner.compose(plan_speed=float(speed_mps), lat=lat)
     cap = float(terms.lateral)
     if isinstance(meta, dict):
         meta["lat_err_cap"] = (None if not math.isfinite(cap)
                                else round(cap, 3))
-        meta["_lat_err_prev_m"] = lat.err_m
-        meta["_lat_err_prev_t"] = now_s
+    planner._lat_err_prev_m = lat.err_m
+    planner._lat_err_prev_t = now_s
     return _SpeedCap(cap, "lat_err")
 
 

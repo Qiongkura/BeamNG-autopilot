@@ -853,40 +853,50 @@ def test_the_stage10_crawl_is_reproducible_from_the_cap() -> None:
 
 
 # --- stage 33: the lateral-error cap's drive-loop glue ---------------------
+#
+# Every test below builds a NEW dict per tick.  ``FSDStack.tick()`` returns a
+# fresh ``FSDTick`` whose ``meta`` is empty (fsd_stack.py:638/:1695), so
+# anything a test carries in a reused dict does not survive on the car.  The
+# first version of these tests reused one dict and hid exactly that bug: the
+# rate term was dead code in the drive loop while the tests stayed green.
+
+def _tick(ref_lat_m=None):
+    """One tick's ``out.meta``, as ``FSDStack.tick()`` really builds it."""
+    return {} if ref_lat_m is None else {"ref_lat_m": ref_lat_m}
+
 
 def test_lat_err_cap_step_returns_no_cap_without_a_measurement():
     """No ``ref_lat_m`` published -> an infinite cap, never a guess."""
     from beamng_autopilot.fsd_drive import _lat_err_cap_step
     from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
-    meta = {}
+    meta = _tick()
     cap = _lat_err_cap_step(meta, 100.0, 5.0, LongitudinalPlanner())
     assert float(cap) == float("inf")
     assert cap.who == "lat_err"
     assert meta["lat_err_cap"] is None
-    assert meta["_lat_err_prev_m"] is None
 
 
 def test_lat_err_cap_step_caps_on_a_measured_departure():
     """r1 i=15's reading: -1.408 m at 6.02 m/s must produce a real cap."""
     from beamng_autopilot.fsd_drive import _lat_err_cap_step
     from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
-    meta = {"ref_lat_m": -1.408}
+    meta = _tick(-1.408)
     cap = _lat_err_cap_step(meta, 100.0, 6.02, LongitudinalPlanner())
     assert float(cap) < 6.02
     assert meta["lat_err_cap"] == round(float(cap), 3)
-    assert meta["_lat_err_prev_m"] == -1.408
-    assert meta["_lat_err_prev_t"] == 100.0
 
 
 def test_lat_err_cap_step_forms_the_rate_across_two_ticks():
-    """The second tick knows where the reference came from, so it caps harder."""
+    """The second tick knows where the reference came from, so it caps harder.
+
+    This is the regression test for the state-location bug: the state must
+    live on the PLANNER, because each tick's ``meta`` is thrown away.
+    """
     from beamng_autopilot.fsd_drive import _lat_err_cap_step
     from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
     planner = LongitudinalPlanner()
-    meta = {"ref_lat_m": -0.2}
-    first = _lat_err_cap_step(meta, 100.0, 6.0, planner)
-    meta["ref_lat_m"] = -1.408
-    second = _lat_err_cap_step(meta, 100.5, 6.0, planner)
+    first = _lat_err_cap_step(_tick(-0.2), 100.0, 6.0, planner)
+    second = _lat_err_cap_step(_tick(-1.408), 100.5, 6.0, planner)
     assert float(first) == float("inf"), "a healthy 0.2 m reading must not cap"
     assert float(second) < 6.0
 
@@ -896,17 +906,14 @@ def test_lat_err_cap_step_clears_the_rate_across_a_perception_gap():
     from beamng_autopilot.fsd_drive import _lat_err_cap_step
     from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
     planner = LongitudinalPlanner()
-    meta = {"ref_lat_m": -0.9}
-    _lat_err_cap_step(meta, 100.0, 5.0, planner)
-    del meta["ref_lat_m"]
-    cap = _lat_err_cap_step(meta, 100.5, 5.0, planner)
+    _lat_err_cap_step(_tick(-0.9), 100.0, 5.0, planner)
+    cap = _lat_err_cap_step(_tick(), 100.5, 5.0, planner)
     assert float(cap) == float("inf")
-    assert meta["_lat_err_prev_m"] is None
-    assert meta["_lat_err_prev_t"] is None
+    assert getattr(planner, "_lat_err_prev_m", "unset") is None
+    assert getattr(planner, "_lat_err_prev_t", "unset") is None
     # and the NEXT measured frame starts a fresh pair rather than diffing
     # against the pre-gap value
-    meta["ref_lat_m"] = -0.4
-    cap2 = _lat_err_cap_step(meta, 101.0, 5.0, planner)
+    cap2 = _lat_err_cap_step(_tick(-0.4), 101.0, 5.0, planner)
     assert float(cap2) == float("inf")
 
 
@@ -922,11 +929,26 @@ def test_lat_err_cap_step_can_cap_on_rate_alone():
         LAT_ERR_DEADBAND_M, LongitudinalPlanner)
     assert 0.20 < LAT_ERR_DEADBAND_M
     planner = LongitudinalPlanner()
-    meta = {"ref_lat_m": 0.0}
-    first = _lat_err_cap_step(meta, 100.0, 6.0, planner)
+    first = _lat_err_cap_step(_tick(0.0), 100.0, 6.0, planner)
     assert float(first) == float("inf")
-    meta["ref_lat_m"] = 0.20
-    second = _lat_err_cap_step(meta, 100.1, 6.0, planner)
+    second = _lat_err_cap_step(_tick(0.20), 100.1, 6.0, planner)
     assert float(second) < 6.0, (
         "a 2 m/s lateral slide inside the deadband must still cap; without "
         "it the rate term is doing no work at the drive-loop level")
+
+
+def test_lat_err_cap_step_state_survives_a_fresh_meta_dict():
+    """Direct guard on the bug: a discarded ``meta`` must not lose the rate.
+
+    Paint the failure mode rather than the fix - two ticks whose dicts are
+    both empty after the call must still form a rate on the planner.
+    """
+    from beamng_autopilot.fsd_drive import _lat_err_cap_step
+    from beamng_autopilot.planning.longitudinal import LongitudinalPlanner
+    planner = LongitudinalPlanner()
+    a, b = _tick(0.0), _tick(0.20)
+    _lat_err_cap_step(a, 100.0, 6.0, planner)
+    cap = _lat_err_cap_step(b, 100.1, 6.0, planner)
+    assert float(cap) < 6.0
+    assert "_lat_err_prev_m" not in a and "_lat_err_prev_m" not in b, (
+        "the cross-tick state must not ride in the per-tick telemetry dict")
