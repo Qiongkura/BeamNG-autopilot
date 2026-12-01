@@ -3,17 +3,18 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **543** 篇：交接 5 / 其它 130 / 协议 4 / 定因 7 / 审计 11 / 报告 13 / 状态 9 / 索引 1 / 结果 170 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 163；预注册↔结果已配对 **236** 篇；**50** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **544** 篇：交接 5 / 其它 130 / 协议 4 / 定因 7 / 审计 11 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 163；预注册↔结果已配对 **236** 篇；**50** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（436）
+## T16（437）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 6 |
 | 2026-12-01 | 其它 | [T16_STAGE31_DIAGNOSIS_STALL_20261201.md](T16_STAGE31_DIAGNOSIS_STALL_20261201.md) | 阶段 31 诊断：为什么 s30 三次实跑仍跑不满（U-31-1 / U-31-2） |  | 2 |
-| 2026-12-01 | 结果 | [T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md](T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md) | 阶段 31 结果：锯齿右边界被配对成车道（U-31-1 收口） |  | 0 |
+| 2026-12-01 | 结果 | [T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md](T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md) | 阶段 31 结果：锯齿右边界被配对成车道（U-31-1 收口） |  | 1 |
+| 2026-12-01 | 结果 | [T16_STAGE32_RESULT_PAIR_GEOMETRY_20261201.md](T16_STAGE32_RESULT_PAIR_GEOMETRY_20261201.md) | 阶段 32 结果：配对几何与进弯失效（U-31-3 / U-31-4 收口） |  | 0 |
 | 2026-11-30 | 结果 | [T16_STAGE25_R1_RESULTS_20261130.md](T16_STAGE25_R1_RESULTS_20261130.md) | 阶段 25 实车 r1 结果与勘误（2026-11-30） |  | 1 |
 | 2026-11-30 | 预注册 | [T16_STAGE26_PREREG_20261130.md](T16_STAGE26_PREREG_20261130.md) | 阶段 26 预注册：参考几何的两个结构缺陷（2026-11-30） |  | 3 |
 | 2026-11-30 | 结果 | [T16_STAGE26_RESULTS_20261130.md](T16_STAGE26_RESULTS_20261130.md) | 阶段 26 结果：参考几何的两个结构缺陷（D1 / D2） |  | 1 |
@@ -783,7 +784,7 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
-| 2026-12-01 | 结果 | [T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md](T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md) | 阶段 31 结果：锯齿右边界被配对成车道（U-31-1 收口） |
+| 2026-12-01 | 结果 | [T16_STAGE32_RESULT_PAIR_GEOMETRY_20261201.md](T16_STAGE32_RESULT_PAIR_GEOMETRY_20261201.md) | 阶段 32 结果：配对几何与进弯失效（U-31-3 / U-31-4 收口） |
 | 2026-11-30 | 其它 | [T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md](T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md) | 阶段 29 诊断收尾：`no drivable path` 永久停机的根因归属（2026-11-30） |
 | 2026-11-30 | 其它 | [T16_STAGE30_DRAFT_U29_1_20261130.md](T16_STAGE30_DRAFT_U29_1_20261130.md) | 阶段 30 DRAFT：U-29-1 二分结论 = (A)，修复位置待最后一步证实 |
 | 2026-11-30 | 结果 | [T16_STAGE30_RESULT_LANE_REF_HOLD_20261130.md](T16_STAGE30_RESULT_LANE_REF_HOLD_20261130.md) | 阶段 30 结果：限幅器病态持锁已修复（U-29-1 收口） |
