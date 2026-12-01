@@ -952,3 +952,33 @@ def test_lat_err_cap_step_state_survives_a_fresh_meta_dict():
     assert float(cap) < 6.0
     assert "_lat_err_prev_m" not in a and "_lat_err_prev_m" not in b, (
         "the cross-tick state must not ride in the per-tick telemetry dict")
+
+
+def test_pp_alpha_is_wrapped_into_plus_minus_180():
+    """s34_live_r3 i=19: the target was 6.5 deg to the RIGHT of the car.
+
+    The raw ``atan2(dy,dx) - heading`` recorded it as -353.4, which reads as a
+    353-degree error and sent one debugging round chasing "integral
+    saturation" that did not exist (T16_STAGE34_STEER_AUDIT_20261201).
+    """
+    from beamng_autopilot.fsd_drive import _pp_alpha_deg
+
+    pos = [-182.999, 924.729]
+    heading = 3.0352
+    tgt = [-187.99, 924.69]
+    got = _pp_alpha_deg(tgt, pos, heading)
+    assert got == pytest.approx(6.5, abs=0.15), (
+        f"a target 5 m ahead and slightly right must read ~+6.5 deg, got {got}")
+    assert -180.0 <= got <= 180.0
+
+    # the same geometry on the other side must wrap the other way
+    left = _pp_alpha_deg([-177.99, 924.69], pos, heading)
+    assert -180.0 <= left <= 180.0
+    assert left < 0.0
+
+    # exact geometry: heading 0 along +x, target straight ahead -> 0 deg
+    assert _pp_alpha_deg([5.0, 0.0], [0.0, 0.0], 0.0) == pytest.approx(0.0)
+    # straight behind -> -180, per the repo-wide (x+180)%360-180 convention
+    assert _pp_alpha_deg([-5.0, 0.0], [0.0, 0.0], 0.0) == pytest.approx(-180.0)
+    assert _pp_alpha_deg([0.0, 5.0], [0.0, 0.0], 0.0) == pytest.approx(90.0)
+    assert _pp_alpha_deg([0.0, -5.0], [0.0, 0.0], 0.0) == pytest.approx(-90.0)

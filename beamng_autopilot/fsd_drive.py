@@ -358,6 +358,24 @@ def _lat_err_from_meta(meta, prev_err_m, now_s, prev_t_s, speed_mps):
     return LatErr(err_m=err, rate_mps=rate, speed_mps=speed_mps)
 
 
+def _pp_alpha_deg(pp_tgt, pos, heading: float) -> float:
+    """PurePursuit target angle in the ego frame, wrapped to [-180, 180).
+
+    The interval matches the repo-wide ``(x + 180) % 360 - 180`` convention
+    (``eval.py``, ``planning/constraints.py``, the yaw check at line 3031), so
+    a target exactly behind the car reads -180, not +180.
+
+    The raw ``atan2(dy, dx) - heading`` is NOT normalised: a target 6.5 deg
+    to the right recorded as -353.4 deg and read as a 353 deg error.  Both a
+    human and a reviewer mis-diagnosed s34_live_r3 i=19 as integral
+    saturation because of it (T16_STAGE34_STEER_AUDIT_20261201).  Recording
+    only: the controller uses ``steer_rad``, never this value.
+    """
+    _tv = np.asarray(pp_tgt, dtype=float)[:2] - np.asarray(pos, dtype=float)[:2]
+    _raw = math.degrees(math.atan2(float(_tv[1]), float(_tv[0])) - heading)
+    return round(float((_raw + 180.0) % 360.0 - 180.0), 1)
+
+
 def _lat_err_cap_step(meta, now_s, speed_mps, planner):
     """One tick of the lateral-error cap; returns a ``_SpeedCap`` for min().
 
@@ -4268,9 +4286,7 @@ class FSDriveSession:
                         steer_shaper.force_state(steer)
                         _steer_away_clamped = True
                     prev_steer = steer
-                    _tv = np.asarray(pp_tgt, dtype=float)[:2] - pos[:2]
-                    pp_alpha = round(float(math.degrees(
-                        math.atan2(_tv[1], _tv[0]) - heading)), 1)
+                    pp_alpha = _pp_alpha_deg(pp_tgt, pos, heading)
 
                 # Longitudinal plan from the FULL RAW nav route, never the
                 # local resampled window: the local window starts ON the
