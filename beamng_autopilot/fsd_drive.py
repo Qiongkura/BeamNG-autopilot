@@ -4213,9 +4213,9 @@ class FSDriveSession:
                     # - the crash run held +0.55 while the reference was
                     # flipping between own lane, oncoming and whole-road.
                     _ref_authority = str(out.meta.get("ref_authority") or "")
+                    out.meta["steer_pre_authority"] = _steer_pre_auth = round(float(new_steer), 4)
                     if (REF_STABILITY_ENABLED
                             and _ref_authority == "limited"):
-                        _steer_pre_auth = new_steer
                         new_steer = float(np.clip(
                             new_steer, -REF_STABILITY_LIMITED_STEER,
                             REF_STABILITY_LIMITED_STEER))
@@ -5929,6 +5929,7 @@ class FSDriveSession:
             "ref_flip": out.meta.get("ref_flip"),
             "steer_authority_clamped": int(
                 bool(_steer_authority_clamped)),
+            "steer_pre_authority": out.meta.get("steer_pre_authority"),
             # T04 terminal contract: the magnitude bound in force for
             # this tick's commands, what set it, and how many steps
             # the shaper had to clip to obey it.  A reviewer checks
