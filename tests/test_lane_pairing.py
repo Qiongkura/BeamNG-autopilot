@@ -10,7 +10,6 @@ import pytest
 from beamng_autopilot.lane import pair_lane_markings
 from beamng_autopilot.vision.lanes import LaneMarking
 from beamng_autopilot.lane.pairing import (
-    _drop_stray_vertices,
     _order_as_chains,
     _pair_perspective_valid,
     _pair_world_geometry,
@@ -537,6 +536,39 @@ def test_dense_skeleton_does_not_become_the_reference_arc():
     assert np.allclose(lw[:, 1], 2.0, atol=0.05)
 
 
+def test_scrambled_world_points_are_ordered_at_the_pairing_entry():
+    """The call site must order: detector order is not order along paint.
+
+    Pins the ``_order_as_chains`` call inside ``_pair_world_geometry`` -
+    without it the raw detector sequence is measured for arc length, which
+    is what doubled the arc on ``s34_live_r2 i=13`` (17.6 m walked for an
+    8.2 m span) and let a stopped, in-lane car read as 0.291 m outside.
+    """
+    from beamng_autopilot.lane.pairing import _pair_world_geometry
+
+    left = np.column_stack([np.arange(0.0, 12.01, 1.5), 2.0 + np.zeros(9)])
+    right = np.column_stack([np.arange(0.0, 12.01, 1.5), -2.0 + np.zeros(9)])
+    # Detector order: the far half first, then the near half.  A polyline
+    # read in this order walks out 12 m, jumps back, and walks out again.
+    scrambled = np.concatenate([left[5:], left[:5]])
+
+    lc, rc, pos, fwd = _straight_pair_inputs(scrambled, right)
+    geom = _pair_world_geometry(lc, rc, pos, fwd, 1.5, 18)
+    assert geom is not None
+    _s, _cw, lw, _rw, valid = geom
+    # Ordered, the left boundary's consecutive steps stay on the 1.5 m
+    # grid; left scrambled, the arc length doubles and the resampled
+    # stations spread over twice the real span.
+    steps = np.linalg.norm(np.diff(lw, axis=0), axis=1)
+    assert steps.max() < 3.0, (
+        f"pairing did not order its input: largest step {steps.max():.2f} m")
+    span = float(lw[:, 0].max() - lw[:, 0].min())
+    assert span < 13.0, (
+        f"the fold doubled the boundary's span: {span:.2f} m over a 12 m "
+        "marking")
+    assert int(valid.sum()) >= 3
+
+
 def test_a_dense_sawtooth_source_does_not_survive_pairing():
     """A 0.036 m sawtooth smoothed into a lane must not be re-created.
 
@@ -615,53 +647,72 @@ def test_resample_keeps_a_real_bend_and_drops_vertex_wobble():
     assert sign_changes < raw_changes
 
 
-# --- stray-vertex removal + chain ordering (stage 35) ---------------------
+# --- chain ordering (stage 35) -------------------------------------------
 # Live evidence 2026-12-01: s34_live_r2 i=13 published a `lane_left` whose
 # points ran BACKWARDS along travel for 3.59 m, which made the car (stopped,
-# 0.002 m of motion) read as 0.291 m off its lane.  Cause: one vertex glued
-# on from a neighbouring feature, 3.46 m from the chain while every real
-# vertex sat within 1.71 m of its neighbour.
+# 0.002 m of motion) read as 0.291 m off its lane.
+#
+# The fix is a PURE PERMUTATION - sort along the polyline's own principal
+# axis.  A drop-the-outlier rule was implemented first (`d26643e`) and then
+# withdrawn: measured against the seven recorded frames, sorting alone takes
+# all five false crossings to 0.000 m with zero vertices lost, while logical
+# "outliers" turn out to be the nearest real paint.  These tests pin that
+# nothing is ever discarded.
 
 
-def test_a_vertex_far_from_every_other_point_is_dropped():
-    """The stray in s34_live_r2 i=13: one point 3.46 m off the chain."""
+def test_ordering_is_a_permutation_and_loses_no_vertex():
+    """The whole point of withdrawing the drop rule: nothing disappears."""
     chain = np.array([[-182.739, 921.939], [-182.603, 921.832],
                       [-183.260, 921.922], [-186.818, 921.709],
                       [-186.714, 921.686], [-187.370, 921.780]])
-    stray = np.array([[-179.147, 921.963]])          # 3.46 m from the chain
-    pts = np.vstack([chain[:1], stray, chain[1:]])   # detector order
-    out = _drop_stray_vertices(pts)
-    assert len(out) == len(chain), (
-        f"stray vertex survived: kept {len(out)} of {len(pts)}")
-    assert not np.any(np.all(np.isclose(out, stray), axis=1)), \
-        "the stray point is still in the chain"
+    # 3.46 m from the chain, the point `d26643e` deleted as a "stray".
+    near = np.array([[-179.147, 921.963]])
+    pts = np.vstack([chain[:1], near, chain[1:]])     # detector order
+    left, right = _order_as_chains(pts, chain[::-1])
+    assert len(left) == len(pts), (
+        f"ordering dropped vertices: kept {len(left)} of {len(pts)}")
+    assert len(right) == len(chain)
+    # Pure permutation: the same multiset of points, rounded to kill any
+    # float noise from the sort (there should be none - argsort permutes).
+    assert np.array_equal(np.sort(left, axis=0), np.sort(pts, axis=0)), \
+        "ordering moved a vertex instead of permuting"
+
+
+def test_a_dash_gap_near_the_endpoint_is_not_dropped():
+    """A real dashed marking: 3.5 m gap to the next dash, kept as one line.
+
+    This is the case that killed the drop rule.  In s34_live_r2 i=13 the
+    vertex the rule removed sat 4.28 m from the ego with the SMALLEST
+    along-track position (4.04 m) and the smallest lateral offset (1.41 m)
+    of the whole chain - the nearest real paint ahead of a dash gap, i.e.
+    exactly the vertex a lateral gate needs.  The gap here is 3.5 m in the
+    middle of a sampled chain, so a neighbour-gap rule of the shape
+    ``max(2.0, 3 * median)`` would delete both ends of the gap.
+    """
+    before = np.column_stack([np.arange(5, dtype=float) * 0.9, np.zeros(5)])
+    after = np.column_stack([3.5 + np.arange(5, dtype=float) * 0.9,
+                             np.zeros(5)])
+    pts = np.vstack([before, after])
+    left, _right = _order_as_chains(pts, pts.copy())
+    assert len(left) == len(pts), (
+        f"a 3.5 m dash gap lost vertices: kept {len(left)} of {len(pts)}")
 
 
 def test_tightly_sampled_line_keeps_every_vertex():
     """A thin skeleton arrives one vertex per 0.036 m - nothing is stray."""
     xs = np.arange(0.0, 3.0, 0.036)
     pts = np.column_stack([xs, np.zeros_like(xs)])
-    out = _drop_stray_vertices(pts)
-    assert len(out) == len(pts), (
+    left, _right = _order_as_chains(pts, pts.copy())
+    assert len(left) == len(pts), (
         "a densely sampled straight line lost vertices")
 
 
 def test_a_hard_bend_is_not_mistaken_for_a_stray():
-    """A real bend keeps every vertex close to its neighbour."""
+    """A real bend keeps every vertex."""
     theta = np.linspace(0.0, 1.2, 30)
     pts = np.column_stack([6.0 * np.sin(theta), 6.0 - 6.0 * np.cos(theta)])
-    out = _drop_stray_vertices(pts)
-    assert len(out) == len(pts), "a 69-degree bend lost vertices"
-
-
-def test_removal_never_strips_more_than_half_the_points():
-    """Two far-apart fragments of one line must not be read as strays."""
-    a = np.array([[0.0, 0.0], [0.1, 0.0], [0.2, 0.0]])
-    b = np.array([[9.0, 0.0], [9.1, 0.0], [9.2, 0.0]])
-    pts = np.vstack([a, b])
-    out = _drop_stray_vertices(pts)
-    assert len(out) == len(pts), (
-        "both fragments were treated as strays; the guard did not fire")
+    left, _right = _order_as_chains(pts, pts.copy())
+    assert len(left) == len(pts), "a 69-degree bend lost vertices"
 
 
 def test_chain_ordering_makes_a_reversed_polyline_walk_forward():
@@ -728,7 +779,7 @@ def test_the_real_in_lane_frame_reads_zero_after_the_fix():
     assert worst(lane_left) > 0.25, (
         "this fixture no longer reproduces the recorded false crossing")
 
-    fixed, _ = _order_as_chains(_drop_stray_vertices(lane_left), lane_left)
+    fixed, _ = _order_as_chains(lane_left, lane_left)
     assert worst(fixed) < 1e-6, (
         f"after ordering the in-lane corner still reads {worst(fixed):.3f} m")
 
@@ -736,10 +787,9 @@ def test_the_real_in_lane_frame_reads_zero_after_the_fix():
 def test_a_real_crossing_is_not_removed_by_the_fix():
     """Counter-example: s32_live_r1 i=16 must stay a crossing.
 
-    That frame's ``lane_left`` has three vertices, no stray, and the car's
-    front-left corner really is 0.135 m over the paint.  Removing strays
-    or reordering must not touch it - otherwise the fix would be loosening
-    a safety gate.
+    That frame's ``lane_left`` has three vertices and the car's front-left
+    corner really is 0.135 m over the paint.  Ordering must not touch it -
+    otherwise the fix would be loosening a safety gate.
     """
     import math
 
@@ -761,7 +811,7 @@ def test_a_real_crossing_is_not_removed_by_the_fix():
         return out
 
     before = worst(lane_left)
-    fixed, _ = _order_as_chains(_drop_stray_vertices(lane_left), lane_left)
+    fixed, _ = _order_as_chains(lane_left, lane_left)
     after = worst(fixed)
     assert before > 0.05, f"fixture is not a crossing any more ({before:.3f})"
     assert after == pytest.approx(before, abs=1e-9), (

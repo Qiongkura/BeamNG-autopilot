@@ -521,60 +521,6 @@ def _polyline_arc_length(pts: np.ndarray) -> float:
     return float(np.sum(np.linalg.norm(np.diff(p, axis=0), axis=1)))
 
 
-#: A vertex further than this multiple of the median neighbour gap from
-#: every other vertex is a stray detection glued onto the marking, not a
-#: point of the paint.  Live evidence 2026-12-01 (s34_live_r2 i=13): one
-#: such point sat 3.46 m from the chain while every real vertex was within
-#: 1.71 m of its neighbour, and it alone made the published ``lane_left``
-#: non-monotonic along travel.
-STRAY_VERTEX_GAP_RATIO = 3.0
-#: Floor for the stray test so a tightly-sampled skeleton (thin lines
-#: arrive one vertex per 0.036 m) cannot turn ordinary 1.5 m spacing into
-#: a "stray".
-STRAY_VERTEX_MIN_GAP_M = 2.0
-
-
-def _drop_stray_vertices(pts: np.ndarray) -> np.ndarray:
-    """Remove vertices that belong to no part of the painted line.
-
-    A marking's ``world`` polyline is the union of everything a detector
-    called "this line", and occasionally that includes one reply glued on
-    from a neighbouring feature.  A single stray vertex is not harmless:
-    the caller measures the line's ARC LENGTH, so a point 3.5 m off to the
-    side adds 7 m of phantom length, and the nearest-neighbour reordering
-    then connects it to whichever end is closest - which is what made
-    ``boundary_lateral`` see a backwards segment and flip the sign of an
-    in-lane corner (T16_STAGE35_R2_OFFROAD_AUDIT_20261201 §2).
-
-    The test is a neighbour-gap test, not a distance-from-the-fit test:
-    a real line that curves hard still has each vertex close to the next.
-    Threshold is ``max(STRAY_VERTEX_MIN_GAP_M,
-    STRAY_VERTEX_GAP_RATIO * median_gap)``.
-
-    Returns the kept points, original order preserved.  Fewer than three
-    points, or no gap structure at all, is returned untouched - this must
-    never be the reason a short marking disappears.
-    """
-    p = np.asarray(pts, dtype=float)[:, :2]
-    if len(p) < 3:
-        return p
-    d = np.linalg.norm(p[:, None, :] - p[None, :, :], axis=2)
-    np.fill_diagonal(d, np.inf)
-    nearest = d.min(axis=1)
-    gaps = nearest[np.isfinite(nearest) & (nearest > 0.0)]
-    if len(gaps) < 2:
-        return p
-    limit = max(STRAY_VERTEX_MIN_GAP_M,
-                STRAY_VERTEX_GAP_RATIO * float(np.median(gaps)))
-    keep = nearest <= limit
-    # Never let this turn a marking into a stub: dropping MORE than half
-    # the vertices means the "stray" reading is wrong (e.g. two fragments
-    # of one line sampled far apart), so leave the input alone.
-    if int(np.count_nonzero(keep)) < 2 or np.count_nonzero(keep) * 2 < len(p):
-        return p
-    return p[keep]
-
-
 def _order_as_chains(lw: np.ndarray, rw: np.ndarray):
     """Order both boundary polylines monotonically along their own axis.
 
@@ -594,11 +540,24 @@ def _order_as_chains(lw: np.ndarray, rw: np.ndarray):
     bend.  No start point is involved, so the ego's position cannot flip
     the result.
 
-    Ordering is a pure permutation: it never drops a vertex (that is
-    ``_drop_stray_vertices``' job, run before this one) and it never moves
-    one.  Which END comes first is irrelevant downstream - the pairer
-    matches by nearest point and ``_resample_polyline`` is
-    direction-agnostic.
+    The one shape this cannot order is a boundary that turns more than 90
+    degrees from its own principal axis - a hairpin, where the two arms
+    project onto the same range of the axis.  A marking spanning one lane
+    width around the ego does not do that, and a marking that does is
+    rejected earlier by the span and jaggedness gates; if such a line ever
+    reaches here it comes out interleaved, not silently mis-signed, since
+    the sort is a permutation.
+
+    Ordering is a pure permutation: it never drops a vertex and it never
+    moves one - which is why it is safe to run on every published
+    boundary.  A drop-on-stray rule was tried first (2026-12-01) and
+    withdrawn: on ``s34_live_r2 i=13`` the "stray" it removed was the
+    vertex with the SMALLEST along-track position (4.04 m, 4.28 m from the
+    ego) and the smallest lateral offset (1.41 m) - the nearest real paint
+    before a dash gap, exactly the point a consumer needs.  Sorting alone
+    already takes every false crossing to 0.000 m with no vertex lost.
+    Which END comes first is irrelevant downstream - the pairer matches by
+    nearest point and ``_resample_polyline`` is direction-agnostic.
     """
     out = []
     for pts in (lw, rw):
@@ -718,20 +677,24 @@ def _pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
     axis built from the two edges of one straddled line); callers fall
     back to the car-frame reconstruction for those.
     """
-    lw = _drop_stray_vertices(np.asarray(l.world, dtype=float))
-    rw = _drop_stray_vertices(np.asarray(r.world, dtype=float))
-    if len(lw) < 2 or len(rw) < 2:
-        return None
-    # Walk each boundary as ONE chain before anything measures its arc
-    # length.  A marking's world points arrive in detector order, which is
-    # not order along the paint: the fragments of a chain are concatenated
+    # Drop the third dimension, keep every vertex.  A marking's world
+    # points arrive in detector order, which is not order along the paint:
+    # the fragments of a chain are concatenated
     # (`vision/segmentation.py` `merge_close_candidates`) and the point set
     # keeps that arbitrary sequence.  Concatenating them left consecutive
-    # vertices metres apart in an order that ran BACKWARDS along travel,
-    # so ``_resample_polyline`` walked the same 3 m twice and the pairing
-    # inherited a fold.  Reusing ``order_chain_points`` (nearest-neighbour
-    # walk, already the chain builder in ``vision/lanes.py``) costs no
-    # vertex and makes the arc length the real one.
+    # vertices metres apart in an order that ran BACKWARDS along travel, so
+    # ``_resample_polyline`` walked the same 3 m twice and the pairing
+    # inherited a fold - which ``boundary_lateral`` then read as a sign
+    # flip, turning an in-lane corner into a 0.291 m "crossing"
+    # (T16_STAGE35_R2_OFFROAD_AUDIT_20261201).
+    #
+    # ``_order_as_chains`` is a PURE PERMUTATION: it fixes the walk without
+    # discarding anything.  Deleting "outlier" vertices was tried and
+    # withdrawn - see that function's docstring.
+    lw = np.asarray(l.world, dtype=float)[:, :2]
+    rw = np.asarray(r.world, dtype=float)[:, :2]
+    if len(lw) < 2 or len(rw) < 2:
+        return None
     lw, rw = _order_as_chains(lw, rw)
     la = _polyline_arc_length(lw)
     ra = _polyline_arc_length(rw)
