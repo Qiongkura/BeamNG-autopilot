@@ -798,7 +798,8 @@ def _modality_age(freshness: dict, snapshot_age_s: float | None) -> float:
 
 
 def _planned_crossing_cap(min_risk_speed: float,
-                          ego_speed_mps: float | None) -> float:
+                          ego_speed_mps: float | None,
+                          *, allow_creep: bool = False) -> float:
     """Speed ceiling while the planned path crosses a lane boundary ahead.
 
     "The course the planner just produced crosses a lane boundary a few
@@ -811,9 +812,26 @@ def _planned_crossing_cap(min_risk_speed: float,
     The cap is therefore the slower of the flat limit and the current
     speed: the car may hold its pace or slow, never speed up.  A missing
     speed reads as 0.0, which only makes the cap stricter.
+
+    ``allow_creep`` lifts the floor to ``min_risk_speed * 0.5`` (1.0 m/s)
+    for the case this cap alone used to make impossible: a car that has
+    ALREADY stopped - for any other rule - under a crossing that is still
+    ``FSD_PLANNED_CROSS_HARD_M`` or more away.  ``min(limit, ego)`` with
+    ``ego = 0.012`` returns 0.012, so the verdict forbade the very motion
+    needed to reach the crossing point and re-plan from there; live
+    s35_live_r1 i=44/46 and s35_live_r2 i=55 held 0.012 / 0.069 m/s for
+    frames on end with 5.6-5.7 m still to go.  Creeping is bounded by the
+    same flat limit, so it can never exceed the old ceiling, and at
+    ``ego >= min_risk_speed * 0.5`` the published value is unchanged
+    (1.0 -> 1.0, 3.0 -> 3.0, 5.0 -> 4.0).  Callers must only pass True
+    with a fresh perception reference; anything else stays fail-closed at
+    ``min(limit, ego)``.
     """
     ego = 0.0 if ego_speed_mps is None else float(ego_speed_mps)
-    return min(float(min_risk_speed) * 2.0, ego)
+    limit = float(min_risk_speed) * 2.0
+    if allow_creep and ego_speed_mps is not None:
+        ego = max(ego, float(min_risk_speed) * 0.5)
+    return min(limit, ego)
 
 
 class SafetyMonitor:
@@ -1497,10 +1515,6 @@ class SafetyMonitor:
         v.rules_evaluated.append("planned_boundary_crossing")
         far_crossing = bool(not body_now_cross and
                             body_cross >= config.FSD_PLANNED_CROSS_HARD_M)
-        if far_crossing:
-            self._cap_verdict(v, _planned_crossing_cap(
-                self.min_risk_speed, ego_speed_mps),
-                "planned boundary crossing ahead")
         v.rules_evaluated.append("stationary_recentre")
         _ego_speed = (0.0 if ego_speed_mps is None else float(ego_speed_mps))
         stationary_recentre = bool(
@@ -1511,6 +1525,23 @@ class SafetyMonitor:
             and _ego_speed <= STATIONARY_RECENTRE_MAX_SPEED_MPS
             and lane_ref_src == REF_SENSOR
             and not stale_sensor and not stale_planner)
+        # Both booleans are decided BEFORE either cap runs, so the
+        # arbitration cannot depend on which branch happened to execute
+        # first.  It used to: ``far_crossing`` capped to ``min(4.0, ego)``
+        # and ``stationary_recentre`` then took ``min(that, 1.0)``, so the
+        # designed 1.0 m/s creep was eaten by a 0.012 m/s verdict and a
+        # further-away crossing (2.5 m) was allowed to move while a
+        # nearer-but-still-far one (5.0 m) was not - inverted monotonicity.
+        if far_crossing and not stationary_recentre:
+            # A fresh perception reference is the only thing that may lift
+            # the ceiling off the current speed: the creep exists to reach
+            # a crossing point the car can still see, and stale/perception-
+            # less frames must stay fail-closed at ``min(4.0, ego)``.
+            creep_ok = bool(lane_ref_src == REF_SENSOR
+                            and not stale_sensor and not stale_planner)
+            self._cap_verdict(v, _planned_crossing_cap(
+                self.min_risk_speed, ego_speed_mps, allow_creep=creep_ok),
+                "planned boundary crossing ahead")
         if stationary_recentre:
             self._cap_verdict(v, self.min_risk_speed * 0.5,
                               "stationary recentre creep")
