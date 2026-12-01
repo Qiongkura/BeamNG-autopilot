@@ -3,21 +3,23 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **548** 篇：交接 5 / 其它 132 / 协议 4 / 定因 7 / 审计 13 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 163；预注册↔结果已配对 **236** 篇；**51** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **550** 篇：交接 5 / 其它 134 / 协议 4 / 定因 7 / 审计 13 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 163；预注册↔结果已配对 **236** 篇；**50** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（441）
+## T16（443）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 6 |
+| 2026-12-01 | 其它 | [T16_PROCESS_LEAK_FIX_20261201.md](T16_PROCESS_LEAK_FIX_20261201.md) | m5_fsd_drive 收尾残留 9 个进程：根因与修复 |  | 0 |
 | 2026-12-01 | 其它 | [T16_STAGE31_DIAGNOSIS_STALL_20261201.md](T16_STAGE31_DIAGNOSIS_STALL_20261201.md) | 阶段 31 诊断：为什么 s30 三次实跑仍跑不满（U-31-1 / U-31-2） |  | 2 |
 | 2026-12-01 | 结果 | [T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md](T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md) | 阶段 31 结果：锯齿右边界被配对成车道（U-31-1 收口） |  | 1 |
 | 2026-12-01 | 结果 | [T16_STAGE32_RESULT_PAIR_GEOMETRY_20261201.md](T16_STAGE32_RESULT_PAIR_GEOMETRY_20261201.md) | 阶段 32 结果：配对几何与进弯失效（U-31-3 / U-31-4 收口） |  | 1 |
 | 2026-12-01 | 审计 | [T16_STAGE33_AUDIT_STEP1_20261201.md](T16_STAGE33_AUDIT_STEP1_20261201.md) | 阶段 33 Step 1：离线根因审计（不跑游戏） |  | 1 |
-| 2026-12-01 | 其它 | [T16_STAGE33_LIVE_20261201.md](T16_STAGE33_LIVE_20261201.md) | 阶段 33 实车结果：U-33-1 达标，U-33-2 无副作用，收手条件 (3) FAIL |  | 0 |
+| 2026-12-01 | 其它 | [T16_STAGE33_LIVE_20261201.md](T16_STAGE33_LIVE_20261201.md) | 阶段 33 实车结果：U-33-1 达标，U-33-2 无副作用，收手条件 (3) FAIL |  | 1 |
 | 2026-12-01 | 其它 | [T16_STAGE33_OFFLINE_VERIFY_20261201.md](T16_STAGE33_OFFLINE_VERIFY_20261201.md) | 阶段 33 离线验证：U-33-1 / U-33-2 效果与限制 |  | 1 |
+| 2026-12-01 | 其它 | [T16_STAGE34_LIVE_20261201.md](T16_STAGE34_LIVE_20261201.md) | 阶段 34 实车结果：出铺装基本消除，r3 暴露融合层自锁 |  | 1 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEP1_AUDIT_20261201.md](T16_STAGE34_STEP1_AUDIT_20261201.md) | 阶段 34 Step 1：U-34-3 离线审计（转源闪跳 + 压线卡死） |  | 0 |
 | 2026-11-30 | 结果 | [T16_STAGE25_R1_RESULTS_20261130.md](T16_STAGE25_R1_RESULTS_20261130.md) | 阶段 25 实车 r1 结果与勘误（2026-11-30） |  | 1 |
 | 2026-11-30 | 预注册 | [T16_STAGE26_PREREG_20261130.md](T16_STAGE26_PREREG_20261130.md) | 阶段 26 预注册：参考几何的两个结构缺陷（2026-11-30） |  | 3 |
@@ -59,7 +61,7 @@
 | 2026-11-27 | 预注册 | [T16_STAGE21_FSD_FRAME_FIXES_PREREG_20261127.md](T16_STAGE21_FSD_FRAME_FIXES_PREREG_20261127.md) | 阶段 21：两处 FSD 参考系缺陷预注册（2026-11-27） |  | 0 |
 | 2026-11-27 | 预注册 | [T16_STAGE22_GATE_TIMING_AND_PROVENANCE_PREREG_20261127.md](T16_STAGE22_GATE_TIMING_AND_PROVENANCE_PREREG_20261127.md) | 阶段 22：收口阶段 21 暴露的两处回归面（2026-11-27） |  | 0 |
 | 2026-11-26 | 预注册 | [T16_STAGE12_PAINTED_BODY_CROSS_PREREG_20261126.md](T16_STAGE12_PAINTED_BODY_CROSS_PREREG_20261126.md) | T16 阶段 12 预注册：`painted_body_cross` 误报收紧 |  | 2 |
-| 2026-11-26 | 预注册 | [T16_STAGE13_SIDE_GATE_NO_ROUTE_PREREG_20261126.md](T16_STAGE13_SIDE_GATE_NO_ROUTE_PREREG_20261126.md) | T16 阶段 13 预注册：无 nav route 时侧向门失据 |  | 1 |
+| 2026-11-26 | 预注册 | [T16_STAGE13_SIDE_GATE_NO_ROUTE_PREREG_20261126.md](T16_STAGE13_SIDE_GATE_NO_ROUTE_PREREG_20261126.md) | T16 阶段 13 预注册：无 nav route 时侧向门失据 |  | 2 |
 | 2026-11-26 | 预注册 | [T16_STAGE14_OBSTACLE_CONTACT_GEOMETRY_PREREG_20261126.md](T16_STAGE14_OBSTACLE_CONTACT_GEOMETRY_PREREG_20261126.md) | T16 阶段 14 预注册：接触带用错距离，走廊外目标被当成车前碰撞 |  | 1 |
 | 2026-11-25 | 其它 | [T16_STAGE10_CLOSED_LOOP_FIRST_DRIVE_20261125.md](T16_STAGE10_CLOSED_LOOP_FIRST_DRIVE_20261125.md) | 阶段 10 结果：Real→Sim 闭环首次跑通（受控 known_line 起点） |  | 2 |
 | 2026-11-23 | 评审 | [T16_V4B_DESIGN_REVIEW_20261123.md](T16_V4B_DESIGN_REVIEW_20261123.md) | CN-Road-V4b 方案审查稿（提交外部审查） |  | 0 |
@@ -414,7 +416,7 @@
 | 2026-10-11 | 结果 | [T16_STALL_ATTRIBUTION_RESULT_20261011.md](T16_STALL_ATTRIBUTION_RESULT_20261011.md) | 停车原因生产输入回放：归因结果（2026-10-11） |  | 3 |
 | 2026-10-09 | 结果 | [T16_DEVELOPMENT_RESULT_20261009.md](T16_DEVELOPMENT_RESULT_20261009.md) | T16 本轮开发与集中实测记录 |  | 3 |
 | 2026-10-09 | 其它 | [T16_RUNTIME_LEARNING_REPAIR_20261009.md](T16_RUNTIME_LEARNING_REPAIR_20261009.md) | T16：运行可信性与自主学习修复协议 |  | 3 |
-| 2026-10-07 | 结果 | [T16_E4_SECOND_MAP_RESULT_20261007.md](T16_E4_SECOND_MAP_RESULT_20261007.md) | 结果：第二张地图（E4）尝试——被引擎的逐地图标注类阻断 |  | 0 |
+| 2026-10-07 | 结果 | [T16_E4_SECOND_MAP_RESULT_20261007.md](T16_E4_SECOND_MAP_RESULT_20261007.md) | 结果：第二张地图（E4）尝试——被引擎的逐地图标注类阻断 |  | 1 |
 | 2026-10-07 | 预注册 | [T16_E5_POSE_SWEEP_PREREG_20261007.md](T16_E5_POSE_SWEEP_PREREG_20261007.md) | 预注册：冻结位姿闭环验证（E5） | ↔ T16_E5_POSE_SWEEP_RESULT_20261007 | 1 |
 | 2026-10-07 | 结果 | [T16_E5_POSE_SWEEP_RESULT_20261007.md](T16_E5_POSE_SWEEP_RESULT_20261007.md) | 结果：冻结位姿闭环验证（E5）——部分完成，含一个更硬的可用率失败 | ↔ T16_E5_POSE_SWEEP_PREREG_20261007 | 2 |
 | 2026-10-07 | 预注册 | [T16_PROTOCOL_FACTOR_DECOMP_PREREG_20261007.md](T16_PROTOCOL_FACTOR_DECOMP_PREREG_20261007.md) | 预注册：协议因素拆分（E1）与等种子剂量对照（E2） | ↔ T16_PROTOCOL_FACTOR_DECOMP_RESULT_20261007 | 1 |
@@ -444,7 +446,7 @@
 | 2026-10-04 | 其它 | [T16_R3_ACCEPTANCE_20261004.md](T16_R3_ACCEPTANCE_20261004.md) | T16 受限场景 Tech R3 验收报告（第一轮，2026-10-04） |  | 3 |
 | 2026-09-28 | 其它 | [T16_AUTOTRUTH_CHAIN_AND_R2_20260928.md](T16_AUTOTRUTH_CHAIN_AND_R2_20260928.md) | T16：自动真值接入链 + 首轮自动真值增量实验（2026-09-28） |  | 0 |
 | 2026-09-28 | 其它 | [T16_LANE_CONVENTION_AND_ROLE_VOCAB_20260928.md](T16_LANE_CONVENTION_AND_ROLE_VOCAB_20260928.md) | T16：车道约定实测与角色词表诊断（2026-09-28） |  | 2 |
-| 2026-09-27 | 其它 | [T16_AUTONOMOUS_LEARNING_ROADMAP_20260927.md](T16_AUTONOMOUS_LEARNING_ROADMAP_20260927.md) | T16：免新增人工标注的自主学习发展路线 |  | 6 |
+| 2026-09-27 | 其它 | [T16_AUTONOMOUS_LEARNING_ROADMAP_20260927.md](T16_AUTONOMOUS_LEARNING_ROADMAP_20260927.md) | T16：免新增人工标注的自主学习发展路线 |  | 7 |
 | 2026-09-27 | 其它 | [T16_ORDER0_FREEZE_20260927.md](T16_ORDER0_FREEZE_20260927.md) | T16 Order 0 冻结：新数据/预算/init/凭证契约（2026-09-27） |  | 2 |
 | 2026-09-27 | 报告 | [T16_ORDER1_2_REPORT_20260927.md](T16_ORDER1_2_REPORT_20260927.md) | T16 Order 1/2 交付报告：预算/init/自动真值库/适用性修复（2026-09-27） |  | 2 |
 | 2026-09-27 | 其它 | [T16_ORDER2_SCENES_20260927.md](T16_ORDER2_SCENES_20260927.md) | T16 Order 2：五类受控场景与自动真值实机验收（2026-09-27） |  | 1 |
@@ -770,7 +772,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 2 |
 
-## 无正文入口（51）
+## 无正文入口（50）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -788,7 +790,7 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
-| 2026-12-01 | 其它 | [T16_STAGE33_LIVE_20261201.md](T16_STAGE33_LIVE_20261201.md) | 阶段 33 实车结果：U-33-1 达标，U-33-2 无副作用，收手条件 (3) FAIL |
+| 2026-12-01 | 其它 | [T16_PROCESS_LEAK_FIX_20261201.md](T16_PROCESS_LEAK_FIX_20261201.md) | m5_fsd_drive 收尾残留 9 个进程：根因与修复 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEP1_AUDIT_20261201.md](T16_STAGE34_STEP1_AUDIT_20261201.md) | 阶段 34 Step 1：U-34-3 离线审计（转源闪跳 + 压线卡死） |
 | 2026-11-30 | 其它 | [T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md](T16_STAGE29_DIAGNOSIS_CLOSEOUT_20261130.md) | 阶段 29 诊断收尾：`no drivable path` 永久停机的根因归属（2026-11-30） |
 | 2026-11-30 | 其它 | [T16_STAGE30_DRAFT_U29_1_20261130.md](T16_STAGE30_DRAFT_U29_1_20261130.md) | 阶段 30 DRAFT：U-29-1 二分结论 = (A)，修复位置待最后一步证实 |
@@ -809,7 +811,6 @@
 | 2026-11-02 | 预注册 | [T16_LINE_FAMILY_EXPAND_PREREG_20261102.md](T16_LINE_FAMILY_EXPAND_PREREG_20261102.md) | T16 数据族扩量预注册：utah 新锚点 + east（2026-11-02） |
 | 2026-11-02 | 结果 | [T16_LINE_SEG_ABLATION_RESULT_20261102.md](T16_LINE_SEG_ABLATION_RESULT_20261102.md) | T16 线分割训练侧消融结果：lw4 折 A 增益不迁移（2026-11-02） |
 | 2026-10-11 | 结果 | [T16_SCENE_SEND_GATE_LIVE_RESULT_20261011.md](T16_SCENE_SEND_GATE_LIVE_RESULT_20261011.md) | 修复后实机验证结果（2026-10-11） |
-| 2026-10-07 | 结果 | [T16_E4_SECOND_MAP_RESULT_20261007.md](T16_E4_SECOND_MAP_RESULT_20261007.md) | 结果：第二张地图（E4）尝试——被引擎的逐地图标注类阻断 |
 | 2026-10-06 | 其它 | [T16_PAPER_FIGURES_20261006.md](T16_PAPER_FIGURES_20261006.md) | T16 论文图表集（2026-10-06，42 张） |
 | 2026-10-05 | 其它 | [T16_NEXT_FACTOR_DIM_PAINT_DATA_20261005.md](T16_NEXT_FACTOR_DIM_PAINT_DATA_20261005.md) | T16 下一单因子预注册草案：暗漆（阴影下漆线）训练数据（2026-10-05） |
 | 2026-10-05 | 预注册 | [T16_NEXT_FACTOR_SWA_PREREG_20261005.md](T16_NEXT_FACTOR_SWA_PREREG_20261005.md) | T16 单因子预注册：检查点平均（SWA）能否修掉弱 seed（2026-10-05） |
