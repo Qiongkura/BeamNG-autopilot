@@ -79,6 +79,12 @@ class BeamNGConnector:
         # direct bng/vehicle call in the autopilot uses this lock.
         self.io_lock = threading.RLock()
         self._window_cache: tuple | None = None
+        # True when THIS connector spawned the simulator process, i.e. it
+        # owns ``bng.process``.  Only then may ``close()`` terminate it:
+        # ownership is the Popen handle beamngpy holds, never a PID
+        # difference or a creation timestamp (see the G06 note in
+        # ``experiments.collection.close_started_game``).
+        self.owns_process = False
         # 登记当前关卡：分割默认模型按地图选专家 checkpoint
         # （by_map/<地图>/best.pt，无专家则回退基础模型）
         try:
@@ -127,6 +133,11 @@ class BeamNGConnector:
                         "and retry") from last_exc
             else:
                 self.bng.open(launch=launch)
+                # ``bng.process`` is beamngpy's own Popen handle and is set
+                # ONLY when beamngpy spawned the simulator.  That handle -
+                # not a PID difference or a timestamp - is the ownership
+                # proof, so ``close()`` may terminate exactly this case.
+                self.owns_process = getattr(self.bng, "process", None) is not None
             self.bng.set_steps_per_second(self.sps)
         return self
 
@@ -141,19 +152,44 @@ class BeamNGConnector:
         except OSError:
             return False
 
-    def close(self) -> None:
-        try:
-            if self.bng is not None:
-                # bng.close() sends quit_beamng() even in attach mode (the
-                # process handle is None, so it takes the else branch and
-                # quits the user's game). disconnect() only drops the socket
-                # and leaves the game running.
-                with self.io_lock:
-                    self.bng.disconnect()
-        except Exception as exc:
-            # NOTE: bare except kept — disconnect can raise any transport
-            # error; we must not let cleanup failures propagate.
-            logger.warning("[close] %s", exc)
+    def close(self) -> dict:
+        """Drop the connection and, if we started it, stop the simulator.
+
+        Returns a small record so callers can report the truth instead of
+        assuming cleanup happened:
+
+        * ``{"closed": None}`` - borrowed an already-running game (attach);
+          it is deliberately left running.  ``bng.close()`` would send
+          ``quit_beamng()`` and kill the user's session, so attach must
+          only ``disconnect()``.
+        * ``{"closed": True/False, ...}`` - we own ``bng.process``;
+          ``bng.close()`` quits gracefully and then ``kill_process_tree``s
+          the handle.
+
+        Before 2026-12-01 this always took the ``disconnect()`` branch, so
+        every self-launched session leaked its whole process tree (measured:
+        9 BeamNG PIDs per live run, still holding the GPU).
+        """
+        record: dict = {"closed": None}
+        if self.bng is None:
+            return record
+        with self.io_lock:
+            owns = getattr(self, "owns_process", False)
+            try:
+                if owns:
+                    self.bng.close()   # quit_beamng() then kill_process_tree
+                else:
+                    self.bng.disconnect()  # borrowed session: leave it alive
+            except Exception as exc:   # noqa: BLE001
+                # disconnect can raise any transport error and a kill can
+                # fail; cleanup must not propagate either.  It must not lie
+                # either, so an owned kill records closed=False + reason.
+                logger.warning("[close] %s", exc)
+                if owns:
+                    return {"closed": False, "reason": str(exc)}
+            if owns:
+                return {"closed": True}
+        return record
 
     def load_scenario(self, spawn_pos=None, spawn_heading: Optional[float] = None):
         """加载地图并生成车辆，等待场景正式开始。
