@@ -443,42 +443,31 @@ def _select_lane_source(vision_frame, lidar_frame, vision_ok: bool,
 
 
 def _vision_strict_usable(chosen) -> bool:
-    """Whether a SINGLE painted vision edge may preempt a LiDAR lane.
+    """Whether strict reference selection would accept this candidate.
 
-    Deliberately narrower than ``_trusted_single_paint`` in two ways, both
-    because preempting a held lane is a more disruptive act than
-    publishing a reference:
+    The runtime's own gate for a single painted edge is
+    ``_trusted_single_paint`` (``lane/reference.py``); it is imported rather
+    than re-derived so the two can never drift.  Preempting a held lane is
+    only allowed to admit something strict would already steer from - no
+    extra bar is invented here, and no existing bar is lowered.
 
-    * the candidate must carry an explicit ``solid`` / ``dashed`` / ``thin``
-      kind.  The runtime's 0.50 untyped branch is a fallback for a frame
-      whose boundary kind is unknown, not evidence of a marking
-      (标线 >> 路面边界), and the single-edge branches below use the same
-      whitelist;
-    * it must reach the span floor the runtime already sets for that kind.
-      ``_trusted_single_paint`` never reads ``span_m`` - it only needs
-      three centre vertices - which is correct for publishing a short
-      read but admits a 1.8 m fragment.  ``s36_live_r1`` i=17 is exactly
-      that shape (conf 0.39, span 1.8 m, ``thin``) and it must keep losing
-      to the LiDAR lane.  A long ``thin`` line is the case stage 33
-      measured at 10 m (``LANE_THIN_TRUST_MIN_SPAN_M``); a typed
-      solid/dashed edge uses the generic frame floor.
+    Two earlier attempts to add conditions on top were withdrawn after
+    checking the data:
 
-    Everything else is the runtime's own gate, imported rather than
-    re-derived so the two cannot drift.
+    * a ``solid``/``dashed``/``thin`` kind whitelist: rejected a real near
+      painted edge whose kind came back untyped;
+    * a per-kind span floor: rejected ``s36_live_r1`` i=17, which is a
+      ``mirror_left`` read of a genuine 1.8 m marking measured at
+      ``near_n=66`` points 2.54 m beside the car with the mirrored centre
+      at +0.48 m.  Short is not the same as false - ``_trusted_single_paint``
+      reads confidence and centre-vertex count, not ``span_m``, and that
+      is the runtime's own judgement.
     """
     if chosen is None:
         return False
     try:
         from .reference import _trusted_single_paint
     except ImportError:          # pragma: no cover - import cycle guard
-        return False
-    kinds = (getattr(chosen, "left_kind", None),
-             getattr(chosen, "right_kind", None))
-    if not any(k in ("solid", "dashed", "thin") for k in kinds):
-        return False
-    span = float(getattr(chosen, "span_m", 0.0) or 0.0)
-    if span < (LANE_THIN_TRUST_MIN_SPAN_M if "thin" in kinds
-               else LANE_FRAME_MIN_SPAN_M):
         return False
     center = getattr(chosen, "center", None)
     return bool(_trusted_single_paint(
@@ -611,11 +600,19 @@ def choose_sensor_lane(vision_frame: LaneFrame | None,
     if state.get("src") == src:
         state["frames"] = int(state.get("frames", 0)) + 1
         state["last"] = chosen
+        # The candidate streak is CONSECUTIVE, so serving the active source
+        # has to break it.  Leaving it standing let a flickering rival
+        # accumulate across gaps - s36_live_r1 i=42,43 built two frames,
+        # i=46,47 dropped them, and the third sighting adopted early.
+        state["cand_src"] = None
+        state["cand_frames"] = 0
         return chosen
     if state.get("src") is None:
         state["src"] = src
         state["frames"] = 1
         state["last"] = chosen
+        state["cand_src"] = None
+        state["cand_frames"] = 0
         return chosen
     # A two-sided lane (real midpoint) is the best read; a one-sided
     # fallback must not flicker it away.  Unpaired alternatives need a
