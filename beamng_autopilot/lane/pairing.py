@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .constants import (
+    LANE_NEAR_STATION_STEP_M,
     AXIS_MERGE_MAX_M,
     LANE_BOUNDARY_JAG_MIN_DS_M,
     LANE_BOUNDARY_JAG_WINDOW_M,
@@ -33,6 +34,7 @@ from .constants import (
     LANE_PAIR_WIDTH_MIN_M,
     LANE_PAIR_WIDTH_NEAR_M,
     LANE_RIDING_LINE_MAX_M,
+    LANE_NEAR_STATION_MIN_EXTENT_M,
     LANE_SINGLE_MIRROR_MAX_M,
     LANE_SINGLE_MED_MIN_M,
     LANE_SINGLE_NEAR_MAX_M,
@@ -1290,6 +1292,58 @@ def _cap_mirror_conf(conf: float, stations: np.ndarray,
     return conf
 
 
+def _with_near_stations(proj, stations, station_step: float):
+    """Keep a dense near-field sample when the projection really has one.
+
+    ``_overlap_stations`` spreads ``max_stations`` over the WHOLE span, so
+    a long line is sampled with a wide step: a 35 m edge at the default
+    18 stations lands on a 2.06 m grid and ``s <= LANE_SINGLE_NEAR_REQUIRE_M``
+    (6.0) keeps a single vertex.  ``_boundary_near_lat`` needs at least
+    two readings and returns ``None`` otherwise, so every downstream gate
+    that asks "is this edge beside the car?" - ``_trusted_thin_single``'s
+    near-field requirement in particular - reads a 35 m painted line as
+    unmeasurable and refuses it.  Measured on ``s36_live_r1``: i=30 had
+    ``start_s=4.80``, ``span=35.0``, ``near_n=16`` raw points and only ONE
+    station inside 6 m; i=50 (``span=14.3``) kept two and passed.
+
+    The evidence requirement is the extent test: the raw projection must
+    already cover ``LANE_NEAR_STATION_MIN_EXTENT_M`` inside the near
+    window.  A line that merely clips the 6 m boundary has no such extent,
+    so the refinement can reproduce a real reading but never manufacture
+    one.  The ``len(near) < 2`` guard above it is only there to make the
+    slice safe to index (an empty or one-point slice has no extent to
+    compare), not a second, independent protection.
+    """
+    st = np.asarray(stations, dtype=float)
+    if st.size < 2:
+        return stations
+    near = np.asarray(proj, dtype=float)
+    near = near[near[:, 0] <= LANE_SINGLE_NEAR_REQUIRE_M]
+    if len(near) < 2:
+        # Zero length here means one vertex (or none); the extent test
+        # below would catch it too, but the empty slice needs its own
+        # guard before indexing.
+        return stations
+    lo, hi = float(near[0, 0]), float(near[-1, 0])
+    if hi - lo < LANE_NEAR_STATION_MIN_EXTENT_M:
+        return stations
+    if int(np.count_nonzero((st >= lo) & (st <= hi))) >= len(near) - 1:
+        return stations
+    # The refinement step cannot be ``station_step``: that is the FAR-field
+    # grid, and on a 35 m edge it is what hid the near band in the first
+    # place (2.06 m after the station cap).  ``LANE_NEAR_STATION_STEP_M``
+    # is the resolution the near-field readers were written against.
+    dense = np.arange(lo, hi + 1e-9, float(LANE_NEAR_STATION_STEP_M))
+    if dense.size == 0:
+        return stations
+    if dense[-1] < hi - 1e-9:
+        dense = np.append(dense, hi)
+    # Keep the existing far-field grid; the near band is the only part
+    # being refined, and the endpoints are already in ``dense``.
+    keep = st[st > hi]
+    return np.concatenate([dense, keep])
+
+
 def _single_mirror_frame(best, side: int, pos: np.ndarray,
                          fwd: np.ndarray, lane_width: float,
                          station_step: float, max_stations: int,
@@ -1307,6 +1361,7 @@ def _single_mirror_frame(best, side: int, pos: np.ndarray,
     stations = _overlap_stations(
         max(0.0, float(proj[0, 0])), float(proj[-1, 0]),
         station_step, max_stations)
+    stations = _with_near_stations(proj, stations, station_step)
     edge_lat = _interp_lat(proj, stations)
     valid = ~np.isnan(edge_lat)
     if int(np.sum(valid)) < 3:

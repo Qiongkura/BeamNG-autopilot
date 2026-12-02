@@ -48,6 +48,16 @@ LANE_SINGLE_MIRROR_MAX_M = 3.5
 LANE_SINGLE_LIDAR_CENTER_MAX_M = 0.35
 LANE_SINGLE_NEAR_MAX_M = 4.0
 LANE_SINGLE_NEAR_REQUIRE_M = 6.0
+# Minimum extent the RAW near-field projection must already cover before
+# the station grid is refined inside it.  A vertex that merely clips the
+# 6 m boundary is not near-field evidence, so the refinement may reproduce
+# a real reading but never manufacture one.
+LANE_NEAR_STATION_MIN_EXTENT_M = 0.5
+# Resolution of the near-field station grid.  The far-field grid spreads
+# ``max_stations`` over the whole span (2.06 m on a 35 m edge), which is
+# coarser than any near-field reader's window, so the near band keeps its
+# own step rather than inheriting the far one.
+LANE_NEAR_STATION_STEP_M = 0.5
 LANE_SINGLE_MED_MIN_M = 0.08
 LANE_SINGLE_RIGHT_EDGE_MIN_M = 0.4
 LANE_RIDING_LINE_MAX_M = 0.6

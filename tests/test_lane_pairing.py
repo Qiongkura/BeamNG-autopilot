@@ -816,3 +816,107 @@ def test_a_real_crossing_is_not_removed_by_the_fix():
     assert before > 0.05, f"fixture is not a crossing any more ({before:.3f})"
     assert after == pytest.approx(before, abs=1e-9), (
         f"the fix changed a real crossing: {before:.3f} -> {after:.3f}")
+
+
+def _long_thin_right(start_s: float, span_m: float) -> LaneMarking:
+    """A right-hand thin line starting ``start_s`` ahead, with dense samples.
+
+    ``_line`` spans only 5 m; a 35 m stage-36 edge has to be built with
+    the same density the camera really produced (``near_n`` 16-32 points
+    inside 6 m), otherwise the test would pass for the wrong reason.
+    """
+    s = np.concatenate([np.arange(start_s, 6.01, 0.08),
+                        np.linspace(6.0, start_s + span_m, 24)])
+    world = np.column_stack([s, np.full(len(s), -3.0)])
+    return LaneMarking(world=world, pixels=world.copy(),
+                       color="white", kind="thin", confidence=0.75)
+
+
+def test_a_35m_thin_edge_keeps_a_readable_near_field():
+    """s36_live_r1 i=30: the line IS beside the car, the sampling hid it.
+
+    ``_overlap_stations`` spreads 18 stations over the whole 35 m span
+    (2.06 m step), so ``s <= 6.0`` kept one vertex and
+    ``_boundary_near_lat`` returned ``None`` - which made
+    ``_trusted_thin_single`` refuse a perfectly readable edge, dropping
+    the frame to the LiDAR lane and ``perception-unavailable``.  The raw
+    projection had 16 points inside 6 m; the refinement may reproduce
+    that, not invent it.
+    """
+    from beamng_autopilot.lane.tracking import _boundary_near_lat
+
+    debug = {}
+    frame = pair_lane_markings([_long_thin_right(4.8, 35.0)],
+                               np.zeros(3), 0.0, debug=debug)
+    assert frame is not None and frame.right is not None
+    lat = _boundary_near_lat(frame.right, np.zeros(3), 0.0)
+    assert lat is not None, "near field must be readable on a 35 m edge"
+    assert abs(lat - (-3.0)) < 0.2
+
+
+def test_a_far_only_thin_edge_still_has_no_near_field():
+    """A line that starts at 20 m must NOT gain a near-field reading.
+
+    The refinement is gated on the raw projection already holding two
+    points with real extent inside ``LANE_SINGLE_NEAR_REQUIRE_M``; a far
+    line has none.  Upstream already refuses this shape outright, so the
+    contract here is the one the pre-change code had: the refinement must
+    never turn a far line into a steerable one.
+    """
+    from beamng_autopilot.lane.tracking import _boundary_near_lat
+
+    frame = pair_lane_markings([_long_thin_right(20.0, 20.0)],
+                               np.zeros(3), 0.0, debug={})
+    if frame is not None and frame.right is not None:
+        assert _boundary_near_lat(frame.right, np.zeros(3), 0.0) is None
+
+
+def test_a_line_that_only_clips_the_near_boundary_gets_no_refinement():
+    """Two raw points 0.2 m apart are a clip, not a near-field reading."""
+    from beamng_autopilot.lane.constants import LANE_NEAR_STATION_MIN_EXTENT_M
+    from beamng_autopilot.lane.pairing import (
+        _overlap_stations, _with_near_stations)
+
+    s = np.concatenate([[5.8, 5.8 + LANE_NEAR_STATION_MIN_EXTENT_M * 0.4],
+                        np.linspace(6.0, 40.0, 20)])
+    proj = np.column_stack([s, np.full(len(s), -3.0)])
+    base = _overlap_stations(5.8, 40.0, 0.5, 18)
+    assert np.array_equal(_with_near_stations(proj, base, 0.5), base)
+
+
+def test_the_near_grid_does_not_inherit_the_far_station_step():
+    """A coarse far step must not coarsen the near band again.
+
+    ``pair_lane_markings`` defaults to ``station_step=1.5`` and the
+    station cap spreads 18 of them over the whole span, which is how the
+    35 m edge lost its near band in the first place.  Refining with the
+    caller's step would reproduce the bug for any span/step pair that
+    lands one vertex inside 6 m, so the near grid has its own resolution.
+    """
+    from beamng_autopilot.lane.pairing import (
+        _overlap_stations, _with_near_stations)
+
+    s = np.concatenate([np.arange(4.8, 6.01, 0.08),
+                        np.linspace(6.0, 39.8, 24)])
+    proj = np.column_stack([s, np.full(len(s), -3.0)])
+    base = _overlap_stations(4.8, 39.8, 1.5, 18)
+    out = _with_near_stations(proj, base, 1.5)
+    near = out[out <= 6.0]
+    assert len(near) >= 3, "near band must be denser than the far step"
+    assert float(np.max(np.diff(near))) < 1.0
+
+
+def test_one_near_vertex_is_not_enough_for_refinement():
+    """A single raw point inside the window is a boundary clip, not evidence.
+
+    Only the ``len(near) >= 2`` gate keeps this a reading; without it the
+    refinement would tile a dense grid across a band the projection never
+    sampled, inventing near-field support for a far line.
+    """
+    from beamng_autopilot.lane.pairing import (
+        _overlap_stations, _with_near_stations)
+
+    s = np.concatenate([[5.9], np.linspace(6.0, 40.0, 20)])
+    proj = np.column_stack([s, np.full(len(s), -3.0)])
+    base = _overlap_stations(5.9, 40.0, 0.5, 18)
+    assert np.array_equal(_with_near_stations(proj, base, 0.5), base)
