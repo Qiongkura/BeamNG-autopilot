@@ -291,3 +291,50 @@ def test_a_reanchor_that_lands_on_the_observation_publishes_the_fresh_geometry()
     assert hold == 0.0
     assert np.allclose(ref, new)             # fresh geometry, not a shift
 
+
+
+# --- stage 37: a re-anchor artefact must not escalate into a teleport ------
+# Recorded s37_live_r1 i=41 -> i=42 geometry (verbatim from the run's own
+# geometry_probe).  The published reference at i=41 disagreed with the i=42
+# observation by 2.5542 m; re-anchoring that held polyline at the i=42 pose
+# drifted it 5 mm FURTHER (2.5593 m), and the old zero-tolerance release
+# published the whole 2.554 m step in ONE frame - the teleport the limiter
+# exists to prevent.
+S37_PREV = np.array([
+    [-183.892471, 925.960865], [-189.273635, 928.250584],
+    [-190.908902, 928.582782], [-192.269651, 930.019573],
+    [-193.708793, 931.140926],
+])
+S37_NEW = np.array([
+    [-184.782013, 926.229567], [-193.412390, 927.442164],
+    [-195.332574, 927.025616], [-197.207431, 926.788907],
+])
+S37_POS = np.array([-184.782013297081, 926.2295673014596, 23.37604571657721])
+S37_HEADING = 2.875741577556833
+
+
+def test_a_whole_lane_flip_is_never_released_in_one_frame():
+    """V-37-1: a lane-width flip climbs at the bounded step, not at once."""
+    prev_lat = near_lat(S37_PREV, S37_POS, S37_HEADING)
+    new_lat = near_lat(S37_NEW, S37_POS, S37_HEADING)
+    jump = abs(new_lat - prev_lat)
+    assert 2.5 < jump < 2.6, f"recorded geometry drifted: jump={jump}"
+    # inside the hold window the geometry must not move at all
+    ref, hold = limit_reference_slew(
+        S37_PREV, 1.0, S37_NEW, 1.5, S37_POS, S37_HEADING)
+    assert hold == 1.0
+    assert abs(near_lat(ref, S37_POS, S37_HEADING) - prev_lat) < 0.05
+    # past the window it may move, but never more than one bounded step
+    ref, hold = limit_reference_slew(
+        S37_PREV, 1.0, S37_NEW, 1.0 + LANE_REF_SLEW_HOLD_MAX_S + 0.1,
+        S37_POS, S37_HEADING)
+    step = abs(near_lat(ref, S37_POS, S37_HEADING) - prev_lat)
+    assert step <= LANE_REF_RELEASE_MAX_M + 1e-6, f"published {step} m"
+
+
+def test_a_whole_lane_flip_keeps_the_hold_alive():
+    """The flip is not resolved in one tick, so the hold must continue."""
+    _, hold = limit_reference_slew(
+        S37_PREV, 1.0, S37_NEW, 1.0 + LANE_REF_SLEW_HOLD_MAX_S + 0.1,
+        S37_POS, S37_HEADING)
+    assert hold == 1.0, "the bounded climb must not clear the hold"
