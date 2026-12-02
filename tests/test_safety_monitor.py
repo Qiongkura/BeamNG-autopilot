@@ -901,3 +901,83 @@ def test_planned_boundary_crossing_still_permits_slowing_down():
     v = mon.evaluate(scene, path, ego_speed_mps=3.0)
     assert v.level == "degraded"
     assert v.target_speed > 0.0
+
+
+def test_a_stopped_car_under_a_far_planned_crossing_may_creep():
+    """The self-lock: ``min(4.0, 0.012) = 0.012`` forbade the motion needed.
+
+    Live ``s35_live_r1`` i=44/46 sat at 0.012 m/s with the planned crossing
+    5.74 / 5.57 m ahead, and ``s35_live_r2`` i=55 at 0.069 m/s with it
+    5.68 m ahead.  ``min_risk_speed * 2.0`` is a CEILING, so on a car that
+    has already stopped for another rule it degenerated into "never move",
+    and the crossing it was warning about could never be reached and
+    re-planned from.  A fresh perception reference lifts the floor to
+    ``min_risk_speed * 0.5`` = 1.0 m/s - still far below the 4.0 m/s flat
+    limit, so this is not a licence to speed up.
+    """
+    scene, path = _far_crossing_scene()
+    mon = SafetyMonitor(max_speed=8.0)
+    for ego in (0.0, 0.012, 0.069, 0.3, 1.0):
+        v = mon.evaluate(scene, path, ego_speed_mps=ego)
+        assert v.reason == "planned boundary crossing ahead", ego
+        assert v.target_speed == pytest.approx(
+            mon.min_risk_speed * 0.5, abs=1e-9), (
+            f"a stopped car (ego={ego}) was pinned at {v.target_speed} m/s")
+
+
+def test_the_creep_never_raises_a_crossing_ceiling_above_the_old_one():
+    """At or above the creep floor the published cap must not move at all."""
+    scene, path = _far_crossing_scene()
+    mon = SafetyMonitor(max_speed=8.0)
+    for ego, want in ((1.0, 1.0), (3.0, 3.0), (5.0, 4.0)):
+        v = mon.evaluate(scene, path, ego_speed_mps=ego)
+        assert v.target_speed == pytest.approx(want, abs=1e-9), (
+            f"ego={ego}: {v.target_speed} != {want}")
+
+
+def test_a_stopped_car_stays_stopped_without_fresh_perception():
+    """Fail-closed: no speed reading, or a stale/absent lane reference.
+
+    The creep exists to reach a crossing the car can SEE.  Without a fresh
+    perception reference there is nothing to creep toward, so the old
+    ``min(4.0, ego)`` behaviour must be preserved exactly.
+    """
+    scene, path = _far_crossing_scene()
+    mon = SafetyMonitor(max_speed=8.0)
+    # Unknown ego speed: never a licence to move.
+    v = mon.evaluate(scene, path)
+    assert v.target_speed == pytest.approx(0.0, abs=1e-12)
+    # Stale sensor: the creep must NOT fire - the published cap stays on
+    # the old ``min(4.0, ego)`` branch, i.e. exactly the current speed.
+    v = mon.evaluate(scene, path, ego_speed_mps=0.012, snapshot_age_s=99.0)
+    assert v.target_speed == pytest.approx(0.012, abs=1e-9), (
+        f"stale sensor authorised a creep: {v.target_speed}")
+    # No perception lane reference: the reference RESOLVER reads
+    # ``scene.lane_ref``, not ``scene.lane_ref_src`` - clearing the source
+    # alone leaves the sensor reference in place and would test nothing.
+    scene.lane_ref = None
+    v = mon.evaluate(scene, path, ego_speed_mps=0.012)
+    assert v.lane_ref_src != "sensor", v.lane_ref_src
+    assert v.target_speed <= 0.012 + 1e-9, (
+        f"no perception reference but the cap lifted to {v.target_speed}")
+    assert v.target_speed < mon.min_risk_speed * 0.5
+
+
+def test_stationary_recentre_wins_the_arbitration_when_enabled(monkeypatch):
+    """With the switch ON the creep rule must not be eaten by far_crossing.
+
+    The two caps used to run in sequence, so ``far_crossing`` published
+    ``min(4.0, 0.0) = 0.0`` and ``stationary_recentre``'s ``min(0.0, 1.0)``
+    could only confirm the zero - the designed 1.0 m/s creep never
+    appeared.  Deciding both booleans first makes the further-away
+    crossing (which ``stationary_recentre`` covers) genuinely win.
+    """
+    from beamng_autopilot import safety_monitor as sm
+
+    monkeypatch.setattr(sm, "STATIONARY_RECENTRE", True)
+    scene, path = _far_crossing_scene()
+    mon = SafetyMonitor(max_speed=8.0)
+    v = mon.evaluate(scene, path, ego_speed_mps=0.0)
+    assert v.effective_rule == "stationary_recentre", v.effective_rule
+    assert v.target_speed == pytest.approx(
+        mon.min_risk_speed * 0.5, abs=1e-9)

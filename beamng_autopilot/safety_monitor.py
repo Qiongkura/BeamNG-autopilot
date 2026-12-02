@@ -798,7 +798,8 @@ def _modality_age(freshness: dict, snapshot_age_s: float | None) -> float:
 
 
 def _planned_crossing_cap(min_risk_speed: float,
-                          ego_speed_mps: float | None) -> float:
+                          ego_speed_mps: float | None,
+                          *, allow_creep: bool = False) -> float:
     """Speed ceiling while the planned path crosses a lane boundary ahead.
 
     "The course the planner just produced crosses a lane boundary a few
@@ -811,9 +812,62 @@ def _planned_crossing_cap(min_risk_speed: float,
     The cap is therefore the slower of the flat limit and the current
     speed: the car may hold its pace or slow, never speed up.  A missing
     speed reads as 0.0, which only makes the cap stricter.
+
+    ``allow_creep`` lifts the floor to ``min_risk_speed * 0.5`` (1.0 m/s)
+    for the case this cap alone used to make impossible: a car that has
+    ALREADY stopped - for any other rule - under a crossing that is still
+    ``FSD_PLANNED_CROSS_HARD_M`` or more away.  ``min(limit, ego)`` with
+    ``ego = 0.012`` returns 0.012, so the verdict forbade the very motion
+    needed to reach the crossing point and re-plan from there; live
+    s35_live_r1 i=44/46 and s35_live_r2 i=55 held 0.012 / 0.069 m/s for
+    frames on end with 5.6-5.7 m still to go.  Creeping is bounded by the
+    same flat limit, so it can never exceed the old ceiling, and at
+    ``ego >= min_risk_speed * 0.5`` the published value is unchanged
+    (1.0 -> 1.0, 3.0 -> 3.0, 5.0 -> 4.0).  Callers must only pass True
+    with a fresh perception reference; anything else stays fail-closed at
+    ``min(limit, ego)``.
     """
     ego = 0.0 if ego_speed_mps is None else float(ego_speed_mps)
-    return min(float(min_risk_speed) * 2.0, ego)
+    limit = float(min_risk_speed) * 2.0
+    if allow_creep and ego_speed_mps is not None:
+        ego = max(ego, float(min_risk_speed) * 0.5)
+    return min(limit, ego)
+
+
+def _fresh_perception(lane_ref_src, stale_sensor: bool,
+                      stale_planner: bool) -> bool:
+    """A sensor-derived lane reference observed this tick, nothing stale.
+
+    The "positive, sensor-derived" predicate shared by the lane-boundary
+    recovery exception, the stationary-recentre creep and the planned-
+    crossing creep floor.  Stated once so the three cannot drift: a map
+    reference or a stale frame must never authorise motion here, and
+    ``_planned_crossing_cap``'s ``allow_creep`` is exactly this flag.
+    """
+    return bool(lane_ref_src == REF_SENSOR
+                and not stale_sensor and not stale_planner)
+
+
+def _stationary_recentre_applies(body_now_cross: bool, body_cross,
+                                 ego_speed_mps, fresh: bool) -> bool:
+    """The bounded stationary-recentre exception's full precondition.
+
+    A stationary car whose CURRENT body is inside the lane, whose planned
+    sweep crosses only at ``STATIONARY_RECENTRE_MIN_CLEAR_M`` or more
+    ahead, on a fresh sensor reference, may creep.  A current crossing, a
+    closer crossing, a non-perception reference or stale sensors all keep
+    the original hard stop, and the moment ``ego_speed_mps`` passes
+    ``STATIONARY_RECENTRE_MAX_SPEED_MPS`` the exception stops applying -
+    so it can never be used to drive through a crossing.
+    """
+    ego = 0.0 if ego_speed_mps is None else float(ego_speed_mps)
+    return bool(
+        STATIONARY_RECENTRE
+        and not body_now_cross
+        and body_cross > 0.0
+        and float(body_cross) >= STATIONARY_RECENTRE_MIN_CLEAR_M
+        and ego <= STATIONARY_RECENTRE_MAX_SPEED_MPS
+        and fresh)
 
 
 class SafetyMonitor:
@@ -1484,9 +1538,9 @@ class SafetyMonitor:
         # Keep the existing positive, sensor-derived convergence exception;
         # neither stale evidence nor a soft road/obstacle cap can authorize it.
         v.rules_evaluated.append("lane_boundary_recovery")
+        fresh = _fresh_perception(lane_ref_src, stale_sensor, stale_planner)
         recovery = bool(
-            body_now_cross and lane_ref_src == REF_SENSOR
-            and not stale_sensor and not stale_planner
+            body_now_cross and fresh
             and body_lane_cross_recovery(
                 scene, path,
                 half_len=HALF_LENGTH_M + BODY_CROSS_MARGIN_M,
@@ -1497,20 +1551,18 @@ class SafetyMonitor:
         v.rules_evaluated.append("planned_boundary_crossing")
         far_crossing = bool(not body_now_cross and
                             body_cross >= config.FSD_PLANNED_CROSS_HARD_M)
-        if far_crossing:
-            self._cap_verdict(v, _planned_crossing_cap(
-                self.min_risk_speed, ego_speed_mps),
-                "planned boundary crossing ahead")
         v.rules_evaluated.append("stationary_recentre")
-        _ego_speed = (0.0 if ego_speed_mps is None else float(ego_speed_mps))
-        stationary_recentre = bool(
-            STATIONARY_RECENTRE
-            and not body_now_cross
-            and body_cross > 0.0
-            and float(body_cross) >= STATIONARY_RECENTRE_MIN_CLEAR_M
-            and _ego_speed <= STATIONARY_RECENTRE_MAX_SPEED_MPS
-            and lane_ref_src == REF_SENSOR
-            and not stale_sensor and not stale_planner)
+        stationary_recentre = _stationary_recentre_applies(
+            body_now_cross, body_cross, ego_speed_mps, fresh)
+        # Both booleans are decided BEFORE either cap runs: arbitration must
+        # not depend on which branch executed first.  ``far_crossing`` used
+        # to cap to ``min(4.0, ego)`` and eat the designed creep, inverting
+        # monotonicity (a 2.5 m crossing moved, a 5.0 m one sat at zero).
+        if far_crossing and not stationary_recentre:
+            self._cap_verdict(
+                v, _planned_crossing_cap(self.min_risk_speed, ego_speed_mps,
+                                         allow_creep=fresh),
+                "planned boundary crossing ahead")
         if stationary_recentre:
             self._cap_verdict(v, self.min_risk_speed * 0.5,
                               "stationary recentre creep")
