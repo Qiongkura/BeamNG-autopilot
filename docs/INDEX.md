@@ -12,7 +12,7 @@
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 6 |
-| 2026-12-02 | 其它 | [T16_STAGE37_LIVE_20261202.md](T16_STAGE37_LIVE_20261202.md) | 阶段 37 实车验收：未达标，并定位到三条独立缺陷 |  | 0 |
+| 2026-12-02 | 其它 | [T16_STAGE37_LIVE_20261202.md](T16_STAGE37_LIVE_20261202.md) | 阶段 37 实车验收：未达标，并定位到六条独立缺陷 |  | 0 |
 | 2026-12-01 | 其它 | [T16_PROCESS_LEAK_FIX_20261201.md](T16_PROCESS_LEAK_FIX_20261201.md) | m5_fsd_drive 收尾残留 9 个进程：根因与修复 |  | 0 |
 | 2026-12-01 | 审计 | [T16_SEG_DEPLOY_AUDIT_20261201.md](T16_SEG_DEPLOY_AUDIT_20261201.md) | 审计：部署分割权重缺失与「静默退经典 CV」 |  | 2 |
 | 2026-12-01 | 其它 | [T16_STAGE31_DIAGNOSIS_STALL_20261201.md](T16_STAGE31_DIAGNOSIS_STALL_20261201.md) | 阶段 31 诊断：为什么 s30 三次实跑仍跑不满（U-31-1 / U-31-2） |  | 2 |
@@ -797,7 +797,7 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
-| 2026-12-02 | 其它 | [T16_STAGE37_LIVE_20261202.md](T16_STAGE37_LIVE_20261202.md) | 阶段 37 实车验收：未达标，并定位到三条独立缺陷 |
+| 2026-12-02 | 其它 | [T16_STAGE37_LIVE_20261202.md](T16_STAGE37_LIVE_20261202.md) | 阶段 37 实车验收：未达标，并定位到六条独立缺陷 |
 | 2026-12-01 | 其它 | [T16_PROCESS_LEAK_FIX_20261201.md](T16_PROCESS_LEAK_FIX_20261201.md) | m5_fsd_drive 收尾残留 9 个进程：根因与修复 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEER_AUDIT_20261201.md](T16_STAGE34_STEER_AUDIT_20261201.md) | 阶段 34 遗留项 A 复核：横向控制「请求恒定 −0.42」不成立 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEP1_AUDIT_20261201.md](T16_STAGE34_STEP1_AUDIT_20261201.md) | 阶段 34 Step 1：U-34-3 离线审计（转源闪跳 + 压线卡死） |
