@@ -2000,6 +2000,7 @@ class FSDStack:
         if lane_ref is not None and (_LANE_REF_SLEW_ENABLED
                                      or bool(getattr(self, "strict_sensor",
                                                      False))):
+            _raw_ref = lane_ref
             lane_ref, self._lane_ref_hold_t = limit_reference_slew(
                 getattr(self, "_lane_ref_prev", None),
                 getattr(self, "_lane_ref_hold_t", 0.0),
@@ -2010,10 +2011,11 @@ class FSDStack:
             # same centre.  Sleighing a local copy while the Scene read
             # ``scene_ref`` produced two different references in one tick
             # (plan §2.2-C / §3.3-3).
-            self._publish_reference_geometry(lane_ref_out, lane_ref)
+            self._publish_limited_reference(lane_ref_out, _raw_ref, lane_ref)
         self._lane_ref_prev = (None if lane_ref is None
                                else np.asarray(lane_ref, dtype=float)[:, :2])
-        # --- cross-tick reference stability (review handoff P1-2) --------
+        if lane_ref is None:
+            self._lane_ref_hold_t = 0.0        # --- cross-tick reference stability (review handoff P1-2) --------
         # ``paired`` = a two-sided perception read; ``fresh`` = the source
         # is live perception this tick (a hold / rule / stale reference
         # must not accumulate stability just by surviving).
@@ -2520,6 +2522,23 @@ class FSDStack:
         return center if len(center) >= 2 else None
 
     @staticmethod
+    def _publish_limited_reference(ref, raw, limited) -> bool:
+        """Publish the limiter's geometry and mark a HOLD as not fresh.
+
+        ``limited`` differing from ``raw`` means the published centre is a
+        hold / bounded ramp, not this tick's observation.  Leaving
+        ``fresh_obs`` True there let a held old line promote itself to full
+        authority through ``ReferenceStabilityTracker`` by merely
+        surviving (the tracker resets its streak on a stale reference).
+        """
+        if not FSDStack._publish_reference_geometry(ref, limited):
+            return False
+        if limited is not None and raw is not None and not np.array_equal(
+                np.asarray(limited, dtype=float), np.asarray(raw, dtype=float)):
+            ref.fresh_obs = False
+        return True
+
+    @staticmethod
     def _publish_reference_geometry(ref, geometry) -> bool:
         """Write the FINAL accepted geometry back into the reference object.
 
@@ -2527,12 +2546,20 @@ class FSDStack:
         whoever limits or smooths it must update the object every consumer
         reads, not a local copy.  Returns True when the geometry was
         adopted, False when there was nothing to write.
+
+        The floor is 2 vertices, not 3: ``_reanchor_at_ego`` can legitimately
+        trim a held polyline to its last two vertices, and refusing to write
+        that back split ``scene_ref`` from ``_lane_ref_prev`` - the Scene
+        kept the un-slewed centre while the next tick compared against the
+        slewed one.  Two points are still a scoreable polyline; the
+        3-point floor belongs to the PUBLISHER (``publishable_sensor``),
+        which is what decides whether a reference may lead at all.
         """
         if ref is None or geometry is None:
             return False
         try:
             arr = np.asarray(geometry, dtype=float)
-            if arr.ndim != 2 or len(arr) < 3:
+            if arr.ndim != 2 or len(arr) < 2:
                 return False
             ref.center = arr[:, :2]
             return True

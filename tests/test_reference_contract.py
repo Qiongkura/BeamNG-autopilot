@@ -195,6 +195,44 @@ class TestSceneReference:
         np.testing.assert_allclose(ref.center, slewed)
         assert ref.geom_id != before
 
+    def test_a_two_vertex_reanchored_reference_is_still_published(self):
+        """The floor is 2 vertices: ``_reanchor_at_ego`` can trim to two.
+
+        Serving the 3-point publisher floor here refused the write-back,
+        leaving ``scene_ref`` on the un-slewed centre while
+        ``_lane_ref_prev`` carried the slewed one - two references in one
+        tick, the exact split this method exists to prevent.
+        """
+        from beamng_autopilot.fsd_stack import FSDStack
+        ref = LaneReference(center=_straight_ref(-3.0), src=SRC_SENSOR,
+                            frame_used=True)
+        two = np.array([[0.0, -0.5], [8.0, -0.5]], dtype=float)
+        assert FSDStack._publish_reference_geometry(ref, two) is True
+        np.testing.assert_allclose(ref.center, two)
+        assert FSDStack._publish_reference_geometry(
+            ref, np.array([[0.0, 0.0]])) is False, "one point is not a line"
+
+    def test_a_held_geometry_is_not_published_as_fresh_observation(self):
+        """A hold / ramp must not certify itself as this tick's evidence."""
+        from beamng_autopilot.fsd_stack import FSDStack
+        ref = LaneReference(center=_straight_ref(-3.0), src=SRC_SENSOR,
+                            frame_used=True, fresh_obs=True)
+        raw = np.asarray(ref.center, dtype=float)
+        held = raw + np.array([0.0, 0.4])       # limiter moved the geometry
+        assert FSDStack._publish_limited_reference(ref, raw, held) is True
+        np.testing.assert_allclose(ref.center, held)
+        assert ref.fresh_obs is False, "held geometry claimed freshness"
+
+    def test_an_accepted_geometry_keeps_its_fresh_flag(self):
+        """The limiter passing the tick's own read through changes nothing."""
+        from beamng_autopilot.fsd_stack import FSDStack
+        ref = LaneReference(center=_straight_ref(-3.0), src=SRC_SENSOR,
+                            frame_used=True, fresh_obs=True)
+        raw = np.asarray(ref.center, dtype=float)
+        assert FSDStack._publish_limited_reference(
+            ref, raw, raw.copy()) is True
+        assert ref.fresh_obs is True
+
 
 # --------------------------------------------------------------------------
 # Stack level: the same two rules, on a real FSDStack.tick
