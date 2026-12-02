@@ -5,8 +5,8 @@ from __future__ import annotations
 import numpy as np
 
 from beamng_autopilot.planning.lateral_ref import (
-    LANE_REF_SLEW_HOLD_MAX_S, LANE_REF_SLEW_MAX_M, _reanchor_at_ego,
-    limit_reference_slew, near_lat,
+    LANE_REF_RELEASE_MAX_M, LANE_REF_SLEW_HOLD_MAX_S, LANE_REF_SLEW_MAX_M,
+    _reanchor_at_ego, limit_reference_slew, near_lat,
 )
 
 POS = np.array([0.0, 0.0, 0.0])
@@ -52,10 +52,32 @@ def test_hold_expires_so_a_real_change_is_not_blocked():
     ref, hold = limit_reference_slew(
         prev, held_start, new, held_start + 0.5, POS, HEADING)
     assert np.allclose(ref, prev) and hold == held_start
-    # past the window -> accept the new reference (junction / new lane)
+    # past the window -> the new reference IS accepted, but one frame must
+    # not publish the whole 2.2 m step: it walks toward it a bounded step
+    # at a time (a 1.9 m single-frame jump measured on s36_live_r1 i=45).
     ref, hold = limit_reference_slew(
         prev, held_start, new,
         held_start + LANE_REF_SLEW_HOLD_MAX_S + 0.1, POS, HEADING)
+    assert hold == held_start                     # still ramping
+    moved = near_lat(prev, POS, HEADING) - near_lat(ref, POS, HEADING)
+    assert abs(moved - LANE_REF_RELEASE_MAX_M) < 1e-9    # exactly one step
+    assert moved > 0.0                            # toward -1.2, not away
+    # repeated ticks keep converging, one bound per tick, until the residual
+    # gap falls under the normal acceptance and is published whole
+    for _ in range(40):
+        if hold == 0.0:
+            break
+        nxt, hold = limit_reference_slew(ref, hold, new, 20.0, POS, HEADING)
+        step = abs(near_lat(nxt, POS, HEADING)
+                   - near_lat(ref, POS, HEADING))
+        if hold != 0.0:
+            # still ramping -> exactly one bounded release step
+            assert abs(step - LANE_REF_RELEASE_MAX_M) < 1e-9
+        else:
+            # residual handed to the ordinary <= LANE_REF_SLEW_MAX_M path
+            assert step <= LANE_REF_SLEW_MAX_M + 1e-9
+        ref = nxt
+    # ...and the real change is eventually published in full
     assert np.allclose(ref, new) and hold == 0.0
 
 
@@ -237,4 +259,35 @@ def test_release_criterion_does_not_fire_without_amplification():
     new = _ref(-1.2)
     ref, hold = limit_reference_slew(prev, 0.0, new, 10.0, POS, HEADING)
     assert hold == 10.0 and np.allclose(ref, prev)
+
+
+def test_a_reanchor_that_lands_on_the_observation_publishes_the_fresh_geometry():
+    """The expiry branch must hand over the NEW polyline once the gap is
+    inside one step - not shift the stale one onto it forever.
+
+    The trigger is measured on the whole published line, so an old read
+    that bends behind the car can disagree by >0.8 m while the part of it
+    ahead of the ego already sits on the new lane.  Re-anchoring drops the
+    behind-the-car tail, the disagreement collapses to ~0, and the correct
+    release is ``new_ref``: its shape is this tick's perception (it starts
+    at the ego), whereas the held line is last tick's geometry translated.
+    Without the ``step >= gap`` guard the stale shape is retransmitted on
+    every tick and the hold never ends.
+    """
+    prev = np.array([
+        [-14.0, 2.5], [-6.0, 2.0], [2.0, 0.0], [10.0, 0.0], [18.0, 0.0],
+    ])
+    new = np.column_stack([np.linspace(0.0, 15.0, 5), np.zeros(5)])
+    # preconditions: the raw read disagrees over the bound, the re-anchored
+    # one agrees to within a release step (so the guard is the branch taken)
+    assert abs(near_lat(new, POS, HEADING)
+               - near_lat(prev, POS, HEADING)) > LANE_REF_SLEW_MAX_M
+    held = _reanchor_at_ego(prev, POS, HEADING)
+    assert abs(near_lat(new, POS, HEADING)
+               - near_lat(held, POS, HEADING)) < LANE_REF_RELEASE_MAX_M
+    ref, hold = limit_reference_slew(
+        prev, 10.0, new, 10.0 + LANE_REF_SLEW_HOLD_MAX_S + 0.1,
+        POS, HEADING)
+    assert hold == 0.0
+    assert np.allclose(ref, new)             # fresh geometry, not a shift
 

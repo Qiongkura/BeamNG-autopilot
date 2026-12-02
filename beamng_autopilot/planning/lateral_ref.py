@@ -114,6 +114,27 @@ def perception_reference(scene) -> tuple[np.ndarray | None, str]:
 # real change (junction, new lane) and must not be blocked forever.
 LANE_REF_SLEW_MAX_M = 0.8
 LANE_REF_SLEW_HOLD_MAX_S = 2.0
+#: Once the hold window expires the new reference is a REAL change and must
+#: be accepted - but accepting it in ONE frame publishes the whole step.
+#: Measured on s36_live_r1: i=41..44 held the maximum 2.0 s and then let a
+#: 1.899 m lateral step through on i=45; i=70 released a 1.098 m step the
+#: same way.  The controller cannot follow a 1-1.9 m reference jump at
+#: 5 m/s with 0.15 rad of authority, so the car swings across the lane and
+#: then brakes.  The release therefore walks the published reference toward
+#: the observation, at most this far per PUBLISHED TICK.
+#:
+#: Per tick, not per second: the loop's own tick interval measured
+#: 0.401-0.772 s on s36_live_r1 (median 0.547), so a m/s rate multiplied by
+#: the inter-tick gap would hand back the very jump it is meant to bound -
+#: 2.0 m/s x 0.55 s = 1.10 m, i.e. the whole i=70 step in one frame.  Every
+#: other bound in this module (``LANE_REF_SLEW_MAX_M``) is per-tick for the
+#: same reason.  At 0.4 m/tick the recorded 1.899 m release takes 5 ticks
+#: (~2.7 s) and the 1.098 m release 3 ticks (~1.6 s), while the 3 m/s and
+#: 5 m/s runs cover 1.6 and 2.7 m in that time - both absorbable with the
+#: 0.15 rad authority that used to saturate.  It stays strictly below
+#: ``LANE_REF_SLEW_MAX_M`` so a release step can never itself read as a new
+#: jump and restart the hold.
+LANE_REF_RELEASE_MAX_M = 0.4
 
 
 def near_lat(ref, pos, heading: float, within_m: float = 20.0
@@ -202,6 +223,49 @@ def _held_geometry(prev_ref, new_ref, pos, heading, hold_t, jump_m=None):
     return held, float(hold_t)
 
 
+def _shift_lateral(ref, heading: float, dlat: float) -> np.ndarray:
+    """Translate a polyline ``dlat`` metres along the ego's left normal."""
+    h = float(heading)
+    shift = np.array([-math.sin(h), math.cos(h)]) * float(dlat)
+    return np.asarray(ref, dtype=float) + shift
+
+
+def _ramped_release(prev_ref, new_ref, pos, heading: float,
+                    prev_hold_t: float, jump_m: float):
+    """Walk a HELD reference toward the observation instead of teleporting.
+
+    Reached only when the hold window has expired: the new reference is a
+    real change and IS accepted, but one frame must not publish the whole
+    step.  ``s36_live_r1`` released 1.899 m (i=45) and 1.098 m (i=70) in
+    single frames after holding the full 2.0 s; at 5 m/s with 0.15 rad of
+    authority the controller cannot absorb that, swings over the lane and
+    brakes.
+
+    The step is a lateral shift of the re-anchored previous polyline, at
+    most ``LANE_REF_RELEASE_MAX_M`` per tick.  Holding is not allowed to
+    make things worse: if re-anchoring pushed the hold further from the
+    observation than the jump it was damping, release outright - the same
+    criterion the in-window branch uses, so the invariant is unchanged.
+
+    Returns ``(reference, hold_started_at)``; the hold timestamp is KEPT so
+    the caller keeps ramping until the gap closes.  The gap shrinks by one
+    bounded step per tick, so the last step is always taken by the normal
+    ``<= max_jump_m`` acceptance above, never by a residual teleport.
+    """
+    held = _reanchor_at_ego(prev_ref, pos, heading)
+    new_lat = near_lat(new_ref, pos, heading)
+    held_lat = None if held is None else near_lat(held, pos, heading)
+    if held_lat is None or new_lat is None:
+        return new_ref, 0.0
+    gap = float(new_lat) - float(held_lat)
+    jump = float(jump_m) + 1e-12
+    if abs(gap) > jump or float(LANE_REF_RELEASE_MAX_M) >= abs(gap):
+        return new_ref, 0.0
+    step = float(LANE_REF_RELEASE_MAX_M)
+    return _shift_lateral(held, heading, math.copysign(step, gap)), \
+        float(prev_hold_t)
+
+
 def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
                          pos, heading: float,
                          max_jump_m: float = LANE_REF_SLEW_MAX_M,
@@ -211,10 +275,13 @@ def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
 
     ``prev`` is the previously published reference, ``prev_hold_t`` when its
     hold started.  A new reference that disagrees laterally with it by more
-    than ``max_jump_m`` at the current pose keeps ``prev`` until ``hold_max_s`
+    than ``max_jump_m`` at the current pose keeps ``prev`` until ``hold_max_s``
     elapses, after which the new one is a real change and is accepted.  A
     held ``prev`` is re-anchored at the ego (see ``_held_geometry``): the
     decision to hold is unchanged, only the published GEOMETRY moves.
+
+    Expiry does NOT hand the whole step to the controller in one frame: see
+    ``_ramped_release``.
     """
     new_ref = _as_ref(new)
     if new_ref is None:
@@ -231,5 +298,6 @@ def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
         return _held_geometry(prev_ref, new_ref, pos, heading,
                               prev_hold_t or now,
                               jump_m=abs(jump[0] - jump[1]))
-    return new_ref, 0.0
+    return _ramped_release(prev_ref, new_ref, pos, heading, prev_hold_t,
+                           jump_m=abs(jump[0] - jump[1]))
 
