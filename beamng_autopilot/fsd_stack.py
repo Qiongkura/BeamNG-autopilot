@@ -62,7 +62,9 @@ from beamng_autopilot.perception_snapshot import PerceptionSnapshot
 from beamng_autopilot.planner import forward_clearance_m, path_forward_clearance_m
 from beamng_autopilot.vehicle_body import CORRIDOR_HALF_WIDTH_M
 from beamng_autopilot.lane import (
+    LANE_OFF_CENTER_WIDTH_MAX_M,
     LANE_WIDTH_DEFAULT_M,
+    LANE_WIDTH_MIN_M,
     ReferenceStabilityTracker,
     SensorLaneEnvelope,
     build_lidar_corridor,
@@ -850,6 +852,14 @@ class FSDStack:
         # tick-to-tick slew (see ``limit_reference_slew``).
         self._lane_ref_prev = None
         self._lane_ref_hold_t = 0.0
+        # Perception-only own-lane WIDTH, learned from two-sided pairs.
+        # The one-sided fallback mirrors a lone painted edge at a fixed
+        # ``LANE_WIDTH_DEFAULT_M``, so on a 4.0-5.6 m road the inferred
+        # centre sits (W - 3.5)/2 off the real one - up to 1.07 m on the
+        # s36 route, which dragged the car onto the centre line.  Only
+        # ``two_sided`` frames update it, it never reads a map, and it
+        # resets to the default after a teleport.
+        self._observed_lane_width_m = float(LANE_WIDTH_DEFAULT_M)
         # Cross-tick stability of the accepted reference (P1-2): side +
         # near-field centre must agree for NEED_TICKS before the reference
         # earns full steering authority; unpaired reads never do.
@@ -2642,6 +2652,38 @@ class FSDStack:
                 frame.center = np.vstack([pos2, center])
         return frame
 
+    def _learn_lane_width(self, measured_m) -> None:
+        """Fold one TWO-SIDED measured width into the perception estimate.
+
+        The single-edge fallback mirrors a lone painted line at
+        ``lane_width``: if that number is the 3.5 m default while the road
+        is 4.0-5.6 m wide, the inferred centre lands ``(W - 3.5)/2`` off
+        the real one - up to 1.07 m on the s36 route - and the steering
+        loop drags the car onto the centre line.  Only a genuine pair
+        carries a width, so only a paired frame may teach this; a mirror
+        frame reports the assumption back and would make the error
+        self-confirming.
+
+        Clamped to the same single-lane range every other width gate
+        uses, so one mis-paired far-field sample cannot walk the estimate
+        into the neighbouring lane.  This is perception only: no map, no
+        route, no constant offset.
+        """
+        try:
+            w = float(measured_m)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(w):
+            return
+        lo, hi = float(LANE_WIDTH_MIN_M), float(LANE_OFF_CENTER_WIDTH_MAX_M)
+        if not (lo <= w <= hi):
+            return
+        prev = float(getattr(self, "_observed_lane_width_m",
+                             LANE_WIDTH_DEFAULT_M))
+        # Slow EMA: one bad pair must not move the mirror assumption the
+        # next one-sided frame depends on.
+        self._observed_lane_width_m = float(0.8 * prev + 0.2 * w)
+
     def _sensor_lane_from_semantic(self, head_outputs, pos, heading):
         """Pair the semantic head's world markings into a LaneFrame."""
         debug: dict = {}
@@ -2659,7 +2701,11 @@ class FSDStack:
                 return None
             frame = pair_lane_markings(
                 markings, pos, heading, debug=debug,
+                lane_width=float(getattr(
+                    self, "_observed_lane_width_m", LANE_WIDTH_DEFAULT_M)),
                 research=getattr(self, "pairing_research", None))
+            if frame is not None and bool(frame.paired):
+                self._learn_lane_width(float(frame.width))
             debug["result"] = (None if frame is None else {
                 "paired": bool(frame.paired),
                 "confidence": round(float(frame.confidence), 3),
@@ -2711,6 +2757,9 @@ class FSDStack:
         # must not be held against the new tick's selection.
         self._lane_ref_prev = None
         self._lane_ref_hold_t = 0.0
+        # The learned lane width belongs to the old road; a new teleport
+        # starts from the default again.
+        self._observed_lane_width_m = float(LANE_WIDTH_DEFAULT_M)
         # Drop any in-flight/received async head output: a result computed
         # from a pre-teleport frame must never be adopted at the new pose.
         for _r in getattr(self, "_head_workers", {}).values():
