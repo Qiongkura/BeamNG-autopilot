@@ -1032,23 +1032,62 @@ def test_a_right_mirror_is_not_rejected_just_because_centre_paint_exists():
 def test_a_left_mirror_over_the_centre_line_is_still_rejected():
     """The left guard was dead code; it must now fire.
 
-    Mirroring a left edge onto a centre line that sits RIGHT of it puts
-    the centre on the oncoming side - that is the case the guard exists
-    for.  Under RHT the oncoming lane is the larger-latitude region, so
-    ``side > 0`` rejects on ``c_mirror < c_paint - 0.3``.
+    Both ``c_mirror`` and ``c_paint`` are LANE-CENTRE coordinates, so the
+    test for "this mirror centres the car across the paint" is
+    ``c_mirror > c_paint`` for BOTH sides - ``lat`` is +left, so under
+    RHT the oncoming lane is the larger-latitude region.
 
-    Measured on this geometry: ``c_mirror = 0.90 - 1.75 = -0.85`` against
-    ``c_paint = 2.60 - 1.75 = +0.85``, i.e. the mirror lands a full 1.7 m
-    left of the paint centre.
+    The left edge here sits to the LEFT of the paint, so mirroring it half
+    a lane rightward still leaves the centre on the oncoming side:
+    ``c_mirror = 3.00 - 1.75 = +1.25`` against
+    ``c_paint = -0.50 - 1.75 = -2.25``.
     """
-    left_edge = _line(0.90, x0=4.0, x1=20.0, kind="solid", color="white")
-    centre = _line(2.60, x0=4.0, x1=20.0, kind="solid", color="yellow")
+    left_edge = _line(3.00, x0=4.0, x1=20.0, kind="solid", color="white")
+    centre = _line(-0.50, x0=4.0, x1=20.0, kind="solid", color="yellow")
     debug = {}
     frame = pair_lane_markings([left_edge, centre], np.zeros(3), 0.0,
                                debug=debug)
     assert debug.get("mirror_reject") == "centre_contradiction(side=1)", \
         f"left guard did not fire: {debug.get('mirror_reject')}"
     assert frame is None
+
+
+def test_a_genuine_own_lane_left_mirror_is_not_rejected():
+    """The same comparison must let the healthy case through.
+
+    Paint at +2.60, left edge at +0.90 - the mirror centre
+    ``c_mirror = -0.85`` sits RIGHT of ``c_paint = +0.85``, i.e. in the
+    own lane, so the guard must stay silent.
+    """
+    left_edge = _line(0.90, x0=4.0, x1=20.0, kind="solid", color="white")
+    centre = _line(2.60, x0=4.0, x1=20.0, kind="solid", color="yellow")
+    debug = {}
+    frame = pair_lane_markings([left_edge, centre], np.zeros(3), 0.0,
+                               debug=debug)
+    assert debug.get("mirror_reject") is None, (
+        f"a mirror inside the own lane was vetoed: {debug.get('mirror_reject')}")
+    assert frame is not None and frame.paired is False
+
+
+def test_a_far_fragment_without_near_support_cannot_kill_the_mirror():
+    """``_has_paint_evidence`` protects the guard from the pavement edge.
+
+    Live shape from ``s37_live_r2`` i=58: a 0.45-confidence yellow at
+    ``med_lat=-1.58`` starting 11.2 m out with no near-field point, beside
+    a 1.00-confidence white edge at ``+0.71``.  Once the guard compares
+    centres (``c_mirror > c_paint``) that fragment WOULD veto the real
+    mirror, so the evidence floor is what keeps the car moving.
+    """
+    spurious = _line(-1.58, x0=11.2, x1=18.8, kind="solid", color="yellow")
+    spurious.confidence = 0.45
+    white_edge = _line(0.71, x0=3.5, x1=18.8, kind="solid", color="white")
+    white_edge.confidence = 1.0
+    debug = {}
+    frame = pair_lane_markings([spurious, white_edge], np.zeros(3), 0.0,
+                               debug=debug)
+    assert debug.get("mirror_reject") is None, (
+        "a 0.45-confidence far fragment vetoed the real edge")
+    assert frame is not None
 
 
 def test_a_straddled_white_line_still_reaches_the_axis_selector():

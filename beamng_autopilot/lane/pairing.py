@@ -1474,15 +1474,18 @@ def _mirror_contradicts_centre(cands, lane_width, side: int, edge_med: float) ->
         c_mirror = (float(edge_med) - lane_width / 2.0 if side > 0
                     else float(edge_med) + lane_width / 2.0)
         c_paint = _m - lane_width / 2.0
-        # The two sides use OPPOSITE comparisons; that asymmetry is
-        # real.  ``lat`` is +left, so under RHT "oncoming" is the
-        # larger-latitude region: a right edge mirrored to edge + w/2
-        # crosses the paint when its centre ends up LEFT (reject on
-        # ``>``), a left edge mirrored to edge - w/2 crosses when its
-        # centre ends up LEFT too (reject on ``<``).
-        if side < 0 and c_mirror > c_paint + 0.3:
-            return True
-        if side > 0 and c_mirror < c_paint - 0.3:
+        # ONE comparison for both sides.  ``c_mirror`` and ``c_paint`` are
+        # both LANE-CENTRE coordinates, not line coordinates: ``lat`` is
+        # +left, so under RHT the oncoming lane is the larger-latitude
+        # region and "this mirror centres the car across the paint" is
+        # ``c_mirror > c_paint`` no matter which edge produced the mirror.
+        # An earlier same-day attempt made the two sides asymmetric (left
+        # used ``<``) by comparing the EDGE's side to the paint instead of
+        # the mirrored CENTRE - that let a car already left of the yellow
+        # line mirror the oncoming kerb and call it its own lane; reached
+        # in the live logs (``s37_live_r2`` i=73 has both yellows at
+        # near_n=0 and mode=mirror_left).
+        if c_mirror > c_paint + 0.3:
             return True
     return False
 
