@@ -1029,27 +1029,45 @@ def test_a_right_mirror_is_not_rejected_just_because_centre_paint_exists():
     assert frame is not None and frame.paired is False
 
 
-def test_a_left_mirror_over_the_centre_line_is_still_rejected():
-    """The left guard was dead code; it must now fire.
+def test_the_right_mirror_guard_still_fires_on_a_paint_inside_the_lane():
+    """A same-side paint that the mirror lands beyond must still veto.
 
-    Both ``c_mirror`` and ``c_paint`` are LANE-CENTRE coordinates, so the
-    test for "this mirror centres the car across the paint" is
-    ``c_mirror > c_paint`` for BOTH sides - ``lat`` is +left, so under
-    RHT the oncoming lane is the larger-latitude region.
-
-    The left edge here sits to the LEFT of the paint, so mirroring it half
-    a lane rightward still leaves the centre on the oncoming side:
-    ``c_mirror = 3.00 - 1.75 = +1.25`` against
-    ``c_paint = -0.50 - 1.75 = -2.25``.
+    This is the guard's original 2026-09-19 job and the only shape where
+    it is reachable: a white right edge at -3.00 with the yellow centre
+    line at -1.20 BETWEEN the car and that edge.  Mirroring the edge half
+    a lane leftward puts the centre at -1.25, which is on the far side of
+    the paint's own centre (-2.95) - the car would be centred across the
+    centre line.
     """
-    left_edge = _line(3.00, x0=4.0, x1=20.0, kind="solid", color="white")
-    centre = _line(-0.50, x0=4.0, x1=20.0, kind="solid", color="yellow")
+    right_edge = _line(-3.00, x0=4.0, x1=20.0, kind="solid", color="white")
+    centre = _line(-1.20, x0=4.0, x1=20.0, kind="solid", color="yellow")
+    debug = {}
+    frame = pair_lane_markings([right_edge, centre], np.zeros(3), 0.0,
+                               debug=debug)
+    assert debug.get("mirror_reject") == "centre_contradiction(side=-1)", \
+        f"right guard did not fire: {debug.get('mirror_reject')}"
+    assert frame is None
+
+
+def test_a_left_mirror_is_not_vetoed_by_a_paint_on_the_other_side():
+    """A paint on the far side of the car cannot contradict a mirror.
+
+    Offline-validator shape: a white left edge at +1.75 beside a yellow at
+    -0.40.  ``_m <= 0`` for a ``side > 0`` mirror means the paint is a
+    separate claim on the OTHER side of the ego, not this mirror's
+    divider.  Comparing centres without that domain check vetoed the
+    healthy left mirror (678 / 678 scanned geometries) and broke the
+    offline validator.
+    """
+    left_edge = _line(1.75, x0=4.0, x1=20.0, kind="solid", color="white")
+    centre = _line(-0.40, x0=4.0, x1=20.0, kind="solid", color="yellow")
     debug = {}
     frame = pair_lane_markings([left_edge, centre], np.zeros(3), 0.0,
                                debug=debug)
-    assert debug.get("mirror_reject") == "centre_contradiction(side=1)", \
-        f"left guard did not fire: {debug.get('mirror_reject')}"
-    assert frame is None
+    assert debug.get("mirror_reject") is None, (
+        f"a paint on the other side of the car vetoed the mirror: "
+        f"{debug.get('mirror_reject')}")
+    assert frame is not None and frame.paired is False
 
 
 def test_a_genuine_own_lane_left_mirror_is_not_rejected():

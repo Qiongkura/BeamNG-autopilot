@@ -1471,6 +1471,18 @@ def _mirror_contradicts_centre(cands, lane_width, side: int, edge_med: float) ->
         # beside any other yellow/dashed paint, and ``side > 0``
         # compared ``_m - w/2 < _m - w/2 - 0.3``, never true - the left
         # guard was dead code.
+        # A paint on the FAR side of the ego from the mirrored edge is
+        # not this mirror's divider, so it cannot contradict it.  Live
+        # shape (s37_live_r2 i=58): white edge at +0.71 on the left and a
+        # 0.45-confidence yellow at -1.58 on the right - the yellow is a
+        # separate (false) centre claim on the other side of the car, and
+        # under the unified comparison below it vetoed a healthy left
+        # mirror.  The offline validator pins the same shape ("yellow
+        # right cannot shadow white left edge").
+        if side > 0 and _m <= 0.0:
+            continue
+        if side < 0 and _m >= 0.0:
+            continue
         c_mirror = (float(edge_med) - lane_width / 2.0 if side > 0
                     else float(edge_med) + lane_width / 2.0)
         c_paint = _m - lane_width / 2.0
@@ -1479,12 +1491,11 @@ def _mirror_contradicts_centre(cands, lane_width, side: int, edge_med: float) ->
         # +left, so under RHT the oncoming lane is the larger-latitude
         # region and "this mirror centres the car across the paint" is
         # ``c_mirror > c_paint`` no matter which edge produced the mirror.
-        # An earlier same-day attempt made the two sides asymmetric (left
-        # used ``<``) by comparing the EDGE's side to the paint instead of
-        # the mirrored CENTRE - that let a car already left of the yellow
-        # line mirror the oncoming kerb and call it its own lane; reached
-        # in the live logs (``s37_live_r2`` i=73 has both yellows at
-        # near_n=0 and mode=mirror_left).
+        # The domain filter above and this comparison are BOTH required:
+        # the comparison alone vetoed healthy mirrors against a paint on
+        # the far side of the car (678 scanned geometries, plus the
+        # offline validator's "yellow right cannot shadow white left
+        # edge"); the domain filter alone would never veto anything.
         if c_mirror > c_paint + 0.3:
             return True
     return False
