@@ -2704,7 +2704,14 @@ class FSDStack:
                 lane_width=float(getattr(
                     self, "_observed_lane_width_m", LANE_WIDTH_DEFAULT_M)),
                 research=getattr(self, "pairing_research", None))
-            if frame is not None and bool(frame.paired):
+            # Only a TWO-SIDED measurement may teach the width.  A
+            # centre-line read sets ``paired=True`` too (its own-lane
+            # geometry is trustworthy) while its far edge is a
+            # ``lane_width`` prior - feeding that back would make the
+            # estimate learn its own assumption.  ``two_sided_measured``
+            # is the contract for this (LaneFrame docstring).
+            if frame is not None and bool(getattr(
+                    frame, "two_sided_measured", False)):
                 self._learn_lane_width(float(frame.width))
             debug["result"] = (None if frame is None else {
                 "paired": bool(frame.paired),
