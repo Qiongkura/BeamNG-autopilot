@@ -338,3 +338,61 @@ def test_a_whole_lane_flip_keeps_the_hold_alive():
         S37_PREV, 1.0, S37_NEW, 1.0 + LANE_REF_SLEW_HOLD_MAX_S + 0.1,
         S37_POS, S37_HEADING)
     assert hold == 1.0, "the bounded climb must not clear the hold"
+
+
+def test_a_widened_slew_limit_stops_classifying_the_jump_as_a_flip():
+    """``max_jump_m`` is part of the flip decision, not a global constant.
+
+    ``_whole_lane_flip`` used to add the module default
+    ``LANE_REF_SLEW_MAX_M`` to ``LANE_REF_RELEASE_MAX_M`` regardless of
+    the ``max_jump_m`` the caller passed, so a caller that widened the
+    hold threshold still classified the jump against 1.2 m.
+
+    ``max_jump_m`` only takes effect when ``jump > max_jump_m`` (otherwise
+    the limiter returns the observation immediately), so the reachable
+    case is 2.4 < jump < max_jump_m + 0.4.  The recorded 2.5542 m s37 flip
+    sits exactly there: at the default it is a whole-lane flip (hold kept,
+    bounded climb), at ``max_jump_m=2.4`` it is an ordinary expiry and
+    must be released outright with the hold cleared.
+    """
+    prev_lat = near_lat(S37_PREV, S37_POS, S37_HEADING)
+    new_lat = near_lat(S37_NEW, S37_POS, S37_HEADING)
+    jump = abs(new_lat - prev_lat)
+    assert 2.4 < jump < 2.8, f"recorded geometry drifted: jump={jump}"
+    expire = 1.0 + LANE_REF_SLEW_HOLD_MAX_S + 0.1
+    # Default threshold: bounded climb, hold survives.
+    _, hold = limit_reference_slew(
+        S37_PREV, 1.0, S37_NEW, expire, S37_POS, S37_HEADING)
+    assert hold == 1.0
+    # Widened to 2.4 m: 2.5542 still exceeds it (so the hold branch is
+    # entered) but no longer exceeds 2.4 + 0.4, i.e. not a flip.
+    ref, hold = limit_reference_slew(
+        S37_PREV, 1.0, S37_NEW, expire, S37_POS, S37_HEADING,
+        max_jump_m=2.4)
+    assert hold == 0.0, "a non-flip release must clear the hold"
+    assert abs(near_lat(ref, S37_POS, S37_HEADING) - new_lat) < 1e-6
+
+
+def test_the_hold_window_uses_the_same_flip_threshold_as_the_release():
+    """``_held_geometry`` must see the caller's ``max_jump_m`` too.
+
+    Both the in-window branch and the expiry branch classify the jump
+    with ``_whole_lane_flip``; if only one of them receives the override,
+    the same jump is a flip in one branch and an ordinary change in the
+    other.
+    """
+    prev_lat = near_lat(S37_PREV, S37_POS, S37_HEADING)
+    # Default: inside the window a 2.5542 m flip keeps the held geometry
+    # exactly where it was.
+    ref, hold = limit_reference_slew(
+        S37_PREV, 1.0, S37_NEW, 1.5, S37_POS, S37_HEADING)
+    assert hold == 1.0
+    assert abs(near_lat(ref, S37_POS, S37_HEADING) - prev_lat) < 1e-6
+    # max_jump_m=2.4: the same jump is no longer a flip, so the
+    # observation is accepted and the hold cleared - even mid-window.
+    ref, hold = limit_reference_slew(
+        S37_PREV, 1.0, S37_NEW, 1.5, S37_POS, S37_HEADING,
+        max_jump_m=2.4)
+    assert hold == 0.0
+    assert abs(near_lat(ref, S37_POS, S37_HEADING)
+               - near_lat(S37_NEW, S37_POS, S37_HEADING)) < 1e-6

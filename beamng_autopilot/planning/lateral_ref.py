@@ -191,10 +191,10 @@ def _reanchor_at_ego(ref, pos, heading: float):
     return trimmed
 
 
-def _held_geometry(prev_ref, new_ref, pos, heading, hold_t, jump_m=None):
-    """The held reference re-anchored at the ego, or new_ref if the
-    trim leaves fewer than two vertices (a one-vertex line is unscoreable,
-    so releasing the hold beats publishing it).
+def _held_geometry(prev_ref, new_ref, pos, heading, hold_t, jump_m=None,
+                   max_jump_m=None):
+    """The held reference re-anchored at the ego, or new_ref if the trim
+    leaves fewer than two vertices (a one-vertex line is unscoreable).
 
     ``jump_m`` is the lateral disagreement between ``new_ref`` and
     ``prev_ref`` that triggered the hold.  Re-anchoring is not
@@ -204,22 +204,20 @@ def _held_geometry(prev_ref, new_ref, pos, heading, hold_t, jump_m=None):
     Holding that unchanged violates V-30-3 (the published geometry must not
     disagree with the observation by more than the jump it damps).
 
-    What to do about it depends on how big the jump is:
+    How to handle it depends on the jump size; see ``_pay_drift``:
 
-    * ``<= LANE_REF_SLEW_MAX_M + LANE_REF_RELEASE_MAX_M`` - release.  This
-      is the recorded s28 r3 i=5 shape (0.8004 m jump, 0.16 m drift): no
-      bounded step can satisfy V-30-3 there, and the controller absorbs it.
+    * ``<= LANE_REF_SLEW_MAX_M + LANE_REF_RELEASE_MAX_M`` - release (the
+      recorded s28 r3 i=5 shape: 0.8004 m jump, 0.16 m drift; no bounded
+      step can satisfy V-30-3 there and the controller absorbs it).
     * larger - a whole-lane flip (``s37_live_r1`` i=41->42: 2.5542 m jump,
-      5 mm drift).  Releasing that published 2.554 m in ONE frame, the
-      exact teleport the slew limiter exists to prevent, so the drift is
-      paid off by one bounded step toward the observation and the hold
-      continues (see ``_pay_drift``).
+      5 mm drift).  Releasing publishes the teleport in one frame, so the
+      drift is paid off one bounded step at a time and the hold continues.
     """
     held = _reanchor_at_ego(prev_ref, pos, heading)
     if held is None:
         return new_ref, 0.0
     if jump_m is not None:
-        paid = _pay_drift(held, new_ref, pos, heading, jump_m)
+        paid = _pay_drift(held, new_ref, pos, heading, jump_m, max_jump_m)
         if paid is _RELEASE:
             return new_ref, 0.0
         if paid is not _KEEP:
@@ -231,22 +229,25 @@ _KEEP = object()
 _RELEASE = object()
 
 
-def _pay_drift(held, new_ref, pos, heading, jump_m):
+def _pay_drift(held, new_ref, pos, heading, jump_m, max_jump_m=None):
     """Compensate a re-anchor artefact, or ``_KEEP`` / ``_RELEASE``.
 
-    ``_KEEP`` when re-anchoring did not amplify the jump (the hold stands),
-    ``_RELEASE`` when the jump is small enough that releasing beats a
-    bounded step, and otherwise the held polyline shifted at most
-    ``LANE_REF_RELEASE_MAX_M`` toward the observation.
+    ``_KEEP`` when re-anchoring did not amplify the jump, ``_RELEASE`` when
+    the jump is small enough that releasing beats a bounded step, and
+    otherwise the held polyline shifted at most ``LANE_REF_RELEASE_MAX_M``
+    toward the observation.  The amplification test carries the same
+    ``1e-12`` slack as ``_ramped_release``: ``near_lat`` is a mean, so an
+    unamplified re-anchor can land one ulp past ``jump_m`` and would
+    otherwise take ``_RELEASE`` on rounding alone.
     """
     new_lat = near_lat(new_ref, pos, heading)
     held_lat = near_lat(held, pos, heading)
     if new_lat is None or held_lat is None:
         return _KEEP
     gap = float(new_lat) - float(held_lat)
-    if abs(gap) <= float(jump_m):
+    if abs(gap) <= float(jump_m) + 1e-12:
         return _KEEP
-    if not _whole_lane_flip(jump_m):
+    if not _whole_lane_flip(jump_m, max_jump_m):
         return _RELEASE                     # small flip: releasing is safe
     step = min(abs(gap) - float(jump_m), float(LANE_REF_RELEASE_MAX_M))
     return _shift_lateral(held, heading, math.copysign(step, gap))
@@ -260,7 +261,8 @@ def _shift_lateral(ref, heading: float, dlat: float) -> np.ndarray:
 
 
 def _ramped_release(prev_ref, new_ref, pos, heading: float,
-                    prev_hold_t: float, jump_m: float):
+                    prev_hold_t: float, jump_m: float,
+                    max_jump_m=None):
     """Walk a HELD reference toward the observation instead of teleporting.
 
     Reached only when the hold window has expired: the new reference is a
@@ -284,7 +286,7 @@ def _ramped_release(prev_ref, new_ref, pos, heading: float,
         return new_ref, 0.0
     gap = float(new_lat) - float(held_lat)
     jump = float(jump_m) + 1e-12
-    if (abs(gap) > jump and not _whole_lane_flip(jump_m)) \
+    if (abs(gap) > jump and not _whole_lane_flip(jump_m, max_jump_m)) \
             or float(LANE_REF_RELEASE_MAX_M) >= abs(gap):
         return new_ref, 0.0
     step = float(LANE_REF_RELEASE_MAX_M)
@@ -292,10 +294,17 @@ def _ramped_release(prev_ref, new_ref, pos, heading: float,
         float(prev_hold_t)
 
 
-def _whole_lane_flip(jump_m) -> bool:
-    """Whether the jump is too big to release in one frame."""
-    return float(jump_m) > (float(LANE_REF_SLEW_MAX_M)
-                            + float(LANE_REF_RELEASE_MAX_M))
+def _whole_lane_flip(jump_m, max_jump_m=None) -> bool:
+    """Whether the jump is too big to release in one frame.
+
+    ``max_jump_m`` mirrors ``limit_reference_slew``'s override: the
+    threshold is "this call's hold window plus one bounded release step",
+    not the module defaults, so a caller that tightens (or widens) the
+    slew limit cannot end up classifying against a bound it is not using.
+    """
+    base = float(LANE_REF_SLEW_MAX_M if max_jump_m is None
+                 else max_jump_m)
+    return float(jump_m) > (base + float(LANE_REF_RELEASE_MAX_M))
 
 
 def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
@@ -305,15 +314,13 @@ def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
                          ) -> tuple[np.ndarray | None, float]:
     """Return ``(reference_to_publish, hold_started_at)``.
 
-    ``prev`` is the previously published reference, ``prev_hold_t`` when its
-    hold started.  A new reference that disagrees laterally with it by more
-    than ``max_jump_m`` at the current pose keeps ``prev`` until ``hold_max_s``
+    ``prev`` is the previously published reference, ``prev_hold_t`` when
+    its hold started.  A new reference that disagrees with it by more than
+    ``max_jump_m`` at the current pose keeps ``prev`` until ``hold_max_s``
     elapses, after which the new one is a real change and is accepted.  A
     held ``prev`` is re-anchored at the ego (see ``_held_geometry``): the
-    decision to hold is unchanged, only the published GEOMETRY moves.
-
-    Expiry does NOT hand the whole step to the controller in one frame: see
-    ``_ramped_release``.
+    hold decision is unchanged, only the published GEOMETRY moves.  Expiry
+    does NOT hand the whole step over in one frame: see ``_ramped_release``.
     """
     new_ref = _as_ref(new)
     if new_ref is None:
@@ -324,12 +331,14 @@ def limit_reference_slew(prev, prev_hold_t: float, new, now: float,
     jump = near_lat(new_ref, pos, heading), near_lat(prev_ref, pos, heading)
     if jump[0] is None or jump[1] is None:
         return new_ref, 0.0
-    if abs(jump[0] - jump[1]) <= float(max_jump_m):
+    gap = abs(jump[0] - jump[1])
+    if gap <= float(max_jump_m):
         return new_ref, 0.0
     if not prev_hold_t or (float(now) - float(prev_hold_t)) <= float(hold_max_s):
         return _held_geometry(prev_ref, new_ref, pos, heading,
-                              prev_hold_t or now,
-                              jump_m=abs(jump[0] - jump[1]))
+                              prev_hold_t or now, jump_m=gap,
+                              max_jump_m=max_jump_m)
     return _ramped_release(prev_ref, new_ref, pos, heading, prev_hold_t,
-                           jump_m=abs(jump[0] - jump[1]))
+                           jump_m=gap, max_jump_m=max_jump_m)
+
 
