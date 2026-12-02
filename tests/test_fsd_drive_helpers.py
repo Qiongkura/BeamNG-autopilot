@@ -1041,3 +1041,53 @@ def test_lat_err_cap_step_keeps_the_removal_bound_on_a_wild_sample():
     cap = _lat_err_cap_step(_tick(-6.0), 100.0, 8.0, planner)
     assert float(cap) >= 8.0 - LAT_ERR_MAX_REMOVAL_MPS - 1e-9, (
         f"removal bound broken: {8.0 - float(cap):.2f} m/s in one tick")
+
+
+def _s36_i13_path() -> np.ndarray:
+    """The real control_path recorded on s36_live_r1 i=13 (ego frame).
+
+    First step 4.29 m, then 0.70/1.40/1.87/0.72 m.  The planner leaves a
+    gap between the ego and its uniform grid, and that gap alone made
+    ``_path_curvature_ff`` saturate.
+    """
+    return np.array([
+        [0.00, 0.00], [4.29, -0.71], [4.99, -0.59],
+        [6.39, -0.43], [8.26, -0.17], [8.98, 0.10]])
+
+
+def test_ff_does_not_read_a_sampling_gap_as_curvature() -> None:
+    """A hole between the ego and the path grid must not become steering.
+
+    On s36_live_r1 i=13 the recorded ``ff_steer`` was -0.400 (saturated
+    hard left) while ``ref_lat = -0.299`` asked for a slight RIGHT: the
+    car was steered onto the centre line.  Recomputing the SAME recorded
+    path with the gap excluded drops it to -0.270, and the gap-free
+    section carries no road bend at all - the path only re-centres.
+    """
+    path = _s36_i13_path()
+    ff = fsd_drive._path_curvature_ff(
+        path, np.array([0.0, 0.0, 0.0]), 0.0)
+    assert abs(ff) < 0.40 - 1e-9, "a 4.3 m sampling gap must not saturate ff"
+
+
+def test_ff_still_saturates_a_real_tight_bend() -> None:
+    """The gap guard must not blunt a genuine hairpin.
+
+    Same near/horizon windows, points 1.5 m apart: an R=10 m arc still
+    reaches the -0.400 clamp, so the guard only skips holes.
+    """
+    t = np.linspace(0.0, 1.2, 40)
+    r = 10.0
+    path = np.column_stack([r * np.sin(t), r - r * np.cos(t)])
+    ff = fsd_drive._path_curvature_ff(
+        path, np.array([0.0, 0.0, 0.0]), 0.0)
+    assert ff < -0.20, f"a real R=10 m bend must still command a turn, got {ff}"
+
+
+def test_ff_ignores_the_gap_on_an_otherwise_straight_path() -> None:
+    """Straight grid behind a long first step: no fake curvature at all."""
+    rest = np.column_stack([np.linspace(6.0, 30.0, 17), np.zeros(17)])
+    path = np.vstack([[0.0, 0.0], rest])
+    ff = fsd_drive._path_curvature_ff(
+        path, np.array([0.0, 0.0, 0.0]), 0.0)
+    assert abs(ff) < 1e-9

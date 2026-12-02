@@ -138,6 +138,52 @@ def _path_radius_m(path, pos, heading, near_m: float = 1.5,
     return float(1.0 / float(np.max(curv)))
 
 
+def _ff_window_indices(arc: np.ndarray, i0: int, near_m: float,
+                       horizon_m: float) -> tuple[int, int]:
+    """First vertex past the sampling gap, then ``horizon_m`` beyond it.
+
+    A planning path starts at the ego and is then resampled on a uniform
+    grid, but the FIRST segment is whatever the planner left between the
+    ego and that grid: measured on s36_live_r1, 33 of 48 frames had a
+    first step > 2 m (median 3.66, max 7.31) while the rest of the chain
+    sat at ~1.56 m.  ``_path_curvature_ff``'s tangent differences
+    neighbours, so an index pair straddling that hole compares two points
+    on OPPOSITE sides of a gap the path never covered - the angle between
+    them is the gap's, not the road's.  ``near_m = 1.5`` then lands on
+    i0+1 by construction, putting the near sample exactly on the far side
+    of the hole and shrinking the curvature denominator (ds 3.17-6.25 m
+    instead of the designed 8.0) while inflating dtheta to 13.7-27.3 deg:
+    s36 i=13 read kappa=0.1000 and saturated ff_steer at -0.400 to
+    command a hard LEFT while ``ref_lat = -0.299`` asked for a slight
+    RIGHT - the car was steered onto the centre line by a curvature that
+    only existed in the gap.
+
+    So a measurement window must not straddle a gap.  Walk to the first
+    vertex more than ``near_m`` along, then reject it while the step that
+    ENTERED it is far above the local sampling density.  That density has
+    to be measured on the FAR side of the candidate step: a slice that
+    still contains the hole returns the hole's own length as the median,
+    which is how the first version of this guard failed to fire on
+    s36 i=13, where the single preceding step WAS the 4.35 m gap.
+    """
+    n = len(arc)
+    base = float(arc[i0])
+    i_start = i0
+    while i_start < n - 2 and float(arc[i_start]) - base < near_m:
+        i_start += 1
+    steps = np.diff(arc)
+    if i_start > i0 and i_start + 1 < n:
+        ahead = steps[i_start:min(len(steps), i_start + 4)]
+        local = float(np.median(ahead)) if len(ahead) else 0.0
+        if local > 1e-9 and float(steps[i_start - 1]) > 2.0 * local:
+            i_start += 1
+    i1 = int(min(i_start, n - 1))
+    j = i1
+    while j < n - 1 and float(arc[j]) - float(arc[i1]) < horizon_m:
+        j += 1
+    return i1, int(j)
+
+
 def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
                        horizon_m: float = 8.0, wheelbase: float = 2.9,
                        ratio: float = 0.6, max_ff: float = 0.40) -> float:
@@ -164,15 +210,8 @@ def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
     i0 = int(np.argmin(d))
     arc = np.concatenate(
         [[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
-    base = float(arc[i0])
-    idxs = [i0]
-    for tgt in (near_m, near_m + horizon_m):
-        j = i0
-        while j < n - 1 and float(arc[j]) - base < tgt:
-            j += 1
-        idxs.append(j)
-    i1, i2 = idxs[1], idxs[2]
-    if i2 - i1 < 2:
+    i1, i2 = _ff_window_indices(arc, i0, near_m, horizon_m)
+    if i1 - i0 < 0 or i2 - i1 < 2:
         return 0.0
 
     def _tangent(i: int) -> np.ndarray:
