@@ -17,6 +17,7 @@ from .constants import (
     LANE_FUSION_PAIRED_HOLD_FRAMES,
     LANE_FUSION_WIDTH_MAX_M,
     LANE_MIN_CONF,
+    LANE_FRAME_MIN_SPAN_M,
     LANE_PAIRED_VISION_MIN_SPAN_M,
     LANE_PAIR_NEAR_CENTER_MAX_M,
     LANE_PAIR_OVERLAP_M,
@@ -441,30 +442,87 @@ def _select_lane_source(vision_frame, lidar_frame, vision_ok: bool,
     return None
 
 
+def _vision_strict_usable(chosen) -> bool:
+    """Whether a SINGLE painted vision edge may preempt a LiDAR lane.
+
+    Deliberately narrower than ``_trusted_single_paint`` in two ways, both
+    because preempting a held lane is a more disruptive act than
+    publishing a reference:
+
+    * the candidate must carry an explicit ``solid`` / ``dashed`` / ``thin``
+      kind.  The runtime's 0.50 untyped branch is a fallback for a frame
+      whose boundary kind is unknown, not evidence of a marking
+      (标线 >> 路面边界), and the single-edge branches below use the same
+      whitelist;
+    * it must reach the span floor the runtime already sets for that kind.
+      ``_trusted_single_paint`` never reads ``span_m`` - it only needs
+      three centre vertices - which is correct for publishing a short
+      read but admits a 1.8 m fragment.  ``s36_live_r1`` i=17 is exactly
+      that shape (conf 0.39, span 1.8 m, ``thin``) and it must keep losing
+      to the LiDAR lane.  A long ``thin`` line is the case stage 33
+      measured at 10 m (``LANE_THIN_TRUST_MIN_SPAN_M``); a typed
+      solid/dashed edge uses the generic frame floor.
+
+    Everything else is the runtime's own gate, imported rather than
+    re-derived so the two cannot drift.
+    """
+    if chosen is None:
+        return False
+    try:
+        from .reference import _trusted_single_paint
+    except ImportError:          # pragma: no cover - import cycle guard
+        return False
+    kinds = (getattr(chosen, "left_kind", None),
+             getattr(chosen, "right_kind", None))
+    if not any(k in ("solid", "dashed", "thin") for k in kinds):
+        return False
+    span = float(getattr(chosen, "span_m", 0.0) or 0.0)
+    if span < (LANE_THIN_TRUST_MIN_SPAN_M if "thin" in kinds
+               else LANE_FRAME_MIN_SPAN_M):
+        return False
+    center = getattr(chosen, "center", None)
+    return bool(_trusted_single_paint(
+        chosen, center, sensor_paired=bool(getattr(chosen, "paired", False))))
+
+
 def _strict_rejects_active_but_candidate_is_usable(
         active_src, active_paired: bool, chosen) -> bool:
     """Whether the held lane is unusable under strict FSD while the new is not.
 
-    Strict reference selection only accepts a PAINTED single edge
-    (``_trusted_single_paint`` requires ``"vision"`` in ``sources``), so an
-    active lone-LiDAR lane is a state the runtime refuses to steer from:
-    ``lane_sel`` reads ``perception-unavailable`` and the safety monitor
-    has nothing to hold, which becomes ``no_drivable_path`` -> ``brake=1.00``.
+    Strict reference selection only accepts a PAINTED edge - either a
+    two-sided measurement, or a single vision edge that clears
+    ``_trusted_single_paint`` (which requires ``"vision"`` in ``sources``).
+    An active lone-LiDAR lane matches NEITHER, so ``lane_sel`` reads
+    ``perception-unavailable`` and the safety monitor has nothing to hold,
+    which becomes ``no_drivable_path`` -> ``brake=1.00``.
 
     Holding the anti-flicker window on top of that state is what turned a
     recoverable perception gap into a stop on ``s36_live_r1``.  The
-    candidate must still be a genuine two-sided lane; this only decides
-    WHICH source wins, never how trustworthy a lane has to be.
+    candidate must be something strict would actually steer from; this only
+    decides WHICH source wins, never how trustworthy a lane has to be - the
+    candidate is admitted by the runtime's own gate, not by a new one.
+
+    Measured on ``s36_live_r1`` i=30..40: 13 frames held an unpaired LiDAR
+    edge (``sources=('lidar','right')``) while a ``mirror_right`` vision
+    frame at confidence 0.64 carried ``sources=('vision',)`` - accepted by
+    ``_trusted_single_paint`` - on the same tick.  ``lane_sel`` published
+    ``perception-unavailable`` and the car braked from 0.93 m/s to 0.000
+    for 13 consecutive frames (i=28..40, ``brake=1.00``, speed 0.000),
+    while ``lane_side_off_m`` sat at a constant -1.663 m against a
+    ``lane_side_limit_m`` of -0.2.  The stop ended the tick LiDAR moved
+    back inside the limit (i=41, side_off -0.892 -> ``lane_sel=sensor``).
     """
-    if not chosen.paired:
-        return False
     if active_src is None:
         return False
     try:
         head = str(tuple(active_src)[0])
     except (TypeError, IndexError, KeyError):
         return False
-    return bool(head == "lidar" and not active_paired)
+    if head != "lidar" or active_paired:
+        return False
+    if bool(getattr(chosen, "paired", False)):
+        return True
+    return _vision_strict_usable(chosen)
 
 
 def choose_sensor_lane(vision_frame: LaneFrame | None,

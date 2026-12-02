@@ -540,3 +540,122 @@ def test_a_paired_lidar_lane_keeps_the_normal_hold() -> None:
     pair = _frame(paired=True, src=("vision",), yoff=0.0)
     assert _strict_rejects_active_but_candidate_is_usable(
         ("lidar",), True, pair) is False
+
+
+def _painted_single(kind, conf=0.64, span=35.0, paired=False):
+    """A single painted edge in the shape ``s36_live_r1`` i=30 really had."""
+    from beamng_autopilot.lane.pairing import LaneFrame
+    xs = np.linspace(0.0, span, 20)
+    right = np.column_stack([xs, np.zeros(20)])
+    center = np.column_stack([xs, np.full(20, -1.08)])
+    return LaneFrame(center=center, right=right, width=3.5,
+                     confidence=conf, span_m=span, sources=("vision",),
+                     paired=paired, inferred=not paired,
+                     right_kind=kind)
+
+
+def test_a_typed_vision_edge_preempts_a_held_lidar_lane() -> None:
+    """The s36 i=30..40 shape: strict accepts the paint, so it must win.
+
+    Strict reference selection refuses a lone LiDAR edge but accepts a
+    ``thin`` painted one, so holding the LiDAR lane there is not
+    stabilisation - it is a self-inflicted ``perception-unavailable`` ->
+    ``no_drivable_path`` -> ``brake=1.00``.  Measured: 13 consecutive
+    frames at speed 0.000.
+    """
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, _painted_single("thin")) is True
+
+
+def test_a_vision_edge_below_the_strict_confidence_does_not_preempt() -> None:
+    """The preemption admits a candidate; it does not lower its bar.
+
+    ``_trusted_single_paint`` needs 0.35 for a typed edge, so 0.20 fails
+    and the anti-flicker hold must keep its normal window.
+    """
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    weak = _painted_single("thin", conf=0.20)
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, weak) is False
+
+
+def test_an_untyped_vision_edge_does_not_preempt_even_at_high_confidence() -> None:
+    """An unknown boundary kind is not evidence of a marking.
+
+    ``_trusted_single_paint`` would accept this at 0.50, but that branch
+    exists for publishing a reference, not for displacing a held lane -
+    preempting therefore keeps the explicit-kind whitelist.
+    """
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    untyped = _painted_single(None, conf=0.95)
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, untyped) is False
+
+
+def test_the_preemption_does_not_admit_a_lidar_candidate() -> None:
+    """Only a PAINTED edge may preempt; a LiDAR edge never has lane identity."""
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    from beamng_autopilot.lane.pairing import LaneFrame
+    xs = np.linspace(0.0, 9.0, 6)
+    lidar = LaneFrame(center=np.column_stack([xs, np.full(6, -1.66)]),
+                      right=np.column_stack([xs, np.zeros(6)]), width=3.5,
+                      confidence=0.48, span_m=9.0, sources=("lidar", "right"),
+                      paired=False, right_kind="thin")
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, lidar) is False
+
+
+def test_a_short_thin_fragment_does_not_preempt_a_lidar_lane() -> None:
+    """s36_live_r1 i=17: conf 0.39, span 1.8 m, ``thin`` - still loses.
+
+    ``_trusted_single_paint`` never reads ``span_m`` (it needs three centre
+    vertices), so it accepts this fragment.  That is fine for publishing a
+    short reference and wrong for displacing a held lane: a 1.8 m read is
+    not evidence of a marking across the car's path.  The span floor is
+    the runtime's own per-kind constant, not a new number.
+    """
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    fragment = _painted_single("thin", conf=0.39, span=1.8)
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, fragment) is False
+
+
+def test_a_long_thin_line_clears_the_stage33_span_floor() -> None:
+    """The same kind at the measured 35 m span DOES preempt (i=30..40)."""
+    from beamng_autopilot.lane.constants import LANE_THIN_TRUST_MIN_SPAN_M
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    at_floor = _painted_single("thin", conf=0.64, span=LANE_THIN_TRUST_MIN_SPAN_M)
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, at_floor) is True
+
+
+def test_a_solid_edge_uses_the_generic_frame_span_floor() -> None:
+    """``solid``/``dashed`` are real markings at shorter spans than ``thin``.
+
+    ``_painted_single('solid', span=5.0)`` must clear the preemption while
+    the same span as ``thin`` does not - the two kinds have different
+    evidence floors in the runtime (``LANE_FRAME_MIN_SPAN_M`` vs
+    ``LANE_THIN_TRUST_MIN_SPAN_M``).
+    """
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    solid = _painted_single("solid", conf=0.64, span=5.0)
+    thin = _painted_single("thin", conf=0.64, span=5.0)
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, solid) is True
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, thin) is False
