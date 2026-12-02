@@ -1034,7 +1034,12 @@ def test_a_left_mirror_over_the_centre_line_is_still_rejected():
 
     Mirroring a left edge onto a centre line that sits RIGHT of it puts
     the centre on the oncoming side - that is the case the guard exists
-    for.
+    for.  Under RHT the oncoming lane is the larger-latitude region, so
+    ``side > 0`` rejects on ``c_mirror < c_paint - 0.3``.
+
+    Measured on this geometry: ``c_mirror = 0.90 - 1.75 = -0.85`` against
+    ``c_paint = 2.60 - 1.75 = +0.85``, i.e. the mirror lands a full 1.7 m
+    left of the paint centre.
     """
     left_edge = _line(0.90, x0=4.0, x1=20.0, kind="solid", color="white")
     centre = _line(2.60, x0=4.0, x1=20.0, kind="solid", color="yellow")
@@ -1044,3 +1049,29 @@ def test_a_left_mirror_over_the_centre_line_is_still_rejected():
     assert debug.get("mirror_reject") == "centre_contradiction(side=1)", \
         f"left guard did not fire: {debug.get('mirror_reject')}"
     assert frame is None
+
+
+def test_a_straddled_white_line_still_reaches_the_axis_selector():
+    """An AXIS carries no colour/kind of its own, so the colour gate must
+    not eat it.
+
+    ``_axis_candidates`` stamps ``kind="axis"`` / ``color="axis"`` on the
+    midpoint of two self-consistent edges of one straddled line.  When
+    ``_centre_line_best`` required yellow/dashed, EVERY axis was skipped -
+    and the straddle is exactly the case where the merged axis is the only
+    centre-paint evidence, so pairing fell through to a low-confidence
+    mirror (measured here: conf 0.29, ``paired=False``) instead of the
+    centre line it had just resolved.
+    """
+    # A white line whose two edges straddle the ego: neither edge is
+    # yellow or dashed, so only the merged axis can define the lane.
+    edge_a = _line(0.12, x0=4.0, x1=14.0, kind="solid", color="white")
+    edge_b = _line(-0.12, x0=4.0, x1=14.0, kind="solid", color="white")
+    debug = {}
+    frame = pair_lane_markings([edge_a, edge_b], np.zeros(3), 0.0,
+                               debug=debug)
+    assert debug["mode"] == "centre_line_own_lane", (
+        f"the merged axis was not offered to the selector: {debug['mode']}")
+    assert debug["paired"] is True
+    assert frame is not None and frame.paired is True
+    assert frame.confidence >= 0.70

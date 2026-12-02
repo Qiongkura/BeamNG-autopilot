@@ -1443,6 +1443,50 @@ def _single_mirror_frame(best, side: int, pos: np.ndarray,
                      inferred=True)
 
 
+def _mirror_contradicts_centre(cands, lane_width, side: int, edge_med: float) -> bool:
+    """True when the mirrored lane puts the centre across the paint.
+
+    A mirror claims the own-lane centre at ``edge +- width/2``; when a
+    centre-paint candidate implies a different centre (under RHT it is
+    ``paint - width/2``) and the mirror's centre lands on the oncoming
+    side of that, the mirror is centring the car across the physical
+    centre line (live 2026-09-19: mirror_right with the paint 1.88 m
+    right of the car).
+    """
+    for c in cands:
+        _m = float(getattr(c, "med_lat", 99.0))
+        _is_centre = (str(getattr(c, "color", "")) == "yellow"
+                      or str(getattr(c, "kind", "")) == "dashed")
+        if not _is_centre or abs(_m) > 3.5:
+            continue
+        # skip the candidate that IS the mirrored edge
+        if abs(_m - edge_med) <= 0.8:
+            continue
+        if not _has_paint_evidence(c):
+            continue
+        # The MIRRORED EDGE is ``edge_med``; ``_m`` is the independent
+        # centre-paint candidate.  Using ``_m`` for both (pre-2026-12-02)
+        # made this undecidable both ways: ``side < 0`` compared
+        # ``_m + w/2 > _m - w/2 + 0.3``, true for EVERY right mirror
+        # beside any other yellow/dashed paint, and ``side > 0``
+        # compared ``_m - w/2 < _m - w/2 - 0.3``, never true - the left
+        # guard was dead code.
+        c_mirror = (float(edge_med) - lane_width / 2.0 if side > 0
+                    else float(edge_med) + lane_width / 2.0)
+        c_paint = _m - lane_width / 2.0
+        # The two sides use OPPOSITE comparisons; that asymmetry is
+        # real.  ``lat`` is +left, so under RHT "oncoming" is the
+        # larger-latitude region: a right edge mirrored to edge + w/2
+        # crosses the paint when its centre ends up LEFT (reject on
+        # ``>``), a left edge mirrored to edge - w/2 crosses when its
+        # centre ends up LEFT too (reject on ``<``).
+        if side < 0 and c_mirror > c_paint + 0.3:
+            return True
+        if side > 0 and c_mirror < c_paint - 0.3:
+            return True
+    return False
+
+
 def _centre_line_best(axes, cands):
     """The centre-paint candidate that may define the own lane, or None.
 
@@ -1467,6 +1511,14 @@ def _centre_line_best(axes, cands):
         med = float(getattr(c, "med_lat", 99.0))
         _is_yellow = str(getattr(c, "color", "")) == "yellow"
         _is_dash = str(getattr(c, "kind", "")) == "dashed"
+        # An AXIS is already the midpoint of two self-consistent edges of
+        # ONE straddled line, so it carries no colour/kind of its own
+        # (``_axis_candidates`` stamps kind=color="axis").  Requiring
+        # yellow/dashed here skipped EVERY axis unconditionally, which
+        # killed the whole ``axes`` half of this pool: the straddle case -
+        # exactly when the merged axis is the only centre-paint evidence -
+        # fell through to the mirror tail.
+        _is_axis = str(getattr(c, "kind", "")) == "axis"
         # The centre line sits at or LEFT of the ego (med_lat >= -0.25):
         # a line 2 m to the right of the car is a lane edge, and taking it
         # as the divider fabricates a reference on the grass.
@@ -1474,22 +1526,43 @@ def _centre_line_best(axes, cands):
             continue
         if abs(med) > 1.2 and not (_is_yellow and abs(med) <= 2.5):
             continue
-        if not (_is_yellow or _is_dash):
+        if not (_is_axis or _is_yellow or _is_dash):
             continue
         proj = np.asarray(getattr(c, "proj", ()), dtype=float)
         if proj.ndim != 2 or len(proj) < 3:
             continue
         near_n = int(np.count_nonzero(proj[:, 0] <= LANE_SINGLE_NEAR_REQUIRE_M))
-        start_s = float(proj[0, 0])
         conf = float(getattr(c, "conf", 0.0) or 0.0)
-        kind = str(getattr(c, "kind", ""))
-        if near_n == 0 and start_s > LANE_ONE_NEAR_FAR_START_MAX_M:
-            if not (_is_yellow and kind in ("solid", "dashed") and conf >= 0.70):
-                continue
+        if not _has_paint_evidence(c):
+            continue
         key = (1 if near_n else 0, conf)
         if best_key is None or key > best_key:
             best, best_key = c, key
     return best
+
+
+def _has_paint_evidence(c) -> bool:
+    """Whether a centre-paint claim carries enough evidence to act on.
+
+    Shared by ``_centre_line_best`` and the mirror contradiction guard so
+    the two cannot disagree about what counts as paint.  A fragment with
+    NO near-field point that starts beyond
+    ``LANE_ONE_NEAR_FAR_START_MAX_M`` needs an explicit, confident kind -
+    on the s37 shoulder the classic-CV edge of the pavement came back as
+    a 0.44-0.59 confidence yellow at ``start_s`` 10.4-11.6 m, and acting
+    on it dragged the car further onto the shoulder (and, inside the
+    guard, vetoed the real mirror).
+    """
+    proj = np.asarray(getattr(c, "proj", ()), dtype=float)
+    if proj.ndim != 2 or len(proj) < 3:
+        return False
+    if int(np.count_nonzero(proj[:, 0] <= LANE_SINGLE_NEAR_REQUIRE_M)) > 0:
+        return True
+    if float(proj[0, 0]) <= LANE_ONE_NEAR_FAR_START_MAX_M:
+        return True
+    kind = str(getattr(c, "kind", ""))
+    return (kind in ("solid", "dashed")
+            and float(getattr(c, "conf", 0.0) or 0.0) >= 0.70)
 
 
 def _centre_line_own_lane(cand, pos, fwd, lane_width: float,
@@ -1702,46 +1775,10 @@ def pair_lane_markings(
     if left_best is None and right_best is None:
         return None
 
-    def _mirror_contradicts_centre(side: int, edge_med: float) -> bool:
-        """True when the mirrored lane puts the centre on the wrong side.
-
-        A mirror claims the own-lane centre at ``edge +- width/2``.  When a
-        centre-paint candidate (yellow, or a dashed line in the centre
-        band) implies a DIFFERENT centre - under RHT the own-lane centre
-        is ``paint - width/2`` - and the mirror's centre sits on the
-        oncoming side of that, the mirror is "centring" the car across the
-        physical centre line and must be refused (live 2026-09-19,
-        mirror_right with the paint 1.88 m right of the car).
-        """
-        for c in cands:
-            _m = float(getattr(c, "med_lat", 99.0))
-            _is_centre = (str(getattr(c, "color", "")) == "yellow"
-                          or str(getattr(c, "kind", "")) == "dashed")
-            if not _is_centre or abs(_m) > 3.5:
-                continue
-            # skip the candidate that IS the mirrored edge
-            if abs(_m - edge_med) <= 0.8:
-                continue
-            # The MIRRORED EDGE is ``edge_med``; ``_m`` is the independent
-            # centre-paint candidate.  Using ``_m`` for both (pre-2026-12-02)
-            # made this undecidable both ways: ``side < 0`` compared
-            # ``_m + w/2 > _m - w/2 + 0.3``, true for EVERY right mirror
-            # beside any other yellow/dashed paint, and ``side > 0``
-            # compared ``_m - w/2 < _m - w/2 - 0.3``, never true - the left
-            # guard was dead code.
-            c_mirror = (float(edge_med) - lane_width / 2.0 if side > 0
-                        else float(edge_med) + lane_width / 2.0)
-            c_paint = _m - lane_width / 2.0
-            if side < 0 and c_mirror > c_paint + 0.3:
-                return True
-            if side > 0 and c_mirror < c_paint - 0.3:
-                return True
-        return False
-
     for best, side in ((right_best, -1), (left_best, 1)):
         if best is None:
             continue
-        if _mirror_contradicts_centre(side, _cand_side(best)):
+        if _mirror_contradicts_centre(cands, lane_width, side, _cand_side(best)):
             if debug is not None:
                 debug["mirror_reject"] = (
                     f"centre_contradiction(side={side})")
