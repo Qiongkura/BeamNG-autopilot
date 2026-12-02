@@ -20,6 +20,7 @@ import pytest
 from beamng_autopilot.occupancy import OccupancyGrid
 from beamng_autopilot.planning import Constraints, Scene
 from beamng_autopilot.planning.lateral_ref import (
+    LANE_REF_RELEASE_MAX_M,
     LANE_REF_SLEW_HOLD_MAX_S,
     LANE_REF_SLEW_MAX_M,
     limit_reference_slew,
@@ -144,7 +145,12 @@ def test_held_reference_is_reanchored_at_the_ego():
 
 
 def test_hold_decision_itself_is_unchanged():
-    """跳跃判定与保持时长逻辑一字不动。"""
+    """跳跃判定与保持时长逻辑一字不动。
+
+    超时之后「怎么交付」不再是一帧整体放行（阶段 37 改为每 tick 有界
+    斜坡，见 ``test_lateral_ref_slew.py``），但**判定**本身必须一字不动：
+    小跳变仍直接接受，大跳变仍开始保持，保持窗口内仍不放出新参考。
+    """
     prev = _straight_ref(0.0)
     pos = np.array([0.0, 0.0])
     small = _straight_ref(0.0) + np.array([0.0, LANE_REF_SLEW_MAX_M * 0.5])
@@ -155,9 +161,21 @@ def test_hold_decision_itself_is_unchanged():
     out, hold_t = limit_reference_slew(prev, 0.0, big, 1.0, pos, 0.0)
     assert hold_t == pytest.approx(1.0), "大跳变应开始保持"
 
+    # 窗口内：新参考完全不放出（判定与旧实现一致）
+    out, hold_t = limit_reference_slew(
+        prev, 1.0, big, 1.0 + LANE_REF_SLEW_HOLD_MAX_S * 0.5, pos, 0.0)
+    assert hold_t == pytest.approx(1.0), "窗口内仍保持"
+    assert not np.allclose(out, big), "窗口内不得放出新参考"
+
+    # 超窗：接受，但每 tick 只走一个有界步长
     out, hold_t = limit_reference_slew(
         prev, 1.0, big, 1.0 + LANE_REF_SLEW_HOLD_MAX_S + 1.0, pos, 0.0)
-    assert np.allclose(out, big) and hold_t == 0.0, "超时应接受新参考"
+    moved = float(np.linalg.norm(
+        np.asarray(out, dtype=float)[0, :2]
+        - np.asarray(prev, dtype=float)[0, :2]))
+    assert moved == pytest.approx(LANE_REF_RELEASE_MAX_M, abs=1e-9), \
+        "超窗后每 tick 只走一个有界步长"
+    assert hold_t == pytest.approx(1.0), "斜坡未完成前保持时间戳仍在"
 
 
 def test_hold_released_when_nothing_survives_the_trim():
