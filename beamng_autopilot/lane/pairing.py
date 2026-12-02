@@ -1443,6 +1443,55 @@ def _single_mirror_frame(best, side: int, pos: np.ndarray,
                      inferred=True)
 
 
+def _centre_line_best(axes, cands):
+    """The centre-paint candidate that may define the own lane, or None.
+
+    ``axes`` (two edges of one straddled line merged) and ``cands`` are
+    both considered: the previous code iterated ONLY ``axes`` when the
+    merge produced any axis, so a real, un-straddled yellow centre line
+    in ``cands`` was skipped outright (``axes`` non-empty is the common
+    case, not the exception).
+
+    Among the eligible candidates the one with NEAR-FIELD evidence wins
+    (``near_n`` > 0), then the higher ``conf``.  A far-only fragment
+    (``start_s`` > ``LANE_ONE_NEAR_FAR_START_MAX_M``) needs an explicit
+    confident solid/dashed kind - on the s37 shoulder the classic CV edge
+    of the pavement came back as a 0.44-0.59 confidence yellow at
+    ``start_s`` 10.4-11.6 m, and promoting that to ``paired=True`` dragged
+    the car further onto the shoulder instead of back to the real line.
+    """
+    pool = list(axes) + list(cands)
+    best = None
+    best_key = None
+    for c in pool:
+        med = float(getattr(c, "med_lat", 99.0))
+        _is_yellow = str(getattr(c, "color", "")) == "yellow"
+        _is_dash = str(getattr(c, "kind", "")) == "dashed"
+        # The centre line sits at or LEFT of the ego (med_lat >= -0.25):
+        # a line 2 m to the right of the car is a lane edge, and taking it
+        # as the divider fabricates a reference on the grass.
+        if med < -0.25:
+            continue
+        if abs(med) > 1.2 and not (_is_yellow and abs(med) <= 2.5):
+            continue
+        if not (_is_yellow or _is_dash):
+            continue
+        proj = np.asarray(getattr(c, "proj", ()), dtype=float)
+        if proj.ndim != 2 or len(proj) < 3:
+            continue
+        near_n = int(np.count_nonzero(proj[:, 0] <= LANE_SINGLE_NEAR_REQUIRE_M))
+        start_s = float(proj[0, 0])
+        conf = float(getattr(c, "conf", 0.0) or 0.0)
+        kind = str(getattr(c, "kind", ""))
+        if near_n == 0 and start_s > LANE_ONE_NEAR_FAR_START_MAX_M:
+            if not (_is_yellow and kind in ("solid", "dashed") and conf >= 0.70):
+                continue
+        key = (1 if near_n else 0, conf)
+        if best_key is None or key > best_key:
+            best, best_key = c, key
+    return best
+
+
 def _centre_line_own_lane(cand, pos, fwd, lane_width: float,
                           station_step: float = 1.5,
                           max_stations: int = 18) -> LaneFrame | None:
@@ -1632,18 +1681,15 @@ def pair_lane_markings(
     # unpaired single-edge mirror so strict sensor mode can lead.
     if not axes:
         axes = _axis_candidates(cands, station_step, max_stations)
-    for c in axes:
-        _center_ok = abs(float(getattr(c, "med_lat", 99.0))) <= 1.2
-        if not _center_ok and str(getattr(c, "color", "")) == "yellow":
-            _center_ok = abs(float(getattr(c, "med_lat", 99.0))) <= 2.5
-        if _center_ok:
-            cfr = _centre_line_own_lane(
-                c, pos, fwd, lane_width, station_step, max_stations)
-            if cfr is not None:
-                if debug is not None:
-                    debug["mode"] = "centre_line_own_lane"
-                    debug["paired"] = True
-                return cfr
+    _best = _centre_line_best(axes, cands)
+    if _best is not None:
+        cfr = _centre_line_own_lane(
+            _best, pos, fwd, lane_width, station_step, max_stations)
+        if cfr is not None:
+            if debug is not None:
+                debug["mode"] = "centre_line_own_lane"
+                debug["paired"] = True
+            return cfr
     # A single far yellow centre line can define the RHT own lane, but only
     # on the positive/left side; a near right yellow line is not a centre
     # line and must stay on the protected mirror path.  An explicit DASHED
@@ -1651,20 +1697,6 @@ def pair_lane_markings(
     # the centre dash sat at med_lat ~0.0 (the car ON the paint) and, read
     # as white, fell through to a right-edge mirror that "centred" the car
     # in an imagined lane while it drove the wrong side of the paint.
-    if not axes:
-        for c in cands:
-            _m = float(getattr(c, "med_lat", 99.0))
-            _is_yellow = str(getattr(c, "color", "")) == "yellow"
-            _is_dash = str(getattr(c, "kind", "")) == "dashed"
-            if ((_is_yellow and _m >= -0.25 and abs(_m) <= 2.5)
-                    or (_is_dash and _m >= -0.25 and _m <= 1.2)):
-                cfr = _centre_line_own_lane(
-                    c, pos, fwd, lane_width, station_step, max_stations)
-                if cfr is not None:
-                    if debug is not None:
-                        debug["mode"] = "centre_line_own_lane"
-                        debug["paired"] = True
-                    return cfr
     left_best = _best_single_boundary(cands, 1)
     right_best = _best_single_boundary(cands, -1)
     if left_best is None and right_best is None:
@@ -1690,8 +1722,15 @@ def pair_lane_markings(
             # skip the candidate that IS the mirrored edge
             if abs(_m - edge_med) <= 0.8:
                 continue
-            c_mirror = (_m - lane_width / 2.0 if side > 0
-                        else _m + lane_width / 2.0)
+            # The MIRRORED EDGE is ``edge_med``; ``_m`` is the independent
+            # centre-paint candidate.  Using ``_m`` for both (pre-2026-12-02)
+            # made this undecidable both ways: ``side < 0`` compared
+            # ``_m + w/2 > _m - w/2 + 0.3``, true for EVERY right mirror
+            # beside any other yellow/dashed paint, and ``side > 0``
+            # compared ``_m - w/2 < _m - w/2 - 0.3``, never true - the left
+            # guard was dead code.
+            c_mirror = (float(edge_med) - lane_width / 2.0 if side > 0
+                        else float(edge_med) + lane_width / 2.0)
             c_paint = _m - lane_width / 2.0
             if side < 0 and c_mirror > c_paint + 0.3:
                 return True
@@ -1712,4 +1751,9 @@ def pair_lane_markings(
             max_stations, debug)
         if frame is not None:
             return frame
+    if debug is not None:
+        # ``mode`` staying None here was indistinguishable from "the frame
+        # build never ran" and cost hours of s37 triage (48 stopped r2
+        # frames read as "no candidates" when the candidate list was full).
+        debug["mode"] = "none_unpaired"
     return None

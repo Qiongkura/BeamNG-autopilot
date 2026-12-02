@@ -963,3 +963,84 @@ def test_refinement_never_places_a_station_behind_the_ego():
     out = _with_near_stations(proj, base)
     assert not np.any(out < 0.0), "no station may sit behind the ego"
     assert float(np.min(out)) >= 0.0
+
+
+# --- stage 37: pseudo-yellow takeover and the mirror contradiction guard ---
+
+def test_a_real_yellow_centre_line_is_not_skipped_when_an_axis_exists():
+    """``axes`` non-empty must not hide a real centre line in ``cands``.
+
+    ``pair_lane_markings`` iterated ONLY ``axes`` whenever the straddle
+    merge produced any axis, so an un-straddled yellow centre line was
+    skipped outright.  s37_live_r1 i=23 had both: a real near yellow line
+    (med +4.32, near_n=2, conf 0.82) and a far shoulder artefact
+    (med +0.71, start_s 11.6, near_n=0, conf 0.59).
+    """
+    straddle_l = _line(0.10, x0=4.0, x1=40.0, kind="solid", color="white")
+    straddle_r = _line(-0.10, x0=4.0, x1=40.0, kind="solid", color="white")
+    yellow = _line(2.00, x0=4.0, x1=40.0, kind="solid", color="yellow")
+    debug = {}
+    pair_lane_markings([straddle_l, straddle_r, yellow], np.zeros(3), 0.0,
+                       debug=debug)
+    assert debug["mode"] in ("pair", "centre_line_own_lane"), (
+        f"a real centre line must still be reachable, got {debug['mode']}")
+
+
+def test_a_far_only_low_confidence_yellow_fragment_cannot_lead():
+    """The s37 shoulder artefact: near_n=0, start_s 11.6, conf 0.59.
+
+    Promoting that to ``paired=True`` dragged the car further onto the
+    shoulder instead of back to the real line.
+    """
+    shoulder = _line(-4.60, x0=11.6, x1=22.9, kind="solid", color="yellow")
+    shoulder.confidence = 0.59
+    debug = {}
+    frame = pair_lane_markings([shoulder], np.zeros(3), 0.0, debug=debug)
+    assert debug.get("mode") != "centre_line_own_lane", (
+        "a far-only 0.59-confidence yellow fragment is not the centre line")
+    assert frame is None or not frame.paired
+
+
+def test_a_far_but_typed_and_confident_yellow_still_leads():
+    """The relaxation is for CONFIDENT explicit paint, not for artefacts."""
+    far = _line(1.60, x0=11.6, x1=26.0, kind="solid", color="yellow")
+    far.confidence = 0.82
+    debug = {}
+    frame = pair_lane_markings([far], np.zeros(3), 0.0, debug=debug)
+    assert debug.get("mode") == "centre_line_own_lane"
+    assert frame is not None and frame.paired is True
+
+
+def test_a_right_mirror_is_not_rejected_just_because_centre_paint_exists():
+    """``_mirror_contradicts_centre`` compared ``_m`` against itself.
+
+    For ``side < 0`` that made every right mirror contradict, as long as
+    ANY other yellow/dashed candidate was present, so the protected right
+    edge never produced a frame.
+    """
+    right_edge = _line(-1.90, x0=4.0, x1=20.0, kind="solid", color="white")
+    # a yellow centre line far to the LEFT, consistent with this mirror
+    centre = _line(4.90, x0=4.0, x1=20.0, kind="solid", color="yellow")
+    debug = {}
+    frame = pair_lane_markings([right_edge, centre], np.zeros(3), 0.0,
+                               debug=debug)
+    assert "mirror_reject" not in debug, (
+        "a right mirror cannot contradict a centre line 4.9 m to the left")
+    assert frame is not None and frame.paired is False
+
+
+def test_a_left_mirror_over_the_centre_line_is_still_rejected():
+    """The left guard was dead code; it must now fire.
+
+    Mirroring a left edge onto a centre line that sits RIGHT of it puts
+    the centre on the oncoming side - that is the case the guard exists
+    for.
+    """
+    left_edge = _line(0.90, x0=4.0, x1=20.0, kind="solid", color="white")
+    centre = _line(2.60, x0=4.0, x1=20.0, kind="solid", color="yellow")
+    debug = {}
+    frame = pair_lane_markings([left_edge, centre], np.zeros(3), 0.0,
+                               debug=debug)
+    assert debug.get("mirror_reject") == "centre_contradiction(side=1)", \
+        f"left guard did not fire: {debug.get('mirror_reject')}"
+    assert frame is None
