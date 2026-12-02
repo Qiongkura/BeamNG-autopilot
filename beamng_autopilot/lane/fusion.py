@@ -441,6 +441,32 @@ def _select_lane_source(vision_frame, lidar_frame, vision_ok: bool,
     return None
 
 
+def _strict_rejects_active_but_candidate_is_usable(
+        active_src, active_paired: bool, chosen) -> bool:
+    """Whether the held lane is unusable under strict FSD while the new is not.
+
+    Strict reference selection only accepts a PAINTED single edge
+    (``_trusted_single_paint`` requires ``"vision"`` in ``sources``), so an
+    active lone-LiDAR lane is a state the runtime refuses to steer from:
+    ``lane_sel`` reads ``perception-unavailable`` and the safety monitor
+    has nothing to hold, which becomes ``no_drivable_path`` -> ``brake=1.00``.
+
+    Holding the anti-flicker window on top of that state is what turned a
+    recoverable perception gap into a stop on ``s36_live_r1``.  The
+    candidate must still be a genuine two-sided lane; this only decides
+    WHICH source wins, never how trustworthy a lane has to be.
+    """
+    if not chosen.paired:
+        return False
+    if active_src is None:
+        return False
+    try:
+        head = str(tuple(active_src)[0])
+    except (TypeError, IndexError, KeyError):
+        return False
+    return bool(head == "lidar" and not active_paired)
+
+
 def choose_sensor_lane(vision_frame: LaneFrame | None,
                        lidar_frame: LaneFrame | None,
                        pos=None, heading: float = 0.0,
@@ -550,6 +576,24 @@ def choose_sensor_lane(vision_frame: LaneFrame | None,
         state["src"] = src
         state["frames"] = 1
         state["last"] = chosen
+        return chosen
+    if _strict_rejects_active_but_candidate_is_usable(
+            active_src, active_paired, chosen):
+        # The held lane is a source strict reference selection REFUSES
+        # (a lone LiDAR edge has no lane identity - ``_trusted_single_paint``
+        # needs "vision" in sources), so the car is being held in a state
+        # that publishes ``perception-unavailable`` while a usable two-sided
+        # vision pair is on offer.  Waiting out the anti-flicker hold there
+        # is not stabilisation, it is a self-inflicted stop: measured on
+        # s36_live_r1 i=30..40 and i=49..52, where 18 frames ran
+        # ``effective_rule=no_drivable_path`` at ``brake=1.00`` while the
+        # vision pair chain reported ``mode=pair`` (i=32/39/48).  A usable
+        # paired read wins immediately; nothing is relaxed - the candidate
+        # still has to be a REAL two-sided lane.
+        state["src"] = src
+        state["frames"] = 1
+        state["last"] = chosen
+        state["cand_frames"] = 0
         return chosen
     if not chosen.paired and active_paired:
         hold = LANE_FUSION_PAIRED_HOLD_FRAMES

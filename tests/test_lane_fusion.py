@@ -432,3 +432,111 @@ def test_paired_lidar_still_wins_when_the_thin_edge_is_inside_its_wall():
         width=3.5, confidence=0.6, span_m=9.0,
         sources=("lidar",), paired=True)
     assert _trusted_thin_single(thin, lidar, True, pos, 0.0, None) is False
+
+
+def test_a_usable_pair_preempts_a_held_unpaired_lidar_in_one_frame() -> None:
+    """Strict refs refuse a lone LiDAR edge, so holding it is a self-lock.
+
+    Measured on s36_live_r1 i=30..40 / i=49..52: the fusion state held
+    ``('lidar', 'right')`` (``paired=False``) while the vision pair chain
+    reported ``mode=pair`` on i=32/39/48.  ``LANE_FUSION_HOLD_FRAMES``
+    then re-elected the LiDAR source, ``lane_sel`` published
+    ``perception-unavailable`` (strict needs "vision" in sources) and the
+    monitor braked at 1.00 for 18 frames -- a stop caused by the hold
+    itself, not by missing perception.
+    """
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+
+    lidar = _frame(paired=False, src=("lidar", "right"), yoff=0.0)
+    lidar.confidence = 0.485
+    lidar.span_m = 9.0
+    state: dict = {}
+    first = choose_sensor_lane(None, lidar, np.array([0.0, 0.0]), 0.0,
+                               state=state)
+    assert first is lidar
+    assert state["src"] == ("lidar", "right")
+
+    pair = _frame(paired=True, src=("vision",), yoff=0.0)
+    pair.confidence = 0.80
+    pair.span_m = 15.4
+    # A SINGLE frame of the real pair must win - no 3-frame probation.
+    second = choose_sensor_lane(pair, lidar, np.array([0.0, 0.0]), 0.0,
+                                state=state)
+    assert second is pair
+    assert second.paired
+    assert state["src"] == ("vision",)
+
+
+def test_the_preemption_never_lets_an_unpaired_candidate_through() -> None:
+    """The one-frame switch is only for a REAL two-sided lane.
+
+    A single vision edge under a held LiDAR lane must still wait out the
+    anti-flicker window: this fix changes WHICH source wins when a usable
+    pair exists, never how much evidence a lane needs.
+    """
+    from beamng_autopilot.lane.constants import LANE_FUSION_HOLD_FRAMES
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+
+    lidar = _frame(paired=False, src=("lidar", "right"), yoff=0.0)
+    lidar.confidence = 0.485
+    state: dict = {}
+    choose_sensor_lane(None, lidar, np.array([0.0, 0.0]), 0.0, state=state)
+    assert state["src"] == ("lidar", "right")
+
+    single = _frame(paired=False, src=("vision",), yoff=0.0)
+    single.left = None
+    single.confidence = 0.9
+    single.span_m = 30.0
+    out = choose_sensor_lane(single, lidar, np.array([0.0, 0.0]), 0.0,
+                             state=state)
+    assert out is lidar, "unpaired candidate must not preempt"
+    assert int(state.get("cand_frames", 0)) < int(LANE_FUSION_HOLD_FRAMES)
+
+
+def test_an_unpaired_candidate_cannot_preempt_even_a_lidar_lane() -> None:
+    """``chosen.paired`` is what grants the one-frame switch.
+
+    Without it the helper would adopt any candidate that merely followed
+    a LiDAR lane - including a single edge with no lane identity, which
+    is exactly what the anti-flicker hold exists to prevent.
+    """
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+    from beamng_autopilot.lane.pairing import LaneFrame
+
+    single = LaneFrame(center=np.zeros((6, 2)), left=None,
+                       right=np.zeros((6, 2)), width=3.5, confidence=0.9,
+                       span_m=30.0, sources=("vision",), paired=False)
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar", "right"), False, single) is False
+
+
+def test_a_held_vision_single_edge_is_not_preempted() -> None:
+    """Only a LiDAR lane is refused by strict refs; a painted one is not.
+
+    ``_trusted_single_paint`` accepts a lone PAINTED edge, so a held
+    ``("vision",)`` single lane is a legal strict state and must keep the
+    normal anti-flicker window - otherwise every vision->pair transition
+    would jump instantly and the hold would stop stabilising anything.
+    """
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    pair = _frame(paired=True, src=("vision",), yoff=0.0)
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("vision",), False, pair) is False
+
+
+def test_a_paired_lidar_lane_keeps_the_normal_hold() -> None:
+    """A two-sided LiDAR corridor is a usable lane, not a strict-rejected one.
+
+    Only an UNPAIRED LiDAR edge lacks lane identity.  A paired corridor
+    has a real midpoint, so a new vision pair must reach it through the
+    ordinary anti-flicker window rather than jumping in one frame.
+    """
+    from beamng_autopilot.lane.fusion import (
+        _strict_rejects_active_but_candidate_is_usable)
+
+    pair = _frame(paired=True, src=("vision",), yoff=0.0)
+    assert _strict_rejects_active_but_candidate_is_usable(
+        ("lidar",), True, pair) is False
