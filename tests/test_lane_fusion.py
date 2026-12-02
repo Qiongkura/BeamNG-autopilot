@@ -601,15 +601,21 @@ def test_the_preemption_does_not_admit_a_lidar_candidate() -> None:
         ("lidar", "right"), False, lidar) is False
 
 
-def test_a_short_but_real_near_edge_still_preempts() -> None:
-    """s36_live_r1 i=17: a 1.8 m edge measured 2.54 m beside the car.
+def test_a_short_typed_edge_clears_trusted_single_paint_but_not_the_upstream_gate():
+    """``_trusted_single_paint`` does not read ``span_m``; upstream does.
 
-    Withdrawn alternative: an earlier version of this helper also required
-    the stage-33 span floor and would have refused this frame.  The data
-    says otherwise - ``mirror_left`` of a real 1.8 m marking, ``near_n=66``
-    points inside the near band, mirrored centre at +0.48 m.  Short is not
-    false, and ``_trusted_single_paint`` is the runtime's own judgement:
-    it reads confidence and centre length, not ``span_m``.
+    This unit pins the helper's OWN contract: given a frame that reaches
+    it, the preemption asks only "would strict steer from this?", and
+    ``_trusted_single_paint`` answers on confidence and centre length -
+    not on span.
+
+    It deliberately does NOT claim ``s36_live_r1`` i=17 is own-lane
+    evidence.  That frame (1.8 m ``mirror_left``) never arrives here:
+    ``lane_frame_usable`` rejects it first
+    (``span 1.76 < LANE_FRAME_MIN_SPAN_M = 3.0``, telemetry
+    ``vision.usable = False``), and physically its mirrored centre falls
+    in the oncoming lane because the car was riding the yellow centre
+    line.  ``lane_frame_usable`` must not be loosened to admit it.
     """
     from beamng_autopilot.lane.fusion import (
         _strict_rejects_active_but_candidate_is_usable)

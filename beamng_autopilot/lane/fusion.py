@@ -451,18 +451,33 @@ def _vision_strict_usable(chosen) -> bool:
     only allowed to admit something strict would already steer from - no
     extra bar is invented here, and no existing bar is lowered.
 
-    Two earlier attempts to add conditions on top were withdrawn after
-    checking the data:
+    Two attempts to add conditions on top were withdrawn:
 
-    * a ``solid``/``dashed``/``thin`` kind whitelist: rejected a real near
-      painted edge whose kind came back untyped;
-    * a per-kind span floor: rejected ``s36_live_r1`` i=17, which is a
-      ``mirror_left`` read of a genuine 1.8 m marking measured at
-      ``near_n=66`` points 2.54 m beside the car with the mirrored centre
-      at +0.48 m.  Short is not the same as false - ``_trusted_single_paint``
-      reads confidence and centre-vertex count, not ``span_m``, and that
-      is the runtime's own judgement.
+    * a ``solid``/``dashed``/``thin`` kind whitelist.  Nothing in the data
+      justified it; it was an invented bar on top of the runtime's.
+    * a per-kind span floor.  This one looked supported by ``s36_live_r1``
+      i=17 (a 1.8 m ``mirror_left`` read), but that reading was wrong:
+      ``lane_frame_usable`` already rejects i=17 upstream
+      (``span 1.76 < LANE_FRAME_MIN_SPAN_M = 3.0``, telemetry
+      ``vision.usable = False``), so the frame never reaches this function
+      at all.  The floor was guarding a candidate that cannot arrive - and
+      i=17 is not even the own lane: the car was riding the yellow centre
+      line (``line_lat = +0.011 m``) and the mirrored centre at +0.48 m
+      lands in the oncoming lane.
+
+    So the helper asks one question only: would strict steer from this?
+    The span floor question is already answered upstream by
+    ``lane_frame_usable``, which must not be loosened to "rescue" i=17.
     """
+    if chosen is None:
+        return False
+    try:
+        from .reference import _trusted_single_paint
+    except ImportError:          # pragma: no cover - import cycle guard
+        return False
+    center = getattr(chosen, "center", None)
+    return bool(_trusted_single_paint(
+        chosen, center, sensor_paired=bool(getattr(chosen, "paired", False))))
     if chosen is None:
         return False
     try:

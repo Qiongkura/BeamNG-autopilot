@@ -881,7 +881,7 @@ def test_a_line_that_only_clips_the_near_boundary_gets_no_refinement():
                         np.linspace(6.0, 40.0, 20)])
     proj = np.column_stack([s, np.full(len(s), -3.0)])
     base = _overlap_stations(5.8, 40.0, 0.5, 18)
-    assert np.array_equal(_with_near_stations(proj, base, 0.5), base)
+    assert np.array_equal(_with_near_stations(proj, base), base)
 
 
 def test_the_near_grid_does_not_inherit_the_far_station_step():
@@ -900,7 +900,7 @@ def test_the_near_grid_does_not_inherit_the_far_station_step():
                         np.linspace(6.0, 39.8, 24)])
     proj = np.column_stack([s, np.full(len(s), -3.0)])
     base = _overlap_stations(4.8, 39.8, 1.5, 18)
-    out = _with_near_stations(proj, base, 1.5)
+    out = _with_near_stations(proj, base)
     near = out[out <= 6.0]
     assert len(near) >= 3, "near band must be denser than the far step"
     assert float(np.max(np.diff(near))) < 1.0
@@ -919,4 +919,47 @@ def test_one_near_vertex_is_not_enough_for_refinement():
     s = np.concatenate([[5.9], np.linspace(6.0, 40.0, 20)])
     proj = np.column_stack([s, np.full(len(s), -3.0)])
     base = _overlap_stations(5.9, 40.0, 0.5, 18)
-    assert np.array_equal(_with_near_stations(proj, base, 0.5), base)
+    assert np.array_equal(_with_near_stations(proj, base), base)
+
+
+def test_a_two_point_near_band_is_still_refined():
+    """``len(near) - 1`` collapsed to 1 here and skipped the refinement.
+
+    A sparse 35 m line whose near band is just ``[4.5, 5.8]`` left a single
+    station inside 6 m, yet the skip test read "1 >= 1" as already dense
+    and returned early - ``_boundary_near_lat`` then kept returning
+    ``None``.  The floor is ``max(2, len(near) - 1)``.
+    """
+    from beamng_autopilot.lane.pairing import (
+        _overlap_stations, _with_near_stations)
+
+    s = np.concatenate([[4.5, 5.8], np.linspace(12.0, 40.0, 12)])
+    proj = np.column_stack([s, np.full(len(s), -3.0)])
+    base = _overlap_stations(4.5, 40.0, 1.5, 18)
+    out = _with_near_stations(proj, base)
+    near = out[(out >= 0.0) & (out <= 6.0)]
+    assert len(near) >= 2, "a two-point near band must be refined"
+
+
+def test_refinement_never_places_a_station_behind_the_ego():
+    """The near window is ``0.0 <= s <= 6.0``, matching ``_overlap_stations``.
+
+    Without the lower bound a projection starting behind the car
+    (``s = [-3, -1, 12..40]``) would be tiled with stations under and
+    behind the ego, and ``_boundary_near_lat`` would read that as valid
+    near-field evidence for a line that is not in front of the car.
+
+    ``_single_mirror_frame`` already starts ``_overlap_stations`` at
+    ``max(0.0, ...)``, so the base grid is not the risk - the risk is the
+    refinement adding points of its own below zero.  The base here starts
+    at zero exactly as the real caller's does.
+    """
+    from beamng_autopilot.lane.pairing import (
+        _overlap_stations, _with_near_stations)
+
+    s = np.concatenate([[-3.0, -1.0], np.linspace(12.0, 40.0, 12)])
+    proj = np.column_stack([s, np.full(len(s), -3.0)])
+    base = _overlap_stations(0.0, 40.0, 1.5, 18)
+    out = _with_near_stations(proj, base)
+    assert not np.any(out < 0.0), "no station may sit behind the ego"
+    assert float(np.min(out)) >= 0.0
