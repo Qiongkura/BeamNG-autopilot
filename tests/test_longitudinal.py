@@ -259,12 +259,32 @@ def test_unknown_lateral_error_never_caps() -> None:
     assert lateral_error_speed_cap(float("nan")) is None
 
 
-def test_lateral_cap_never_exceeds_the_current_speed() -> None:
+def test_lateral_cap_is_a_ceiling_not_a_restatement_of_the_current_speed():
+    """The cap is the speed the geometry allows, not "the speed you have".
+
+    It used to be clamped to ``speed_mps``, which for any ``speed_mps <=
+    min_cap_mps`` pinned it to exactly that value (``min(cap, v)`` then
+    ``max(..., min(floor, v)) == v``).  A stopped car therefore published
+    a cap equal to its crawl speed and the drive loop's ``min()`` read it
+    as "may not accelerate" - measured on s35: 36/37/45 capped frames had
+    ``cap == speed``.  The "never speed up" duty belongs to ``compose``
+    (which takes ``plan_speed``) and to the drive loop's final ``min()``.
+
+    ``1.2 m`` of error at a 2.0 m/s rate needs 3.0 m/s; the car doing 1.0
+    must therefore see 3.0, and the composed target must still respect
+    the plan it was given.
+    """
     from beamng_autopilot.planning.longitudinal import (
-        lateral_error_speed_cap)
+        LatErr, LongitudinalPlanner, lateral_error_speed_cap)
     cap = lateral_error_speed_cap(1.2, lat_rate_mps=-2.0, speed_mps=1.0)
-    assert cap is not None
-    assert cap <= 1.0
+    assert cap == pytest.approx(3.0, abs=1e-9), (
+        f"the ceiling was re-clamped to the current speed: {cap}")
+    # ...but the COMPOSED target still takes the plan term, so a plan of
+    # 2.0 m/s is what the car gets: the ceiling never authorises speeding.
+    terms = LongitudinalPlanner().compose(
+        plan_speed=2.0, lat=LatErr(err_m=1.2, rate_mps=-2.0, speed_mps=1.0))
+    assert terms.lateral == pytest.approx(3.0, abs=1e-9)
+    assert terms.target == pytest.approx(2.0, abs=1e-9)
 
 
 def test_lateral_cap_never_removes_more_than_the_removal_bound() -> None:

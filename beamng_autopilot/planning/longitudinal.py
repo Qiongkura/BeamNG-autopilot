@@ -169,14 +169,23 @@ def _lat_cap_inputs(lat_err_m, lat_rate_mps, deadband_m, recover_t_s,
 
 def _lat_cap_clamp(cap: float, speed_mps, floor: float,
                    removal: float) -> float:
-    """Keep a proposed lateral cap inside the speed it is measured against.
+    """Clamp a lateral speed CEILING: bounded removal, never below floor.
 
-    Three bounds, in this order: never ABOVE the current speed (a cap that
-    raises it is not a cap), never more than ``removal`` below it (one bad
-    lateral sample must not command a full brake), and never below
-    ``floor`` (a lateral nudge should not crawl the car to a standstill).
-    The floor itself is clamped to the current speed first - a car doing
-    1.0 m/s cannot be floored at 1.5.
+    ``cap`` is the highest speed the measured error can still be absorbed
+    at - not a command and not a verdict - so it may sit above ``speed_mps``
+    when the car is going slower than the geometry forbids.  Two bounds:
+    never more than ``removal`` below the current speed (one bad sample
+    must not command a full brake), never below ``floor`` (a lateral nudge
+    must not crawl the car to a standstill).
+
+    ``cap = min(cap, v)`` and ``min(floor, v)`` used to sit here on the
+    reading that a cap which raises the speed is not a cap.  That duty is
+    the caller's (``compose`` takes ``plan_speed`` as its own term; the
+    drive loop takes the final ``min()``), and repeating it pinned the
+    result to ``v`` for every ``v <= floor`` - s35: 36/37/45 capped frames
+    had ``cap == speed`` and the drive loop's target was pinned by it on
+    29/34/36 frames, so a car that slowed for any reason could never
+    accelerate again while 0.45 m+ of error remained.
     """
     v = None
     if speed_mps is not None:
@@ -188,9 +197,8 @@ def _lat_cap_clamp(cap: float, speed_mps, floor: float,
             v = None
     if v is None:
         return float(max(cap, floor))
-    cap = min(cap, v)
     cap = max(cap, v - removal)
-    return float(max(cap, min(floor, v)))
+    return float(max(cap, floor))
 
 
 def _lat_cap_need(err: float, rate: float | None, deadband: float,
@@ -258,10 +266,12 @@ def lateral_error_speed_cap(lat_err_m: float | None, *,
 
     ``None`` means UNRESTRICTING: no measured error, an error inside the
     deadband, or unusable inputs.  A frame with no lane read is not
-    evidence to slow.  The result never exceeds ``speed_mps``, never falls
-    more than ``max_removal_mps`` below it and never below ``min_cap_mps``;
-    this proposes a cap - the caller owns the minimum, the safety monitor
-    still owns stopping.
+    evidence to slow.  The result is a CEILING - the highest speed the
+    measured error can still be absorbed at - so it may sit ABOVE
+    ``speed_mps`` when the car is going slower than the geometry forbids;
+    the caller owns "never speed up" (see :func:`_lat_cap_clamp`).  It
+    never falls more than ``max_removal_mps`` below ``speed_mps`` and
+    never below ``min_cap_mps``.  The safety monitor still owns stopping.
     """
     if lat_err_m is None:
         return None
