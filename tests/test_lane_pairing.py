@@ -1108,6 +1108,50 @@ def test_a_far_fragment_without_near_support_cannot_kill_the_mirror():
     assert frame is not None
 
 
+def test_a_curved_line_cannot_veto_itself_through_its_own_far_arc():
+    """Both sides of the guard must come from the same lateral read.
+
+    ``edge_med`` arrives as ``_cand_side`` (the NEAR-FIELD median) but the
+    loop read the whole-line ``med_lat``.  On a bend the far arc swings the
+    whole-line median past the 0.8 m "skip the mirrored edge" window, so
+    the line stopped recognising itself and was checked against its own
+    far half: near -1.80 against whole-line -2.70 gave
+    ``centre_contradiction(side=-1)`` and NO frame - a self-inflicted stop
+    on every bend.
+    """
+    xs = np.arange(3.0, 24.5, 0.5)
+    t = np.clip((xs - 9.0) / 12.0, 0.0, 1.0)
+    world = np.column_stack([xs, -1.80 - 2.4 * t])
+    curved = LaneMarking(world=world, pixels=world.copy(),
+                         color="yellow", kind="solid", confidence=0.9)
+    debug = {}
+    frame = pair_lane_markings([curved], np.zeros(3), 0.0, debug=debug)
+    assert debug.get("mirror_reject") is None, (
+        f"a single curved line vetoed itself: {debug.get('mirror_reject')}")
+    assert frame is not None and debug.get("mode") == "mirror_right"
+
+
+def test_the_left_guard_is_reachable_on_a_mixed_white_lane():
+    """The left veto is NOT dead code - it fires on plain white markings.
+
+    A white solid edge at +3.80 with a white dashed line at +1.30 (6.5 m
+    out, so ``_centre_line_best``'s 1.2 m band skips it) makes +3.80 the
+    mirrored left edge.  The comparison reduces to ``edge > paint + 0.3``
+    (the width cancels), and +3.80 > +1.30 + 0.3 means that edge is
+    already across the divider - mirroring it centres the car on the
+    oncoming side.
+    """
+    left_edge = _line(3.80, x0=4.0, x1=20.0, kind="solid", color="white")
+    left_edge.confidence = 1.0
+    inner = _line(1.30, x0=6.5, x1=20.0, kind="dashed", color="white")
+    debug = {}
+    frame = pair_lane_markings([left_edge, inner], np.zeros(3), 0.0,
+                               debug=debug)
+    assert debug.get("mirror_reject") == "centre_contradiction(side=1)", \
+        f"left guard did not fire: {debug.get('mirror_reject')}"
+    assert frame is None
+
+
 def test_a_straddled_white_line_still_reaches_the_axis_selector():
     """An AXIS carries no colour/kind of its own, so the colour gate must
     not eat it.

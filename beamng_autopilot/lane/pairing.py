@@ -1454,15 +1454,26 @@ def _mirror_contradicts_centre(cands, lane_width, side: int, edge_med: float) ->
     right of the car).
     """
     for c in cands:
-        _m = float(getattr(c, "med_lat", 99.0))
         _is_centre = (str(getattr(c, "color", "")) == "yellow"
                       or str(getattr(c, "kind", "")) == "dashed")
-        if not _is_centre or abs(_m) > 3.5:
+        if not _is_centre:
+            continue
+        if not _has_paint_evidence(c):
+            continue
+        # ``edge_med`` arrives as ``_cand_side(best)`` - the NEAR-FIELD
+        # median (<= LANE_SINGLE_NEAR_REQUIRE_M).  Comparing it against the
+        # whole-line ``med_lat`` made a single CURVED line veto ITSELF: on
+        # a bend the far arc swings the whole-line median more than 0.8 m
+        # away from the near read, so the "skip the mirrored edge" test
+        # stopped recognising the edge and the line was checked against
+        # its own far half.  Reproduced: near -1.80 / whole-line -2.70 on
+        # one yellow solid -> ``centre_contradiction(side=-1)``, no frame.
+        # Both sides of this comparison must come from the same place.
+        _m = _cand_side(c)
+        if abs(_m) > 3.5:
             continue
         # skip the candidate that IS the mirrored edge
         if abs(_m - edge_med) <= 0.8:
-            continue
-        if not _has_paint_evidence(c):
             continue
         # The MIRRORED EDGE is ``edge_med``; ``_m`` is the independent
         # centre-paint candidate.  Using ``_m`` for both (pre-2026-12-02)
@@ -1479,7 +1490,23 @@ def _mirror_contradicts_centre(cands, lane_width, side: int, edge_med: float) ->
         # under the unified comparison below it vetoed a healthy left
         # mirror.  The offline validator pins the same shape ("yellow
         # right cannot shadow white left edge").
-        if side > 0 and _m <= 0.0:
+        # Only a paint on the mirrored side, or in the centre band, can be
+        # the divider this mirror was supposed to stop at.  A paint
+        # clearly on the OTHER side of the ego is a separate claim and is
+        # skipped (it cannot veto).
+        #
+        # The two sides use different boundaries because their algebra
+        # differs.  ``side < 0`` reduces ``c_mirror > c_paint + 0.3`` to
+        # ``_m - edge_med < w - 0.3`` = 3.2 m, so admitting anything left
+        # of the car would let a genuine divider at ``_m = +0.05`` be
+        # killed by a lane merely 3.2 m wide - the right side keeps the
+        # hard 0.0 line.  ``side > 0`` reduces to ``edge_med > _m + 0.3``
+        # (width drops out), which is exactly "the left edge sits beyond
+        # the divider", so the left side can safely widen its admitted
+        # band to ``_centre_line_best``'s own centre band (``med >=
+        # -0.25``).  Using 0.0 there made a paint drifting across lat 0
+        # flip the veto on and off within centimetres.
+        if side > 0 and _m < -0.25:
             continue
         if side < 0 and _m >= 0.0:
             continue
