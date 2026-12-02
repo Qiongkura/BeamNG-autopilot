@@ -223,6 +223,23 @@ class TestSceneReference:
         np.testing.assert_allclose(ref.center, held)
         assert ref.fresh_obs is False, "held geometry claimed freshness"
 
+    def test_a_three_column_read_is_compared_on_xy_only(self):
+        """An (N, 3) observation must not look like a hold.
+
+        ``limit_reference_slew`` normalises through ``_as_ref``, which
+        slices to ``[:, :2]``, so the limiter's output is always 2-column
+        while ``scene.lane_ref`` can arrive 3-column.  Comparing the raw
+        arrays makes ``array_equal`` return False on shape alone and
+        clears ``fresh_obs`` for a genuine acceptance.
+        """
+        from beamng_autopilot.fsd_stack import FSDStack
+        ref = LaneReference(center=_straight_ref(-3.0), src=SRC_SENSOR,
+                            frame_used=True, fresh_obs=True)
+        two = np.asarray(ref.center, dtype=float)
+        three = np.column_stack([two, np.zeros(len(two))])
+        assert FSDStack._publish_limited_reference(ref, three, two) is True
+        assert ref.fresh_obs is True, "a 3-column read was read as a hold"
+
     def test_an_accepted_geometry_keeps_its_fresh_flag(self):
         """The limiter passing the tick's own read through changes nothing."""
         from beamng_autopilot.fsd_stack import FSDStack

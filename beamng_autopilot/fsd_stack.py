@@ -2533,8 +2533,13 @@ class FSDStack:
         """
         if not FSDStack._publish_reference_geometry(ref, limited):
             return False
+        # Compare XY ONLY: the limiter normalises through ``_as_ref`` (which
+        # slices to ``[:, :2]``), so a 3-column read would compare (N, 2)
+        # against (N, 3), come back unequal and clear ``fresh_obs`` on a
+        # genuine acceptance.
         if limited is not None and raw is not None and not np.array_equal(
-                np.asarray(limited, dtype=float), np.asarray(raw, dtype=float)):
+                np.asarray(limited, dtype=float)[:, :2],
+                np.asarray(raw, dtype=float)[:, :2]):
             ref.fresh_obs = False
         return True
 
