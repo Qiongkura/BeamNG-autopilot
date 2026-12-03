@@ -999,3 +999,110 @@ def test_pavement_gate_can_ignore_the_bev_obstacle_layer():
     center_off = _np.column_stack([_np.linspace(0, 25, 26), _np.full(26, 10.0)])
     assert _drivable_fraction(center_off, grid, pos=(0.0, 10.0),
                               ignore_obstacle=True)[0] < 0.6
+
+
+def _failing_segmenter(exc=RuntimeError("no checkpoint")):
+    """A Segmenter that cannot serve -- the no-model live state."""
+    class _S:
+        last_timing_ms = None
+        def predict(self, frame):
+            raise exc
+        def predict_with_probs(self, frame):
+            raise exc
+        def reset(self):
+            pass
+    return _S()
+
+
+def test_no_model_returns_empty_road_mask_not_full_frame():
+    """无模型时必须报"没有路",不是"整帧都是路"。
+
+    2026-12-03 现场根因：``_predict_masks`` 在推理失败时返回
+    ``road = ones(h, w)``。下游 ``project_road_mask_to_grid`` 把它变成整片
+    BEV ``drivable``，于是 ``road_surface`` 永远读不到 off_road，
+    classic-CV 在草地上点火也不会被路面掩码否决 —— 车就是靠这个假掩码
+    开上草的。这里锁死：无模型 -> road 全空 + ``road_mask_valid=False``。
+    """
+    head = SemanticHead(segmenter=_failing_segmenter(),
+                        enable_evidence=False)
+    out = head.run(_ctx())
+    assert out.masks["road"].shape == (40, 40)
+    assert not out.masks["road"].any(), "无模型时不得伪造任何可行驶像素"
+    assert out.masks["offroad"].all()
+    assert out.meta["road_mask_valid"] is False
+    assert "predict" in out.meta.get("line_errors", {})
+
+
+def test_missing_model_marks_road_evidence_invalid():
+    """模型缺失(惰性构造失败)与推理异常走同一条"无证据"路径。"""
+    import beamng_autopilot.vision.segmentation as _segmod
+    head = SemanticHead(enable_evidence=False)
+    head._get_segmenter = lambda: (_ for _ in ()).throw(
+        RuntimeError("no model file"))
+    out = head.run(_ctx())
+    assert not out.masks["road"].any()
+    assert out.meta["road_mask_valid"] is False
+
+
+def test_healthy_model_that_finds_no_road_is_not_the_same_as_no_model():
+    """健康模型"这帧没有路面"是一次测量，不是证据缺失。"""
+    seg = _segmenter()          # returns road=ones -> valid
+    out = SemanticHead(segmenter=seg, enable_evidence=False).run(_ctx())
+    assert out.meta["road_mask_valid"] is True
+
+
+def test_classifier_treats_invalid_road_mask_as_unknown(monkeypatch):
+    """全空 road 掩码必须读作"未知",不能读成"确定不在路面上"。
+
+    ``classify_marking_object(on_drivable=False)`` 会把标线判成
+    roadside artifact / curb 并丢弃。无模型时那会把每一帧的候选全部删光,
+    这是"无证据 = 证据为负"的反向错误。
+    """
+    import beamng_autopilot.lane.marking_class as mc
+    from beamng_autopilot.vision.hydra import TaskOutput
+
+    seen = []
+
+    def fake_classify(mk, **kw):
+        seen.append(kw.get("on_drivable"))
+        r = mc.MarkingClassResult()
+        r.mark_class = "solid_white"
+        return r
+
+    monkeypatch.setattr(mc, "classify_marking_object", fake_classify)
+    monkeypatch.setattr("beamng_autopilot.vision.heads.semantic."
+                        "MARK_CLASS_ENABLED", True)
+
+    class FakeCam:
+        """Everything projects into frame centre -- the mask decides."""
+        def project(self, pts, pos, heading):
+            n = len(np.asarray(pts))
+            return (np.full(n, 10.0), np.full(n, 20.0), np.ones(n, bool))
+
+    class Mk:
+        world = np.column_stack([np.linspace(2.0, 6.0, 4),
+                                 np.full(4, 1.75)])
+        pixels = world.copy()
+        kind = "solid"
+        color = "white"
+        confidence = 0.8
+
+    head = SemanticHead(segmenter=_failing_segmenter(),
+                        enable_evidence=False)
+    ctx = FrameContext(frame_rgb=np.zeros((40, 40, 3), np.uint8),
+                       cam=FakeCam(), pos=(0., 0., 0.), heading=0.)
+
+    # (a) no road evidence -> None (unknown), candidate survives
+    out = TaskOutput()
+    out.meta["road_mask_valid"] = False
+    kept = head._classify_markings(ctx, out, [Mk()],
+                                   np.zeros((40, 40), bool), {})
+    assert seen == [None], "无路面证据时必须传 None(未知)，不是 False"
+    assert len(kept) == 1, "未知路面不得把候选删掉"
+
+    # (b) a HEALTHY all-empty road mask IS a measurement -> False
+    seen.clear()
+    out2 = TaskOutput()
+    out2.meta["road_mask_valid"] = True
+    head._classify_markings(ctx, out2, [Mk()], np.zeros((40, 40), bool), {})
+    assert seen == [False],         "模型确认没有路面时，仍须把候选判成不在铺装面上"

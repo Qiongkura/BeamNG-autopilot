@@ -338,7 +338,7 @@ class TestStackReferenceContract:
 
     def test_a_constructed_reference_does_not_get_full_authority(self):
         st = _stack()
-        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+        st._sensor_lane = lambda out, pos, heading, *a, **k: _pair_frame(
             obs_seq=int(getattr(st, "_tick_num", 0)), inferred=True)
         out = st.tick()
         assert out.meta.get("ref_authority") == AUTHORITY_LIMITED
@@ -346,7 +346,7 @@ class TestStackReferenceContract:
 
     def test_a_two_sided_fresh_reference_gets_full_authority(self):
         st = _stack()
-        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+        st._sensor_lane = lambda out, pos, heading, *a, **k: _pair_frame(
             obs_seq=int(getattr(st, "_tick_num", 0)))
         out = st.tick()
         assert out.meta.get("lane_ref_two_sided") == 1
@@ -360,12 +360,12 @@ class TestStackReferenceContract:
         """Same geometry, same frame object state, but the observation
         behind it belongs to an earlier tick: a hold."""
         st = _stack()
-        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+        st._sensor_lane = lambda out, pos, heading, *a, **k: _pair_frame(
             obs_seq=int(getattr(st, "_tick_num", 0)))
         st.tick()
         st.tick()
         held = _pair_frame(obs_seq=1)          # stale observation number
-        st._sensor_lane = lambda out, pos, heading: held
+        st._sensor_lane = lambda out, pos, heading, *a, **k: held
         out = st.tick()
         assert out.meta.get("lane_ref_fresh_obs") == 0
         assert out.meta.get("ref_authority") == AUTHORITY_LIMITED
@@ -380,10 +380,10 @@ class TestStackReferenceContract:
         """
         st = _stack()
         st.strict_sensor = True            # enables the slew limiter
-        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+        st._sensor_lane = lambda out, pos, heading, *a, **k: _pair_frame(
             obs_seq=int(getattr(st, "_tick_num", 0)), lat_m=-1.8)
         st.tick()
-        st._sensor_lane = lambda out, pos, heading: _pair_frame(
+        st._sensor_lane = lambda out, pos, heading, *a, **k: _pair_frame(
             obs_seq=int(getattr(st, "_tick_num", 0)), lat_m=-6.0)
         out = st.tick()
         assert "scene_ref_geom_mismatch" not in out.meta

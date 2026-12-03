@@ -145,6 +145,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--allow-unplaced", action="store_true",
                     help="collection mode: on cross-map lane-placement "
                          "failure keep driving unplaced instead of aborting")
+    ap.add_argument("--allow-classic-cv", action="store_true",
+                    help="诊断用逃生口：strict + sensor 模式下分割模型加载失败时，"
+                         "默认直接中止（没有路面证据 = 无法判断草地，历史上有六趟"
+                         "实跑就是这样被当成「模型成绩」分析的）。开了它才允许退回"
+                         "经典 CV；这一轮**不算 FSD 合规运行**，结果不得用于验收")
     ap.add_argument("--corridor-lane", action="store_true",
                     help="REFUTED LIVE, kept only as the recorded negative "
                          "result: the corridor's right edge is the ROAD edge "

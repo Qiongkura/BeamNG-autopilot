@@ -910,3 +910,110 @@ def test_published_lane_reference_tags_geometry_and_evidence():
     assert out2.meta["lane_ref_geom_id"] is None, "空参考不能带几何 id"
     assert out2.meta["lane_ref_two_sided"] == 0
     assert out2.lane_ref is None
+
+
+def test_ref_support_digest_reads_this_ticks_boundaries_not_out_lane_left():
+    """T03 支持度必须量在本帧几何上，不能读 ``out.lane_left``。
+
+    ``out`` 每个 tick 新建，而 ``out.lane_left`` / ``out.lane_right`` 在
+    ``tick`` 里比这段摘要更靠后才赋值。旧写法读 ``out.lane_left``，于是
+    ``lane_left_support`` / ``lane_right_support`` 两个键从来没被算出来过
+    ——``s39_live_r1`` 71/71 帧都是 ``None``，图上看是"没有证据"，实际是
+    "根本没测"。这里把 ``out.lane_left`` 留空来复现那个时刻。
+
+    若有人把参数改回 ``out.lane_left``，两个键会直接消失，本测试红。
+    """
+    from beamng_autopilot.fsd_stack import (
+        FSDTick, _publish_ref_support)
+
+    calls = []
+
+    class _Evidence:
+        def support_digest(self, pts, now=None, role="candidate"):
+            calls.append((role, np.asarray(pts, dtype=float).copy()))
+            return {"role": role, "n_points": len(pts)}
+
+        def local_bands(self, pos, heading, now=None):
+            return [{"band": "near"}]
+
+    class _Head:
+        _evidence = _Evidence()
+
+    class _Hydra:
+        _heads = {"semantic": _Head()}
+
+    stack = type("S", (), {"hydra": _Hydra()})()
+    out = FSDTick()
+    out.lane_ref = np.array([[0.0, 0.0], [5.0, 0.0]])
+    # The exact state _publish_ref_support sees inside tick(): the
+    # publish block for lane_left has NOT run yet.
+    assert out.lane_left is None
+
+    left = np.array([[0.0, 1.75], [5.0, 1.75]])
+    right = np.array([[0.0, -1.75], [5.0, -1.75]])
+    _publish_ref_support(out, left, right, [0.0, 0.0, 0.0], 0.0, stack)
+
+    roles = [c[0] for c in calls]
+    assert "lane_left_boundary" in roles, roles
+    assert "lane_right_boundary" in roles, roles
+    # And the geometry handed over is the ARGUMENT, not out's stale None.
+    by_role = {r: pts for r, pts in calls}
+    assert np.array_equal(by_role["lane_left_boundary"], left)
+    assert np.array_equal(by_role["lane_right_boundary"], right)
+    assert out.meta["lane_left_support"]["n_points"] == 2
+    assert out.meta["lane_right_support"]["n_points"] == 2
+    assert out.meta["line_evidence_bands"] == [{"band": "near"}]
+
+
+def test_ref_support_digest_skips_boundaries_that_do_not_exist():
+    """没有那条边就不要伪造一条：缺边 = 不发布该键。"""
+    from beamng_autopilot.fsd_stack import FSDTick, _publish_ref_support
+
+    calls = []
+
+    class _Evidence:
+        def support_digest(self, pts, now=None, role="candidate"):
+            calls.append(role)
+            return {"role": role, "n_points": len(pts)}
+
+    class _Head:
+        _evidence = _Evidence()
+
+    stack = type("S", (), {"hydra": type(
+        "H", (), {"_heads": {"semantic": _Head()}})()})()
+    out = FSDTick()
+    out.lane_ref = np.array([[0.0, 0.0], [5.0, 0.0]])
+    _publish_ref_support(out, None, None, [0.0, 0.0, 0.0], 0.0, stack)
+    assert calls == ["lane_centre (offset from the paint by construction)"]
+    assert "lane_left_support" not in out.meta
+    assert "lane_right_support" not in out.meta
+
+
+def test_semantic_to_meta_carries_the_extractor_drop_counts():
+    """掩码→标线提取器的丢弃统计必须进遥测。
+
+    ``_mask_to_markings`` 一直写 ``line_candidates``（``components`` /
+    ``drops`` 以 ``"<L|R>:<reason>"`` 为键 / ``kept`` / ``kinds``），但它从
+    来没进过逐帧遥测，于是"右边线不见了"无法区分是**提取阶段丢了**还是
+    **配对阶段拒了**——s39 r1 配对前丢了 38 个候选、配对层只拒了 11 条，
+    而日志里查不到这 38 个是在哪一步没的。
+    """
+    head = type("O", (), {"meta": {
+        "markings": [],
+        "line_candidates": {"components": 9, "drops": {"R:jagged": 3},
+                            "kept": 6, "kinds": {"solid": 4}},
+    }})()
+    out = semantic_to_meta({"semantic": head})
+    assert out["line_cand_components"] == 9
+    assert out["line_cand_drops"] == {"R:jagged": 3}
+    assert out["line_cand_kept"] == 6
+    assert out["line_cand_kinds"] == {"solid": 4}
+
+
+def test_semantic_to_meta_omits_extractor_keys_when_absent():
+    """没跑提取器时不要发布这些键：缺测 ≠ 0 个丢弃。"""
+    head = type("O", (), {"meta": {"markings": []}})()
+    out = semantic_to_meta({"semantic": head})
+    for key in ("line_cand_components", "line_cand_drops", "line_cand_kept",
+                "line_cand_kinds"):
+        assert key not in out, key

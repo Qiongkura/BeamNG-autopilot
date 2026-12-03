@@ -116,10 +116,20 @@ class E2ERuntime:
 
     @staticmethod
     def _label_from_outputs(head_outputs, shape) -> np.ndarray | None:
-        """Synthesize the 3-class label (0 bg / 1 road / 2 line)."""
+        """Synthesize the 3-class label (0 bg / 1 road / 2 line).
+
+        Returns None when the semantic head had no road EVIDENCE
+        (``road_mask_valid`` False - missing model / inference error).
+        An all-empty road mask would otherwise label the whole frame
+        "background" and teach the net that pavement is off-road - the
+        same fabrication as the old ``road = ones``, just inverted.
+        """
         heads = head_outputs or {}
         sem = heads.get("semantic")
         if sem is None:
+            return None
+        meta = getattr(sem, "meta", None) or {}
+        if meta.get("road_mask_valid") is False:
             return None
         masks = getattr(sem, "masks", None) or {}
         road = masks.get("road")

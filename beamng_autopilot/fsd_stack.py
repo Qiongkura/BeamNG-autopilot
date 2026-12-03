@@ -69,6 +69,7 @@ from beamng_autopilot.lane import (
     SensorLaneEnvelope,
     build_lidar_corridor,
     choose_sensor_lane,
+    perceived_road_state,
     select_lane_reference,
 )
 from beamng_autopilot.lane.pavement import paved_edge_lane_center
@@ -648,6 +649,14 @@ class FSDTick:
         self.path_forward_clearance: float = float("inf")
 
 
+def _ego_speed(st) -> float:
+    """Longitudinal speed of this tick's state (0.0 when it carries none)."""
+    try:
+        return float(getattr(st, "speed", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _pose_and_ground(st) -> tuple:
     """本 tick 的位姿与**唯一地面平面**：``(pos, heading, rotation, ground_z,
     meta)``。
@@ -723,6 +732,45 @@ def _body_lateral_m(boundary, pos, heading,
     except (TypeError, ValueError, IndexError):
         return None
     return val if math.isfinite(val) else None
+
+
+def _publish_ref_support(out, lane_left, lane_right, pos, heading,
+                         stack) -> None:
+    """T03 证据支持度：边线 / 参考中心各自的新鲜度摘要。
+
+    **参数必须是本帧的几何，不能读 ``out.lane_left``。** ``out`` 每个 tick
+    新建，而 ``out.lane_left`` / ``out.lane_right`` 在 ``tick`` 里要更靠后
+    才赋值，所以在这里读它们拿到的是 ``None``：``lane_left_support`` /
+    ``lane_right_support`` 两个键从来没被真正算出来过（``s39_live_r1``
+    71/71 帧为 ``None``）。同一类缺陷 ``_publish_lateral_risk`` 的 docstring
+    已经记录过一次。
+
+    边线是能压在漆线格上的几何；参考中心是"按构造从漆线偏出来的"，它自己
+    的支持度本来就该接近零，所以要分开报，不能混为一谈。
+    """
+    try:
+        _ev_acc = getattr(
+            stack.hydra._heads.get("semantic"), "_evidence", None)
+        if _ev_acc is not None and out.lane_ref is not None:
+            _now_ev = time.time()
+            _sup = getattr(_ev_acc, "support_digest", None)
+            if callable(_sup):
+                if lane_left is not None:
+                    out.meta["lane_left_support"] = _sup(
+                        lane_left, now=_now_ev, role="lane_left_boundary")
+                if lane_right is not None:
+                    out.meta["lane_right_support"] = _sup(
+                        lane_right, now=_now_ev, role="lane_right_boundary")
+                out.meta["lane_ref_support"] = _sup(
+                    out.lane_ref, now=_now_ev,
+                    role="lane_centre (offset from the paint by "
+                         "construction)")
+            _bands = getattr(_ev_acc, "local_bands", None)
+            if callable(_bands):
+                out.meta["line_evidence_bands"] = _bands(
+                    pos, heading, now=_now_ev)
+    except Exception as exc:
+        out.meta["lane_ref_support_error"] = str(exc)
 
 
 def _publish_lateral_risk(out, lane_ref_out, pos, heading, st, stack) -> None:
@@ -1886,7 +1934,7 @@ class FSDStack:
         # on a two-way road that IS the centre line the car must never
         # ride.  A real stack keeps to the centre of ITS OWN lane, which
         # is what pair_lane_markings / build_lidar_corridor deliver.
-        lane_frame = self._sensor_lane(out, pos, heading)
+        lane_frame = self._sensor_lane(out, pos, heading, _ego_speed(st), grid)
         if getattr(self, "_last_lane_fusion_debug", None):
             out.meta["lane_fusion_debug"] = dict(
                 self._last_lane_fusion_debug)
@@ -2088,35 +2136,7 @@ class FSDStack:
         # 支持与 history-only 支持"), plus the per-band local ages that a
         # single global ratio hides ("far refreshed, near expired").  Reads
         # only - it never adds a vote.
-        try:
-            _ev_acc = getattr(
-                self.hydra._heads.get("semantic"), "_evidence", None)
-            if _ev_acc is not None and out.lane_ref is not None:
-                _now_ev = time.time()
-                _sup = getattr(_ev_acc, "support_digest", None)
-                if callable(_sup):
-                    # The published BOUNDARIES are the geometry that can sit
-                    # on paint cells; the lane CENTRE is a constructed
-                    # offset from them, so its own support is expected to be
-                    # low and is reported separately rather than conflated.
-                    if out.lane_left is not None:
-                        out.meta["lane_left_support"] = _sup(
-                            out.lane_left, now=_now_ev,
-                            role="lane_left_boundary")
-                    if out.lane_right is not None:
-                        out.meta["lane_right_support"] = _sup(
-                            out.lane_right, now=_now_ev,
-                            role="lane_right_boundary")
-                    out.meta["lane_ref_support"] = _sup(
-                        out.lane_ref, now=_now_ev,
-                        role="lane_centre (offset from the paint by "
-                             "construction)")
-                _bands = getattr(_ev_acc, "local_bands", None)
-                if callable(_bands):
-                    out.meta["line_evidence_bands"] = _bands(
-                        pos, heading, now=_now_ev)
-        except Exception as exc:
-            out.meta["lane_ref_support_error"] = str(exc)
+        _publish_ref_support(out, lane_left, lane_right, pos, heading, self)
         if lane_ref_out.boundaries:
             if lane_left is not None:
                 out.lane_left = np.asarray(lane_left, dtype=float)[:, :2]
@@ -2571,13 +2591,26 @@ class FSDStack:
         except Exception:
             return False
 
-    def _sensor_lane(self, out, pos, heading):
+    @staticmethod
+    def _perceived_road_state_str(grid) -> str | None:
+        """Perception-only road state string for the fusion extension gate."""
+        if grid is None:
+            return None
+        try:
+            return perceived_road_state(grid, 1.0)[0]
+        except Exception:
+            return None
+
+    def _sensor_lane(self, out, pos, heading, ego_speed_mps=None, grid=None):
         """Fused sensor lane: vision markings -> LiDAR corridor -> fusion.
 
         Returns a ``LaneFrame`` whose centre is the ego lane centre in
         world coordinates and whose left/right (when ``paired``) are the
         detected lane boundaries - the correct lateral reference for a
         real FSD, unlike the whole-road drivable centre.
+
+        ``ego_speed_mps`` / ``grid`` gate the centre-paint extended hold
+        and coast; None means the caller cannot measure them.
         """
         try:
             vision = self._sensor_lane_from_semantic(
@@ -2593,10 +2626,12 @@ class FSDStack:
                 _warn_once("sensor_lane_lidar",
                            f"lidar corridor failed: {exc}")
                 lidar = None
+        road_state = self._perceived_road_state_str(grid)
         try:
             frame = choose_sensor_lane(
                 vision, lidar, pos, heading,
-                state=getattr(self, "_lane_fusion_state", None))
+                state=getattr(self, "_lane_fusion_state", None),
+                ego_speed_mps=ego_speed_mps, road_state=road_state)
         except Exception as exc:
             _warn_once("sensor_lane_fusion", f"lane fusion failed: {exc}")
             frame = vision or lidar
@@ -2866,6 +2901,21 @@ def semantic_to_meta(head_outputs: dict) -> dict:
             meta["line_added_yellow_px"] = ev.get("added_pixels_yellow")
             meta["line_yellow_in_line_px"] = ev.get("yellow_pixels_in_line")
             meta["line_evidence_events"] = ev.get("source_events")
+        # Mask->marking extractor diagnostics: which connected components
+        # were dropped and on which side, BEFORE pairing ever sees them.
+        # ``_mask_to_markings`` has always written this (``vision/lanes.py``:
+        # ``components`` / ``drops`` as ``"<L|R>:<reason>"`` / ``kept`` /
+        # ``kinds``), but it never reached telemetry, so "the right edge is
+        # missing" could not be split into "the extractor lost it" vs "the
+        # pairer refused it" - s39 r1 lost 38 candidates pre-pairing with
+        # only 11 pair-level rejects, and this key is the only measurement
+        # that says which stage did it.
+        lc = sem.meta.get("line_candidates")
+        if isinstance(lc, dict):
+            meta["line_cand_components"] = lc.get("components")
+            meta["line_cand_drops"] = lc.get("drops")
+            meta["line_cand_kept"] = lc.get("kept")
+            meta["line_cand_kinds"] = lc.get("kinds")
     tr = head_outputs.get("traffic")
     if tr is not None:
         meta["signal_state"] = tr.meta.get("signal_state")

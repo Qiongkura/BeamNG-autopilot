@@ -93,12 +93,26 @@ class SemanticHead:
     def _predict_masks(self, ctx, out, stage_ms) -> tuple:
         """Run the segmenter and return (road, line, probs, ok, model).
 
-        A missing model / inference error degrades to "no line pixels",
-        which is the same state the planner treats as "no sensor lane".
+        A missing model / inference error degrades to "no road, no line
+        pixels", which is the same state the planner treats as "no sensor
+        lane".
+
+        2026-12-03: this used to return ``road = ones(h, w)`` - a
+        full-frame "everything is pavement" mask invented out of a FAILED
+        inference.  Downstream that became ``drivable`` across the whole
+        BEV footprint, so the classic-CV fallback was free to fire on
+        grass, ``road_surface`` could never report ``off_road``, and the
+        road-surface gate had nothing to contradict.  "No model" must read
+        as "no evidence" - never as "all road".  ``road_mask_valid`` tells
+        the two apart: an all-empty road mask from a healthy model is a
+        measurement ("nothing here is pavement"), an all-empty one from a
+        missing model is an absence of measurement, and callers that must
+        fail closed key off this flag.
         """
         h, w = ctx.frame_rgb.shape[:2]
-        road = np.ones((h, w), dtype=bool)
+        road = np.zeros((h, w), dtype=bool)
         line = np.zeros((h, w), dtype=bool)
+        out.meta["road_mask_valid"] = False
         seg = None
         _prob_maps = None
         prediction_ok = False
@@ -124,13 +138,17 @@ class SemanticHead:
                 # those probabilities would belong to the OTHER model
                 _prob_maps = None
             prediction_ok = True
+            out.meta["road_mask_valid"] = True
         except Exception as exc:
             self.reset()
             out.meta.setdefault("line_errors", {})["predict"] = str(exc)
             # No trained model / inference error: the planner simply
-            # has no sensor lane this frame (existing fallback).
-            road = np.ones((h, w), dtype=bool)
+            # has no sensor lane this frame (existing fallback), and no
+            # road evidence either - see the docstring for why this is
+            # zeros and not ones.
+            road = np.zeros((h, w), dtype=bool)
             line = np.zeros((h, w), dtype=bool)
+            out.meta["road_mask_valid"] = False
         finally:
             stage_ms["prediction"] = (time.perf_counter() - stage_t) * 1000.0
             # Copy only timings produced by THIS call, not a stub's old cache.
@@ -356,6 +374,11 @@ class SemanticHead:
 
     def _classify_markings(self, ctx, out, markings, road, stage_ms) -> list:
         """Label marking classes and drop roadside artifacts."""
+        # An all-empty road mask means "no road evidence", not "everything
+        # is off the pavement" - feed the classifier None (unknown) in that
+        # case instead of a mask whose every pixel reads False.
+        if not out.meta.get("road_mask_valid", False):
+            road = None
         if MARK_CLASS_ENABLED and markings:
             stage_t = time.perf_counter()
             # Plan E5: refine every candidate's class and keep the classes

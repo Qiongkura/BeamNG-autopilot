@@ -1091,3 +1091,113 @@ def test_ff_ignores_the_gap_on_an_otherwise_straight_path() -> None:
     ff = fsd_drive._path_curvature_ff(
         path, np.array([0.0, 0.0, 0.0]), 0.0)
     assert abs(ff) < 1e-9
+
+
+def test_semantic_label_is_none_without_road_evidence():
+    """无路面证据 -> 不产标签（否则整帧被标成背景）。"""
+    sem = SimpleNamespace(
+        masks={"road": np.zeros((6, 8), bool),
+               "line": np.zeros((6, 8), bool)},
+        meta={"road_mask_valid": False})
+    frame = np.zeros((6, 8, 3), np.uint8)
+    assert fsd_drive._semantic_label_from_outputs(sem, frame) is None
+
+
+def test_semantic_label_still_built_for_a_measured_empty_road():
+    """健康模型的空路面是一次测量，标签照old样生成（全 0 背景）。"""
+    sem = SimpleNamespace(
+        masks={"road": np.zeros((6, 8), bool),
+               "line": np.zeros((6, 8), bool)},
+        meta={"road_mask_valid": True})
+    frame = np.zeros((6, 8, 3), np.uint8)
+    lab = fsd_drive._semantic_label_from_outputs(sem, frame)
+    assert lab is not None and lab.shape == (6, 8)
+
+
+def test_semantic_label_marks_road_and_line():
+    road = np.zeros((6, 8), bool)
+    road[2:4] = True
+    line = np.zeros((6, 8), bool)
+    line[2, :] = True
+    sem = SimpleNamespace(masks={"road": road, "line": line},
+                          meta={"road_mask_valid": True})
+    lab = fsd_drive._semantic_label_from_outputs(
+        sem, np.zeros((6, 8, 3), np.uint8))
+    assert lab[3, 0] == 1 and lab[2, 0] == 2
+
+
+def test_semantic_label_none_without_head_or_frame():
+    assert fsd_drive._semantic_label_from_outputs(None, np.zeros((4, 4, 3))) is None
+    sem = SimpleNamespace(masks={"road": np.ones((4, 4), bool)}, meta={})
+    assert fsd_drive._semantic_label_from_outputs(sem, None) is None
+
+
+# --- strict-mode segmentation fail-fast (2026-12-03) -------------------
+def _strict_args(**kw):
+    base = dict(strict=True, lane_mode="sensor", allow_classic_cv=False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_strict_sensor_run_refuses_to_start_without_a_model():
+    """strict + sensor + 模型没加载 -> 必须中止。
+
+    历史：Segmenter() 抛 FileNotFoundError 后只打印一行就退回经典 CV，
+    六趟实车被当成「模型成绩」分析（T16_SEG_DEPLOY_AUDIT_20261201）。
+    现在没有路面证据的 strict 跑不许开。
+    """
+    status = {"loaded": False, "kind": "classic_cv", "reason": "FileNotFound"}
+    assert fsd_drive._segmentation_must_abort(status, _strict_args()) is True
+
+
+def test_allow_classic_cv_is_the_explicit_diagnostic_escape():
+    status = {"loaded": False, "kind": "classic_cv", "reason": "FileNotFound"}
+    assert fsd_drive._segmentation_must_abort(
+        status, _strict_args(allow_classic_cv=True)) is False
+
+
+def test_a_loaded_model_never_aborts():
+    for kind in ("pinned", "default"):
+        assert fsd_drive._segmentation_must_abort(
+            {"loaded": True, "kind": kind}, _strict_args()) is False
+
+
+def test_non_strict_or_map_mode_keeps_the_classic_fallback():
+    status = {"loaded": False, "kind": "classic_cv", "reason": "x"}
+    assert fsd_drive._segmentation_must_abort(status, _strict_args(strict=False)) is False
+    assert fsd_drive._segmentation_must_abort(status, _strict_args(lane_mode="map")) is False
+
+
+def test_abort_with_park_records_and_stops_the_car():
+    class Conn:
+        def __init__(self):
+            self.calls = []
+        def control(self, **kw):
+            self.calls.append(("control", kw))
+        def step(self, n):
+            self.calls.append(("step", n))
+
+    conn = Conn()
+    rec: dict = {}
+    assert fsd_drive._abort_with_park(conn, rec, exit_code=6,
+                               termination="segmentation_model_unavailable",
+                               segmentation_error="boom") == 6
+    assert rec == {"exit_code": 6,
+                   "termination": "segmentation_model_unavailable",
+                   "segmentation_error": "boom"}
+    assert conn.calls[0][1]["brake"] == 1.0
+    assert conn.calls[0][1]["parkingbrake"] == 1.0
+    assert conn.calls[1] == ("step", 5)
+
+
+def test_abort_with_park_survives_a_disconnected_runtime():
+    class Dead:
+        def control(self, **kw):
+            raise OSError("beamng gone")
+        def step(self, n):
+            raise OSError("beamng gone")
+
+    rec: dict = {}
+    assert fsd_drive._abort_with_park(Dead(), rec, exit_code=5,
+                               termination="scenario_reference_unavailable") == 5
+    assert rec["exit_code"] == 5

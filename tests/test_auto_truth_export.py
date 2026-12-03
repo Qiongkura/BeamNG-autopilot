@@ -582,8 +582,13 @@ def test_the_session_records_which_perception_actually_ran():
     from pathlib import Path as _P
     src = (_P(__file__).resolve().parents[1] / "beamng_autopilot"
            / "fsd_drive.py").read_text(encoding="utf-8")
-    assert '"segmentation": getattr(self, "_seg_status", None)' in src, \
-        "session record must carry the resolved perception source"
+    # 2026-12-03: the record now holds THE dict (``self._seg_status``),
+    # not a snapshot taken before ``_setup_runtime`` rebinds it - the old
+    # snapshot made every sidecar read
+    # ``{"loaded": false, "reason": "runtime not initialised"}`` even when
+    # a model loaded.  ``_set_seg_status`` updates that dict in place.
+    assert '"segmentation": self._seg_status,' in src,         "session record must carry the resolved perception source"
+    assert 'def _set_seg_status(self, status: dict) -> None:' in src,         "the status must be updated in place so the sidecar cannot go stale"
     assert 'self._seg_status: dict = {"loaded": False, "kind": "classic_cv"' \
         in src, "the default must be classic_cv until a model is proven loaded"
     for kind in ('"kind": "pinned"', '"kind": "default"'):

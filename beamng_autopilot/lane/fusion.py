@@ -6,6 +6,7 @@ import os
 import numpy as np
 
 from .constants import (
+    CENTRE_HOLD_MIN_SPEED_MPS,
     FUSION_WALL_SAFE_MARGIN_M,
     LANE_FAR_MIRROR_CONF_MAX,
     LANE_FAR_START_MAX_M,
@@ -29,6 +30,7 @@ from .constants import (
     TRACK_STATION_M,
 )
 from .pairing import LaneFrame, _unit_fwd, _overlap_stations, _frame_from_stations
+from .perception_guard import ROAD_SURFACE_OFF
 from .tracking import (
     lane_frame_usable,
     _frame_near_lat,
@@ -529,11 +531,71 @@ def _strict_rejects_active_but_candidate_is_usable(
     return _vision_strict_usable(chosen)
 
 
+def _is_lone_centre(frame) -> bool:
+    """A paired frame with only its LEFT boundary measured (US yellow)."""
+    return (frame is not None
+            and bool(getattr(frame, "paired", False))
+            and getattr(frame, "left", None) is not None
+            and getattr(frame, "right", None) is None)
+
+
+def _coast_speed(ego_speed_mps) -> float:
+    """Forward step speed for the centre-paint coast (1.0 when unmeasured).
+
+    Unmeasured is not "stopped": the caller chose not to measure, so the
+    historical 1.0 m/s step stands.  A measured non-positive value never
+    reaches here - ``_centre_may_extend`` already refused it.
+    """
+    if ego_speed_mps is None:
+        return 1.0
+    try:
+        speed = float(ego_speed_mps)
+    except (TypeError, ValueError):
+        return 1.0
+    return speed if math.isfinite(speed) and speed > 0.0 else 1.0
+
+
+def _centre_may_extend(ego_speed_mps, road_state, coast_n: int) -> bool:
+    """Whether a lone centre-paint frame may be held / coasted this tick.
+
+    The extended centre hold exists to bridge 5-17 frame yellow-paint
+    dropouts while the car KEEPS MOVING along a lane it just measured.
+    Two states make that extrapolation invalid:
+
+    * ``ego_speed_mps`` ~ 0 - the car is stopped (possibly by this very
+      degradation, or by a red light / queue).  Coasting a stationary
+      car's old lane frame forward at the fallback speed keeps inventing
+      metres of lane that were never measured, and spends the coast
+      window while the car sits still.
+    * ``road_state == "off_road"`` - perception itself says the car has
+      left the pavement; a frame measured on the road it left must not
+      be what steers it.
+
+    ``road_state == "unknown"`` is NOT a veto: no road evidence is the
+    normal state during a paint gap, so only a POSITIVE off-road reading
+    terminates the extension.  Same rule for speed: ``None`` means the
+    caller does not measure it (historical behaviour preserved), while a
+    MEASURED ~0 m/s is a stop and always applies.
+    """
+    if int(coast_n) > 6:
+        return False
+    if ego_speed_mps is not None:
+        try:
+            speed = float(ego_speed_mps)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(speed) or speed < CENTRE_HOLD_MIN_SPEED_MPS:
+            return False
+    return str(road_state or "") != ROAD_SURFACE_OFF
+
+
 def choose_sensor_lane(vision_frame: LaneFrame | None,
                        lidar_frame: LaneFrame | None,
                        pos=None, heading: float = 0.0,
                        fwd=None,
-                       state: dict | None = None) -> LaneFrame | None:
+                       state: dict | None = None,
+                       ego_speed_mps=None,
+                       road_state=None) -> LaneFrame | None:
     """Fuse vision and LiDAR lanes, strongest evidence first.
 
     A two-sided vision pair is the best lane read.  Next, a vision +
@@ -566,15 +628,19 @@ def choose_sensor_lane(vision_frame: LaneFrame | None,
         misses = int(state.get("misses", 0)) + 1
         hold_limit = int(LANE_FUSION_HOLD_NONE_FRAMES)
         last = state.get("last")
+        _lone_centre = _is_lone_centre(last)
         # Centre-paint (US yellow) paired frames flicker 5-17 ticks on
         # east_coast; the default 4-frame hold clears mid-gap and the
-        # strict runtime stops.  Hold a lone painted centre longer.
+        # strict runtime stops.  Hold a lone painted centre longer, but
+        # ONLY while the car is actually moving along that lane and
+        # perception has not declared it off the road - a stopped car
+        # cannot coast a measurement forward (see _centre_may_extend).
         # BEAMNG_CENTRE_HOLD=0 disables extended hold + coast (A/B).
-        _centre_hold = os.environ.get("BEAMNG_CENTRE_HOLD", "1") != "0"
-        if (_centre_hold and last is not None
-                and bool(getattr(last, "paired", False))
-                and getattr(last, "left", None) is not None
-                and getattr(last, "right", None) is None):
+        _centre_hold = (os.environ.get("BEAMNG_CENTRE_HOLD", "1") != "0"
+                        and _lone_centre
+                        and _centre_may_extend(ego_speed_mps, road_state,
+                                               int(state.get("coast", 0))))
+        if _centre_hold:
             # east_coast gaps measured up to ~17 frames
             hold_limit = max(hold_limit, 22)
         if misses > hold_limit:
@@ -583,16 +649,13 @@ def choose_sensor_lane(vision_frame: LaneFrame | None,
             # perception-unavailable (still no map lateral).
             coast_n = int(state.get("coast", 0)) + 1
             if (_centre_hold and last is not None
-                    and bool(getattr(last, "paired", False))
                     and getattr(last, "left", None) is not None
-                    and getattr(last, "right", None) is None
-                    and pos is not None and coast_n <= 6):
+                    and pos is not None
+                    and _centre_may_extend(ego_speed_mps, road_state,
+                                           coast_n)):
                 state["coast"] = coast_n
                 state["misses"] = misses
-                try:
-                    speed = float(state.get("speed") or 1.0)
-                except Exception:
-                    speed = 1.0
+                speed = _coast_speed(ego_speed_mps)
                 dt = 0.15
                 step = max(0.0, min(speed * dt, 1.2))
                 fwd = _unit_fwd(np.asarray(pos[:2], float), heading, fwd)

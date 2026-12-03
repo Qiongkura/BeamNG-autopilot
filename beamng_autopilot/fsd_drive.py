@@ -641,6 +641,29 @@ def _painted_body_cross(marks, pos, heading) -> bool:
     return False
 
 
+def _semantic_label_from_outputs(sem_out, frame):
+    """3-class training label (0 bg / 1 road / 2 line) or None.
+
+    None when the semantic head holds no road EVIDENCE
+    (``road_mask_valid`` False: missing checkpoint / inference error).
+    An all-empty road mask is not a label - it would teach the net that
+    the whole pavement is background, the same fabrication as the old
+    ``road = ones`` fake, just inverted.
+    """
+    if sem_out is None or frame is None:
+        return None
+    masks = getattr(sem_out, "masks", {}) or {}
+    if "road" not in masks:
+        return None
+    if getattr(sem_out, "meta", {}).get("road_mask_valid", True) is False:
+        return None
+    label = np.zeros(frame.shape[:2], dtype=np.uint8)
+    label[masks["road"]] = 1
+    if "line" in masks:
+        label[masks["line"]] = 2
+    return label
+
+
 def _perception_off_road_m(out, pos, heading) -> float:
     """How far the ego BODY sticks out past a DETECTED boundary (m).
 
@@ -1493,6 +1516,54 @@ def _strict_sensor_mode(args) -> bool:
                 and str(getattr(args, "lane_mode", "map")) == "sensor")
 
 
+def _segmentation_must_abort(seg_status, args) -> bool:
+    """Whether the run must refuse to start without a learned model.
+
+    Strict sensor driving with only classic CV is not an FSD run (see
+    :class:`SegmentationModelError`).  ``--allow-classic-cv`` is the
+    explicit diagnostic override.
+    """
+    return (not (seg_status or {}).get("loaded")
+            and _strict_sensor_mode(args)
+            and not bool(getattr(args, "allow_classic_cv", False)))
+
+
+class SegmentationModelError(RuntimeError):
+    """Strict FSD drive cannot start without a learned segmentation model.
+
+    ``config.seg_model`` being null does NOT mean "no model wanted": the
+    unpinned path builds ``Segmenter()`` from the deployed default.  When
+    that fails, the run silently degrades to classic CV - the state six
+    live runs were recorded in while their reports called the results
+    "model performance" (docs/T16_SEG_DEPLOY_AUDIT_20261201.md).  In strict
+    sensor mode a classic-CV-only perception stack is not an FSD run: it
+    has no road evidence at all (the semantic head returns an empty,
+    ``road_mask_valid=False`` mask), so the road-surface gate cannot work
+    and every lane candidate is unvalidated brightness.  Abort instead of
+    driving blind.  ``--allow-classic-cv`` is the explicit diagnostic
+    escape hatch; it does not produce an acceptance-grade run.
+    """
+
+
+def _abort_with_park(conn, run_record, *, exit_code: int, termination: str,
+                     **record) -> int:
+    """Stop the car, record why the run refused to start, return the code.
+
+    The safe-stop sequence (zero throttle, full brake, parking brake, a
+    few settle steps) is the same for every pre-drive abort; keeping it in
+    one place stops the main loop from growing a copy per failure mode.
+    """
+    run_record.update(exit_code=exit_code, termination=termination,
+                      **record)
+    try:
+        conn.control(throttle=0.0, brake=1.0, steering=0.0,
+                     parkingbrake=1.0)
+        conn.step(5)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        pass
+    return int(exit_code)
+
+
 class _SpeedCap(float):
     """带来源标签的速度上限；``min`` 选中的那一份自己说得出是谁。
 
@@ -1595,6 +1666,23 @@ class FSDriveSession:
         # 模型加载成功（六趟实车全 null 却是经典 CV，见
         # docs/T16_SEG_DEPLOY_AUDIT_20261201.md）。
         self._seg_status: dict = {"loaded": False, "kind": "classic_cv", "reason": "runtime not initialised"}
+        # session record 里 `segmentation` 持有的就是 THIS dict：就地更新而不是
+        # 重新绑定，否则侧车（.session.json）永远停在初始占位值——s38 的
+        # 侧车就是 `{"loaded": False, "reason": "runtime not initialised"}`，
+        # 六趟跑因此被当成「模型成绩」审计（docs/T16_SEG_DEPLOY_AUDIT_20261201.md）。
+        self._seg_record: dict | None = None
+
+    def _set_seg_status(self, status: dict) -> None:
+        """Replace the effective perception source, updating the record.
+
+        In-place: any holder of the dict (the session record) sees the
+        change, so the published sidecar can never disagree with what ran.
+        """
+        self._seg_status.clear()
+        self._seg_status.update(status)
+        if self._seg_record is not None:
+            self._seg_record.clear()
+            self._seg_record.update(status)
 
     def _route_window(self, pos, heading, nav_route, nav_route_ref, args):
         """本帧的局部前向路线 + 它是不是真路几何。
@@ -1873,11 +1961,11 @@ class FSDriveSession:
                     _seg = Segmenter(model_path=args.seg_model,
                                      post_norm_width=_post_norm)
                 print(f"[fsd-drive] segmentation model: {_seg.model_path}")
-                self._seg_status = {"loaded": True, "kind": "pinned", "path": str(_seg.model_path)}
+                self._set_seg_status({"loaded": True, "kind": "pinned", "path": str(_seg.model_path)})
             except Exception as _seg_e:
                 # fail-closed：集成构建失败 = 感知禁用（不静默退单模型）
                 print(f"[fsd-drive] segmentation model disabled: {_seg_e}")
-                self._seg_status = {"loaded": False, "kind": "classic_cv", "reason": str(_seg_e), "source": "pinned"}
+                self._set_seg_status({"loaded": False, "kind": "classic_cv", "reason": str(_seg_e), "source": "pinned"})
         else:
             # No pin means the run uses whatever is deployed, and until it
             # said so out loud a map could be evaluated on a checkpoint
@@ -1890,10 +1978,10 @@ class FSDriveSession:
                 _seg = Segmenter(post_norm_width=_post_norm)
                 print("[fsd-drive] segmentation model (UNPINNED default): "
                       f"{_seg.model_path}")
-                self._seg_status = {"loaded": True, "kind": "default", "path": str(_seg.model_path)}
+                self._set_seg_status({"loaded": True, "kind": "default", "path": str(_seg.model_path)})
             except Exception as _seg_e:
                 print(f"[fsd-drive] segmentation model disabled: {_seg_e}")
-                self._seg_status = {"loaded": False, "kind": "classic_cv", "reason": str(_seg_e), "source": "default"}
+                self._set_seg_status({"loaded": False, "kind": "classic_cv", "reason": str(_seg_e), "source": "default"})
         _line_seg = None
         _line_seg_path = getattr(args, "line_seg_model", None)
         if _line_seg_path:
@@ -1904,6 +1992,18 @@ class FSDriveSession:
                 print(f"[fsd-drive] painted-line model: {_line_seg_path}")
             except Exception as _line_seg_e:
                 print(f"[fsd-drive] painted-line model disabled: {_line_seg_e}")
+        # Fail closed: strict sensor driving with no learned segmentation
+        # is not an FSD run - the semantic head publishes an empty,
+        # ``road_mask_valid=False`` road mask, so nothing can contradict a
+        # lane candidate on grass and ``road_surface`` has no evidence to
+        # read.  Six live runs were analysed as "model results" while in
+        # exactly this state, so the degradation is now an abort unless
+        # the operator explicitly opts into classic CV for diagnostics.
+        if _segmentation_must_abort(self._seg_status, args):
+            raise SegmentationModelError(
+                "strict sensor mode needs a learned segmentation model; "
+                f"build failed: {self._seg_status.get('reason')} "
+                "(pass --allow-classic-cv for a diagnostic classic-CV run)")
         stack = FSDStack(conn, args.runtime,
                          heads=[SemanticHead(segmenter=_seg,
                                              line_segmenter=_line_seg), TrafficSignalHead(),
@@ -2848,8 +2948,10 @@ class FSDriveSession:
             "placed": False, "placement_rc": None, "actual_pose": None,
             "drive_started": False, "drive_elapsed_s": 0.0,
             "exit_code": 2, "termination": "setup_failure",
-            "cleanup": None, "segmentation": getattr(self, "_seg_status", None),
+            "cleanup": None, "segmentation": self._seg_status,
         }
+        # Same object, so _set_seg_status keeps the sidecar truthful.
+        self._seg_record = _run_record["segmentation"]
         from beamng_autopilot.experiments.reproducibility import source_snapshot
         _run_record["source_before"] = source_snapshot(config.PROJECT_ROOT)
         _drive_monotonic_t = None
@@ -2912,17 +3014,10 @@ class FSDriveSession:
                 nav_route, nav_route_ref, road_left, road_right =\
                     self._build_route(conn, scenario_ready=_scenario_ready)
             except ScenarioReferenceError as _ref_exc:
-                _run_record.update(
-                    exit_code=5,
+                return _abort_with_park(
+                    conn, _run_record, exit_code=5,
                     termination="scenario_reference_unavailable",
                     scenario_reference_error=str(_ref_exc))
-                try:
-                    conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                                 parkingbrake=1.0)
-                    conn.step(5)
-                except (OSError, RuntimeError, ValueError, TypeError):
-                    pass
-                return 5
             # A scenario-derived reference is the ONLY route input in a
             # strict proving run; once the ego passes the scene's last
             # generated metre it must stop instead of letting local_route
@@ -2930,8 +3025,15 @@ class FSDriveSession:
             _scenario_ref_required = bool(
                 getattr(args, "scenario_json", None)
                 and nav_route is None and _strict_sensor_mode(args))
-            (rule_planner, stack, e2e_rt, bc_rt,
-             dqn_rt) = self._setup_runtime(conn, args)
+            try:
+                (rule_planner, stack, e2e_rt, bc_rt,
+                 dqn_rt) = self._setup_runtime(conn, args)
+            except SegmentationModelError as _seg_exc:
+                return _abort_with_park(
+                    conn, _run_record, exit_code=6,
+                    termination="segmentation_model_unavailable",
+                    segmentation_error=str(_seg_exc),
+                    segmentation=dict(self._seg_status))
             # Tell the stack whether any real route exists.  The lane SIDE
             # gate compares a perceived lane centre against a road
             # centreline; with no route local_route fabricates a straight
@@ -5047,13 +5149,8 @@ class FSDriveSession:
                 if rec is not None:
                     try:
                         _sem_r = out.head_outputs.get("semantic")
-                        _label = None
-                        if _sem_r is not None and out.frame is not None\
-                                and "road" in getattr(_sem_r, "masks", {}):
-                            _label = np.zeros(out.frame.shape[:2], dtype=np.uint8)
-                            _label[_sem_r.masks["road"]] = 1
-                            if "line" in getattr(_sem_r, "masks", {}):
-                                _label[_sem_r.masks["line"]] = 2
+                        _label = _semantic_label_from_outputs(
+                            _sem_r, out.frame)
                         _traj = (chosen.path if chosen.path is not None
                                  else out.best_path)
                         _fmap = None
@@ -5209,7 +5306,11 @@ class FSDriveSession:
                         from beamng_autopilot.vision.live_vis import (
                             render_lane_vis)
                         _vis_img = render_lane_vis(
-                            out, pos, heading, line_lat=line_lat)
+                            out, pos, heading, line_lat=line_lat,
+                            ego_speed_mps=float(v or 0.0),
+                            road_surface=str(getattr(
+                                verd, "road_surface", "unknown")),
+                            edge_over_m=_edge_over)
                         _vis_dir.mkdir(parents=True, exist_ok=True)
                         # The name carries the reason, so a reviewer can
                         # tell a flagged frame from a control without
@@ -6037,6 +6138,13 @@ class FSDriveSession:
                 "line_added_yellow_px"),
             "line_evidence_events": out.meta.get(
                 "line_evidence_events"),
+            # Mask->marking extractor losses, split by image half.  The
+            # pairer's own rejects are recorded separately, so together
+            # these say WHICH stage lost a real edge: extraction or
+            # pairing (s39 r1: 38 collected-drop vs 11 pair-reject).
+            "line_cand_components": out.meta.get("line_cand_components"),
+            "line_cand_drops": out.meta.get("line_cand_drops"),
+            "line_cand_kept": out.meta.get("line_cand_kept"),
             "lane_ref_support": out.meta.get("lane_ref_support"),
             "lane_left_support": out.meta.get("lane_left_support"),
             "lane_right_support": out.meta.get("lane_right_support"),
@@ -6538,7 +6646,7 @@ class FSDriveSession:
                     json.dumps(_vis_index, ensure_ascii=False, indent=1),
                     encoding="utf-8")
                 print(f"[fsd-drive] vis index -> {args.out}.vis_index.json "
-                      f"({len(vis_index)} frames)", flush=True)
+                      f"({len(_vis_index)} frames)", flush=True)
             except Exception as _ve:
                 print(f"[fsd-drive] vis index write failed: {_ve}")
         if hist and args.out:

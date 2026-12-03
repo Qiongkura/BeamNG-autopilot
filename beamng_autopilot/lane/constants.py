@@ -127,6 +127,12 @@ LANE_FUSION_PAIRED_HOLD_FRAMES = 4
 # env 覆盖供实车 A/B，不设维持原口径。
 LANE_FUSION_HOLD_NONE_FRAMES = int(
     os.environ.get("BEAMNG_LANE_HOLD_NONE_FRAMES", "4"))
+# 中心漆"延长保持 / 前推"要求车确实在动（m/s）。这条延长的理由是车沿刚测到的
+# 车道继续前进；车停住时把旧帧按 1.0 m/s 继续前推就是凭空生成从未测量过的
+# 车道，还会把 6 帧滑行窗口在静止中耗光。实测：state["speed"] 全代码库无人
+# 写入，恒定回退 1.0 m/s，停车帧也每帧推 0.15 m。
+CENTRE_HOLD_MIN_SPEED_MPS = float(
+    os.environ.get("BEAMNG_CENTRE_HOLD_MIN_SPEED", "0.30"))
 MARKING_ALIGNMENT_MIN = 0.65
 # --- boundary longitudinal continuity (stage 31) ---------------------------
 # A paired lane is only as good as its WORST boundary.  The 2026-11-30/12-01

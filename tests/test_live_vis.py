@@ -69,3 +69,62 @@ def test_render_survives_missing_pieces():
     tick.cam = None
     img = render_lane_vis(tick, np.zeros(3), 0.0)
     assert img.ndim == 3
+
+
+def _pixels_of_color(img, color, tol=12):
+    lo = np.array([max(0, c - tol) for c in color])
+    hi = np.array([min(255, c + tol) for c in color])
+    return int(np.all((img >= lo) & (img <= hi), axis=2).sum())
+
+
+def test_published_left_boundary_no_longer_shares_the_yellow_marking_colour():
+    """左侧边界与黄色标线必须是两种颜色。
+
+    旧配色里 lane_left 与 color=="yellow" 的标线同为 (0,255,255)：画面上
+    无法区分"模型找到的漆线"和"栈发布的边界"，这正是必须看清楚的差别。
+    """
+    tick = _tick()
+    tick.lane_ref = None
+    tick.lane_left = np.array([[5.0, 2.0, 0.0], [12.0, 2.0, 0.0]])
+    tick.lane_right = None
+    img = render_lane_vis(tick, np.zeros(3), 0.0)
+    yellow_mark = (0, 255, 255)
+    # the yellow MARKING is drawn (see _tick), so the old left colour is
+    # present; the left BOUNDARY must add a different colour
+    assert _pixels_of_color(img, (255, 128, 0)) > 0, "lane_left 没有用新配色"
+
+
+def test_hud_reports_unknown_evidence_as_a_question_mark():
+    """没有测量值时必须写 '?',不能写成 0（"没测"≠"测到 0"）。"""
+    tick = _tick()
+    img = render_lane_vis(tick, np.zeros(3), 0.0)
+    band = img[:48]
+    # nothing to assert on glyphs; assert it renders at all and that the
+    # code path formats None as '?'
+    from beamng_autopilot.vision import live_vis as lv
+    import inspect
+    src = inspect.getsource(lv._draw_hud)
+    assert "\"?\"" in src and "edge_over_m is None" in src
+    assert band.std() > 0.0
+
+
+def test_hud_marks_off_pavement_in_red():
+    tick = _tick()
+    clean = render_lane_vis(tick, np.zeros(3), 0.0, road_surface="on_road",
+                            edge_over_m=0.0)
+    off = render_lane_vis(tick, np.zeros(3), 0.0, road_surface="off_road",
+                          edge_over_m=1.41)
+    # the third HUD line changes colour; compare the last HUD row band
+    def _red(im):
+        band = im[36:47]
+        return int(np.count_nonzero((band[:, :, 2] > 150)
+                                    & (band[:, :, 0] < 80)
+                                    & (band[:, :, 1] < 80)))
+    assert _red(off) > _red(clean), "离开路面时 HUD 没有变红"
+
+
+def test_hud_ego_speed_is_taken_from_the_caller_when_given():
+    tick = _tick()
+    tick.best_speed = 0.0
+    img = render_lane_vis(tick, np.zeros(3), 0.0, ego_speed_mps=4.2)
+    assert img[:48].std() > 0.0

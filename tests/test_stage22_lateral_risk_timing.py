@@ -31,6 +31,20 @@ def _tick_source() -> str:
     return textwrap.dedent(inspect.getsource(fs.FSDStack.tick))
 
 
+def _support_writer_source() -> str:
+    """The module-level helper that writes ``lane_ref_support``.
+
+    The support digest was extracted out of ``tick`` (it must read THIS
+    tick's boundaries, which ``tick`` only assigns further down), so the
+    "was it written before lateral_risk ran" question can no longer be
+    answered by a literal search inside ``tick``.  The ordering claim is
+    now: ``tick`` CALLS the writer before it calls ``_publish_lateral_risk``.
+    """
+    import beamng_autopilot.fsd_stack as fs
+
+    return textwrap.dedent(inspect.getsource(fs._publish_ref_support))
+
+
 class TestLateralRiskReadsThisTicksEvidence:
     """发布时机：必须在两个证据键都写完之后。"""
 
@@ -42,10 +56,13 @@ class TestLateralRiskReadsThisTicksEvidence:
         """
         src = _tick_source()
         call_at = src.index("_publish_lateral_risk(out")
-        sup_at = src.index('out.meta["lane_ref_support"] = _sup(')
+        sup_at = src.index("_publish_ref_support(out")
         assert call_at > sup_at, (
             f"lateral_risk 在 lane_ref_support 之前发布"
             f"（{call_at} < {sup_at}）：history_only_frac 恒为 None")
+        # And the helper really is the thing that writes the key.
+        assert 'out.meta["lane_ref_support"] = _sup(' in \
+            _support_writer_source()
 
     def test_the_call_follows_the_age_writer(self):
         """``line_evidence_age_s`` 由 ``semantic_to_meta`` 写入。"""

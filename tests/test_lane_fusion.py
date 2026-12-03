@@ -685,3 +685,87 @@ def test_serving_the_active_source_clears_the_candidate_streak() -> None:
     assert choose_sensor_lane(held, held, pos, 0.0, state=state) is held
     assert state["cand_frames"] == 0
     assert state["cand_src"] is None
+
+
+# --- centre-paint extension must not run on a stopped / off-road ego -----
+def _lone_centre_state_and_step():
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    state = {}
+    paint = _centre_paint_frame()
+    assert choose_sensor_lane(paint, None, pos, 0.0, state=state) is not None
+    return choose_sensor_lane, pos, state
+
+
+def test_a_stopped_car_does_not_get_a_coasted_centre_lane():
+    """车停住时不得把旧中心帧继续前推。
+
+    实测：state["speed"] 全代码库无人写入，恒定回退 1.0 m/s，于是停车帧也
+    每帧推 0.15 m，把 6 帧滑行窗口在静止中耗光，并凭空生成没测过的车道。
+    """
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    state = {}
+    paint = _centre_paint_frame()
+    assert choose_sensor_lane(paint, None, pos, 0.0, state=state) is not None
+    # 5 misses: with a stopped ego the extended hold/lone-coast is over
+    for _ in range(6):
+        out = choose_sensor_lane(None, None, pos, 0.0, state=state,
+                                 ego_speed_mps=0.0)
+        if out is None:
+            break
+    assert out is None, "停车时仍返回了前推出的中心车道"
+
+
+def test_the_centre_hold_still_runs_while_the_car_is_moving():
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    state = {}
+    paint = _centre_paint_frame()
+    assert choose_sensor_lane(paint, None, pos, 0.0, state=state,
+                             ego_speed_mps=4.0) is not None
+    for _ in range(5):
+        out = choose_sensor_lane(None, None, pos, 0.0, state=state,
+                                 ego_speed_mps=4.0)
+        assert out is not None, "行驶中中心漆保持被过早清掉"
+
+
+def test_positive_off_road_ends_the_centre_extension():
+    """感知明确说"车已离开路面"时，旧车道帧不得再被延长。"""
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    state = {}
+    paint = _centre_paint_frame()
+    assert choose_sensor_lane(paint, None, pos, 0.0, state=state) is not None
+    out = choose_sensor_lane(None, None, pos, 0.0, state=state,
+                             ego_speed_mps=4.0, road_state="off_road")
+    # first miss falls back to the default hold (4), not the extended 22
+    assert out is not None
+    for _ in range(4):
+        out = choose_sensor_lane(None, None, pos, 0.0, state=state,
+                                 ego_speed_mps=4.0, road_state="off_road")
+    assert out is None, "off_road 仍让中心车道延长保持"
+
+
+def test_unknown_road_state_is_not_a_veto():
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    state = {}
+    paint = _centre_paint_frame()
+    choose_sensor_lane(paint, None, pos, 0.0, state=state)
+    for _ in range(5):
+        out = choose_sensor_lane(None, None, pos, 0.0, state=state,
+                                 ego_speed_mps=4.0, road_state="unknown")
+        assert out is not None, "未知路面不该否决中心漆保持"
+
+
+def test_unmeasured_speed_keeps_the_historical_behaviour():
+    """不测速的调用方不能因为"没测"而被当成"停车"。"""
+    from beamng_autopilot.lane.fusion import choose_sensor_lane
+    pos = np.array([0.0, 0.0])
+    state = {}
+    paint = _centre_paint_frame()
+    choose_sensor_lane(paint, None, pos, 0.0, state=state)
+    for _ in range(5):
+        out = choose_sensor_lane(None, None, pos, 0.0, state=state)
+        assert out is not None

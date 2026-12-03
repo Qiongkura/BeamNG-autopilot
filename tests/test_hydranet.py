@@ -105,14 +105,22 @@ def test_semantic_head_masks_and_markings() -> None:
 
 
 def test_semantic_head_absent_model_falls_back() -> None:
-    """Without a trained model the semantic head must not crash: it returns
-    an all-road mask and falls back to classic-CV lane detection."""
+    """Without a trained model the semantic head must not crash and must
+    fall back to classic-CV lane detection.
+
+    2026-12-03: the old assertion was ``road.all()`` - the fake
+    "everything is pavement" mask that made the BEV drivable everywhere
+    and let the car drive onto grass while ``road_surface`` still read
+    on_road.  "No model" is an ABSENCE of road evidence, so the mask must
+    be empty and labelled invalid."""
     from beamng_autopilot.vision.heads.semantic import SemanticHead
 
     head = SemanticHead(segmenter="missing")  # never used; forces fallback
     out = head.run(_ctx())
     assert out.masks["road"].dtype == bool
-    assert out.masks["road"].all()
+    assert not out.masks["road"].any(), "无模型不得伪造全帧可行驶"
+    assert out.masks["offroad"].all()
+    assert out.meta["road_mask_valid"] is False
     assert isinstance(out.meta["markings"], list)
 
 

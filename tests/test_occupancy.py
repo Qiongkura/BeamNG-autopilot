@@ -285,3 +285,25 @@ def test_a_box_past_the_far_edge_still_covers_its_in_grid_part() -> None:
     # and it reaches back to where the box starts (12 m -> ~6 rows)
     rows_hit = np.flatnonzero(g.obstacle.any(axis=1))
     assert len(rows_hit) >= 5, len(rows_hit)
+
+
+def test_empty_road_mask_stamps_no_drivable_cells() -> None:
+    """空路面掩码 -> 只留"观测到",不得产出任何可行驶格。
+
+    2026-12-03 现场根因：语义头在无模型时返回 ``road = ones(h, w)``,
+    经本投影后整片 BEV 变成 ``drivable``，``road_surface`` 因此永远读不到
+    off_road，草地上的经典 CV 候选也不会被铺装面否决。这条锁的是投影层：
+    掩码为空就必须"看见了、但没有路"，绝不允许凭空造出可行驶区。
+    """
+    from beamng_autopilot.vision.projection import CameraModel
+
+    g = _grid(res=0.5, n=40)
+    g.origin = (0.0, 0.0)
+    w, h = 160, 120
+    cam = CameraModel(np.array([0.0, 1.0, 1.4]),
+                      np.array([0.0, 0.9999, -0.02]),
+                      np.array([0.0, 0.02, 0.9999]), 65.0, w, h)
+    project_road_mask_to_grid(g, np.zeros((h, w), dtype=bool), cam,
+                              np.array([0.0, 0.0, 0.0]), 0.0, step=6)
+    assert int(g.drivable.sum()) == 0, "空路面掩码不得伪造可行驶区"
+    assert int(g.observed.sum()) > 0, "但地面确实被观测到了(未知≠没看见)"
