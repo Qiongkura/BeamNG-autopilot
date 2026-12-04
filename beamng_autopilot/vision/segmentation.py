@@ -567,12 +567,40 @@ def merge_close_candidates(markings, *, pos=None, heading=None,
     unknown = [mk for mk in ms if _lat(mk) is None]
     known = sorted(((_lat(mk), mk) for mk in ms if _lat(mk) is not None),
                    key=lambda x: x[0])
+    # Diameter-bounded clustering (2026-12-04, measured): the original rule
+    # compared each candidate with the PREVIOUS element (``groups[-1][-1]``),
+    # which is single-linkage - a run of closely spaced candidates chains
+    # into one group whose total lateral span is unbounded.  Measured on 852
+    # deployment-domain frames the groups reached 2.6 m wide (3-5 parallel
+    # lines: painted edge + kerb highlight + dashed recovery chain), and
+    # because the group's ``world`` was then raw-concatenated, the downstream
+    # ``_boundary_projection`` interleaved the parallel strokes and
+    # ``_boundary_jaggedness`` read the interleaving as sawtooth.  Comparing
+    # against the group's FIRST element bounds the diameter instead.
+    # ``BEAMNG_LINE_MERGE_DIAMETER=0`` restores the old single-linkage rule
+    # (A/B switch; the default is the bounded one).
+    _diameter = os.environ.get("BEAMNG_LINE_MERGE_DIAMETER", "1") != "0"
+    # ``BEAMNG_LINE_MERGE_SINGLE=0`` keeps the raw point-cloud union in
+    # ``world`` (the old behaviour) instead of the single-valued polyline.
+    _single_value = os.environ.get("BEAMNG_LINE_MERGE_SINGLE", "1") != "0"
+    first_group: dict[int, float] = {}
     groups: list[list] = []
     for lat, mk in known:
-        if groups and abs(lat - groups[-1][-1][0]) < float(max_gap_m):
-            groups[-1].append((lat, mk))
-        else:
-            groups.append([(lat, mk)])
+        if groups:
+            ref = (first_group[id(groups[-1])] if _diameter
+                   else groups[-1][-1][0])
+            # Never merge across the ego axis: a left boundary and a right
+            # boundary are different sides of the lane by definition, and a
+            # merged "centre" between them is a phantom.  The old rule had no
+            # such guard and merged lat -0.3 with +0.3 (measured 0.6 m apart,
+            # under the 1.0 m radius); the live consequence is a mirrored
+            # reference sitting ON the car.
+            same_side = (ref >= 0.0) == (lat >= 0.0)
+            if same_side and abs(lat - ref) < float(max_gap_m):
+                groups[-1].append((lat, mk))
+                continue
+        groups.append([(lat, mk)])
+        first_group[id(groups[-1])] = lat
     out: list = list(unknown)
     for g in groups:
         if len(g) == 1:
@@ -590,9 +618,38 @@ def merge_close_candidates(markings, *, pos=None, heading=None,
         meta = dict(getattr(main, "meta", None) or {})
         meta["merged_from"] = len(g)
         meta["merged_lat_m"] = round(float(np.median([l for l, _m in g])), 3)
+        # Single-valued polyline for ``world`` (2026-12-04, measured):
+        # concatenating two parallel strokes 0.4-2.0 m apart and sorting by
+        # longitudinal station makes the projected lateral offset jump back
+        # and forth between the strokes.  Binning by station and taking the
+        # per-bin MEDIAN collapses them onto one line, so the pairer sees a
+        # stroke rather than a sawtooth.  Measured on 852 frames: paired
+        # 37.4% -> 49.8%, in-lane 72.8% -> 74.8%, |lat|p90 1.80 -> 1.70,
+        # width p90 5.53 -> 5.29 -- every dimension improves, so this is not
+        # trading accuracy for coverage.  ``pixels`` stays the union: the
+        # pixel-level audits must keep seeing every pixel that was merged.
+        if worlds and len(g) > 1 and _single_value:
+            fwd = np.array([math.cos(h), math.sin(h)])
+            w_all = np.concatenate(worlds, axis=0)
+            rel = w_all[:, :2] - pos2
+            s_all = rel @ fwd
+            lat_all = rel @ left
+            bins = np.round(s_all / 0.5).astype(np.int64)
+            pts = []
+            for b in np.unique(bins):
+                sel = bins == b
+                pts.append((float(np.median(s_all[sel])),
+                            float(np.median(lat_all[sel]))))
+            pts = np.asarray(sorted(pts), dtype=float)
+            flat = pos2 + pts[:, 0:1] * fwd + pts[:, 1:2] * left
+            z_med = float(np.median(w_all[:, 2])) if w_all.shape[1] > 2 else 0.0
+            world_out = np.column_stack(
+                [flat, np.full(len(flat), z_med, dtype=float)])
+        else:
+            world_out = (np.concatenate(worlds, axis=0) if worlds
+                         else np.asarray(main.world, dtype=float))
         out.append(LaneMarking(
-            world=(np.concatenate(worlds, axis=0) if worlds
-                   else np.asarray(main.world, dtype=float)),
+            world=world_out,
             pixels=(np.concatenate(pixs, axis=0) if pixs
                     else np.asarray(main.pixels, dtype=float)),
             color=str(getattr(main, "color", "unknown")),

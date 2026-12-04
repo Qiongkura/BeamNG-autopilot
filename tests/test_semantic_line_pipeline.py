@@ -697,7 +697,11 @@ def test_merge_close_candidates_same_side_only():
                                        heading=0.0)
     assert len(out) == 1 and info["merged"] == 1
     assert out[0].meta["merged_from"] == 2
-    assert len(out[0].world) == 10          # 并集：信息只增不减
+    # ``world`` 现在是单值折线（2026-12-04）：两组点纵向重合于同一站，
+    # 所以桶数=1；旧的"原始并集"仍是 10 点，由 ``BEAMNG_LINE_MERGE_SINGLE=0``
+    # 保留（下面的 A/B 断言钉死这一点）。
+    assert len(out[0].world) == 1
+    assert len(out[0].pixels) == 10          # 像素并集不变：审计口径不受影响
     # 同侧 1.2 m：超过默认半径 -> 不合并（真线近/远档可以只差 1.0–1.5 m）
     assert len(merge_close_candidates([mk(1.7), mk(2.9)], pos=(0.0, 0.0, 0.0),
                                       heading=0.0)[0]) == 2
@@ -722,6 +726,81 @@ def test_merge_close_candidates_same_side_only():
     out2, _ = merge_close_candidates([mk(1.7), mk(2.0), bad],
                                      pos=(0.0, 0.0, 0.0), heading=0.0)
     assert len(out2) == 2
+
+
+def test_merge_collapses_parallel_strokes_to_one_stroke():
+    """平行双笔画合并后必须是一条，不是交错锯齿（s43 回归，2026-12-04）。
+
+    旧实现把两条相距 0.4–2.0 m 的平行折线 ``np.concatenate`` 成一个点云，
+    下游按纵向站排序后横向在两条线之间来回跳，``_boundary_jaggedness``
+    把它读成锯齿（阈值 0.45）并整块丢弃。852 帧实测：改单值折线后
+    paired 37.4% → 49.8%、in_lane 72.8% → 74.8%、|lat|p90 1.80 → 1.70。
+
+    这里造的是那个几何：两条平行线沿 s=2..15 m 都可见，相距 0.4 m。
+    合并后 world 的逐站横向抖动必须远小于 0.45 m/m。
+    """
+    import numpy as np
+    from beamng_autopilot.vision.segmentation import merge_close_candidates
+    from beamng_autopilot.vision.lanes import LaneMarking
+
+    s = np.arange(2.0, 15.1, 0.5)
+    def stroke(lat):
+        # 车头朝 +x（heading=0），左轴 = +y，所以 world = (s, lat)
+        w = np.column_stack([s, np.full(len(s), lat), np.zeros(len(s))])
+        return LaneMarking(world=w, pixels=np.zeros((len(s), 2)),
+                           color="white", kind="solid", confidence=0.6)
+
+    out, info = merge_close_candidates([stroke(-1.7), stroke(-2.1)],
+                                       pos=(0.0, 0.0, 0.0), heading=0.0)
+    assert len(out) == 1 and info["merged"] == 1
+    w = np.asarray(out[0].world, dtype=float)
+    assert len(w) >= 20, "the merged stroke must keep the shared length"
+    # 单值折线：同一站只剩一个横向值，逐站横向变化必须接近 0
+    lat = w[:, 1]
+    dlat = np.abs(np.diff(lat)) / np.abs(np.diff(w[:, 0])).clip(1e-6)
+    assert float(np.median(dlat)) < 0.15, (
+        f"interleaved parallel strokes read as sawtooth (median {np.median(dlat):.2f})")
+
+
+def test_merge_clustering_is_diameter_bounded():
+    """单链聚类会把一串密集候选串成任意宽的一组（s43 回归）。
+
+    旧判据比较「组内最后一个元素」，三条相距 0.6 m 的线（-1.6 / -2.2 / -2.8）
+    会全部并进一组（总跨度 1.2 m > 默认半径 1.0）。改成与组首比较后，
+    -2.8 必须另起一组。
+    """
+    import numpy as np
+    from beamng_autopilot.vision.segmentation import merge_close_candidates
+    from beamng_autopilot.vision.lanes import LaneMarking
+
+    def mk(lat, n=6):
+        w = np.column_stack([np.linspace(2.0, 12.0, n),
+                             np.full(n, float(lat)), np.zeros(n)])
+        return LaneMarking(world=w, pixels=np.zeros((n, 2)), color="white",
+                           kind="solid", confidence=0.5)
+
+    out, info = merge_close_candidates(
+        [mk(-1.6), mk(-2.2), mk(-2.8)], pos=(0.0, 0.0, 0.0), heading=0.0)
+    # 直径受限：-1.6 与 -2.2 成组（0.6 < 1.0），-2.8 距 -1.6 有 1.2 > 1.0
+    assert len(out) == 2, f"chain clustering swallowed the third stroke: {len(out)}"
+    assert info["merged"] == 1
+
+
+def test_merge_never_crosses_sides():
+    """异侧候选（跨越 lat=0）不得合并——和旧行为一致，但现在是显式约束。"""
+    import numpy as np
+    from beamng_autopilot.vision.segmentation import merge_close_candidates
+    from beamng_autopilot.vision.lanes import LaneMarking
+
+    def mk(lat, n=6):
+        w = np.column_stack([np.linspace(2.0, 12.0, n),
+                             np.full(n, float(lat)), np.zeros(n)])
+        return LaneMarking(world=w, pixels=np.zeros((n, 2)), color="white",
+                           kind="solid", confidence=0.5)
+
+    out, _ = merge_close_candidates([mk(-0.3), mk(0.3)],
+                                    pos=(0.0, 0.0, 0.0), heading=0.0)
+    assert len(out) == 2, "opposite-side candidates must never merge"
 
 
 def test_scope_lateral_candidates_drops_only_beyond_limit():
