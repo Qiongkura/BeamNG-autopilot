@@ -746,7 +746,7 @@ def gate_line_candidates(markings, line_mask, road_mask,
     road_judge = road
     if road is not None and _onroad_mode != "raw":
         try:
-            _rf = fill_interior_holes(road).astype(np.uint8)
+            _rf = fill_interior_holes(road, seal_bottom=True).astype(np.uint8)
             _rf = cv2.dilate(_rf, cv2.getStructuringElement(
                 cv2.MORPH_RECT, (7, 7))).astype(bool)
             # 补洞后仍几乎没有路面证据时不判（未知≠不合格），与原
