@@ -908,6 +908,10 @@ class FSDStack:
         # ``two_sided`` frames update it, it never reads a map, and it
         # resets to the default after a teleport.
         self._observed_lane_width_m = float(LANE_WIDTH_DEFAULT_M)
+        # Cross-frame memory for the single-edge mirror fallback: which side
+        # it mirrored last time.  Sticky only as a PREFERENCE - see
+        # ``pair_lane_markings``' ``memory`` note.
+        self._pair_memory: dict = {}
         # Cross-tick stability of the accepted reference (P1-2): side +
         # near-field centre must agree for NEED_TICKS before the reference
         # earns full steering authority; unpaired reads never do.
@@ -2766,11 +2770,29 @@ class FSDStack:
             if not markings:
                 debug["mode"] = "no_markings"
                 return None
+            # ``memory`` keeps the single-edge mirror on the side it used
+            # last frame.  Stateless, the fallback re-ranks right-then-left
+            # every frame and the reference hops ~a lane width whenever the
+            # right edge dips out for one observation (live s42 r3: five
+            # left<->right mirror switches inside a few frames).
+            #
+            # ``getattr`` with a LOCAL fallback, deliberately not
+            # ``self._pair_memory = {}``: a stack built by tests with
+            # ``__new__`` (or any future caller that never ran ``__init__``)
+            # must still pair.  Assigning here did raise, the exception was
+            # swallowed by the caller's broad ``except``, and the whole tick
+            # fell back to the MAP reference - exactly the failure AGENTS.md
+            # forbids.  A missing cache is never a reason to drive off a map
+            # line.
+            memory = getattr(self, "_pair_memory", None)
+            if not isinstance(memory, dict):
+                memory = {}
             frame = pair_lane_markings(
                 markings, pos, heading, debug=debug,
                 lane_width=float(getattr(
                     self, "_observed_lane_width_m", LANE_WIDTH_DEFAULT_M)),
-                research=getattr(self, "pairing_research", None))
+                research=getattr(self, "pairing_research", None),
+                memory=memory)
             # Only a TWO-SIDED measurement may teach the width.  A
             # centre-line read sets ``paired=True`` too (its own-lane
             # geometry is trustworthy) while its far edge is a
@@ -2834,6 +2856,9 @@ class FSDStack:
         # The learned lane width belongs to the old road; a new teleport
         # starts from the default again.
         self._observed_lane_width_m = float(LANE_WIDTH_DEFAULT_M)
+        # ...and so does the mirror-side preference, which was chosen for a
+        # different stretch of road.
+        self._pair_memory = {}
         # Drop any in-flight/received async head output: a result computed
         # from a pre-teleport frame must never be adopted at the new pose.
         for _r in getattr(self, "_head_workers", {}).values():
@@ -2903,19 +2928,28 @@ def semantic_to_meta(head_outputs: dict) -> dict:
             meta["line_evidence_events"] = ev.get("source_events")
         # Mask->marking extractor diagnostics: which connected components
         # were dropped and on which side, BEFORE pairing ever sees them.
-        # ``_mask_to_markings`` has always written this (``vision/lanes.py``:
-        # ``components`` / ``drops`` as ``"<L|R>:<reason>"`` / ``kept`` /
-        # ``kinds``), but it never reached telemetry, so "the right edge is
-        # missing" could not be split into "the extractor lost it" vs "the
-        # pairer refused it" - s39 r1 lost 38 candidates pre-pairing with
-        # only 11 pair-level rejects, and this key is the only measurement
-        # that says which stage did it.
+        # ``_mask_to_markings`` has always been ABLE to write this
+        # (``vision/lanes.py``: ``components`` / ``drops`` as
+        # ``"<L|R>:<reason>"`` / ``kept`` / ``kinds``) but ``detect_lines``
+        # never passed the dict, so the keys arrived empty - s40 r1
+        # measured every ``line_cand_*`` field as ``None``.  The white and
+        # yellow passes are now recorded separately because the extractor
+        # RESETS its counters at entry: sharing one dict would make the
+        # second pass erase the first, and the white losses are exactly the
+        # right-edge losses being investigated.
         lc = sem.meta.get("line_candidates")
         if isinstance(lc, dict):
-            meta["line_cand_components"] = lc.get("components")
-            meta["line_cand_drops"] = lc.get("drops")
-            meta["line_cand_kept"] = lc.get("kept")
-            meta["line_cand_kinds"] = lc.get("kinds")
+            for _src in ("white_extract", "yellow_extract"):
+                _sub = lc.get(_src)
+                if not isinstance(_sub, dict):
+                    continue
+                _tag = _src.split("_")[0]
+                meta[f"line_cand_{_tag}_components"] = _sub.get("components")
+                meta[f"line_cand_{_tag}_drops"] = _sub.get("drops")
+                meta[f"line_cand_{_tag}_kept"] = _sub.get("kept")
+                meta[f"line_cand_{_tag}_kinds"] = _sub.get("kinds")
+            # Pairing-stage refusals, for the "extractor vs pairer" split.
+            meta["line_cand_gate"] = lc.get("line_candidate_gate")
     tr = head_outputs.get("traffic")
     if tr is not None:
         meta["signal_state"] = tr.meta.get("signal_state")

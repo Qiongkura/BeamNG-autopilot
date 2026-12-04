@@ -990,30 +990,129 @@ def test_ref_support_digest_skips_boundaries_that_do_not_exist():
 
 
 def test_semantic_to_meta_carries_the_extractor_drop_counts():
-    """掩码→标线提取器的丢弃统计必须进遥测。
+    """掩码→标线提取器的丢弃统计必须进遥测，且白/黄分开。
 
-    ``_mask_to_markings`` 一直写 ``line_candidates``（``components`` /
-    ``drops`` 以 ``"<L|R>:<reason>"`` 为键 / ``kept`` / ``kinds``），但它从
-    来没进过逐帧遥测，于是"右边线不见了"无法区分是**提取阶段丢了**还是
-    **配对阶段拒了**——s39 r1 配对前丢了 38 个候选、配对层只拒了 11 条，
-    而日志里查不到这 38 个是在哪一步没的。
+    ``_mask_to_markings`` 一直写 ``components`` / ``drops``（以
+    ``"<L|R>:<reason>"`` 为键）/ ``kept`` / ``kinds``，但 ``detect_lines``
+    从没把 debug dict 传进去，于是这些键**一直是空**——s40 r1 实测每个
+    ``line_cand_*`` 字段都是 ``None``。"右边线不见了"因此无法区分是**提取
+    阶段丢了**还是**配对阶段拒了**。
+
+    白、黄两臂必须分开记：``_mask_to_markings`` 在入口把计数器清零，共用
+    一个 dict 会让黄色臂把白色臂的丢弃数擦掉——而被擦掉的白色丢弃数正是
+    要查的那一份。
     """
     head = type("O", (), {"meta": {
         "markings": [],
-        "line_candidates": {"components": 9, "drops": {"R:jagged": 3},
-                            "kept": 6, "kinds": {"solid": 4}},
+        "line_candidates": {
+            "white_extract": {"components": 9,
+                              "drops": {"R:jagged": 3},
+                              "kept": 6, "kinds": {"solid": 4}},
+            "yellow_extract": {"components": 2,
+                               "drops": {"L:side": 1},
+                               "kept": 1, "kinds": {"solid": 1}},
+            "line_candidate_gate": {"gate": True, "kept": 5,
+                                    "dropped": {"blob": 1}},
+        },
     }})()
     out = semantic_to_meta({"semantic": head})
-    assert out["line_cand_components"] == 9
-    assert out["line_cand_drops"] == {"R:jagged": 3}
-    assert out["line_cand_kept"] == 6
-    assert out["line_cand_kinds"] == {"solid": 4}
+    assert out["line_cand_white_components"] == 9
+    assert out["line_cand_white_drops"] == {"R:jagged": 3}
+    assert out["line_cand_white_kept"] == 6
+    assert out["line_cand_yellow_drops"] == {"L:side": 1}
+    assert out["line_cand_gate"]["dropped"] == {"blob": 1}
+
+
+def test_detect_lines_records_the_white_extraction_separately():
+    """``detect_lines`` 必须把**分开的** debug dict 传给白色臂。
+
+    缺陷在**调用点**，不在被调用的函数：``_mask_to_markings`` 入口清零
+    计数器，所以 ``detect_lines`` 传同一个 dict 给白、黄两臂时，黄色会把
+    白色的丢弃数擦掉。只测辅助函数抓不到这个（变异验证过：把两处改成
+    共用一个 dict，断言辅助函数的测试仍然全绿）。所以这里从真正的入口
+    跑一遍，断言白色那份在函数返回后依然存在且是独立对象。
+    """
+    import numpy as np
+
+    from beamng_autopilot.vision.segmentation import Segmenter
+
+    class _Cam:
+        cx = 100.0
+        cy = 100.0
+
+        def project(self, pts, pos, heading):
+            n = len(pts)
+            return np.zeros(n), np.zeros(n), np.ones(n, bool)
+
+    seg = Segmenter.__new__(Segmenter)
+    seg._prev_line = None
+    # BOTH arms must be live, otherwise the shared-dict mutation is
+    # invisible: if the yellow arm never runs, nothing can erase the white
+    # stats.  So paint one white pixel (bright, unsaturated -> white arm)
+    # and one yellow pixel (H=22, S=255, V=255 -> cv_yellow, yellow arm).
+    frame = np.zeros((20, 20, 3), np.uint8)
+    frame[8, 8] = (255, 255, 255)          # white paint
+    frame[12, 12] = (255, 255, 0)          # yellow paint (RGB)
+    line_mask = np.zeros((20, 20), bool)
+    line_mask[10, 10] = True               # keep the white arm's mask alive
+    debug: dict = {}
+    seg.detect_lines(
+        frame, _Cam(), np.array([0.0, 0.0, 0.0]), 0.0,
+        line_mask=line_mask,
+        road_mask=np.ones((20, 20), bool),
+        debug=debug)
+    wsub = debug.get("white_extract")
+    assert isinstance(wsub, dict), debug.keys()
+    for key in ("components", "kept", "drops", "kinds"):
+        assert key in wsub, f"白色臂的 {key} 没写进自己的 dict"
 
 
 def test_semantic_to_meta_omits_extractor_keys_when_absent():
     """没跑提取器时不要发布这些键：缺测 ≠ 0 个丢弃。"""
     head = type("O", (), {"meta": {"markings": []}})()
     out = semantic_to_meta({"semantic": head})
-    for key in ("line_cand_components", "line_cand_drops", "line_cand_kept",
-                "line_cand_kinds"):
+    for key in ("line_cand_white_drops", "line_cand_yellow_drops",
+                "line_cand_white_components", "line_cand_yellow_components",
+                "line_cand_gate"):
         assert key not in out, key
+
+
+def test_detect_lines_keeps_white_stats_when_the_yellow_arm_also_runs():
+    """两臂都跑时，白色那份统计不能被黄色臂清零（共用 dict 的真实后果）。
+
+    这是上一条的加强版：上一条只能证明白色臂**跑了**，不能证明它的统计
+    在黄色臂之后**还在**。``_mask_to_markings`` 入口清零计数器，所以
+    ``_ydbg = _wdbg`` 这种写法会让白色丢弃数消失——而它正是"右边界为什么
+    不见"要查的那一份。变异验证：改成共用 dict，本测试红。
+    """
+    import numpy as np
+
+    from beamng_autopilot.vision.segmentation import Segmenter
+
+    class _Cam:
+        cx = 100.0
+        cy = 100.0
+
+        def project(self, pts, pos, heading):
+            n = len(pts)
+            return np.zeros(n), np.zeros(n), np.ones(n, bool)
+
+    seg = Segmenter.__new__(Segmenter)
+    seg._prev_line = None
+    frame = np.zeros((24, 24, 3), np.uint8)
+    # 白色臂：多个亮而不饱和的像素 -> 一个真实连通域
+    frame[4:9, 4:9] = (255, 255, 255)
+    # 黄色臂：H≈22 的黄色块 -> cv_yellow 非空
+    frame[16:21, 16:21] = (255, 200, 0)
+    line_mask = np.zeros((24, 24), bool)
+    line_mask[6, 6] = True
+    debug: dict = {}
+    seg.detect_lines(
+        frame, _Cam(), np.array([0.0, 0.0, 0.0]), 0.0,
+        line_mask=line_mask, road_mask=np.ones((24, 24), bool), debug=debug)
+    wsub = debug["white_extract"]
+    ysub = debug.get("yellow_extract")
+    assert ysub is not None, "黄色臂没跑，这条测试就没意义"
+    assert wsub is not ysub, "白黄两臂共用了同一个 debug dict"
+    # 白色臂确实处理过连通域（不是被清空的空壳）
+    assert wsub["components"] >= 1, wsub

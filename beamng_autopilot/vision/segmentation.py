@@ -792,6 +792,54 @@ def gate_line_candidates(markings, line_mask, road_mask,
     return kept, dropped, bool(gate_on)
 
 
+def _yellow_arm_candidates(cv_yellow, line, road_mask, cam_model, pos,
+                           heading, ground_z, rotation, yellow_mode: str,
+                           debug: dict) -> list:
+    """经典黄色臂：掩码 -> 候选，只保留"像漆线且压在路上"的那些。
+
+    Yellow-paint candidates must be PAINT: linearly elongated, and lying ON
+    the published road mask.  Live east_coast 2026-09-19: the classic
+    yellow detector lit up on yellow-green dirt/grass (round blobs, off the
+    pavement), a false blob became the "centre line" and the centre-line
+    policy walked the car off the road.
+
+    ``debug`` 必须是这次黄色提取**独占**的 dict：``_mask_to_markings``
+    在入口会把 ``components`` / ``drops`` 清零，与白色臂共用会互相擦掉，
+    而被擦掉的白色丢弃数正是"右边界为什么不见"要查的那一份。
+    """
+    from beamng_autopilot.vision.lanes import _mask_to_markings
+
+    kept: list = []
+    for _ymk in _mask_to_markings(
+            cv_yellow.astype(np.uint8) * 255, "yellow",
+            cam_model, pos, heading, ground_z=ground_z,
+            rotation=rotation, debug=debug):
+        _pix = np.asarray(getattr(_ymk, "pixels", None), dtype=float)
+        if _pix.ndim != 2 or len(_pix) < 6:
+            continue
+        _bw = _pix.max(axis=0) - _pix.min(axis=0)
+        _long = max(float(_bw[0]), float(_bw[1]))
+        _short = max(1.0, min(float(_bw[0]), float(_bw[1])))
+        if _long / _short < 2.5:
+            continue                     # a blob, not a line
+        if road_mask is not None:
+            _rh, _rw = road_mask.shape[:2]
+            _yy = np.clip(_pix[:, 1].astype(int), 0, _rh - 1)
+            _xx = np.clip(_pix[:, 0].astype(int), 0, _rw - 1)
+            if float(np.count_nonzero(
+                    road_mask[_yy, _xx])) / len(_pix) < 0.5:
+                continue                 # off the pavement
+        if yellow_mode == "corroborated":
+            _lm = np.asarray(line, dtype=bool)
+            _lh, _lw = _lm.shape[:2]
+            _vy = np.clip(_pix[:, 1].astype(int), 0, _lh - 1)
+            _ux = np.clip(_pix[:, 0].astype(int), 0, _lw - 1)
+            if np.count_nonzero(_lm[_vy, _ux]) == 0:
+                continue                 # 学习掩码完全没覆盖 -> 不可信
+        kept.append(_ymk)
+    return kept
+
+
 class Segmenter:
     """UNet segmentation over an RGB frame, with mask post-processing."""
 
@@ -1389,9 +1437,19 @@ class Segmenter:
         out: list = []
         white_mask = (line | cv_white).astype(np.uint8) * 255
         if white_mask.any():
+            # Hold the extractor stats in their OWN sub-dict keyed by colour.
+            # ``_mask_to_markings`` RESETS ``debug["components"]`` /
+            # ``debug["drops"]`` at entry, so handing the same dict to both
+            # the white and the yellow pass makes the second erase the
+            # first - the white losses - which are exactly the right-edge
+            # losses being investigated, would vanish.
+            _wdbg: dict = {}
             _white = _mask_to_markings(
                 white_mask, "white", cam_model, pos, heading,
-                ground_z=ground_z, rotation=rotation, component_roi=True)
+                ground_z=ground_z, rotation=rotation, component_roi=True,
+                debug=_wdbg)
+            if debug is not None:
+                debug["white_extract"] = _wdbg
             _kept, _dropped, _gate_on = gate_line_candidates(
                 _white, line, road_mask)
             out.extend(_kept)
@@ -1447,40 +1505,12 @@ class Segmenter:
                 _m, _info = merge_close_candidates(
                     out, pos=pos, heading=heading, debug=debug)
                 return _m
-            for _ymk in _mask_to_markings(
-                    cv_yellow.astype(np.uint8) * 255, "yellow",
-                    cam_model, pos, heading, ground_z=ground_z,
-                    rotation=rotation):
-                # Yellow-paint candidates must be PAINT: linearly
-                # elongated, and lying ON the published road mask.  Live
-                # east_coast 2026-09-19: the classic yellow detector lit
-                # up on yellow-green dirt/grass (round blobs, off the
-                # pavement), a false blob became the "centre line" and
-                # the centre-line policy walked the car off the road.
-                _pix = np.asarray(getattr(_ymk, "pixels", None),
-                                  dtype=float)
-                if _pix.ndim != 2 or len(_pix) < 6:
-                    continue
-                _bw = _pix.max(axis=0) - _pix.min(axis=0)
-                _long = max(float(_bw[0]), float(_bw[1]))
-                _short = max(1.0, min(float(_bw[0]), float(_bw[1])))
-                if _long / _short < 2.5:
-                    continue                     # a blob, not a line
-                if road_mask is not None:
-                    _rh, _rw = road_mask.shape[:2]
-                    _yy = np.clip(_pix[:, 1].astype(int), 0, _rh - 1)
-                    _xx = np.clip(_pix[:, 0].astype(int), 0, _rw - 1)
-                    if float(np.count_nonzero(
-                            road_mask[_yy, _xx])) / len(_pix) < 0.5:
-                        continue                 # off the pavement
-                if _yellow_mode == "corroborated":
-                    _lm = np.asarray(line, dtype=bool)
-                    _lh, _lw = _lm.shape[:2]
-                    _vy = np.clip(_pix[:, 1].astype(int), 0, _lh - 1)
-                    _ux = np.clip(_pix[:, 0].astype(int), 0, _lw - 1)
-                    if np.count_nonzero(_lm[_vy, _ux]) == 0:
-                        continue                 # 学习掩码完全没覆盖 -> 不可信
-                out.append(_ymk)
+            _ydbg: dict = {}
+            out.extend(_yellow_arm_candidates(
+                cv_yellow, line, road_mask, cam_model, pos, heading,
+                ground_z, rotation, _yellow_mode, _ydbg))
+            if debug is not None:
+                debug["yellow_extract"] = _ydbg
         # 候选提取的最后一步：同侧近邻合并（参考无关，见
         # ``merge_close_candidates`` 的实测依据）
         _merged, _info = merge_close_candidates(

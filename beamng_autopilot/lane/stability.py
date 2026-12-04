@@ -39,6 +39,9 @@ NEAR_WINDOW_M = 15.0
 # |lat| below this counts as "the reference runs through the car", which is
 # the normal state when the car is centred on it - not a side.
 SIDE_DEAD_BAND_M = 0.3
+# Hysteresis for the FLIP counter: a side is only ESTABLISHED once |lat| is
+# at least this far off the car's axis.  See ``confirm_m``.
+SIDE_CONFIRM_M = 0.8
 # Allowed tick-to-tick change of the near-field centre.
 CENTRE_BAND_M = 0.5
 # Consecutive agreeing ticks required for full authority.
@@ -113,12 +116,68 @@ class ReferenceStabilityTracker:
     lat_m: float | None = None
     ticks: int = 0
     flips: int = 0
+    # Last side the reference was ESTABLISHED on, i.e. not ``center``.
+    # ``center`` is the dead band around the car's own axis: a boundary at
+    # +1.8 m that noise nudges to +0.2 and back has not moved to the other
+    # side of the car, but counting ``left->center->left`` as two flips
+    # says it did.  Keeping the last real side makes ``flip`` mean the one
+    # thing the docstring promises.
+    est_side: str = SIDE_UNKNOWN
+    # |lat| has to reach this to ESTABLISH a side for the flip counter.
+    # Measured across every stored run, the reference beside the car sits
+    # at |lat| median 0.24-0.36 m on the frames the old counter called
+    # flips, the largest flip was 1.56 m, and not one was anywhere near
+    # the ~2.5 m (half a 5 m lane) a real crossing needs.  A counter that
+    # fires while the car simply tracks its own centreline is measuring
+    # its own dead-band edge, not a jump.  ``SIDE_DEAD_BAND_M`` (0.3) is
+    # narrower than that measurement noise, so the confirmation band is
+    # wider than the classification band on purpose.
+    confirm_m: float = SIDE_CONFIRM_M
     history: list = field(default_factory=list)
 
     def reset(self) -> None:
         self.side = SIDE_UNKNOWN
         self.lat_m = None
         self.ticks = 0
+
+    def _advance(self, latent: float) -> bool:
+        """Fold this tick into the streak; return whether it was a flip.
+
+        ``flip`` = the reference crossed to the other side of the car, i.e.
+        it is now established on the opposite side from the one it was last
+        established on.  ``center`` is not a side and neither counts as a
+        flip nor erases the memory of the last real one, so a boundary that
+        grazes the car's axis and returns is not two jumps.
+
+        The near-field lat moving more than ``band_m`` on the SAME side is
+        not a flip either (measured: 13 of 57 recorded flips were exactly
+        that).  ``near_reference_lat`` is a car-frame mean whose sample set
+        changes as the car advances, so it drifts while the reference is
+        perfectly steady.  A band excursion still breaks the STREAK - it is
+        not evidence of a stable reference - it just is not a jump.
+        """
+        side = reference_side(latent)
+        within_band = (self.lat_m is not None
+                       and abs(float(latent) - float(self.lat_m))
+                       <= float(self.band_m))
+        flipped = False
+        # Only a read clearly off the car's axis may establish a side.  A
+        # reference dithering around +/-SIDE_DEAD_BAND_M keeps whatever
+        # side it last held rather than being re-classified every tick.
+        if abs(float(latent)) >= float(self.confirm_m):
+            new_side = SIDE_LEFT if latent > 0 else SIDE_RIGHT
+            if self.est_side not in (SIDE_UNKNOWN, new_side):
+                flipped = True
+                self.flips += 1
+            self.est_side = new_side
+        side_changed = (self.side != side
+                        and self.side not in (SIDE_UNKNOWN,)
+                        and side not in (SIDE_UNKNOWN,))
+        continuous = bool(not flipped and not side_changed and within_band)
+        self.ticks = (self.ticks + 1) if continuous else 1
+        self.side = side
+        self.lat_m = float(latent)
+        return flipped
 
     def update(self, *, ref, pos, heading: float, paired: bool,
                fresh: bool) -> ReferenceStability:
@@ -129,11 +188,12 @@ class ReferenceStabilityTracker:
         stale path, which resets the streak (an old reference must not
         become legal just by surviving).
         """
-        lat = near_reference_lat(ref, pos, heading)
-        side = reference_side(lat)
-        out = ReferenceStability(paired=bool(paired), side=side,
-                                 lat_m=(None if lat is None else round(lat, 3)))
-        if ref is None or lat is None:
+        latent = near_reference_lat(ref, pos, heading)
+        side = reference_side(latent)
+        out = ReferenceStability(
+            paired=bool(paired), side=side,
+            lat_m=(None if latent is None else round(latent, 3)))
+        if ref is None or latent is None:
             self.reset()
             out.reason = "no measurable reference"
             out.flips_total = self.flips
@@ -143,17 +203,7 @@ class ReferenceStabilityTracker:
             out.reason = "reference is not fresh perception evidence"
             out.flips_total = self.flips
             return out
-        continuous = (
-            self.side == side and self.lat_m is not None
-            and abs(float(lat) - float(self.lat_m)) <= float(self.band_m))
-        out.flip = bool(
-            not continuous and self.side not in (SIDE_UNKNOWN,)
-            and side not in (SIDE_UNKNOWN,))
-        if out.flip:
-            self.flips += 1
-        self.ticks = (self.ticks + 1) if continuous else 1
-        self.side = side
-        self.lat_m = float(lat)
+        out.flip = self._advance(float(latent))
         out.stable_ticks = int(self.ticks)
         out.flips_total = self.flips
         if not paired:

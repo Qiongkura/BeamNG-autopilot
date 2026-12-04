@@ -1230,12 +1230,32 @@ def _best_single_boundary(cands: list[_LineCandidate],
             # A blob whose near end crosses to the other side of the car
             # (or sits in the middle) is exactly the case that mirrors to
             # a bogus centre, so reject it before it can seed the tracker.
-            if side > 0 and (float(np.median(near[:, 1])) <= 0.08
-                             or bool(np.any(near[:, 1] <= -0.2))):
-                continue
-            if side < 0 and (float(np.median(near[:, 1])) >= -0.08
-                             or bool(np.any(near[:, 1] >= 0.2))):
-                continue
+            #
+            # The crossing test is MAJORITY-based, not "any point".  The
+            # old ``np.any(near[:, 1] >= 0.2)`` killed a whole boundary for
+            # ONE noisy vertex: a minimal repro shows an 11.9 m ``thin``
+            # line whose near median is -1.28 m dropped outright when a
+            # single vertex reads +0.21 instead of +0.19 - a 0.02 m change
+            # at the same order as pixel quantisation.  Live s41 r1 lost
+            # 59 consecutive frames that way while a candidate with
+            # confidence 1.0 sat in the list (and a LiDAR-only fallback,
+            # which strict never accepts, took over).
+            #
+            # A line that GENUINELY crosses the car still fails: its near
+            # median lands on the wrong side, or more than half its
+            # near-field points do.  Per-vertex noise cannot.
+            if side > 0:
+                _nl = near[:, 1]
+                if (float(np.median(_nl)) <= 0.08
+                        or float(np.count_nonzero(_nl <= -0.2))
+                        > 0.5 * len(_nl)):
+                    continue
+            if side < 0:
+                _nl = near[:, 1]
+                if (float(np.median(_nl)) >= -0.08
+                        or float(np.count_nonzero(_nl >= 0.2))
+                        > 0.5 * len(_nl)):
+                    continue
         if side < 0 and not _yellow_right_ok(c):
             continue
         if len(near) >= 2:
@@ -1693,6 +1713,7 @@ def pair_lane_markings(
     max_stations: int = 18,
     debug: dict | None = None,
     research: "PairingResearchPolicy | None" = None,
+    memory: dict | None = None,
 ) -> LaneFrame | None:
     """Pair detected markings into a lane frame and return its centre.
 
@@ -1709,6 +1730,17 @@ def pair_lane_markings(
     stations on the inner and outer arcs, so averaging car-frame lateral
     offsets builds a centre that drifts across the road.  Road-station
     matching keeps the centre on the bend (the ego lane centre).
+
+    ``memory`` (optional, caller-owned dict) makes the mirror-side choice
+    STICKY across frames.  Without it the fallback tries the right edge
+    first every single frame, so as soon as the right line dips under the
+    candidate threshold for one observation the reference jumps to a
+    mirror of the left edge - about a lane width away - and back the next
+    frame.  Measured live (s42 r3) the two modes alternated five times
+    inside a few frames.  Keeping the previous side is only a PREFERENCE:
+    if that side has no usable candidate this frame the other one is still
+    tried, so this cannot force a mirror onto a boundary that is not
+    there.
     """
     if not markings:
         return None
@@ -1816,7 +1848,16 @@ def pair_lane_markings(
     if left_best is None and right_best is None:
         return None
 
-    for best, side in ((right_best, -1), (left_best, 1)):
+    # Right edge first by default (RHT: the painted right line is the
+    # stronger boundary), but reuse the side chosen last frame when it is
+    # still available - see the ``memory`` note in the docstring.
+    order = [(right_best, -1), (left_best, 1)]
+    held = None if memory is None else memory.get("mirror_side")
+    if held in (-1, 1) and (left_best if held > 0 else right_best) is not None:
+        order.reverse()
+        if debug is not None:
+            debug["mirror_sticky"] = int(held)
+    for best, side in order:
         if best is None:
             continue
         if _mirror_contradicts_centre(cands, lane_width, side, _cand_side(best)):
@@ -1828,6 +1869,8 @@ def pair_lane_markings(
             best, side, pos, fwd, lane_width, station_step,
             max_stations, debug)
         if frame is not None:
+            if memory is not None:
+                memory["mirror_side"] = int(side)
             return frame
     if debug is not None:
         # ``mode`` staying None here was indistinguishable from "the frame

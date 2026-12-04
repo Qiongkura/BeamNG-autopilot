@@ -1176,3 +1176,94 @@ def test_a_straddled_white_line_still_reaches_the_axis_selector():
     assert debug["paired"] is True
     assert frame is not None and frame.paired is True
     assert frame.confidence >= 0.70
+
+
+def _single_cand(lat_profile, kind="thin", color="white", span=11.9):
+    """Build the ``_LineCandidate`` the single-edge selector consumes."""
+    from beamng_autopilot.lane.pairing import _LineCandidate
+    s = np.linspace(0.5, span, len(lat_profile))
+    proj = np.column_stack([s, np.asarray(lat_profile, dtype=float)])
+    return _LineCandidate(proj=proj, span=float(span), conf=1.0, kind=kind,
+                          color=color, med_lat=float(np.median(proj[:, 1])),
+                          score=1.0)
+
+
+def test_one_noisy_vertex_does_not_discard_a_healthy_right_boundary():
+    """单个近场顶点抖动不得整条否决（s41 r1 连丢 59 帧的真因）。
+
+    实测：s41 r1 停住后视野里只有一条 conf=1.0、span≈11.9 m 的 ``thin``
+    白线，近场中位 -1.28 m。它被 ``np.any(near[:, 1] >= 0.2)`` 逐点判据
+    杀掉——一个顶点读 +0.21 就整条丢弃，而 +0.19 就通过，0.02 m 的差别在
+    像素量化噪声量级上。融合层于是只剩 LiDAR 单边（strict 永不接受），
+    连续 59 帧 ``perception-unavailable``，车停在路上不动。
+
+    判据改成"多数点越界"：真横跨车体的 blob 仍然被拒（中位落在错误一侧
+    或过半近场点越界），单个噪声顶点不再有否决权。
+    """
+    from beamng_autopilot.lane.pairing import _best_single_boundary
+
+    base = [-1.30, -1.28, -1.27, -1.26, -1.25, -1.24]
+    assert _best_single_boundary([_single_cand(base)], -1) is not None
+    for noise in (0.19, 0.21, 0.5):
+        prof = list(base)
+        prof[1] = noise
+        assert _best_single_boundary([_single_cand(prof)], -1) is not None, (
+            f"one vertex at {noise} killed the whole boundary again")
+
+
+def test_a_boundary_that_really_crosses_the_car_is_still_rejected():
+    """真横跨仍要拒：多数近场点在车的另一侧。
+
+    放宽"任何一点"不等于放弃防护——blob 横跨车体时多半数点会越界。
+    """
+    from beamng_autopilot.lane.pairing import _best_single_boundary
+
+    crossed = [0.5, 0.6, 0.7, 0.8, 0.5, 0.4]
+    assert _best_single_boundary([_single_cand(crossed)], -1) is None
+
+
+def test_the_mirror_side_sticks_instead_of_snapping_back_to_the_right():
+    """镜像侧要有跨帧记忆（s42 r3 实测互切 5 次）。
+
+    无状态时回退路径每帧都"先右后左"：右手边那条线只要有一帧掉出候选
+    门槛，参考就跳到左线的镜像上，约一个车道宽之外，下一帧再跳回来。
+    记忆只是**偏好**——上一帧那一侧这一帧没有可用候选时，另一侧仍会试。
+    """
+    mem: dict = {}
+    # frame 1: only the left edge is visible -> must establish mirror_left
+    d1: dict = {}
+    f1 = pair_lane_markings([_line(2.3)], np.zeros(3), 0.0, debug=d1,
+                            memory=mem)
+    assert f1 is not None and d1.get("mode") == "mirror_left"
+    assert mem.get("mirror_side") == 1
+
+    # frame 2: both edges available, and this combination does NOT pair
+    # (pinned by the next test) - so the fallback really runs, and without
+    # memory it takes the right edge.
+    d2: dict = {}
+    f2 = pair_lane_markings([_line(2.3), _line(-4.0)], np.zeros(3), 0.0,
+                            debug=d2, memory=mem)
+    assert f2 is not None
+    assert d2.get("mode") == "mirror_left", (
+        "左手边还看得见，就不该跳到右手边去")
+    assert d2.get("mirror_sticky") == 1
+    assert mem.get("mirror_side") == 1
+
+
+def test_without_memory_the_default_order_is_unchanged():
+    """不传 ``memory`` 的调用者行为完全不变（右侧优先）。"""
+    d: dict = {}
+    f = pair_lane_markings([_line(2.3), _line(-4.0)], np.zeros(3), 0.0,
+                           debug=d)
+    assert f is not None and d.get("mode") == "mirror_right"
+    assert "mirror_sticky" not in d
+
+
+def test_the_sticky_preference_yields_when_that_side_disappears():
+    """记忆只是偏好：那一侧这一帧没有候选，必须回退到另一侧。"""
+    mem = {"mirror_side": 1}
+    d: dict = {}
+    f = pair_lane_markings([_line(-4.0)], np.zeros(3), 0.0, debug=d,
+                           memory=mem)
+    assert f is not None and d.get("mode") == "mirror_right"
+    assert mem.get("mirror_side") == -1

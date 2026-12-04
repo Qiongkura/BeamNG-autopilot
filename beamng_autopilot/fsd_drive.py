@@ -6138,13 +6138,23 @@ class FSDriveSession:
                 "line_added_yellow_px"),
             "line_evidence_events": out.meta.get(
                 "line_evidence_events"),
-            # Mask->marking extractor losses, split by image half.  The
-            # pairer's own rejects are recorded separately, so together
-            # these say WHICH stage lost a real edge: extraction or
-            # pairing (s39 r1: 38 collected-drop vs 11 pair-reject).
-            "line_cand_components": out.meta.get("line_cand_components"),
-            "line_cand_drops": out.meta.get("line_cand_drops"),
-            "line_cand_kept": out.meta.get("line_cand_kept"),
+            # Mask->marking extractor losses, split by image half AND by
+            # source (white / yellow).  The pairer's own rejects are
+            # recorded separately, so together these say WHICH stage lost a
+            # real edge: extraction or pairing (s39 r1: 38 collect-drops vs
+            # 11 pair-rejects; s40 r1: every field None because
+            # ``detect_lines`` never passed its debug dict through).
+            "line_cand_white_drops": out.meta.get("line_cand_white_drops"),
+            "line_cand_white_components": out.meta.get(
+                "line_cand_white_components"),
+            "line_cand_white_kept": out.meta.get("line_cand_white_kept"),
+            "line_cand_yellow_drops": out.meta.get(
+                "line_cand_yellow_drops"),
+            "line_cand_yellow_components": out.meta.get(
+                "line_cand_yellow_components"),
+            "line_cand_yellow_kept": out.meta.get(
+                "line_cand_yellow_kept"),
+            "line_cand_gate": out.meta.get("line_cand_gate"),
             "lane_ref_support": out.meta.get("lane_ref_support"),
             "lane_left_support": out.meta.get("lane_left_support"),
             "lane_right_support": out.meta.get("lane_right_support"),

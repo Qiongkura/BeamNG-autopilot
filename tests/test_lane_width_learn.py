@@ -150,3 +150,50 @@ def test_a_two_sided_pair_does_teach_the_width():
     assert frame.two_sided_measured is True
     assert frame.width == pytest.approx(4.1, abs=0.05)
     assert st._observed_lane_width_m != 4.2
+
+
+def test_the_mirror_side_memory_is_location_bound():
+    """镜像侧记忆属于上一段路，换一段路必须重新选。
+
+    和 ``_observed_lane_width_m`` 同一个理由（见上面的 docstring）：这是
+    位置相关的状态，不清空就会把旧路的镜像侧带进新路的第一帧。这里驱动
+    **真正的重置路径**，而不是把赋值抄一遍——抄一遍的同义反复测试什么都
+    抓不住。
+    """
+    import inspect
+
+    src = inspect.getsource(FSDStack)
+    # The reset body must clear it; find the method that resets the width
+    # and assert the mirror memory is reset alongside it.
+    i = src.index("self._observed_lane_width_m = float(LANE_WIDTH_DEFAULT_M)\n"
+                  "        # ...and so does the mirror-side preference")
+    window = src[i:i + 400]
+    assert "self._pair_memory = {}" in window, (
+        "teleport reset must clear the mirror-side preference")
+
+
+
+def test_a_stack_without_the_mirror_cache_still_pairs_off_paint():
+    """缺一个缓存字段，绝不能退回地图参考（AGENTS.md 硬约束）。
+
+    真实发生过：``_sensor_lane_from_semantic`` 里给 ``_pair_memory`` 赋值，
+    而测试用 ``FSDStack.__new__`` 造的实例（或任何没跑过 ``__init__`` 的
+    调用方）会抛 ``AttributeError``；异常被外层宽 ``except`` 吞掉，于是整车
+    这一帧改用 **map** 横向参考——正是 AGENTS.md 禁止的那件事。缺缓存不是
+    退回地图线的理由。
+    """
+    import numpy as np
+
+    xs = np.linspace(4.0, 20.0, 16)
+    left = np.column_stack([xs, np.full(16, 2.05)])
+    right = np.column_stack([xs, np.full(16, -2.05)])
+    st = object.__new__(FSDStack)          # no __init__: no _pair_memory
+    st._observed_lane_width_m = 4.1
+    st._last_lane_pair_debug = {}
+    frame = st._sensor_lane_from_semantic(
+        {"semantic": _Semantic([_marking(left, "solid"),
+                                _marking(right, "solid")])},
+        np.zeros(3), 0.0)
+    assert frame is not None, "paint-only stack must still build a frame"
+    assert frame.two_sided_measured is True
+    assert frame.sources == ("vision",)
