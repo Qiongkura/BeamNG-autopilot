@@ -751,6 +751,44 @@ def _body_lateral_m(boundary, pos, heading,
     return val if math.isfinite(val) else None
 
 
+def _drop_height_hist(drop_stats, *, bins=(0, 4, 8, 12, 18, 24, 32, 999)) -> dict | None:
+    """Compact picture of what the line extractor threw away.
+
+    ``drop_stats`` rows are ``(side, reason, w, h, area, n_px, gt_px)``.
+    The open question (doc §8.19) is whether the ``small_h`` /``small_area``
+    gates are discarding real paint: a component that is short but has
+    annotated paint under it is a line the extractor lost.  The pair
+    ``(reason, height bucket)`` with a paint-pixel count answers that in
+    one row without shipping 4000 tuples per frame.
+
+    Returns ``{f"{reason}@{>=lo}px": [count, paint_px]}`` or ``None``.
+    """
+    if not drop_stats:
+        return None
+    out: dict = {}
+    edges = list(bins)
+    for row in drop_stats:
+        try:
+            reason = str(row[1])
+            h = int(row[3])
+            gt = int(row[6]) if len(row) > 6 else 0
+        except (TypeError, ValueError, IndexError):
+            continue
+        lo = edges[0]
+        for e in edges[1:]:
+            if h < e:
+                break
+            lo = e
+        key = f"{reason}@{lo}px"
+        cur = out.get(key)
+        if cur is None:
+            out[key] = [1, gt]
+        else:
+            cur[0] += 1
+            cur[1] += gt
+    return out or None
+
+
 def _publish_ref_support(out, lane_left, lane_right, pos, heading,
                          stack) -> None:
     """T03 证据支持度：边线 / 参考中心各自的新鲜度摘要。
@@ -2974,6 +3012,14 @@ def semantic_to_meta(head_outputs: dict) -> dict:
                 meta[f"line_cand_{_tag}_drops"] = _sub.get("drops")
                 meta[f"line_cand_{_tag}_kept"] = _sub.get("kept")
                 meta[f"line_cand_{_tag}_kinds"] = _sub.get("kinds")
+                # ``drop_stats`` holds (side, reason, w, h, area, n_px,
+                # gt_px) for up to 4000 dropped components.  Shipping that
+                # raw would bloat every telemetry row, and the question it
+                # answers is numerical: "how tall were the components that
+                # ``small_h`` threw away, and how many of those pixels were
+                # really paint".  So publish a compact summary instead.
+                meta[f"line_cand_{_tag}_drop_h_hist"] = _drop_height_hist(
+                    _sub.get("drop_stats"))
             # Pairing-stage refusals, for the "extractor vs pairer" split.
             meta["line_cand_gate"] = lc.get("line_candidate_gate")
     tr = head_outputs.get("traffic")

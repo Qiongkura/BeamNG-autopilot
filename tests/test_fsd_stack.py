@@ -1116,3 +1116,56 @@ def test_detect_lines_keeps_white_stats_when_the_yellow_arm_also_runs():
     assert wsub is not ysub, "白黄两臂共用了同一个 debug dict"
     # 白色臂确实处理过连通域（不是被清空的空壳）
     assert wsub["components"] >= 1, wsub
+
+
+class TestDropHeightHist:
+    """What the extractor threw away, in one telemetry row (doc §8.19).
+
+    The extractor drops 96% of its components on ``small_h`` / ``small_area``
+    (measured over 1147 frames: 216k and 77k).  The open question is whether
+    those were real lines.  The pair ``(reason, height bucket)`` plus a
+    paint-pixel count answers it without shipping 4000 tuples per frame.
+    """
+
+    def test_a_short_component_with_real_paint_is_visible(self):
+        from beamng_autopilot.fsd_stack import _drop_height_hist
+        # (side, reason, w, h, area, n_px, gt_px) - a 6 px tall component
+        # that still covers 40 annotated paint pixels is a line LOST.
+        hist = _drop_height_hist([("L", "small_h", 2, 6, 22, 22, 40)])
+        assert hist == {"small_h@4px": [1, 40]}
+
+    def test_heights_land_in_the_right_buckets(self):
+        from beamng_autopilot.fsd_stack import _drop_height_hist
+        rows = [
+            ("L", "small_h", 1, 0, 5, 5, 0),      # 0 -> first bucket
+            ("L", "small_h", 1, 3, 5, 5, 0),      # 3 -> 0
+            ("L", "small_h", 1, 4, 5, 5, 0),      # 4 -> 4
+            ("L", "small_h", 1, 17, 5, 5, 0),     # 17 -> 12
+            ("L", "small_h", 1, 18, 5, 5, 0),     # 18 -> 18
+            ("L", "small_h", 1, 500, 5, 5, 0),    # clamp -> 32
+        ]
+        hist = _drop_height_hist(rows)
+        assert hist == {
+            "small_h@0px": [2, 0],
+            "small_h@4px": [1, 0],
+            "small_h@12px": [1, 0],
+            "small_h@18px": [1, 0],
+            "small_h@32px": [1, 0],
+        }
+
+    def test_counts_and_paint_accumulate_per_key(self):
+        from beamng_autopilot.fsd_stack import _drop_height_hist
+        rows = [("R", "small_area", 3, 10, 20, 20, 5),
+                ("R", "small_area", 3, 11, 21, 21, 7)]
+        assert _drop_height_hist(rows) == {"small_area@8px": [2, 12]}
+
+    def test_nothing_dropped_is_none_not_an_empty_dict(self):
+        from beamng_autopilot.fsd_stack import _drop_height_hist
+        assert _drop_height_hist(None) is None
+        assert _drop_height_hist([]) is None
+
+    def test_a_malformed_row_is_skipped_not_fatal(self):
+        from beamng_autopilot.fsd_stack import _drop_height_hist
+        rows = [("L", "small_h", 1, "x", 5, 5, 0),
+                ("L", "small_h", 1, 6, 5, 5, 9)]
+        assert _drop_height_hist(rows) == {"small_h@4px": [1, 9]}

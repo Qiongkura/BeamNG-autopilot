@@ -6154,6 +6154,13 @@ class FSDriveSession:
                 "line_cand_yellow_components"),
             "line_cand_yellow_kept": out.meta.get(
                 "line_cand_yellow_kept"),
+            # What the extractor threw away, bucketed by height, with the
+            # count of pixels that sat on annotated paint.  Answers "are
+            # the small_h / small_area gates dropping real lines".
+            "line_cand_white_drop_h_hist": out.meta.get(
+                "line_cand_white_drop_h_hist"),
+            "line_cand_yellow_drop_h_hist": out.meta.get(
+                "line_cand_yellow_drop_h_hist"),
             "line_cand_gate": out.meta.get("line_cand_gate"),
             "lane_ref_support": out.meta.get("lane_ref_support"),
             "lane_left_support": out.meta.get("lane_left_support"),
