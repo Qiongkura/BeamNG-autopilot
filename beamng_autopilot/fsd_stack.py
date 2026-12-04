@@ -109,6 +109,23 @@ RANGE_REUSE_INFLATE_MAX_M = 1.5
 # ``BEAMNG_LANE_REF_SLEW=1`` enables it.
 _LANE_REF_SLEW_ENABLED = os.environ.get("BEAMNG_LANE_REF_SLEW", "0") == "1"
 
+# Cross-frame mirror-side preference (``pair_lane_markings(memory=...)``).
+# SHIPPED OFF, and the live A/B is why:
+#
+#     sticky ON   distance 35.4 / 10.8 / 74.0 m   no-drivable 62% / 85% / 48%
+#     sticky OFF  distance 73.7 / 75.3 / 70.0 m   no-drivable 31% / 12% / 41%
+#
+# Zero mirror switches looked like the fix for the s42 r3 hopping (five
+# left<->right switches in a few frames), but "it stopped switching" and
+# "it stuck to the WRONG side" are the same observation from outside.
+# Pinning the mirror to one side halves the distance and roughly doubles
+# the stop frames, so the flipping was the lesser evil.  The mechanism
+# stays behind ``BEAMNG_MIRROR_STICKY=1`` so a future attempt (one that
+# validates the held side against fresh paint instead of just remembering
+# it) can be measured against this baseline.
+_PAIR_MIRROR_STICKY = os.environ.get(
+    "BEAMNG_MIRROR_STICKY", "0").strip() == "1"
+
 
 # --- near-field drivable evidence (review handoff P1-1) -----------------
 # The front camera's nearest visible ground is ~3.5 m, so the 0-4 m band
@@ -2787,12 +2804,21 @@ class FSDStack:
             memory = getattr(self, "_pair_memory", None)
             if not isinstance(memory, dict):
                 memory = {}
+            # A/B escape hatch.  The s43 r1 sentinel (sticky ON) stopped on
+            # 46/74 frames with "no drivable path" against 5-9/71 in the
+            # s42 runs (sticky absent).  Zero mirror switches is only good
+            # news if the side it stuck to is the RIGHT one - sticking to a
+            # wrong side is worse than flipping between two usable ones.
+            if _PAIR_MIRROR_STICKY:
+                _mem = memory
+            else:
+                _mem = None
             frame = pair_lane_markings(
                 markings, pos, heading, debug=debug,
                 lane_width=float(getattr(
                     self, "_observed_lane_width_m", LANE_WIDTH_DEFAULT_M)),
                 research=getattr(self, "pairing_research", None),
-                memory=memory)
+                memory=_mem)
             # Only a TWO-SIDED measurement may teach the width.  A
             # centre-line read sets ``paired=True`` too (its own-lane
             # geometry is trustworthy) while its far edge is a

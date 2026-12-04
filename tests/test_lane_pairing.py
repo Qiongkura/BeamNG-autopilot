@@ -1267,3 +1267,19 @@ def test_the_sticky_preference_yields_when_that_side_disappears():
                            memory=mem)
     assert f is not None and d.get("mode") == "mirror_right"
     assert mem.get("mirror_side") == -1
+
+
+def test_the_mirror_sticky_default_stays_off_until_beaten_live():
+    """实车 A/B 判定：黏性默认必须关着（数据见 fsd_stack 里的注释）。
+
+        sticky ON   里程 35.4 / 10.8 / 74.0 m   no drivable 62% / 85% / 48%
+        sticky OFF  里程 73.7 / 75.3 / 70.0 m   no drivable 31% / 12% / 41%
+
+    "不再来回切"和"钉死在了错的一侧"从外面看是同一个现象。0 次切换听
+    起来是稳，实际是把参考钉偏了一个车道宽，停车帧翻倍、里程腰斩。
+    这条测试是棘轮：要改回默认开，必须带着新的实车 A/B 数据来改它。
+    """
+    from beamng_autopilot import fsd_stack
+
+    assert fsd_stack._PAIR_MIRROR_STICKY is False, (
+        "镜像黏性默认开过，实车 A/B 判定它更差；见 fsd_stack 注释")
