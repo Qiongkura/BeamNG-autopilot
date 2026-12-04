@@ -507,6 +507,31 @@ def default_model_path() -> Path | None:
     return p if p.is_file() else None
 
 
+def _single_valued_world(worlds, pos2, left, heading: float) -> np.ndarray:
+    """把若干条平行折线压成一条单值折线（同站只留一个横向值）。
+
+    为什么（2026-12-04 实测）：``np.concatenate`` 两条相距 0.4-2.0 m 的平行
+    笔画后，下游 ``_boundary_projection`` 按纵向站排序，横向在两条线之间来回
+    跳，``_boundary_jaggedness`` 把它读成锯齿（阈值 0.45）并整块丢弃。按站分
+    桶取横向中位数后，配对器看到的是一条笔画而不是锯齿。852 帧部署域：paired
+    37.4%→49.8%、in_lane 72.8%→74.8%、|lat|p90 1.80→1.70、宽度 p90 53→5.29。
+
+    ``pixels`` 不走这里——它必须保持并集，否则像素级审计看不到被合并的像素。
+    """
+    fwd = np.array([math.cos(heading), math.sin(heading)])
+    w_all = np.concatenate(worlds, axis=0)
+    rel = w_all[:, :2] - pos2
+    s_all = rel @ fwd
+    lat_all = rel @ left
+    bins = np.round(s_all / 0.5).astype(np.int64)
+    pts = [(float(np.median(s_all[bins == b])),
+            float(np.median(lat_all[bins == b]))) for b in np.unique(bins)]
+    pts = np.asarray(sorted(pts), dtype=float)
+    flat = pos2 + pts[:, 0:1] * fwd + pts[:, 1:2] * left
+    z_med = float(np.median(w_all[:, 2])) if w_all.shape[1] > 2 else 0.0
+    return np.column_stack([flat, np.full(len(flat), z_med, dtype=float)])
+
+
 def merge_close_candidates(markings, *, pos=None, heading=None,
                            max_gap_m: float = LINE_MERGE_MAX_GAP_M,
                            enable: bool | None = None,
@@ -628,26 +653,10 @@ def merge_close_candidates(markings, *, pos=None, heading=None,
         # width p90 5.53 -> 5.29 -- every dimension improves, so this is not
         # trading accuracy for coverage.  ``pixels`` stays the union: the
         # pixel-level audits must keep seeing every pixel that was merged.
-        if worlds and len(g) > 1 and _single_value:
-            fwd = np.array([math.cos(h), math.sin(h)])
-            w_all = np.concatenate(worlds, axis=0)
-            rel = w_all[:, :2] - pos2
-            s_all = rel @ fwd
-            lat_all = rel @ left
-            bins = np.round(s_all / 0.5).astype(np.int64)
-            pts = []
-            for b in np.unique(bins):
-                sel = bins == b
-                pts.append((float(np.median(s_all[sel])),
-                            float(np.median(lat_all[sel]))))
-            pts = np.asarray(sorted(pts), dtype=float)
-            flat = pos2 + pts[:, 0:1] * fwd + pts[:, 1:2] * left
-            z_med = float(np.median(w_all[:, 2])) if w_all.shape[1] > 2 else 0.0
-            world_out = np.column_stack(
-                [flat, np.full(len(flat), z_med, dtype=float)])
-        else:
-            world_out = (np.concatenate(worlds, axis=0) if worlds
-                         else np.asarray(main.world, dtype=float))
+        world_out = (_single_valued_world(worlds, pos2, left, h)
+                     if (worlds and len(g) > 1 and _single_value)
+                     else (np.concatenate(worlds, axis=0) if worlds
+                           else np.asarray(main.world, dtype=float)))
         out.append(LaneMarking(
             world=world_out,
             pixels=(np.concatenate(pixs, axis=0) if pixs
