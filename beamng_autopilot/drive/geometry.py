@@ -184,14 +184,31 @@ def _ff_window_indices(arc: np.ndarray, i0: int, near_m: float,
     return i1, int(j)
 
 
+#: Curvature below this gives no feed-forward steering.  1/60 means the path
+#: has to bend tighter than a 60 m radius before the term reacts.
+#:
+#: Why (2026-12-06, docs §8.46-§8.47): the perceived lane centre is not a
+#: smooth line.  Measured on the live runs, the direction changes by a median
+#: of 3.7 deg between neighbouring samples about 1.5 m apart, which reads as
+#: a curvature of about 1/23 m on a perfectly straight road.  The term turned
+#: that roughness into steering: on the live runs it pushed against the return
+#: to the lane centre on 69% of the frames where it was active, and in the
+#: closed-loop bench switching it off halved the swaying on a straight road.
+#: A dead band of 1/60 m keeps the term for every real bend (the bench shows
+#: no change for R = 30 / 15 / 10 m) while removing the part that came from
+#: roughness alone.
+_FF_MIN_CURVATURE = 1.0 / 60.0
+
+
 def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
                        horizon_m: float = 8.0, wheelbase: float = 2.9,
-                       ratio: float = 0.6, max_ff: float = 0.40) -> float:
+                       ratio: float = 0.6, max_ff: float = 0.40,
+                       min_curvature: float = _FF_MIN_CURVATURE) -> float:
     """Feed-forward steering from the chosen path's near-ahead curvature.
 
     The ~1.4 s control loop only reacts to the PurePursuit target at the
-    lookahead point, so at 2 m/s the car has already passed the entry of
-    a hairpin before the pursuit asks for the turn (fix37-41 runs: the
+    lookahead point, so at 2 m/s the car has already passed the entry of a
+    hairpin before the pursuit asks for the turn (fix37-41 runs: the
     first -110 -> -24 deg bend was missed every time and the car ran
     straight past the apex).  A feed-forward term from the path curvature
     2-10 m ahead starts the turn as soon as the path bends.
@@ -200,6 +217,9 @@ def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
     aligned the ego heading is with the path so a sideways rejoin is not
     fought.  ``ratio`` is the rad-per-normalized-input steering ratio used
     by the pursuit conversion below.
+
+    ``min_curvature`` is a dead band (see ``_FF_MIN_CURVATURE``); pass 0.0
+    to get the term without it.
     """
     if path is None or len(path) < 4:
         return 0.0
@@ -228,6 +248,8 @@ def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
     dth = (th2 - th1 + math.pi) % (2.0 * math.pi) - math.pi
     ds = max(1e-3, float(arc[i2] - arc[i1]))
     kappa = dth / ds
+    if abs(kappa) < float(min_curvature):
+        return 0.0
     align = float(np.clip(
         math.cos(th1 - float(heading)), 0.0, 1.0))
     ff = -kappa * wheelbase / ratio   # left curve (kappa>0) -> negative input

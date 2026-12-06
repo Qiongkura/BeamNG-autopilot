@@ -1201,3 +1201,50 @@ def test_abort_with_park_survives_a_disconnected_runtime():
     assert fsd_drive._abort_with_park(Dead(), rec, exit_code=5,
                                termination="scenario_reference_unavailable") == 5
     assert rec["exit_code"] == 5
+
+
+def _arc(radius: float, t_max: float = 1.2, n: int = 40) -> np.ndarray:
+    t = np.linspace(0.0, t_max, n)
+    return np.column_stack([radius * np.sin(t), radius - radius * np.cos(t)])
+
+
+def test_ff_ignores_a_very_gentle_bend() -> None:
+    """A bend gentler than the dead band (R = 100 m) gives no feed-forward.
+
+    The perceived lane line is rough: on the live runs its direction changes
+    by a median of 3.7 deg between samples 1.5 m apart, which reads as a
+    curvature of about 1/23 m on a straight road.  The dead band (1/60 m)
+    has to sit above that, so an R = 100 m bend - which is well within it -
+    must read as straight.
+    """
+    ff = fsd_drive._path_curvature_ff(
+        _arc(100.0), np.array([0.0, 0.0, 0.0]), 0.0)
+    assert ff == 0.0, f"R=100 m 的缓弯不应触发前馈，得到 {ff}"
+
+
+def test_ff_dead_band_is_what_suppresses_the_gentle_bend() -> None:
+    """The same gentle bend DOES bend: without the dead band the term reacts.
+
+    This pins that the zero above comes from the dead band and not from the
+    path shape or the measurement window.
+    """
+    ff = fsd_drive._path_curvature_ff(
+        _arc(100.0), np.array([0.0, 0.0, 0.0]), 0.0, min_curvature=0.0)
+    assert ff < 0.0, "不带死区的缓弯应给出左转前馈"
+
+
+@pytest.mark.parametrize("radius", (30.0, 15.0, 10.0))
+def test_ff_keeps_a_real_bend_unchanged(radius: float) -> None:
+    """The dead band must not alter the term on a real bend.
+
+    R = 30 / 15 / 10 m are all far beyond the 1/60 m band, so the value has
+    to be the same with and without it.  The hairpin case above still holds.
+    """
+    with_band = fsd_drive._path_curvature_ff(
+        _arc(radius), np.array([0.0, 0.0, 0.0]), 0.0)
+    without = fsd_drive._path_curvature_ff(
+        _arc(radius), np.array([0.0, 0.0, 0.0]), 0.0, min_curvature=0.0)
+    assert with_band == pytest.approx(without, abs=1e-12), (
+        f"半径 {radius:.0f} m 的弯道上前馈不应被死区改变："
+        f"{without} -> {with_band}")
+    assert with_band < 0.0
