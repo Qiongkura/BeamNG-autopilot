@@ -1269,6 +1269,34 @@ def test_the_sticky_preference_yields_when_that_side_disappears():
     assert mem.get("mirror_side") == -1
 
 
+def test_the_sticky_preference_keeps_the_right_side_when_both_are_visible():
+    """记忆对两侧必须对称：上一帧用的是右侧，本帧两侧都有线时仍应先试右侧。
+
+    这正是写反的逻辑唯一会出错的情况（上一帧用左侧时，「把顺序整个颠倒」
+    碰巧得到正确结果，所以原有的三条黏性测试全绿却抓不到它）：
+    原实现条件一满足就 ``order.reverse()``，上一帧为右侧时反而先试左侧，
+    只要左侧可用就把记忆改成左侧，此后再也回不到右侧。
+    """
+    mem = {"mirror_side": -1}
+    d: dict = {}
+    f = pair_lane_markings([_line(2.3), _line(-4.0)], np.zeros(3), 0.0,
+                           debug=d, memory=mem)
+    assert f is not None and d.get("mode") == "mirror_right", (
+        "上一帧用的是右侧，本帧右侧仍可见，就不该跳到左侧去")
+    assert d.get("mirror_sticky") == -1
+    assert mem.get("mirror_side") == -1
+
+
+def test_the_sticky_preference_yields_to_the_left_when_the_right_disappears():
+    """对称的另一面：上一帧用右侧、本帧只有左侧，必须回退到左侧。"""
+    mem = {"mirror_side": -1}
+    d: dict = {}
+    f = pair_lane_markings([_line(2.3)], np.zeros(3), 0.0, debug=d,
+                           memory=mem)
+    assert f is not None and d.get("mode") == "mirror_left"
+    assert mem.get("mirror_side") == 1
+
+
 def test_the_mirror_sticky_default_stays_off_until_beaten_live():
     """实车 A/B 判定：黏性默认必须关着（数据见 fsd_stack 里的注释）。
 

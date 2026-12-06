@@ -1851,10 +1851,19 @@ def pair_lane_markings(
     # Right edge first by default (RHT: the painted right line is the
     # stronger boundary), but reuse the side chosen last frame when it is
     # still available - see the ``memory`` note in the docstring.
-    order = [(right_best, -1), (left_best, 1)]
+    #
+    # The order is built from ``held`` explicitly.  The previous code kept
+    # the default order and called ``order.reverse()`` whenever the held
+    # side was available, which is only right for ``held == 1``: with
+    # ``held == -1`` (the default side) it put the LEFT edge first, so a
+    # left line that became visible took over and the memory never returned
+    # to the right.
     held = None if memory is None else memory.get("mirror_side")
+    if held == 1 and left_best is not None:
+        order = [(left_best, 1), (right_best, -1)]
+    else:
+        order = [(right_best, -1), (left_best, 1)]
     if held in (-1, 1) and (left_best if held > 0 else right_best) is not None:
-        order.reverse()
         if debug is not None:
             debug["mirror_sticky"] = int(held)
     for best, side in order:
