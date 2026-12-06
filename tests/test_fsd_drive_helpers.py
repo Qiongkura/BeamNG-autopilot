@@ -1248,3 +1248,95 @@ def test_ff_keeps_a_real_bend_unchanged(radius: float) -> None:
         f"半径 {radius:.0f} m 的弯道上前馈不应被死区改变："
         f"{without} -> {with_band}")
     assert with_band < 0.0
+
+
+def _uneven_arc(radius: float) -> np.ndarray:
+    """An arc sampled the way the live path is: a long first step, dense near
+    samples, then wider ones.  Direction and length are those of the circle."""
+    s = np.concatenate([[0.0, 4.5], 4.5 + 0.5 * np.arange(1, 5),
+                        6.5 + 1.5 * np.arange(1, 9)])
+    ang = s / radius
+    return np.column_stack([radius * np.sin(ang), radius - radius * np.cos(ang)])
+
+
+def test_ff_does_not_follow_a_kink_in_the_dense_near_samples() -> None:
+    """A direction must not be read from two samples 0.5 m apart.
+
+    Near the car the lane line is sampled 0.5 m apart.  Reading the direction
+    from the two neighbouring samples there spans about a metre, so one
+    sample's error became a direction of its own.  The direction is now read
+    over at least 2.5 m, and the kink below is averaged out.
+    """
+    s = np.concatenate([[0.0, 4.5], 4.5 + 0.5 * np.arange(1, 5),
+                        6.5 + 1.5 * np.arange(1, 9)])
+    lat = np.zeros_like(s)
+    # The window starts at sample 2 and the old direction there ran from
+    # sample 1 to sample 3, so it is sample 3 that has to be moved: moving
+    # sample 2 (the one in the middle of that span) changed nothing.
+    lat[3] = 0.23
+    path = np.column_stack([s, lat])
+    ff = fsd_drive._path_curvature_ff(
+        path, np.array([0.0, 0.0, 0.0]), 0.0)
+    assert ff == 0.0, f"近处密集采样里的一个偏移点不应触发前馈，得到 {ff}"
+
+
+def test_ff_reads_nothing_from_a_window_shorter_than_five_metres() -> None:
+    """Three to five samples are not a road shape: too short gives no term.
+
+    Dividing a small turn by two or three metres turned a small kink into a
+    full-size steering command on the live runs.
+    """
+    # ego point, a 2.0 m step, then three samples 1.0 m apart: 4 m of line
+    path = np.array([[0.0, 0.0], [2.0, 0.0], [3.0, 0.05],
+                     [4.0, 0.15], [5.0, 0.35]])
+    ff = fsd_drive._path_curvature_ff(
+        path, np.array([0.0, 0.0, 0.0]), 0.0)
+    assert ff == 0.0, f"短于 5 m 的窗口不应给出前馈，得到 {ff}"
+
+
+@pytest.mark.parametrize("radius", (30.0, 15.0, 10.0))
+def test_ff_on_a_bend_with_uneven_samples(radius: float) -> None:
+    """The curvature of a circle does not depend on how it is sampled.
+
+    The path is sampled unevenly (4.5 m first step, 0.5 m near, 1.5 m after).
+    The term has to come out close to the value for the same circle sampled
+    evenly, and a hairpin must still saturate.
+    """
+    even = fsd_drive._path_curvature_ff(
+        _arc(radius), np.array([0.0, 0.0, 0.0]), 0.0)
+    uneven = fsd_drive._path_curvature_ff(
+        _uneven_arc(radius), np.array([0.0, 0.0, 0.0]), 0.0)
+    assert uneven == pytest.approx(even, rel=0.06, abs=1e-6), (
+        f"半径 {radius:.0f} m：采样不均匀时的前馈 {uneven} 与均匀采样 {even} "
+        "相差超过 6%")
+    assert uneven < 0.0
+
+
+def test_ff_hairpin_still_saturates_on_a_full_length_path() -> None:
+    """The 5 m window floor must not switch the term off on a real hairpin."""
+    assert fsd_drive._path_curvature_ff(
+        _arc(10.0), np.array([0.0, 0.0, 0.0]), 0.0) == pytest.approx(-0.40)
+
+
+def test_ff_on_a_straight_line_with_one_sample_moved() -> None:
+    """What one moved sample on a straight line does, pinned as it is.
+
+    Samples 1.5 m apart, the window 1.5-8 m ahead (samples 1 to 7).  A
+    sample in the middle of the window does not enter at all.  A sample at
+    the very inside end of the window does enter, because the direction there
+    is read over 2.5 m and that reaches it: this is the known limit recorded
+    in the function's docstring, not something this test approves of.
+    """
+    pos = np.array([0.0, 0.0, 0.0])
+    xs = np.linspace(0.0, 30.0, 21)
+
+    def moved(idx: int, off: float) -> float:
+        ys = np.zeros_like(xs)
+        ys[idx] = off
+        return fsd_drive._path_curvature_ff(np.column_stack([xs, ys]), pos, 0.0)
+
+    for idx in (0, 2, 4, 5, 9, 12):          # before, inside and after the window
+        assert moved(idx, 0.40) == 0.0, f"第 {idx} 个点偏 0.40 m 不应触发前馈"
+    for idx in (1, 3, 6, 8):                  # the ends the widened spans reach
+        assert abs(moved(idx, 0.40)) < 0.10, (
+            f"第 {idx} 个点偏 0.40 m 的前馈 {moved(idx, 0.40)} 超出了已记录的范围")

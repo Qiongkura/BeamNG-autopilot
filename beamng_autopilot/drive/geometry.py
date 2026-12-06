@@ -188,16 +188,94 @@ def _ff_window_indices(arc: np.ndarray, i0: int, near_m: float,
 #: has to bend tighter than a 60 m radius before the term reacts.
 #:
 #: Why (2026-12-06, docs §8.46-§8.47): the perceived lane centre is not a
-#: smooth line.  Measured on the live runs, the direction changes by a median
-#: of 3.7 deg between neighbouring samples about 1.5 m apart, which reads as
-#: a curvature of about 1/23 m on a perfectly straight road.  The term turned
+#: smooth line.  Measured on the live runs, its direction changes by a median
+#: of 3.7 deg between neighbouring samples about 1.5 m apart.  The term turned
 #: that roughness into steering: on the live runs it pushed against the return
 #: to the lane centre on 69% of the frames where it was active, and in the
 #: closed-loop bench switching it off halved the swaying on a straight road.
+#:
+#: Why 1/60 is large enough.  The roughness does not step in the same
+#: direction from one sample to the next, so over the ~8 m window most of it
+#: cancels: the turn between the two window ends is a small fraction of the
+#: 3.7 deg and, divided by the window length, lands well below 1/60.  (An
+#: earlier comment divided 3.7 deg by the 1.5 m sample spacing, got "about
+#: 1/23" and called 1/60 larger than it.  Both halves were wrong: 1/60 is
+#: smaller than 1/23, and the term divides by the window length.)
+#:
 #: A dead band of 1/60 m keeps the term for every real bend (the bench shows
 #: no change for R = 30 / 15 / 10 m) while removing the part that came from
 #: roughness alone.
 _FF_MIN_CURVATURE = 1.0 / 60.0
+
+#: Shortest piece of path the term will read.  A window this short has only
+#: three to five samples, and dividing the turn by two or three metres turns
+#: a small kink into a full-size steering command.
+_FF_MIN_WINDOW_M = 5.0
+
+#: Shortest span a direction is measured over.  The lane line is sampled
+#: 0.5 m apart near the car and 1.5 m apart further on, so a direction taken
+#: from the two neighbouring samples can span well under a metre near the car
+#: (median 1.07 m, smallest 0.69 m on the live runs) and follows one kink.
+_FF_MIN_BASELINE_M = 2.5
+
+#: Shortest distance allowed between the arc positions of the two directions;
+#: the curvature is the turn between them divided by this.
+_FF_MIN_SEPARATION_M = 3.0
+
+
+def _ff_chord(p: np.ndarray, arc: np.ndarray, i: int, lo: int,
+              hi: int) -> tuple[float, float] | None:
+    """Direction of the path at sample ``i`` and the arc position it holds.
+
+    The direction is that of the chord from ``p[a]`` to ``p[b]`` with
+    ``a <= i <= b``, widened outwards from the neighbouring samples until the
+    chord is at least ``_FF_MIN_BASELINE_M`` long.  The arc position is the
+    middle of the chord: on a circle the direction of a chord is the direction
+    of the arc at its middle.  ``None`` when the chord has no length.
+    """
+    a = max(lo, i - 1)
+    b = min(hi, i + 1)
+    while float(arc[b] - arc[a]) < _FF_MIN_BASELINE_M \
+            and (a > lo or b < hi):
+        if a > lo:
+            a -= 1
+        if b < hi and float(arc[b] - arc[a]) < _FF_MIN_BASELINE_M:
+            b += 1
+    v = p[b] - p[a]
+    L = float(np.linalg.norm(v))
+    if L < 1e-9:
+        return None
+    return (math.atan2(float(v[1]), float(v[0])),
+            0.5 * float(arc[a] + arc[b]))
+
+
+def _ff_window_curvature(p: np.ndarray, arc: np.ndarray, i0: int,
+                         i1: int, i2: int, pos2: np.ndarray
+                         ) -> tuple[float, float] | None:
+    """Curvature of the path inside the window ``i1..i2`` and the direction of
+    the path at the near end of the window, or ``None``.
+
+    The direction is read at each end of the window (``_ff_chord``) and the
+    turn between the two is divided by the distance between them.  Only the
+    ends of the window enter, so a badly placed sample in the middle of it
+    cannot set the result.
+
+    The near direction must not reach back across the step from the ego
+    point to the first sample of the line, which is not road.  The ego point
+    is sample ``i0`` when the sample nearest to the car is the car itself.
+    """
+    _ego_is_p0 = float(np.linalg.norm(p[i0] - pos2)) < 1e-6
+    _lo1 = i1 if (_ego_is_p0 and i1 == i0 + 1) else max(0, i1 - 1)
+    near = _ff_chord(p, arc, i1, _lo1, len(p) - 1)
+    far = _ff_chord(p, arc, i2, i1, len(p) - 1)
+    if near is None or far is None:
+        return None
+    th1, s1 = near
+    th2, s2 = far
+    if s2 - s1 < _FF_MIN_SEPARATION_M:
+        return None
+    dth = (th2 - th1 + math.pi) % (2.0 * math.pi) - math.pi
+    return dth / float(s2 - s1), th1
 
 
 def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
@@ -220,12 +298,19 @@ def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
 
     ``min_curvature`` is a dead band (see ``_FF_MIN_CURVATURE``); pass 0.0
     to get the term without it.
+
+    How the curvature is read: see ``_ff_window_curvature``.  On a circle
+    this gives the true curvature however the samples are spaced.
+
+    Known limit: widening a span can reach one sample outside the window.  On
+    a straight line with 1.5 m spacing, one sample moved 0.4 m sideways at
+    the first sample inside either end still gives about 0.085; the samples
+    before that (docs §8.49) read 0.0.
     """
     if path is None or len(path) < 4:
         return 0.0
     p = np.asarray(path[:, :2], dtype=float)
     pos2 = np.asarray(pos[:2], dtype=float)
-    n = len(p)
     d = np.linalg.norm(p - pos2, axis=1)
     i0 = int(np.argmin(d))
     arc = np.concatenate(
@@ -233,21 +318,12 @@ def _path_curvature_ff(path, pos, heading, near_m: float = 1.5,
     i1, i2 = _ff_window_indices(arc, i0, near_m, horizon_m)
     if i1 - i0 < 0 or i2 - i1 < 2:
         return 0.0
-
-    def _tangent(i: int) -> np.ndarray:
-        a = max(0, i - 1)
-        b = min(n - 1, i + 1)
-        v = p[b] - p[a]
-        L = float(np.linalg.norm(v))
-        return (v / L) if L > 1e-9 else np.array([1.0, 0.0])
-
-    t1 = _tangent(i1)
-    t2 = _tangent(i2)
-    th1 = math.atan2(float(t1[1]), float(t1[0]))
-    th2 = math.atan2(float(t2[1]), float(t2[0]))
-    dth = (th2 - th1 + math.pi) % (2.0 * math.pi) - math.pi
-    ds = max(1e-3, float(arc[i2] - arc[i1]))
-    kappa = dth / ds
+    if float(arc[i2] - arc[i1]) < _FF_MIN_WINDOW_M:
+        return 0.0
+    read = _ff_window_curvature(p, arc, i0, i1, i2, pos2)
+    if read is None:
+        return 0.0
+    kappa, th1 = read
     if abs(kappa) < float(min_curvature):
         return 0.0
     align = float(np.clip(
