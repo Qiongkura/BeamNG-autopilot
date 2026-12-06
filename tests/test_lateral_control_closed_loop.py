@@ -186,25 +186,42 @@ def _lane_offset(car: _Car, centre_line: np.ndarray, *, closed: bool = False) ->
     return float((car.pos - proj[k]) @ left)
 
 
-#: Frame-to-frame sideways jitter of the perceived centre line.  On the live
-#: runs the reference moved 0.14 m (median) between consecutive frames
-#: (docs §8.39); with a perfectly steady line this bench shows neither the
-#: swaying nor the reversed feed-forward term, so the noise is part of the
-#: scenario, not an optional extra.
-PERCEPTION_JITTER_M = 0.14
+#: Perception noise has TWO parts, both measured on the recorded aligned runs
+#: (docs §8.46), and both are needed to reproduce what the live runs show.
+#:
+#: 1. The whole line moves sideways from one frame to the next:
+#:    median 0.137 m beside the car.
+#: 2. The line itself is not straight: the direction changes by a median of
+#:    3.70 deg between neighbouring pieces about 1.5 m apart.  Independent
+#:    per-vertex jitter of 0.06 m reproduces that (0.14 m gives 8.6 deg, more
+#:    than twice the measured value).
+#:
+#: The first version of this bench used per-vertex jitter of 0.14 m alone. That
+#: sawtooth was more than twice as rough as the real line and drove the
+#: feed-forward term, which reversed the lookahead conclusion (docs §8.46).
+LINE_SHIFT_M = 0.14
+VERTEX_JITTER_M = 0.06
 
 
 def _run(centre_line: np.ndarray, *, speed: float, k: float,
          start_offset: float, seconds: float,
          prepend_ego: bool = True, authority_limited: bool = False,
          speed_ramp_from: float | None = None, closed: bool = False,
-         jitter: float = 0.0, seed: int = 0) -> dict:
+         noise: bool = False, seed: int = 0,
+         line_shift: float | None = None,
+         vertex_jitter: float | None = None) -> dict:
     """Drive the control chain along ``centre_line`` and collect the metrics.
 
     The car starts ``start_offset`` metres to the LEFT of the centre line,
-    heading along it.  ``jitter`` adds fresh sideways noise to every sample of
-    the perceived line on each control step; the TRUE line stays exact, so
-    the offset is always measured against the real lane centre.
+    heading along it.  With ``noise`` the perceived line differs from the true
+    one by the two measured parts above (see ``LINE_SHIFT_M`` and
+    ``VERTEX_JITTER_M``), freshly drawn on every control step; the TRUE line
+    stays exact, so the offset is always measured against the real lane centre.
+    ``line_shift`` and ``vertex_jitter`` override the two amounts.
+
+    The sign of the offset: positive means the car is to the LEFT of the
+    direction of travel along the line.  On the circular bend of
+    ``_curve_centre_line`` that is the INSIDE of the bend.
     """
     # the car starts on the straight, parallel to the road
     p0 = centre_line[0]
@@ -225,9 +242,23 @@ def _run(centre_line: np.ndarray, *, speed: float, k: float,
             v = float(np.clip(speed_ramp_from + 1.5 * t, speed_ramp_from, speed))
         if step % steps_per_command == 0:
             perceived = centre_line
-            if jitter > 0.0:
-                perceived = centre_line.copy()
-                perceived[:, 1] += rng.normal(0.0, jitter, size=len(perceived))
+            if noise or line_shift or vertex_jitter:
+                # both parts act along the line's own normal, so they are the
+                # same on a straight road and on a circle
+                tangent = np.gradient(centre_line, axis=0)
+                norm = np.linalg.norm(tangent, axis=1, keepdims=True)
+                normal = np.column_stack([-tangent[:, 1], tangent[:, 0]])                     / np.maximum(norm, 1e-9)
+                move = np.zeros(len(centre_line))
+                ls = LINE_SHIFT_M if line_shift is None else line_shift
+                vj = VERTEX_JITTER_M if vertex_jitter is None else vertex_jitter
+                if noise and ls > 0.0:
+                    move += float(rng.normal(0.0, ls))
+                if noise and vj > 0.0:
+                    # independent per vertex: 0.06 m on points 1.5 m apart gives
+                    # the measured 3.7 deg between neighbouring pieces
+                    # (smoothing it over +-1 vertex drops that to 1.0 deg)
+                    move += rng.normal(0.0, vj, len(centre_line))
+                perceived = centre_line + move[:, None] * normal
             path = _lane_path(perceived, car.pos, car.heading,
                               prepend_ego=prepend_ego)
             # road bearing: direction of the centre line just ahead of the car
@@ -302,17 +333,16 @@ def test_straight_with_an_exact_line(k: float, start_offset: float) -> None:
 
 @pytest.mark.parametrize("k", K_VALUES)
 def test_straight_with_live_like_noise(k: float) -> None:
-    """Baseline for the live condition: the perceived line jitters 0.14 m.
+    """Baseline for the live condition: the perceived line moves 0.14 m per frame.
 
-    This is the case that reproduces what the live runs show - the swaying and
-    the feed-forward term pushing against the return. The numbers it prints
-    are what any change to the steering chain has to be compared with. No
-    threshold is asserted on the swing itself (see the module docstring); the
-    one guard is that the car stays inside a lane about 4.3 m wide, which
-    leaves about +-1.2 m for a 1.9 m car.
+    The whole line shifts sideways by one fresh amount on each control step.
+    The numbers it prints are what any change to the steering chain has to be
+    compared with. No threshold is asserted on the swing itself (see the
+    module docstring); the one guard is that the car stays inside a lane about
+    4.3 m wide, which leaves about +-1.2 m for a 1.9 m car.
     """
     r = _run(_straight_centre_line(), speed=5.0, k=k, start_offset=-0.9,
-             seconds=30.0, jitter=PERCEPTION_JITTER_M)
+             seconds=30.0, noise=True)
     _show("straight, live-like noise", k, r)
     assert r["max_abs_offset_m"] < 1.2, (
         "直道上参考线有波动时车偏离车道中心 %.2f m，已超出车道（K=%.2f）"
@@ -323,7 +353,7 @@ def test_straight_with_live_like_noise(k: float) -> None:
 def test_launch_with_a_speed_ramp(k: float) -> None:
     """Baseline: launch from 1 m/s ramping to 7 m/s, as the live runs do."""
     r = _run(_straight_centre_line(), speed=7.0, k=k, start_offset=-1.0,
-             seconds=25.0, speed_ramp_from=1.0, jitter=PERCEPTION_JITTER_M)
+             seconds=25.0, speed_ramp_from=1.0, noise=True)
     _show("launch ramp, live-like noise", k, r)
     assert r["max_abs_offset_m"] < 1.5
 
@@ -331,10 +361,14 @@ def test_launch_with_a_speed_ramp(k: float) -> None:
 @pytest.mark.parametrize("k", K_VALUES)
 @pytest.mark.parametrize("radius,speed", ((30.0, 6.0), (15.0, 4.0), (10.0, 3.0)))
 def test_curve_on_a_circle(radius: float, speed: float, k: float) -> None:
-    """Baseline: follow a bend. The car settles to the outside; how far is the
+    """Baseline: follow a bend. How far the car settles from the centre is the
     number to compare across changes.
 
-    The guard is loose on purpose. The unmodified chain already sits 0.7-1.9 m
+    The offset is signed: POSITIVE means the car is on the INSIDE of the bend
+    (the circle of ``_curve_centre_line`` bends to the left, and a positive
+    offset is to the left of the direction of travel).
+
+    The guard is loose on purpose. The unmodified chain already sits 0.5-1.9 m
     off the centre on these bends for the more responsive steering ratios, so
     a tight guard would fail before anything is changed. A change that makes
     this number grow is a regression even while the guard still passes.
@@ -345,7 +379,7 @@ def test_curve_on_a_circle(radius: float, speed: float, k: float) -> None:
     count as "against" on every frame.
     """
     r = _run(_curve_centre_line(radius), speed=speed, k=k, start_offset=0.0,
-             seconds=30.0, closed=True, jitter=PERCEPTION_JITTER_M)
+             seconds=30.0, closed=True, noise=True)
     _show("curve R=%.0f m at %.0f m/s" % (radius, speed), k, r,
           " mean|pursuit|=%.3f mean|ff|=%.3f"
           % (r["mean_abs_pursuit"], r["mean_abs_ff"]))
@@ -365,9 +399,9 @@ def test_effect_of_the_ego_point_at_the_path_start(k: float) -> None:
     """
     with_ego = _run(_straight_centre_line(), speed=5.0, k=k,
                     start_offset=0.9, seconds=20.0, prepend_ego=True,
-                    jitter=PERCEPTION_JITTER_M)
+                    noise=True)
     without = _run(_straight_centre_line(), speed=5.0, k=k,
                    start_offset=0.9, seconds=20.0, prepend_ego=False,
-                   jitter=PERCEPTION_JITTER_M)
+                   noise=True)
     _show("path start: ego point prepended", k, with_ego)
     _show("path start: no ego point    ", k, without)
