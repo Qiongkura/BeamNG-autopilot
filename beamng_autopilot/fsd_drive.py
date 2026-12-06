@@ -166,7 +166,25 @@ SIGNAL_RULE_POLL_S = 1.5
 # stutter).  Each tick now drives with the previous control for at most
 # ~0.5 s, so the stale-control window is the tick time itself (ticks are
 # ~0.4-0.6 s after warm-up, vs the 5-10 m stale drift of fix44-51).
-REALTIME_CTRL_HZ = 2.0
+#
+# BEAMNG_CTRL_HZ overrides the rate for an experiment run (2026-12-06,
+# docs §8.53).  It is 2.0 unless set: with the asynchronous range switch
+# on, a tick takes ~0.31 s, yet the command interval only fell from 0.53 s
+# to 0.48 s because the loop still waited for the rest of the 0.5 s
+# period.  The rate has to rise for the saved time to reach the
+# controller.  A tick that overruns its period is not cut short - the loop
+# simply does not wait - so a rate above what a tick can sustain gives no
+# further gain.  A value that is not a positive number falls back to 2.0:
+# both uses divide 1.0 by it.
+def _ctrl_rate_hz() -> float:
+    try:
+        _v = float(os.environ.get("BEAMNG_CTRL_HZ", "2.0"))
+    except (TypeError, ValueError):
+        return 2.0
+    return _v if _v > 0.0 else 2.0
+
+
+REALTIME_CTRL_HZ = _ctrl_rate_hz()
 # Control/perception decoupling (improvement plan phases A2/A4): the
 # perception + planning tick keeps its natural cadence above, while the
 # control command is re-issued at SUBSTEP_HZ in between from the last
@@ -5430,6 +5448,7 @@ class FSDriveSession:
                     "substeps_shortfall": _sub_digest["shortfall"],
                     "substeps_skip_reason": _sub_digest["skip_reason"],
                     "control_interval_s": round(_control_interval, 3),
+                    "ctrl_rate_hz": round(float(REALTIME_CTRL_HZ), 3),
                     "substep_commands": _sub_receipts, "speed_cap": [_tgt_who],
                 })
                 frames += 1

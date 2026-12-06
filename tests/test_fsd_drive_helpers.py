@@ -1340,3 +1340,55 @@ def test_ff_on_a_straight_line_with_one_sample_moved() -> None:
     for idx in (1, 3, 6, 8):                  # the ends the widened spans reach
         assert abs(moved(idx, 0.40)) < 0.10, (
             f"第 {idx} 个点偏 0.40 m 的前馈 {moved(idx, 0.40)} 超出了已记录的范围")
+
+
+def _ctrl_rate_in_subprocess(value):
+    """Read REALTIME_CTRL_HZ in a fresh process with BEAMNG_CTRL_HZ=value.
+
+    A subprocess is used because the rate is read when the module is
+    loaded; reloading fsd_drive in this process would reset its other
+    module-level settings to whatever the environment holds.
+    """
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env.pop("BEAMNG_CTRL_HZ", None)
+    if value is not None:
+        env["BEAMNG_CTRL_HZ"] = value
+    code = "import beamng_autopilot.fsd_drive as m; print(m.REALTIME_CTRL_HZ)"
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                        text=True, env=env,
+                        cwd=os.path.dirname(os.path.dirname(
+                            os.path.abspath(fsd_drive.__file__))))
+    assert out.returncode == 0, out.stderr[-300:]
+    return out.stdout.strip()
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, "2.0"),          # not set: the rate is what it always was
+    ("3.0", "3.0"),         # a faster loop for an experiment run
+    ("0", "2.0"),           # both uses divide 1.0 by the rate
+    ("-1", "2.0"),
+    ("fast", "2.0"),
+])
+def test_the_control_rate_can_be_raised_for_an_experiment(value, expected):
+    """BEAMNG_CTRL_HZ sets the loop rate; the default stays 2.0.
+
+    With the asynchronous range switch on a tick takes ~0.31 s, yet the
+    command interval only fell from 0.53 s to 0.48 s, because the loop
+    still waited for the rest of the 0.5 s period.  The rate has to rise
+    for the saved time to reach the controller.
+    """
+    assert _ctrl_rate_in_subprocess(value) == expected
+
+
+def test_the_control_rate_is_recorded_on_every_frame():
+    """The rate in force is written into the run record, so a run can be
+    read back without knowing the environment it was started with."""
+    import inspect
+
+    src = inspect.getsource(fsd_drive)
+    assert '"ctrl_rate_hz": round(float(REALTIME_CTRL_HZ), 3)' in src, (
+        "运行记录里没有写下实际生效的控制节奏")
