@@ -49,6 +49,53 @@ class TestDownsample:
         out = downsample_cloud(c, max_points=500)
         assert len(out) <= 500
 
+    @staticmethod
+    def _sort_based(points, max_points, voxel):
+        """The original selection: sort every packed key, keep the first."""
+        kx = np.floor(points[:, 0] / voxel).astype(np.int64)
+        ky = np.floor(points[:, 1] / voxel).astype(np.int64)
+        keys = (kx << 32) | (ky & 0xFFFFFFFF)
+        sampled = points[np.unique(keys, return_index=True)[1]]
+        if len(sampled) > max_points:
+            sampled = sampled[::int(np.ceil(len(sampled) / max_points))][:max_points]
+        return sampled
+
+    @pytest.mark.parametrize("voxel", [0.75, 1.0, 2.0])
+    def test_keeps_the_same_points_in_the_same_order_as_sorting(self, voxel):
+        """One point per cell: the first in cloud order, cells in key order.
+
+        The fast path collects the first point per cell on the small cell
+        grid; this pins it to the sort-based selection it replaced.
+        """
+        rng = np.random.default_rng(1)
+        # points far denser than the cells, so many share a cell
+        cloud = rng.uniform(-20.0, 20.0, size=(20000, 3))
+        out = downsample_cloud(cloud, max_points=3000, voxel=voxel)
+        ref = self._sort_based(cloud, 3000, voxel)
+        np.testing.assert_array_equal(out, ref)
+
+    def test_negative_cell_coordinates_keep_their_key_order(self):
+        """Negative cell y packs as unsigned, which the fast path must copy."""
+        rng = np.random.default_rng(2)
+        cloud = rng.uniform(-900.0, -800.0, size=(15000, 3))
+        out = downsample_cloud(cloud, max_points=3000, voxel=0.75)
+        ref = self._sort_based(cloud, 3000, 0.75)
+        np.testing.assert_array_equal(out, ref)
+
+    def test_spread_cloud_takes_the_sort_based_path(self):
+        """A cloud too spread out for the small grid falls back to sorting."""
+        rng = np.random.default_rng(3)
+        cloud = np.vstack([rng.uniform(-100.0, 100.0, (5000, 3)),
+                           rng.uniform(1e6, 1e6 + 100.0, (5000, 3))])
+        out = downsample_cloud(cloud, max_points=3000, voxel=0.75)
+        ref = self._sort_based(cloud, 3000, 0.75)
+        np.testing.assert_array_equal(out, ref)
+
+    def test_cap_still_applies_after_the_cell_pick(self):
+        rng = np.random.default_rng(4)
+        cloud = rng.uniform(0.0, 60.0, size=(20000, 3))
+        assert len(downsample_cloud(cloud, max_points=200, voxel=0.5)) == 200
+
 
 class TestLidarObstacles:
     def test_flat_ground_is_removed(self):

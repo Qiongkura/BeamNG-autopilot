@@ -527,6 +527,46 @@ LIDAR_GROUND_RING_M = 5.0        # range rings for the local ground ref
 LIDAR_Z_SPAN_M = 15.0            # drop absurd outliers before anything else
 
 
+#: Largest cell grid the small-grid path of ``_first_point_per_cell`` may
+#: build (cells, not bytes).  Beyond it the sort-based path is used instead.
+_MAX_CELL_GRID = 1 << 22
+
+
+def _first_point_per_cell(points: np.ndarray, kx: np.ndarray,
+                          ky: np.ndarray) -> np.ndarray:
+    """Index of the FIRST point (in cloud order) of every distinct cell.
+
+    Returns the indices ordered by the same packed key the sort-based path
+    uses, ``(kx << 32) | (ky & 0xFFFFFFFF)``, so both paths return the same
+    points in the same order.
+
+    ``np.unique`` on all keys sorts every one of them (14 of 21 ms on a
+    422k-point cloud) although the cells that matter are few: the cloud
+    around the ego covers about 80 x 55 cells.  On a grid that small the
+    first point of each cell is one pass over the cloud, and only the
+    kept cells are sorted.  A cloud spread so far that the grid would be
+    huge takes the sort-based path, so memory cannot grow with the spread.
+    """
+    x0, y0 = int(kx.min()), int(ky.min())
+    nx = int(kx.max()) - x0 + 1
+    ny = int(ky.max()) - y0 + 1
+    if nx <= 0 or ny <= 0 or nx * ny > _MAX_CELL_GRID:
+        keys = (kx << 32) | (ky & 0xFFFFFFFF)
+        return np.unique(keys, return_index=True)[1]
+    flat = (kx - x0) * ny + (ky - y0)
+    # Start above every cloud index: the smallest index seen in a cell is
+    # its first point.
+    first = np.full(nx * ny, len(points), dtype=np.int64)
+    np.minimum.at(first, flat, np.arange(len(points), dtype=np.int64))
+    sel = first[np.flatnonzero(first < len(points))]
+    # Order by the ORIGINAL cell indices: the sort-based path packs them as
+    # ``(kx << 32) | (ky & 0xFFFFFFFF)``, in which a negative ``ky`` becomes a
+    # large unsigned value and sorts AFTER ``ky == 0``.  Packing the shifted
+    # (non-negative) grid indices instead would reverse that order.
+    keys = (kx[sel] << 32) | (ky[sel] & 0xFFFFFFFF)
+    return sel[np.argsort(keys, kind="stable")]
+
+
 def downsample_cloud(points: np.ndarray,
                      max_points: int = LIDAR_MAX_POINTS,
                      voxel: float = LIDAR_VOXEL_M) -> np.ndarray:
@@ -536,16 +576,19 @@ def downsample_cloud(points: np.ndarray,
     the 2 m flood-fill turns roadside walls around the ego into one giant
     connected box.  A ``voxel``-meter 2D grid keeps one representative hit
     per cell, then a deterministic stride enforces the final cap.  The
-    grid keys are packed into one int64 (32 bits per axis) so the unique
-    pass stays fast on 200k+ point clouds.
+    representative is the first point of the cell in cloud order, and the
+    cells come out ordered by their packed key (32 bits per axis).
     """
     if len(points) <= max_points:
         return points
     kx = np.floor(points[:, 0] / voxel).astype(np.int64)
     ky = np.floor(points[:, 1] / voxel).astype(np.int64)
-    keys = (kx << 32) | (ky & 0xFFFFFFFF)
-    _, idx = np.unique(keys, return_index=True)
-    sampled = points[idx]
+    return _stride_cap(points[_first_point_per_cell(points, kx, ky)],
+                       max_points)
+
+
+def _stride_cap(sampled: np.ndarray, max_points: int) -> np.ndarray:
+    """Deterministic stride down to ``max_points``."""
     if len(sampled) > max_points:
         step = int(np.ceil(len(sampled) / max_points))
         sampled = sampled[::step][:max_points]
