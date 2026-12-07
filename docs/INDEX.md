@@ -502,7 +502,7 @@
 | — | 其它 | [compose/spec/yellow-semantic-head.md](compose/spec/yellow-semantic-head.md) | Yellow Paint in Semantic Head LINE Channel |  | 0 |
 | — | 其它 | [fsd_realism.md](fsd_realism.md) | FSD 底层拟真要求(FSD Realism Invariants) |  | 4 |
 | — | 其它 | [paper/README.md](paper/README.md) | T16 论文（英文版 + 中文版 + 补充材料 + 投稿源包） |  | 46 |
-| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 26 |
+| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 27 |
 | — | 其它 | [paper/paper_cq_roadnet.md](paper/paper_cq_roadnet.md) | Abstract |  | 3 |
 | — | 其它 | [paper/paper_zh.md](paper/paper_zh.md) | 摘要 |  | 5 |
 | — | 其它 | [paper/submission/README.md](paper/submission/README.md) | 投稿源包（T16） |  | 47 |
