@@ -240,11 +240,25 @@ def _oriented_dims(points: list[tuple[float, float]]) -> tuple[float, float]:
     wall look like a wide area cloud and gets it split into fragments.
     This returns (long axis, short axis) lengths instead.
     """
+    return _oriented_dims_and_axis(points)[:2]
+
+
+def _oriented_dims_and_axis(
+        points: list[tuple[float, float]]
+        ) -> tuple[float, float, np.ndarray]:
+    """``_oriented_dims`` together with the principal axis it used.
+
+    The clustering needs the same axis again right after the lengths (to
+    split a wall along it, and to publish the obstacle's orientation), and
+    used to recompute it through ``_principal_axis``.  Both build the same
+    covariance and pick the same eigenvector, so the axis returned here is
+    bit-identical to ``_principal_axis(points)``.
+    """
     if not points:
-        return 0.0, 0.0
+        return 0.0, 0.0, _principal_axis(points)
     pts = np.asarray(points, dtype=float)
     if len(pts) < 2:
-        return 0.0, 0.0
+        return 0.0, 0.0, _principal_axis(points)
     center = pts.mean(axis=0)
     cov = np.cov(pts, rowvar=False, bias=True)
     if cov.shape == (2, 2):
@@ -256,7 +270,8 @@ def _oriented_dims(points: list[tuple[float, float]]) -> tuple[float, float]:
     across = np.dot(pts - center, [-axis[1], axis[0]])
     major = float(np.max(along) - np.min(along))
     minor = float(np.max(across) - np.min(across))
-    return (major, minor) if major >= minor else (minor, major)
+    dims = (major, minor) if major >= minor else (minor, major)
+    return dims[0], dims[1], axis
 
 
 def _principal_axis(points: list[tuple[float, float]]) -> np.ndarray:
@@ -315,7 +330,7 @@ def _cluster_points(pts, cell: float = 2.0, min_size: float = 0.9,
         ys = [p[1] for p in comp]
         hw = max(min_size, (max(xs) - min(xs)) / 2.0)
         hh = max(min_size, (max(ys) - min(ys)) / 2.0)
-        major, minor = _oriented_dims(comp)
+        major, minor, axis = _oriented_dims_and_axis(comp)
         area_cloud = major > 2.0 * max_dim and minor > 2.0 * max_dim
         sparse_chain = False
         if major > max_len and minor < thin:
@@ -346,7 +361,6 @@ def _cluster_points(pts, cell: float = 2.0, min_size: float = 0.9,
             # Split it along its own principal axis into short dense
             # segments; each segment keeps the wall label while the box no
             # longer pretends a curved wall fills the whole bend.
-            axis = _principal_axis(comp)
             proj = [(float((p[0] - cx) * axis[0] + (p[1] - cy) * axis[1]),
                      (float(p[0]), float(p[1]))) for p in comp]
             proj.sort(key=lambda item: item[0])
@@ -400,7 +414,7 @@ def _cluster_points(pts, cell: float = 2.0, min_size: float = 0.9,
                         continue
         out.append(Obstacle(x=cx, y=cy, half_w=hw, half_h=hh,
                             category=category, label=label,
-                            axis=_principal_axis(comp),
+                            axis=axis,
                             half_len=max(0.0, major / 2.0),
                             half_thick=max(0.0, minor / 2.0)))
     return out

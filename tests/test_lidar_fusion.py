@@ -14,6 +14,8 @@ import pytest
 from beamng_autopilot.perception import (
     LidarClusterTracker,
     Obstacle,
+    _cluster_points,
+    _principal_axis,
     downsample_cloud,
     lidar_obstacles,
     merge_obstacles,
@@ -95,6 +97,75 @@ class TestDownsample:
         rng = np.random.default_rng(4)
         cloud = rng.uniform(0.0, 60.0, size=(20000, 3))
         assert len(downsample_cloud(cloud, max_points=200, voxel=0.5)) == 200
+
+
+class TestClusterAxis:
+    """The obstacle's orientation is the axis the lengths were measured on."""
+
+    BLOB_CENTRES = ((0.0, 0.0), (40.0, 0.0), (0.0, 40.0))
+
+    @staticmethod
+    def _blobs(seed=7):
+        rng = np.random.default_rng(seed)
+        pts = []
+        for cx, cy in ((0.0, 0.0), (40.0, 0.0), (0.0, 40.0)):
+            pts += [(float(x), float(y)) for x, y in
+                    rng.normal((cx, cy), 0.4, (25, 2))]
+        return pts
+
+    def test_axis_matches_the_principal_axis(self):
+        """One box per blob, each turned the way its points are spread.
+
+        The clustering walks the grid, so it hands its points to the axis
+        computation in another order than the cloud was built in; the
+        sum then differs in the last bit, so the directions are compared
+        as parallel (either sign) rather than bit for bit.
+        """
+        pts = self._blobs()
+        boxes = _cluster_points(pts)
+        assert len(boxes) == 3
+        for box in boxes:
+            near = min(self.BLOB_CENTRES, key=lambda c: math.hypot(
+                box.x - c[0], box.y - c[1]))
+            comp = [p for p in pts
+                    if math.hypot(p[0] - near[0], p[1] - near[1]) < 3.0]
+            expected = _principal_axis(comp)
+            assert abs(float(np.dot(box.axis, expected))) > 1.0 - 1e-9
+
+    def test_axis_computed_once_per_component(self, monkeypatch):
+        """Lengths and orientation come from one eigen decomposition.
+
+        They used to be computed separately from the same points, which
+        cost a second decomposition per component and could, after a
+        change to only one of the two, make the box disagree with the
+        extent published for it.
+        """
+        calls = []
+        real = np.linalg.eigh
+
+        def spy(m):
+            calls.append(1)
+            return real(m)
+
+        monkeypatch.setattr(np.linalg, "eigh", spy)
+        boxes = _cluster_points(self._blobs())
+        assert len(boxes) == 3
+        assert len(calls) == 3
+
+    def test_wall_split_segments_keep_the_wall_axis(self):
+        """A long thin wall split into segments: every segment lies on it."""
+        wall = [(float(x), 3.0 + 0.5 * x) for x in np.arange(0.0, 30.0, 0.3)]
+        wall_dir = np.array([1.0, 0.5]) / math.hypot(1.0, 0.5)
+        boxes = _cluster_points(wall, split_walls=True)
+        assert len(boxes) >= 2
+        for box in boxes:
+            # distance from the wall line y = 3 + 0.5x, i.e. 0.5x - y + 3 = 0
+            dist = abs(0.5 * box.x - box.y + 3.0) / math.hypot(0.5, 1.0)
+            assert dist < 0.2
+            assert box.label == "wall"
+            # the axis sign is arbitrary; the direction is the wall's
+            assert abs(float(np.dot(box.axis, wall_dir))) > 1.0 - 1e-9
+        assert all(box.category == "raycast" for box in boxes)
 
 
 class TestLidarObstacles:
