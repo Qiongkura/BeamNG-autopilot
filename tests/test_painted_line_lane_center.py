@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 
 from beamng_autopilot.vision import lanes
 from beamng_autopilot.vision.lanes import (
@@ -41,6 +42,20 @@ def _line(lat, pos=(10.0, 20.0), kind="solid", n=20):
     world = np.column_stack([px + lon, py + np.full(n, lat)])
     return LaneMarking(world=world, pixels=world.copy(), color="white",
                        kind=kind, confidence=0.9)
+
+
+@pytest.fixture(autouse=True)
+def _restore_mask_to_markings():
+    """Put the real extractor back after every test in this file.
+
+    The tests below assign ``lanes._mask_to_markings`` directly.  Nothing
+    undid that, so the fake of whichever test ran last stayed in place for
+    every later test in the process, and the first one to call the real
+    extractor on a frame of its own read a line painted at (10, 20).
+    """
+    real = lanes._mask_to_markings
+    yield
+    lanes._mask_to_markings = real
 
 
 def test_moves_car_into_own_lane_from_line():
