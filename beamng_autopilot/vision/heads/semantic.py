@@ -335,9 +335,8 @@ class SemanticHead:
                                     markings.extend(_mask_to_markings(
                                         _ym.astype(np.uint8) * 255, "yellow",
                                         ctx.cam, ctx.pos, ctx.heading,
-                                        ground_z=ctx.ground_z,
-                                        rotation=getattr(ctx, "rotation",
-                                                         None)))
+                                        ground_z=ctx.ground_z, component_roi=True,
+                                        rotation=getattr(ctx, "rotation", None)))
                         except Exception as _cye:
                             out.meta.setdefault("line_errors", {})[
                                 "yellow_classic"] = str(_cye)

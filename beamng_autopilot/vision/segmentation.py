@@ -904,7 +904,7 @@ def _yellow_arm_candidates(cv_yellow, line, road_mask, cam_model, pos,
     for _ymk in _mask_to_markings(
             cv_yellow.astype(np.uint8) * 255, "yellow",
             cam_model, pos, heading, ground_z=ground_z,
-            rotation=rotation, debug=debug):
+            rotation=rotation, debug=debug, component_roi=True):
         _pix = np.asarray(getattr(_ymk, "pixels", None), dtype=float)
         if _pix.ndim != 2 or len(_pix) < 6:
             continue
