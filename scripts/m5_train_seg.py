@@ -944,9 +944,84 @@ def _white_line_pixels(colour: np.ndarray, label: np.ndarray) -> np.ndarray:
     return out
 
 
+def _shadow_field(rng: np.random.Generator, h: int, w: int,
+                  cells_h: int, cells_w: int) -> np.ndarray:
+    """把一张粗随机网格平滑放大到画面尺寸（阴影斑块的明暗随机场）。"""
+    import cv2
+    grid = rng.random((max(2, cells_h), max(2, cells_w))).astype(np.float32)
+    return cv2.resize(grid, (w, h), interpolation=cv2.INTER_CUBIC)
+
+
+def _augment_dappled_shadow(colour: np.ndarray,
+                            rng: np.random.Generator) -> np.ndarray:
+    """斑驳树影（T16 §8.65）：只改像素值，不改标签。
+
+    树影是没照到的光，所以按光学的方式做——每个像素保留自己的颜色，
+    乘以一个透射率 T（0 到 1）：阴影外 T = 1；树冠轮廓内，枝叶间漏下的
+    光形成小块亮斑，亮斑之间变暗。原先的光照扰动（亮度/对比度、色温、
+    色相、低光）都是整幅画面同一个变换，没有一种会在路面上造出
+    一部分亮、一部分暗的细碎起伏；部署模型把这种起伏的路面判成了背景。
+
+    数值按 2026-12-07 停车帧上量到的真实树影定下，校准时用与那块路面相同
+    灰度（约 92）的画面，量三个量：亮度比（第 95 / 第 5 百分位）、变异系数
+    （标准差 / 平均），以及定义问题时所用的细碎起伏（画面缩到 192×144 后，
+    车道正前方那块区域里像素灰度相对 5×5 邻域平均的偏差的标准差）。
+
+    真实树影：亮度比 2.13，变异系数 0.24，细碎起伏约 10。
+    最暗处透射率 0.22、斑块 1.8 px（放大到 536×403 后约 5 px，与量到的
+    斑块半宽纵向 3 px、横向 6 px 相符）、受光面积 0.6。合成阴影先按存储的
+    方式缩小、再放大到 536×403（模型看到的大小）后实测：亮度比 1.90–2.00，
+    变异系数 0.19–0.21；在灰度 92 的画面上缩小后，细碎起伏 11.2。
+    三项都与真实树影相符，所以取这组数值。
+
+    这个量随路面的亮度变化：训练帧的路面灰度中位数约 137，比停车处亮，
+    同样的阴影在训练帧上量到的细碎起伏中位数约 18–20。这是乘法阴影的
+    性质（阴影按比例减弱光），不是合成与真实有差别。
+
+    这组数值的对照实验结果（T16 §8.66）：训练之后模型能把停车处树影下的路面
+    认出来（最后一轮的检查点，两个随机种子的最低比例 0.75 和 0.92，不加阴影的
+    四个对照是 0.37–0.42），代价有两个：没见过的数据上线 IoU 低于全部四个对照
+    （折 W 留出组 0.337 和 0.361，对照 0.366–0.429）；路缘以外 1.5–3 m 的地面
+    被认成路面的比例是 0.80 和 0.87（对照 0.07–0.53）。所以它没有部署，开关
+    默认关闭。换一组数值是否能在认出树影的同时不带来这两个代价，没有试过。
+    """
+    import cv2
+    h, w = colour.shape[:2]
+    floor = 0.22            # 阴影最暗处到达的光
+    patch_px = 1.8         # 一个亮斑或暗斑的大小（本函数在存储尺寸 192×144 上执行）
+    light_share = 0.6      # 树冠轮廓内被阳光照到的面积
+    # 树的位置：一到两个大的柔和轮廓，中心落在画面上部 30% 以下；轮廓的上缘
+    # 可以伸得更高，由下面的 fade 压到零
+    envelope = np.zeros((h, w), dtype=np.float32)
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    for _ in range(int(rng.integers(1, 3))):
+        cy = rng.uniform(0.3 * h, 1.1 * h)
+        cx = rng.uniform(-0.2 * w, 1.2 * w)
+        ry = rng.uniform(0.3, 0.7) * h
+        rx = rng.uniform(0.35, 0.9) * w
+        d = ((yy - cy) / ry) ** 2 + ((xx - cx) / rx) ** 2
+        envelope = np.maximum(envelope, np.exp(-1.5 * d).astype(np.float32))
+    # 枝叶：两种大小的亮斑，边缘清楚；斑块横向略长于纵向
+    n_h = max(2, int(round(h / patch_px)))
+    n_w = max(2, int(round(w / (1.6 * patch_px))))
+    coarse = _shadow_field(rng, h, w, max(2, n_h // 3), max(2, n_w // 3))
+    leaves = 0.7 * _shadow_field(rng, h, w, n_h, n_w) + 0.3 * coarse
+    # 平移到受光面积为 light_share，再把中间值推向亮或暗
+    leaves = leaves + (light_share - 0.5)
+    leaves = np.clip((leaves - 0.5) * 6.0 + 0.5, 0.0, 1.0)
+    # 画面上部：阴影在顶部为零，到高度 30% 处淡入到完整强度（天空里没有影子）。
+    # 取平方而不是直线：直线在紧贴顶部的几行就有可观的强度（实测最上面 10%
+    # 的画面亮度下降 22），平方后同一处只有约 11% 的强度
+    fade = np.clip(yy / (0.3 * h), 0.0, 1.0).astype(np.float32) ** 2
+    transmission = 1.0 - envelope * fade * (1.0 - floor) * (1.0 - leaves)
+    out = colour.astype(np.float32) * transmission[..., None]
+    return np.clip(out, 0, 255).astype(np.uint8)
+
+
 def _augment(frame, rng: np.random.Generator,
             line_morph: bool = False, scale_jitter: float = 0.0,
-            lowlight: bool = False, white_line_aug: float = 0.0):
+            lowlight: bool = False, white_line_aug: float = 0.0,
+            dappled_shadow: bool = False):
     """在线数据增强（colour/label 同步变换），提升路段泛化。
 
     关键：色相/饱和度扰动 + 模糊，逼模型学"标线结构"而不是记住
@@ -1020,6 +1095,9 @@ def _augment(frame, rng: np.random.Generator,
                             interpolation=cv2.INTER_AREA)
         label = cv2.resize(label[y0:y0 + ch, x0:x0 + cw], (w, h),
                            interpolation=cv2.INTER_NEAREST)
+    if dappled_shadow and rng.random() < 0.5:
+        # 放在几何变换之后：阴影随画面一起翻转、裁剪、缩放，位置与原帧无关
+        colour = _augment_dappled_shadow(colour, rng)
     if lowlight:
         # 放在几何增强之后：几何变换不改变亮度统计，先做完再按天空锚点
         # 重映射，避免裁剪改变天空区域导致增益算错。
@@ -1284,6 +1362,10 @@ def main() -> None:
     ap.add_argument("--aug-lowlight", action="store_true",
                     help="真低光增强（预注册 T16_TRAINING_SIDE_LOWLIGHT）："
                          "天空锚点光照再映射 + 前照灯光锥 + 低光噪声。"
+                         "默认关闭，逐位保持既有行为")
+    ap.add_argument("--aug-dappled-shadow", action="store_true",
+                    help="斑驳树影增强（T16 §8.65）：以 0.5 的概率在画面上"
+                         "叠加枝叶间漏光形成的细碎阴影，只改像素值、不改标签。"
                          "默认关闭，逐位保持既有行为")
     ap.add_argument("--bn-anchor-orig", action="store_true",
                     help="训练收尾时用**原池训练帧**精确重估 BN running "
@@ -1971,7 +2053,8 @@ def main() -> None:
                 batch = [_augment(f, _arng, line_morph=args.line_morph,
                                     scale_jitter=float(args.aug_scale),
                                     lowlight=bool(args.aug_lowlight),
-                                    white_line_aug=float(args.white_line_aug))
+                                    white_line_aug=float(args.white_line_aug),
+                                    dappled_shadow=bool(args.aug_dappled_shadow))
                          for f in batch]
             xs = torch.stack([to_tensor(f, device)[0] for f in batch])
             ys = torch.stack([to_tensor(f, device)[1] for f in batch])
@@ -2418,6 +2501,8 @@ def main() -> None:
                 "white_line_weight": args.white_line_weight,
                 "white_line_oversample": args.white_line_oversample,
                 "white_line_aug": args.white_line_aug,
+                # 斑驳树影增强的开关必须落盘，否则事后分不清哪个检查点开过它
+                "aug_dappled_shadow": bool(args.aug_dappled_shadow),
                 "line_tversky_alpha": args.line_tversky_alpha,
                 "line_tversky_beta": args.line_tversky_beta,
                 "line_morph": args.line_morph,
@@ -2653,6 +2738,7 @@ def main() -> None:
                            "white_line_weight": args.white_line_weight,
                            "white_line_oversample": args.white_line_oversample,
                            "white_line_aug": args.white_line_aug,
+                           "aug_dappled_shadow": bool(args.aug_dappled_shadow),
                            "line_tversky_alpha": args.line_tversky_alpha,
                            "line_tversky_beta": args.line_tversky_beta,
                            "line_morph": args.line_morph,
