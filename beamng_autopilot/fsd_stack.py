@@ -260,12 +260,26 @@ ASYNC_HEADS_ENABLED = os.environ.get("BEAMNG_ASYNC_HEADS", "0") == "1"
 # tick stale, both fail-closed gates reading not checked"
 # (scripts/m5_phase1_ab.py) - measured the semantic/object move, not the
 # clustering move, and cannot be read either way about ``range``.
-# Default OFF for the same reason every behaviour-changing perception
-# switch here is: it has to be decided on live evidence.  With
-# ``BEAMNG_ASYNC_RANGE=1`` the fetch stays on this thread (the connector
-# lock is not thread-safe) and only the pure-CPU clustering goes to the
-# worker.
-ASYNC_RANGE_ENABLED = os.environ.get("BEAMNG_ASYNC_RANGE", "0") == "1"
+# With ``BEAMNG_ASYNC_RANGE=1`` the fetch stays on this thread (the
+# connector lock is not thread-safe) and only the pure-CPU clustering
+# goes to the worker.
+# Default ON since 2026-12-08, on live evidence (docs/T16_STAGE37_LIVE_20261202.md
+# §8.73 (8) and §8.74), after being default OFF from 2026-11-28:
+#   * east-coast straight, 2 trips per arm: the clustering left the
+#     tick (-100 ms per frame), the steady-section lateral sway fell
+#     from 0.33-0.52 m to 0.20-0.25 m and commands rose from 2.3-2.5 to
+#     4.0-4.1 per second; the point-cloud result the car acts on got
+#     0.12 s older (p95 0.72 s, largest 0.77 s, against the 2.0 s
+#     stale bound) and no frame was read as a stale sensor;
+#   * with one vehicle parked on the road shoulder, 3 trips: the
+#     vehicle was seen and graded, no collision, no frame off the
+#     pavement, no stale verdict; the largest point-cloud age was
+#     1.10 s in a slow frame.
+# What that evidence does NOT cover: an obstacle in the lane, braking
+# for one, passing close to a vehicle, dense or moving traffic, and any
+# road with bends - every trip ran on one straight road and never drove
+# past the parked vehicle.  ``BEAMNG_ASYNC_RANGE=0`` turns it off again.
+ASYNC_RANGE_ENABLED = os.environ.get("BEAMNG_ASYNC_RANGE", "1") != "0"
 
 
 # --- scheduler keep-alive (2026-09-20) ---------------------------------

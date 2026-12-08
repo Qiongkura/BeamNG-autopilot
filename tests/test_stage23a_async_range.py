@@ -118,8 +118,8 @@ class TestRangeHasItsOwnSwitch:
         assert "ASYNC_HEADS" not in rhs, (
             f"range 开关又搭上了 head 总闸：{rhs}")
 
-    def test_it_defaults_off(self):
-        """默认 OFF：在**子进程**里查，避免 reload 污染同模块的常量。
+    def _constant_in_subprocess(self, env_value):
+        """在**子进程**里读常量，避免 reload 污染同模块的常量。
 
         直接 ``importlib.reload`` 会把 ``ASYNC_HEADS_ENABLED`` 等模块级
         开关重置成环境变量的值，后续用例的 monkeypatch 基准就变了。
@@ -132,12 +132,33 @@ class TestRangeHasItsOwnSwitch:
                 "print(m.ASYNC_RANGE_ENABLED)")
         env = dict(os.environ)
         env.pop("BEAMNG_ASYNC_RANGE", None)
+        if env_value is not None:
+            env["BEAMNG_ASYNC_RANGE"] = env_value
         out = subprocess.run([sys.executable, "-c", code],
                              capture_output=True, text=True, env=env,
                              cwd=os.path.dirname(os.path.dirname(
                                  os.path.abspath(fs.__file__))))
+        return out
+
+    def test_it_defaults_on(self):
+        """默认 ON（2026-12-08 起，依据见 fsd_stack.py 该常量上方的注释）。"""
+        out = self._constant_in_subprocess(None)
+        assert out.stdout.strip() == "True", (
+            f"默认必须 ON（子进程输出 {out.stdout.strip()!r} / "
+            f"{out.stderr.strip()[-200:]!r}）")
+
+    def test_zero_turns_it_off(self):
+        """``BEAMNG_ASYNC_RANGE=0`` 是回退开关：显式设 0 必须关闭。"""
+        out = self._constant_in_subprocess("0")
         assert out.stdout.strip() == "False", (
-            f"默认必须 OFF（子进程输出 {out.stdout.strip()!r} / "
+            f"设为 0 时必须 OFF（子进程输出 {out.stdout.strip()!r} / "
+            f"{out.stderr.strip()[-200:]!r}）")
+
+    def test_one_still_turns_it_on(self):
+        """``BEAMNG_ASYNC_RANGE=1`` 是 2026-11-28 起的写法，必须继续有效。"""
+        out = self._constant_in_subprocess("1")
+        assert out.stdout.strip() == "True", (
+            f"设为 1 时必须 ON（子进程输出 {out.stdout.strip()!r} / "
             f"{out.stderr.strip()[-200:]!r}）")
 
     def test_the_range_branch_reads_only_its_own_switch(self):
@@ -172,8 +193,8 @@ class TestRangeHasItsOwnSwitch:
         assert "range" not in body, "range 不该进 head 的异步判定"
 
 
-class TestDefaultOffChangesNothing:
-    """E-VII：开关关着时，行为与改动前完全一致。"""
+class TestOffChangesNothing:
+    """E-VII：开关关着时，行为与改动前完全一致（默认值自 2026-12-08 起为开）。"""
 
     def test_the_async_step_is_not_reached_when_off(self, monkeypatch):
         monkeypatch.setattr(fs, "ASYNC_RANGE_ENABLED", False)
