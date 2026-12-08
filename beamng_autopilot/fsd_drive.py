@@ -4702,7 +4702,7 @@ class FSDriveSession:
                     target = min(target, _SpeedCap(WARMUP_SPEED_MPS, "warmup"))
                 if _wall_dt > STALE_CTRL_S:
                     target = min(target, _SpeedCap(STALE_CTRL_SPEED_MPS, "stale_tick"))
-                _yaw_cap = open_loop_yaw_cap_mps(abs(_sent_steer), time.time() - _f0, period_s=1.0 / REALTIME_CTRL_HZ); target = min(target, _SpeedCap(_yaw_cap, "open_loop_yaw"))
+                _yaw_steer, _yaw_work = abs(_sent_steer), time.time() - _f0; _yaw_cap = open_loop_yaw_cap_mps(_yaw_steer, _yaw_work, period_s=1.0 / REALTIME_CTRL_HZ); target = min(target, _SpeedCap(_yaw_cap, "open_loop_yaw"))
                 # Safety clearance along the CHOSEN path (FSD vector-space
                 # safety layer): the grid obstacle layer the planner itself
                 # scored against is the authority, so a wall beside the nose
@@ -5449,7 +5449,7 @@ class FSDriveSession:
                     "substeps_skip_reason": _sub_digest["skip_reason"],
                     "control_interval_s": round(_control_interval, 3),
                     "ctrl_rate_hz": round(float(REALTIME_CTRL_HZ), 3),
-                    "substep_commands": _sub_receipts, "speed_cap": [_tgt_who],
+                    "substep_commands": _sub_receipts, "speed_cap": [_tgt_who], "yaw_cap": [_yaw_cap, _yaw_steer, _yaw_work],
                 })
                 frames += 1
                 _fdir = getattr(args, "pairing_probe_frames_dir", None)
