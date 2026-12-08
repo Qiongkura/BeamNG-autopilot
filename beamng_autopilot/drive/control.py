@@ -48,6 +48,42 @@ def final_target_speed(reference: float, plan_speed: float,
     return hi
 
 
+def open_loop_yaw_cap_mps(steer_mag: float, work_s: float, *,
+                          period_s: float, dpsi_max_deg: float = 6.0,
+                          yaw_gain: float = 12.87) -> float:
+    """Speed ceiling for a frame whose work outlasted the control period.
+
+    While a frame computes, the car executes the previous command.  If
+    the work takes longer than ``period_s`` no sub-step runs, so that
+    command - in a launch frame, the throttle and the large steering of
+    the frame before - stays in force for the whole frame.  The yaw it
+    builds is about ``dpsi = v * steer * k * work_s``, hence
+
+        v_cap = dpsi_max_deg / (yaw_gain * steer_mag * work_s)
+
+    ``steer_mag``: magnitude of the steering in force in the frame;
+    ``work_s``: the frame's work time, start to send.  Returns ``inf``
+    (the caller's ``min`` is then a no-op) unless the frame overran its
+    period with the wheel turned; it never raises a target.  The cap
+    bounds the speed a LATER frame holds - it cannot undo the yaw an
+    overrunning frame has already built up.
+    """
+    vals = (steer_mag, work_s, period_s, dpsi_max_deg, yaw_gain)
+    try:
+        steer_mag, work_s, period_s, dpsi_max_deg, yaw_gain = (
+            float(x) for x in vals)
+    except (TypeError, ValueError):
+        return float("inf")
+    if not all(math.isfinite(x) for x in (steer_mag, work_s, period_s)):
+        return float("inf")
+    if work_s <= period_s or steer_mag <= 1e-3:
+        return float("inf")
+    if not (math.isfinite(dpsi_max_deg) and dpsi_max_deg > 0.0
+            and math.isfinite(yaw_gain) and yaw_gain > 0.0):
+        return float("inf")
+    return dpsi_max_deg / (yaw_gain * steer_mag * work_s)
+
+
 def _final_stop_controls(throttle: float, brake: float, steering: float,
                          parkingbrake: float, *, stop: bool, speed: float
                          ) -> tuple[float, float, float, float]:
