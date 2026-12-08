@@ -428,8 +428,8 @@
 | 2026-10-07 | 结果 | [T16_E5_POSE_SWEEP_RESULT_20261007.md](T16_E5_POSE_SWEEP_RESULT_20261007.md) | 结果：冻结位姿闭环验证（E5）——部分完成，含一个更硬的可用率失败 | ↔ T16_E5_POSE_SWEEP_PREREG_20261007 | 2 |
 | 2026-10-07 | 预注册 | [T16_PROTOCOL_FACTOR_DECOMP_PREREG_20261007.md](T16_PROTOCOL_FACTOR_DECOMP_PREREG_20261007.md) | 预注册：协议因素拆分（E1）与等种子剂量对照（E2） | ↔ T16_PROTOCOL_FACTOR_DECOMP_RESULT_20261007 | 1 |
 | 2026-10-07 | 结果 | [T16_PROTOCOL_FACTOR_DECOMP_RESULT_20261007.md](T16_PROTOCOL_FACTOR_DECOMP_RESULT_20261007.md) | 结果：协议因素拆分（E1）与等种子剂量对照（E2） | ↔ T16_PROTOCOL_FACTOR_DECOMP_PREREG_20261007 | 3 |
-| 2026-10-06 | 预注册 | [T16_DRIVING_ROOTCAUSE_PREREG_20261006.md](T16_DRIVING_ROOTCAUSE_PREREG_20261006.md) | T16 驾驶层根因实验：预注册（2026-10-06，先定后跑） | ↔ T16_DRIVING_ROOTCAUSE_RESULT_20261006 | 2 |
-| 2026-10-06 | 结果 | [T16_DRIVING_ROOTCAUSE_RESULT_20261006.md](T16_DRIVING_ROOTCAUSE_RESULT_20261006.md) | T16 驾驶层根因实验：结果（2026-10-06） | ↔ T16_DRIVING_ROOTCAUSE_PREREG_20261006 | 2 |
+| 2026-10-06 | 预注册 | [T16_DRIVING_ROOTCAUSE_PREREG_20261006.md](T16_DRIVING_ROOTCAUSE_PREREG_20261006.md) | T16 驾驶层根因实验：预注册（2026-10-06，先定后跑） | ↔ T16_DRIVING_ROOTCAUSE_RESULT_20261006 | 3 |
+| 2026-10-06 | 结果 | [T16_DRIVING_ROOTCAUSE_RESULT_20261006.md](T16_DRIVING_ROOTCAUSE_RESULT_20261006.md) | T16 驾驶层根因实验：结果（2026-10-06） | ↔ T16_DRIVING_ROOTCAUSE_PREREG_20261006 | 3 |
 | 2026-10-06 | 其它 | [T16_FINAL_CONFIRM_20261006.md](T16_FINAL_CONFIRM_20261006.md) | T16 一次性最终确认（final confirm）：交付候选 seed42，2026-10-06 |  | 3 |
 | 2026-10-06 | 其它 | [T16_PAPER_FIGURES_20261006.md](T16_PAPER_FIGURES_20261006.md) | T16 论文图表集（2026-10-06，42 张） |  | 0 |
 | 2026-10-06 | 预注册 | [T16_TECH_DRIVING_ACCEPTANCE_PREREG_20261006.md](T16_TECH_DRIVING_ACCEPTANCE_PREREG_20261006.md) | T16 限定场景 Tech 驾驶验收：预注册（2026-10-06，先定后跑） | ↔ T16_TECH_DRIVING_ACCEPTANCE_RESULT_20261006 | 1 |
@@ -506,8 +506,8 @@
 | — | 其它 | [paper/paper_cq_roadnet.md](paper/paper_cq_roadnet.md) | Abstract |  | 3 |
 | — | 其它 | [paper/paper_zh.md](paper/paper_zh.md) | 摘要 |  | 5 |
 | — | 其它 | [paper/submission/README.md](paper/submission/README.md) | 投稿源包（T16） |  | 47 |
-| — | 其它 | [paper/supplement.md](paper/supplement.md) | Abstract |  | 6 |
-| — | 其它 | [paper/supplement_zh.md](paper/supplement_zh.md) | 摘要 |  | 3 |
+| — | 其它 | [paper/supplement.md](paper/supplement.md) | Abstract |  | 7 |
+| — | 其它 | [paper/supplement_zh.md](paper/supplement_zh.md) | 摘要 |  | 4 |
 | 2026-09-18 | 其它 | [paved_edge_reference_20260918.md](paved_edge_reference_20260918.md) | 铺装路面边界横向参考（2026-09-18） |  | 0 |
 | 2026-09-16 | 状态 | [line_recognition_status_20260916.md](line_recognition_status_20260916.md) | 标线识别现状与问题清单（2026-09-16） |  | 0 |
 | 2026-09-12 | 其它 | [line_detection_optimization_20260912.md](line_detection_optimization_20260912.md) | 标线检测链路优化验证（2026-09-12） |  | 0 |
