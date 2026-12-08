@@ -1051,13 +1051,15 @@ def test_fsd_conditions_build_run_args_threads_condition():
 
 def _synth_hist(n=12, t_step=1.0):
     """合成遥测：感知线常在、无越线/冲出/倒车/急停，edge_over=0。"""
+    import math
     hist = []
     for i in range(n):
         hist.append({
             "t": i * t_step, "speed": 4.0, "lane_sel": "sensor",
             "lane_src": "sensor_lane", "lane_paired": 1,
             "lat_left": 0.6, "lat_right": 1.2,
-            "heading": 45.0, "route_bear": 45.0,
+            # 运行记录里 heading 是弧度，route_bear 是度：车头正对路线
+            "heading": math.radians(45.0), "route_bear": 45.0,
             "edge_over": 0.0, "reversing": 0, "stuck": 0,
             "emergency": 0, "level": "safe", "pos": [0.0, 0.0, 0.0],
         })

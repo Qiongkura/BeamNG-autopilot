@@ -496,9 +496,9 @@ def assess_run(hist: list[dict], goal=None, cruise: float | None = None,
     out["lat_right_coverage"] = (round(len(lr_v) / len(settled), 3)
                                  if settled else None)
 
-    # BODY-aware crossing: the car's yawed footprint extends its lateral
-    # reach by half_w*|cos(dyaw)| + half_len*|sin(dyaw)|; the centre
-    # point alone is blind to a yawed car crossing with its body.
+    # BODY-aware crossing: the yawed footprint extends the car's lateral reach
+    # by half_w*|cos(dyaw)| + half_len*|sin(dyaw)|.  ``heading`` is stored in
+    # RADIANS and ``route_bear`` in DEGREES: convert before the difference.
     hd = [_f(hist, "heading", i) for i in settled]
     rb = [_f(hist, "route_bear", i) for i in settled]
     body_cross_centre = 0
@@ -508,7 +508,7 @@ def assess_run(hist: list[dict], goal=None, cruise: float | None = None,
     for k, i in enumerate(settled):
         if not (_num(hd[k]) and _num(rb[k])):
             continue
-        dyaw = math.radians((float(hd[k]) - float(rb[k]) + 180.0)
+        dyaw = math.radians((math.degrees(float(hd[k])) - float(rb[k]) + 180.0)
                             % 360.0 - 180.0)
         ext = (BODY_HALF_W_M * abs(math.cos(dyaw))
                + BODY_HALF_L_M * abs(math.sin(dyaw)))

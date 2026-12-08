@@ -245,7 +245,7 @@ def test_body_aware_crossing_catches_yawed_car() -> None:
         r["route_bear"] = 0.0
         r["heading"] = 0.0
     rows[10]["lat_left"] = -1.0
-    rows[10]["heading"] = 12.0     # hist stores degrees
+    rows[10]["heading"] = math.radians(12.0)     # the records store radians
     rows[10]["route_bear"] = 0.0
     a = assess_run(rows)
     assert a["cross_centre_frames"] == 0
@@ -253,6 +253,36 @@ def test_body_aware_crossing_catches_yawed_car() -> None:
     assert a["max_body_left_m"] is not None and a["max_body_left_m"] > 0.1
     v = score_run(a)
     assert v["checks"]["no_centre_crossing"] is False
+
+
+def test_body_crossing_converts_heading_from_radians() -> None:
+    """``heading`` is stored in radians and ``route_bear`` in degrees.  The
+    body metric once subtracted one from the other, which made the yaw
+    error depend on the road's compass direction: a car pointing straight
+    along a route near north (177.1 deg against 176.9 deg) read as a large
+    yaw and its body was counted as crossing the line."""
+    rows = _hist(20)
+    for r in rows:
+        r["lat_left"] = -1.0
+        r["lat_right"] = 1.0
+        r["route_bear"] = 176.9
+        r["heading"] = math.radians(177.1)      # 0.2 deg off the route
+    a = assess_run(rows)
+    assert a["body_cross_centre_frames"] == 0
+    assert a["body_cross_right_frames"] == 0
+    # the same rows with the route and the car near south, across the
+    # +/-180 deg wrap: still aligned, still no crossing
+    for r in rows:
+        r["route_bear"] = -179.0
+        r["heading"] = math.radians(179.0)      # 2 deg off the route
+    a = assess_run(rows)
+    assert a["body_cross_centre_frames"] == 0
+    # a real yaw of 12 deg against a route near north is still caught
+    for r in rows:
+        r["route_bear"] = 176.9
+        r["heading"] = math.radians(188.9)
+    a = assess_run(rows)
+    assert a["body_cross_centre_frames"] == 20
 
 
 def test_body_aware_no_false_positive_when_straight() -> None:
