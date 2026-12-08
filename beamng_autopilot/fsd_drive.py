@@ -39,7 +39,7 @@ from beamng_autopilot.control.drive_mode import (
 from beamng_autopilot.control.steering import SteeringShaper
 from beamng_autopilot.control.substep import ControlSubstep
 from beamng_autopilot.drive.control import (
-    _final_stop_controls, final_target_speed,
+    _final_stop_controls, final_target_speed, open_loop_yaw_cap_mps,
 )
 
 logger = logging.getLogger(__name__)
@@ -3245,7 +3245,7 @@ class FSDriveSession:
                   f"for {args.seconds}s at {args.speed} m/s "
                   f"(lane_mode={args.lane_mode})")
 
-            prev_steer = 0.0  # rate-limited steering state (rule-autopilot convention)
+            prev_steer, _sent_steer = 0.0, 0.0  # rate-limited steering state; steering of the last command sent
             steer_shaper = SteeringShaper(
                 max_rate_per_s=FSD_STEER_RATE_PER_S)
             steer_blend_w = SteeringBlendWeights(
@@ -4702,6 +4702,7 @@ class FSDriveSession:
                     target = min(target, _SpeedCap(WARMUP_SPEED_MPS, "warmup"))
                 if _wall_dt > STALE_CTRL_S:
                     target = min(target, _SpeedCap(STALE_CTRL_SPEED_MPS, "stale_tick"))
+                _yaw_cap = open_loop_yaw_cap_mps(abs(_sent_steer), time.time() - _f0, period_s=1.0 / REALTIME_CTRL_HZ); target = min(target, _SpeedCap(_yaw_cap, "open_loop_yaw"))
                 # Safety clearance along the CHOSEN path (FSD vector-space
                 # safety layer): the grid obstacle layer the planner itself
                 # scored against is the authority, so a wall beside the nose
@@ -5148,8 +5149,7 @@ class FSDriveSession:
                 # 发布年龄 + 本时长的和即 stale_at_send_s 的下界，不重复计。
                 out.meta["send_chain_ms"] = round(
                     (time.monotonic() - _out_mono) * 1000.0, 1)
-                thr, brk = _sent["throttle"], _sent["brake"]
-                steer, pb = _sent["steering"], _sent["parkingbrake"]
+                thr, brk, steer, pb, _sent_steer = _sent["throttle"], _sent["brake"], _sent["steering"], _sent["parkingbrake"], float(_sent["steering"])
                 final_stop = bool(final_stop or _commands.braked)
                 if final_stop:
                     target_sm = 0.0
@@ -5415,9 +5415,9 @@ class FSDriveSession:
                 # hands a body crossing back to the tick.
                 (prev_thr, prev_brk, substeps, prev_steer,
                  _steer_final_clamped, _sub_receipts,
-                 _sub_skip) = self._apply_control_substeps(
+                 _sub_skip, _sent_steer) = self._apply_control_substeps(
                     _authority_cap=_authority_cap, _commands=_commands,
-                    _f0=_f0, _run_record=_run_record, _sig_final=_sig_final,
+                    _f0=_f0, _run_record=_run_record, _sig_final=_sig_final, _sent_steer=_sent_steer,
                     _substep=_substep, _wall_hit=_wall_hit, chosen=chosen,
                     climb=climb, conn=conn, final_stop=final_stop,
                     fwd_gear=fwd_gear, gear_use=gear_use,
@@ -6348,7 +6348,7 @@ class FSDriveSession:
 
 
     def _apply_control_substeps(self, *,_authority_cap, _commands, _f0, _run_record, _sig_final, _substep,
-                             _wall_hit, chosen, climb, conn, final_stop, fwd_gear,
+                             _wall_hit, chosen, climb, conn, final_stop, fwd_gear, _sent_steer,
                              gear_use, off_recover, out, pb, pp, rem_end,
                              reversing, rm, route_local, scene, speed_ctrl,
                              steer, steer_path, steer_shaper, stuck, t_end,
@@ -6362,7 +6362,7 @@ class FSDriveSession:
         controllers; it never plans and never sees new sensor evidence.
 
         Returns ``(prev_thr, prev_brk, substeps, prev_steer,
-        _steer_final_clamped, _sub_receipts, _sub_skip)`` - the mutable
+        _steer_final_clamped, _sub_receipts, _sub_skip, _sent_steer)`` - the mutable
         control state the next tick (and the telemetry row) consumes.
         """
         _sub_driving = (
@@ -6484,6 +6484,7 @@ class FSDriveSession:
                 _sub_sent = _commands.send(
                     throttle=_sthr, brake=_sbrk,
                     steering=_s_steer, gear=gear_use, parkingbrake=pb)
+                _sent_steer = float(_sub_sent["steering"])
                 prev_thr, prev_brk = (_sub_sent["throttle"],
                                      _sub_sent["brake"])
                 substeps += 1
@@ -6497,7 +6498,7 @@ class FSDriveSession:
                 if _sl > 0.0:
                     time.sleep(_sl)
         return (prev_thr, prev_brk, substeps, prev_steer,
-                _steer_final_clamped, _sub_receipts, _sub_skip)
+                _steer_final_clamped, _sub_receipts, _sub_skip, _sent_steer)
 
     def _emit_run_summary(self, *, hist, frames: int, stopps: int,
                            substeps: int, steer_shaper, hold_frames: int,
