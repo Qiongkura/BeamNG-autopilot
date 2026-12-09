@@ -18,10 +18,16 @@ assert _spec.loader is not None
 _spec.loader.exec_module(_mod)
 
 
+#: 合成帧的尺寸。整帧是路面的帧上，「贴着非路面的路面像素」占比由图像
+#: 尺寸决定（8x8 时是 43%–46%，24x32 时约 19%）；加载处的棋盘格规则在
+#: 40% 以上把帧跳过，所以夹具用 24x32。
+FRAME_H, FRAME_W = 24, 32
+
+
 def _write_frame(run_dir: Path, name: str, line_px: int) -> None:
-    """写一张 8x8 合成帧：line 像素数可指定，其余为路面。"""
-    colour = np.full((8, 8, 3), 90, dtype=np.uint8)
-    label = np.ones((8, 8), dtype=np.uint8)
+    """写一张 24x32 合成帧：line 像素数可指定，其余为路面。"""
+    colour = np.full((FRAME_H, FRAME_W, 3), 90, dtype=np.uint8)
+    label = np.ones((FRAME_H, FRAME_W), dtype=np.uint8)
     label.ravel()[:line_px] = 2
     np.savez(run_dir / name, colour=colour, label=label)
 
@@ -32,9 +38,9 @@ def test_load_frames_filters_sparse(tmp_path):
     run_a.mkdir()
     run_b.mkdir()
     for i in range(3):
-        _write_frame(run_a, f"frame_{i:05d}.npz", line_px=8)   # 8/64
+        _write_frame(run_a, f"frame_{i:05d}.npz", line_px=96)   # 96/768 = 12.5%
     for i in range(2):
-        _write_frame(run_b, f"frame_{i:05d}.npz", line_px=1)   # 1/64
+        _write_frame(run_b, f"frame_{i:05d}.npz", line_px=12)   # 12/768 = 1.6%
 
     frames, per_run = _mod.load_frames([run_a, run_b], min_line_frac=0.05)
     assert len(frames) == 3                       # 稀疏 run_b 全部被过滤
@@ -42,7 +48,7 @@ def test_load_frames_filters_sparse(tmp_path):
     ka, kb = _mod._run_key(run_a), _mod._run_key(run_b)
     assert per_run[ka]["kept"] == 3
     assert per_run[kb]["kept"] == 0
-    assert per_run[kb]["line_px_frac"] == pytest.approx(1 / 64, abs=1e-6)
+    assert per_run[kb]["line_px_frac"] == pytest.approx(12 / (FRAME_H * FRAME_W), abs=1e-6)
 
 
 def test_split_frames_per_run_keeps_each_tail():

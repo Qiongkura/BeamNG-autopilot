@@ -383,8 +383,11 @@ class TestTrainingWiring:
         for i in range(n):
             colour = np.full((16, 20, 3), 40 + i * 7, np.uint8)
             label = np.zeros((16, 20), np.uint8)
+            # 标线在路面块的上方、路面本身是实心的一块：加载处按棋盘格规则
+            # 跳过「路面中间有很多非路面小块」的帧（贴着非路面的路面像素
+            # 超过 40%）；路面中间挖一个 6x6 的标线块会让 16x20 的帧超过这条线
             label[4:12, :] = 1
-            label[6:8, 2:8] = 2
+            label[2:4, 2:8] = 2
             np.savez(d / f"frame_{i:05d}.npz", colour=colour, label=label)
         return d          # load_frames 直接在该目录里找 frame_*.npz
 

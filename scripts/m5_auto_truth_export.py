@@ -105,6 +105,34 @@ def palette_from_frames(frames: list) -> dict:
     return pal
 
 
+def palette_with_class_names(frames: list, capture_palette) -> dict:
+    """``palette_from_frames`` 的结果加上采集调色板里的类名。
+
+    离线重建的调色板只登记帧里出现过的颜色（``observed_<色>``），不带类名。
+    路面质量规则里的看天一条要知道哪种颜色是天空（``auto_truth.sky_color``
+    从类名取，不假设一种颜色在每张地图上含义相同），所以导出时把采集报告
+    里的 ``annotation_palette.classes`` 合并进来：有类名的用类名，
+    其余保留 ``observed_<色>`` 的登记。
+
+    采集记录里没有调色板、或它的形态不对时，返回不带类名的重建结果（不猜
+    类名）；这时看天规则在导出时查不了，凭证的原因里会写明。
+    """
+    pal = palette_from_frames(frames)
+    classes = capture_palette.get("classes") if isinstance(capture_palette, dict) \
+        else None
+    if not isinstance(classes, dict) or not classes:
+        return pal
+    named = {str(k): list(int(v) for v in c) for k, c in classes.items()
+             if isinstance(c, (list, tuple)) and len(c) == 3}
+    merged = dict(pal.get("classes") or {})
+    merged.update(named)
+    out = dict(pal)
+    out["classes"] = merged
+    out["capture_source"] = str(capture_palette.get("source") or "")
+    out["sha"] = palette_sha(out)
+    return out
+
+
 def args_default_margin():
     """导出用的遮挡余量（米）。1.5 = 3 × 默认 0.5：该通道精度不够时用。"""
     class _V:
@@ -623,7 +651,8 @@ def export_scene(rec: dict, truth: list, frames: list, *, out_root: Path,
                            "version": str(generator.get("version") or ""),
                            "sha": str(generator.get("script_sha16") or "")},
              "asset": {"map": map_name},
-             "palette": palette_from_frames(frames),
+             # 带上采集调色板里的类名：路面质量规则的看天一条要知道天空的颜色
+             "palette": palette_with_class_names(frames, rec.get("annotation_palette")),
              "run": {"id": f"m5_controlled_{scene}", "scene_seed": 0}}
     # 逐点认证后再做出口复核：被丢弃的点不进真相集，丢弃量进凭证
     cert = certify_points(truth, frames, cal_frames)
@@ -684,12 +713,16 @@ def export_scene(rec: dict, truth: list, frames: list, *, out_root: Path,
 def export_line_free_package(frames: list, *, out_root: Path, scene: str,
                              anchor: int, map_name: str, generator: dict,
                              evidence: dict, site: dict | None = None,
-                             camera_name: str = "front_main") -> dict:
+                             camera_name: str = "front_main",
+                             capture_palette: dict | None = None) -> dict:
     """写一个**已确认无线**的负例包（生成器声明 + 帧内零线像素 + 外观无）。
 
     负例包同样带凭证（`engine_verified`），凭证里写明 `line_generated=False`
     与判定依据——训练侧就能合法把这些帧当"确实没有线"的负例（§4.2/§6.2），
     而不是"没标注"。
+
+    ``capture_palette``：采集报告里该站点的 ``annotation_palette``（带类名）。
+    给了它，路面质量规则的看天一条才能在导出时检查；不给则查不了。
     """
     d = out_root / f"m5auto_a{anchor}_{scene}"
     view = d / camera_name
@@ -731,7 +764,7 @@ def export_line_free_package(frames: list, *, out_root: Path, scene: str,
                        "line_generated": False, "line_texture_embedded": False,
                        "roles_defined": False, "road_defined": True,
                        "label_source": "engine_annotation"},
-             "palette": palette_from_frames(frames),
+             "palette": palette_with_class_names(frames, capture_palette),
              "generator": {"name": "m5_controlled_scenes.py",
                            "version": str(generator.get("version") or ""),
                            "sha": str(generator.get("script_sha16") or "")},
@@ -833,6 +866,7 @@ def main() -> int:
                     map_name=str(args.map),
                     site=(rec.get("scene") or {}),
                     generator=report.get("generator") or {},
+                    capture_palette=rec.get("annotation_palette"),
                     evidence={"line_px": ev.get("line_px_in_frames"),
                               "appearance_like_px": ev.get("appearance_like_px"),
                               # 结构负例：把"像线的外观"的来源写进凭证

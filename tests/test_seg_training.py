@@ -34,9 +34,12 @@ def test_per_run_keys_are_unique_across_ring_collections(tmp_path) -> None:
         d = tmp_path / coll / "front_main"
         d.mkdir(parents=True)
         for i in range(3):
+            # 下半幅是路面的帧：加载处只收能当路面真值的帧（空路面或点阵的
+            # 帧会被跳过），这个测试要的是三个目录各三帧都进列表
+            label = np.zeros((16, 20), np.uint8)
+            label[8:, :] = 1
             np.savez(d / f"frame_{i:05d}.npz",
-                     colour=np.zeros((4, 4, 3), np.uint8),
-                     label=np.zeros((4, 4), np.uint8))
+                     colour=np.zeros((16, 20, 3), np.uint8), label=label)
         dirs.append(d)
     frames, per_run = tr.load_frames(dirs)
     assert len(per_run) == 3, "one entry PER DIRECTORY, not per basename"
@@ -62,11 +65,17 @@ def test_a_ring_collection_reads_the_collection_meta_for_its_view(tmp_path) -> N
         d = root / view
         d.mkdir(parents=True)
         for i in range(2):
+            label = np.zeros((16, 20), np.uint8)
+            label[8:, :] = 1
             np.savez(d / f"frame_{i:05d}.npz",
-                     colour=np.zeros((4, 4, 3), np.uint8),
-                     label=np.zeros((4, 4), np.uint8))
+                     colour=np.zeros((16, 20, 3), np.uint8), label=label)
+    # 集合根目录的 meta.json 也是加载处看到的凭证文件（在帧目录的父目录
+    # 里）：它要声明来源和 ROAD 的状态，否则这些帧按「凭证不是 measured」
+    # 被跳过
     (root / "meta.json").write_text(json.dumps({
-        "map_name": "italy", "source_id": "ring_x", "width": 4, "height": 4,
+        "map_name": "italy", "source_id": "ring_x", "width": 20, "height": 16,
+        "label_source": "human_revision",
+        "channels": {"ROAD": {"status": "measured"}, "LINE": {"status": "unknown"}},
         "frames": [{"i": 0, "view": "front_main", "exposure": 0, "t_wall": 1.0},
                    {"i": 1, "view": "front_main", "exposure": 1, "t_wall": 2.0},
                    {"i": 0, "view": "rear", "exposure": 0, "t_wall": 1.0},

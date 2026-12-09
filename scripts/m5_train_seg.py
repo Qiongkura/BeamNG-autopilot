@@ -61,8 +61,9 @@ from beamng_autopilot import config
 from beamng_autopilot.vision.segmentation import (
     SegUNet, N_CLASSES, CLASS_NAMES, iou_from_accum,
 )
+from beamng_autopilot.experiments.auto_truth import road_truth_quality
 from beamng_autopilot.experiments.checkpoint import checkpoint_extras, file_sha16
-from beamng_autopilot.experiments.credentials import read_dir_credentials
+from beamng_autopilot.experiments.credentials import folder_road_credential, read_dir_credentials
 from beamng_autopilot.experiments.labels import audit_label
 from beamng_autopilot.vision.dataset_split import (
     FrameRef, coverage_digest, cross_view_leak, frame_refs_from_meta,
@@ -188,6 +189,36 @@ def _frame_qualification(frame) -> dict | None:
     return None
 
 
+def _road_admission(credential, label, annotation) -> dict:
+    """这一帧的路面标签能不能用于训练（整帧判定，不做半屏蔽）。
+
+    ``credential`` 是 ``folder_road_credential(目录)`` 的结果。返回
+    ``{"skip": str, "sky_checked": bool}``：``skip`` 是跳过这一帧的原因
+    （空字符串 = 不跳过）。
+
+    * 目录有凭证文件时，凭证里明确写着的 ROAD 状态不是 ``measured`` 就跳过。
+      导出时已经判出路面像素不足或命中质量规则的目录，凭证里写的就是
+      ``unknown``；凭证读不出来、读不出 ROAD 状态时同样跳过。
+    * 目录没有凭证文件时只查三条路面质量规则（空路面 / 看天 / 棋盘格），
+      不因为「缺凭证」而跳过。判定调用库里的 ``road_truth_quality``，与
+      导出器和数据集审计用的是同一个函数。
+
+    状态只看凭证文件明确写了什么：``_channel_qualification`` 对没有
+    ``channels`` 的旧目录会按标签审计推出一个状态（训练损失按它屏蔽通道），
+    那个推出来的状态在这里不采信。
+
+    训练目录里没有带类名的调色板，所以看天这条规则在这里查不了：
+    ``sky_checked`` 为假。调用方要把没查的帧数报告出来。
+    """
+    if credential["has_credential"] and str(credential["status"]) != "measured":
+        return {"skip": f"credential ROAD={credential['status']}", "sky_checked": False}
+    quality = road_truth_quality(label, annotation)
+    bad = list(quality.get("bad") or [])
+    if bad:
+        return {"skip": "rule " + "+".join(bad), "sky_checked": bool(quality["sky_checked"])}
+    return {"skip": "", "sky_checked": bool(quality["sky_checked"])}
+
+
 def _qualification_mask(batch, ys: torch.Tensor):
     """Build per-sample class masks from LINE/ROAD/SHOULDER/ROLE status.
 
@@ -264,13 +295,18 @@ def line_supervision_flags(ys, paint_source: str) -> list:
 def load_frames(
     run_dirs: list[Path], min_line_frac: float = 0.0,
     line_only_dirs: set[str] | None = None,
-    thin_line: int = 0,
+    thin_line: int = 0, allow_bad_road: bool = False,
 ) -> tuple[list[tuple[np.ndarray, np.ndarray, dict]], dict]:
     """读取所有 npz 帧，按文件名排序（时间序）。
 
     ``min_line_frac > 0`` 时丢弃标线像素占比低于阈值的帧。返回
     (frames, per_run)：per_run[run_name] 记录该 run 的帧总数/保留数/
     标线像素占比/在拼接列表中的 [start, end) 下标，供 per-run 验证划分。
+
+    路面真值不可用的帧整帧跳过（见 ``_road_admission``）；``allow_bad_road``
+    为真时不跳过，保留给复现旧行为的对照。每个目录的 ``per_run`` 记录里
+    ``road_skipped`` 是 {原因: 帧数}，``road_sky_unchecked`` 是保留的帧里看天
+    规则查不了的帧数（训练目录没有带类名的调色板）。
 
     ``thin_line > 0`` 把标线目标侵蚀 N 个像素，教模型学**细**车道线：标注的
     line 类（与用户手绘 4-6 px 笔画）比"配对真正消费的那条细线"宽，而
@@ -296,6 +332,8 @@ def load_frames(
         n_run = n_kept = 0
         n_pix = 0
         line_px = 0
+        # 凭证文件对路面真值说了什么，每个目录看一次（目录里或它的父目录里）
+        folder_credential = folder_road_credential(rd)
         rec = {"frames": len(fs), "kept": 0, "dir_name": rd.name,
                "line_px_frac": 0.0, "start": len(frames), "end": len(frames)}
         for f in fs:
@@ -332,6 +370,28 @@ def load_frames(
             if min_line_frac > 0 and (label == 2).mean() < min_line_frac:
                 continue
             channel_qualification = _channel_qualification(rd, label)
+            # 路面真值不可用的帧整帧不进训练集（默认；--allow-bad-road 关闭）。
+            # 两个条件，命中任一就跳过：
+            #   * 目录有凭证，且凭证里 ROAD 不是 measured（导出时已判出路面
+            #     像素不足或命中质量规则的目录）；
+            #   * 三条路面质量规则（空路面 / 看天 / 棋盘格）命中。
+            # 没有凭证文件的目录只受三条规则约束（见 _road_admission）。
+            # 只做半屏蔽（路面类移出损失、背景照常训练）是不够的：画面里的土路
+            # 和地形会以「背景」的身份进入损失，而路面像素被标错的帧（点阵、
+            # 天空）在凭证里仍是 measured，连半屏蔽都不会触发。
+            # 纯标线目录（line_only_dirs）不受影响：它们的路面像素本来就全是
+            # 忽略值，路面类不参与训练。
+            road_check = None
+            if not allow_bad_road and rd.name not in line_only_dirs:
+                road_check = _road_admission(
+                    folder_credential, label,
+                    d["annotation_raw"] if "annotation_raw" in d.files else None)
+            if road_check is not None and road_check["skip"]:
+                skipped = rec.setdefault("road_skipped", {})
+                skipped[road_check["skip"]] = skipped.get(road_check["skip"], 0) + 1
+                continue
+            if road_check is not None and not road_check["sky_checked"]:
+                rec["road_sky_unchecked"] = rec.get("road_sky_unchecked", 0) + 1
             channel_counts = rec.setdefault("channel_status_counts", {})
             for _ch, _st in ((channel_qualification or {}).get("channels") or {}).items():
                 channel_counts.setdefault(_ch, {})[_st] = (
@@ -369,6 +429,14 @@ def load_frames(
                 rec["meta_error"] = f"{type(exc).__name__}: {exc}"
         per_run[run_name] = rec
     if not frames:
+        # 说清楚为什么一帧都没剩下：标线占比过滤，还是路面准入跳过
+        road_skipped = sum(sum((rec.get("road_skipped") or {}).values())
+                           for rec in per_run.values())
+        if road_skipped:
+            raise SystemExit(
+                f"过滤后没有数据：{road_skipped} 帧因路面真值不可用被整帧跳过"
+                "（凭证 ROAD 不是 measured，或命中空路面/看天/棋盘格规则）。"
+                "这些帧不能用于训练路面识别；复现旧行为的对照可加 --allow-bad-road")
         raise SystemExit(f"过滤后没有数据（min_line_frac={min_line_frac}）")
     return frames, per_run
 
@@ -1269,6 +1337,10 @@ def main() -> None:
     ap.add_argument("--min-line-frac", type=float, default=0.0,
                     help="丢弃标线像素占比低于该值的帧（如 0.003），"
                          "防止无标线路段稀释 line 监督")
+    ap.add_argument("--allow-bad-road", action="store_true",
+                    help="路面真值不可用的帧（凭证 ROAD 不是 measured，或命中空路面/"
+                         "看天/棋盘格规则）也进入训练集。默认整帧跳过；这个开关只"
+                         "用于复现旧行为的对照")
     ap.add_argument("--balance-runs", action="store_true",
                     help="多 run 等量采样：每个 run 每 epoch 贡献相同帧数"
                          "（小 run 循环补齐），防止帧数多的 run 数值主导"
@@ -1539,7 +1611,8 @@ def main() -> None:
     frames, per_run = load_frames([Path(p) for p in args.runs],
                                   args.min_line_frac,
                                   line_only_dirs=line_only_dirs,
-                                  thin_line=int(args.thin_line_labels or 0))
+                                  thin_line=int(args.thin_line_labels or 0),
+                                  allow_bad_road=bool(args.allow_bad_road))
     n = len(frames)
     train_frames, val_frames = split_frames(
         frames, per_run, args.split if args.split != "by-map-scene" else "tail",
@@ -1766,6 +1839,14 @@ def main() -> None:
         print(f"[train] run {name:<24} 帧{rec['frames']:>4} "
               f"保留{rec['kept']:>4} 丢弃{drop:>4} "
               f"line_px_frac={rec['line_px_frac']:.5f}", flush=True)
+        # 路面准入的结果要看得见：跳过了多少帧、为什么、有多少帧的看天规则
+        # 没查（训练目录没有带类名的调色板）。
+        for reason, count in sorted((rec.get("road_skipped") or {}).items()):
+            print(f"[train]   路面真值不可用，整帧跳过 {count} 帧：{reason}",
+                  flush=True)
+        if rec.get("road_sky_unchecked"):
+            print(f"[train]   保留的帧里有 {rec['road_sky_unchecked']} 帧的看天规则"
+                  "没有查（目录里没有带类名的调色板）", flush=True)
 
     weights = median_freq_weights(train_frames,
                                    line_weight=args.line_weight)
