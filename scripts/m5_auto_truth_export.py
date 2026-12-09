@@ -195,14 +195,84 @@ PAINT_MAX_CHROMA = 60
 PAINT_YELLOW_RG_MIN = 120
 PAINT_YELLOW_B_MAX = 140
 PAINT_YELLOW_RB_MIN = 60
-PAINT_CRITERION = "achromatic_bright_or_yellow"
+#: 树影相对分支（2026-12-09 裁决）：绝对门 140 在浓密树影下系统性判非漆
+#: （`off75/a4s0` 的正确标签只判到 0.22，而该站覆盖率 1.0/1.0、几何零原因）。
+#: 物理依据：阴影按同一倍率压暗漆面与其紧邻路面，所以比较**投影点内窗**与
+#: **外环路面**的亮度差，而不是整帧亮度。裸沥青（含暗部）内外一致 -> False；
+#: 漆面是局部亮脊 / 黄漆色比 -> True。阈值先写死再采，不因结果回调。
+#: 环从 4 px 起：跳过漆面 1–2 px 的抗锯齿晕；到 9 px 止：保证"紧邻"。
+PAINT_SHADOW_RING_INNER_PX = 4.0
+PAINT_SHADOW_RING_OUTER_PX = 9.0
+PAINT_SHADOW_WHITE_BRIGHT_MIN = 80
+PAINT_SHADOW_WHITE_BG_ADD = 22
+PAINT_SHADOW_WHITE_BG_MULT = 1.25
+PAINT_SHADOW_YELLOW_R_MIN = 75
+PAINT_SHADOW_YELLOW_G_MIN = 70
+PAINT_SHADOW_YELLOW_RG_MAX = 45
+PAINT_SHADOW_YELLOW_RB_MIN = 28
+PAINT_SHADOW_YELLOW_RB_RATIO_MIN = 0.25
+PAINT_SHADOW_YELLOW_BG_ADD = 18
+PAINT_CRITERION = "achromatic_bright_or_yellow_or_shadow_contrast"
 
 
-def paint_like(rgb, u, v, *, radius_px: int = 2) -> bool | None:
-    """投影点邻域是否像**漆**（亮的无彩脊，或黄漆）；``None`` = 画面外。
+def _shadow_local_bg(a: np.ndarray, label: np.ndarray, x: int, y: int):
+    """投影点外环 ``r ∈ [4, 9] px`` 内**路面**像素（``label == 1``）的 max 中位。
+
+    返回 ``(bg, n)``；``bg is None`` = 环里没有路面像素（相对判据不可用，
+    此时退回绝对门，不把"判不了"当"通过"）。
+    """
+    lab = np.asarray(label)
+    if lab.ndim != 2 or lab.shape[:2] != a.shape[:2]:
+        return None, 0
+    h, w = lab.shape[:2]
+    y0, y1 = max(0, y - int(PAINT_SHADOW_RING_OUTER_PX)), \
+        min(h, y + int(PAINT_SHADOW_RING_OUTER_PX) + 1)
+    x0, x1 = max(0, x - int(PAINT_SHADOW_RING_OUTER_PX)), \
+        min(w, x + int(PAINT_SHADOW_RING_OUTER_PX) + 1)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    dist = np.hypot(xx - x, yy - y)
+    ring = ((dist >= PAINT_SHADOW_RING_INNER_PX)
+            & (dist <= PAINT_SHADOW_RING_OUTER_PX)
+            & (lab[y0:y1, x0:x1] == 1))
+    n = int(ring.sum())
+    if n == 0:
+        return None, 0
+    mx = a[y0:y1, x0:x1, :3].astype(np.int16).max(axis=2)
+    return float(np.median(mx[ring])), n
+
+
+def _shadow_paint_like(a: np.ndarray, label: np.ndarray,
+                       x: int, y: int, radius_px: int) -> bool:
+    """树影下：内窗是比紧邻路面亮的无彩脊（白漆）或黄漆色比。"""
+    bg, _n = _shadow_local_bg(a, label, x, y)
+    if bg is None:
+        return False
+    win = a[max(0, y - radius_px):y + radius_px + 1,
+            max(0, x - radius_px):x + radius_px + 1, :3].astype(np.int16)
+    mx = win.max(axis=2)
+    mn = win.min(axis=2)
+    r, g, b = win[:, :, 0], win[:, :, 1], win[:, :, 2]
+    white = (((mx - mn) <= PAINT_MAX_CHROMA)
+             & (mx >= PAINT_SHADOW_WHITE_BRIGHT_MIN)
+             & (mx >= bg + PAINT_SHADOW_WHITE_BG_ADD)
+             & (mx >= PAINT_SHADOW_WHITE_BG_MULT * bg))
+    yellow = ((r >= PAINT_SHADOW_YELLOW_R_MIN)
+              & (g >= PAINT_SHADOW_YELLOW_G_MIN)
+              & (np.abs(r - g) <= PAINT_SHADOW_YELLOW_RG_MAX)
+              & ((r - b) >= PAINT_SHADOW_YELLOW_RB_MIN)
+              & ((r - b) / np.maximum(r, 1) >= PAINT_SHADOW_YELLOW_RB_RATIO_MIN)
+              & (mx >= bg + PAINT_SHADOW_YELLOW_BG_ADD))
+    return bool((white | yellow).any())
+
+
+def paint_like(rgb, u, v, *, radius_px: int = 2, label=None) -> bool | None:
+    """投影点邻域是否像**漆**（亮的无彩脊，或黄漆，或树影局部对比）；``None`` = 画面外。
 
     画面外必须与"不是漆"分开：`line_appearance` 对越界返回 line_like=False，
     拿它当"不是漆"会把画面外的点算成不合格（UNKNOWN≠FAIL 的同一个道理）。
+
+    ``label`` 是可选的路面/线标签图：给了才启用树影相对分支（Label==1 的
+    外环像素做局部背景）。不给则判据与旧版逐位相同，老的调用方不受影响。
     """
     a = np.asarray(rgb)
     if a.ndim != 3 or a.shape[2] < 3 or a.size == 0:
@@ -223,12 +293,19 @@ def paint_like(rgb, u, v, *, radius_px: int = 2) -> bool | None:
     yellow = ((r >= PAINT_YELLOW_RG_MIN) & (g >= PAINT_YELLOW_RG_MIN)
               & (b <= PAINT_YELLOW_B_MAX) & ((r - b) >= PAINT_YELLOW_RB_MIN)
               & (np.abs(r - g) <= 45))
-    return bool((achromatic_bright | yellow).any())
+    if bool((achromatic_bright | yellow).any()):
+        return True
+    if label is None:
+        return False
+    return _shadow_paint_like(a, label, x, y, radius_px)
 
 
 def paint_agreement(lines: list, frames: list, cal_frames: list, *,
                     radius_px: int = 2) -> dict:
     """逐线实例：真值点投影处的 RGB 像不像漆（判据见 ``PAINT_CRITERION``）。
+
+    逐帧把该帧的 ``label`` 传给 ``paint_like``：树影相对分支要拿外环路面
+    做局部背景（2026-12-09 裁决；没有 label 时退化为旧的绝对判据）。
 
     只查 ``class == 2`` 的点（路面点 ``class == 1`` 落在沥青上，查它们等于
     拿"路面不是漆"去否掉整个场景——实测合成批次因此从 1.00 掉到 0.586）。
@@ -249,7 +326,8 @@ def paint_agreement(lines: list, frames: list, cal_frames: list, *,
                     u, v = project_point(p.get("world"), cam)
                 except (TypeError, ValueError):
                     continue
-                got = paint_like(rgb, u, v, radius_px=radius_px)
+                got = paint_like(rgb, u, v, radius_px=radius_px,
+                                 label=fr.get("label"))
                 if got is None:
                     continue
                 checked += 1

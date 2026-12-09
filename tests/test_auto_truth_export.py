@@ -305,7 +305,7 @@ def test_paint_agreement_gate_rejects_label_without_paint(tmp_path):
 
 def test_paint_criterion_and_branches():
     m = _load()
-    assert m.PAINT_CRITERION == "achromatic_bright_or_yellow"
+    assert m.PAINT_CRITERION == ("achromatic_bright_or_yellow_or_shadow_contrast")
     rgb = np.full((8, 8, 3), 70, dtype=np.uint8)          # 沥青灰
     # 亮的无彩脊（开发集人工线像素 p10≈154 以上）-> 漆
     rgb[4, 4] = (162, 162, 162)
@@ -323,6 +323,69 @@ def test_paint_criterion_and_branches():
     # 相机背后的点：project_point 出 NaN，先判有限再取整（实测踩到 ValueError）
     assert m.paint_like(rgb, float("nan"), 4.0) is None
     assert m.paint_like(rgb, 4.0, float("nan")) is None
+
+
+def _shadow_case(base, patch):
+    """24x24 帧：外环是路面（label 1），中心 6x6 是线（label 2）。"""
+    lab = np.full((24, 24), 1, dtype=np.uint8)
+    lab[9:15, 9:15] = 2
+    rgb = np.full((24, 24, 3), base, dtype=np.uint8)
+    rgb[9:15, 9:15] = patch
+    return rgb, lab
+
+
+def test_paint_shadow_relative_branch_four_samples():
+    """裁决的四类样本（2026-12-09）：裸晴天/裸阴影/阴影白漆/阴影黄漆。
+
+    绝对门 140 不动；相对分支只在传了 ``label`` 时启用，且必须与紧邻路面
+    （外环 ``label==1``）做对比——均匀路面上内外一致，稳判 False。
+    """
+    m = _load()
+    # 裸晴天沥青（130 灰：绝对门也不亮）：内外一致 -> 不是漆
+    rgb, lab = _shadow_case((130, 128, 126), (130, 128, 126))
+    assert m.paint_like(rgb, 12, 12, label=lab) is False
+    # 裸阴影沥青（65 灰）：内外一致 -> 不是漆
+    rgb, lab = _shadow_case((65, 63, 60), (65, 63, 60))
+    assert m.paint_like(rgb, 12, 12, label=lab) is False
+    # 阴影白漆：局部亮脊 120，比路面高 55 -> 相对分支命中（绝对门不亮）
+    rgb, lab = _shadow_case((65, 63, 60), (120, 118, 116))
+    assert m.paint_like(rgb, 12, 12, label=lab) is True
+    # 阴影黄漆（115,105,65）：r-b=50、色比 0.43、局部提亮 -> 命中
+    rgb, lab = _shadow_case((65, 63, 60), (115, 105, 65))
+    assert m.paint_like(rgb, 12, 12, label=lab) is True
+    # 向后兼容：不给 label 时只有绝对门（阴影黄漆 115 < 120/140）-> False
+    assert m.paint_like(rgb, 12, 12) is False
+
+
+def test_paint_agreement_passes_label_into_shadow_branch():
+    """端到端：合成帧整体压暗后，绝对门全灭，只有相对分支能救回一致率。"""
+    m = _load()
+    from beamng_autopilot.experiments.auto_truth import project_point
+    frames, truth = _frames_from_synthetic(with_line=True)
+    dark = []
+    for fr in frames:
+        got = dict(fr)
+        got["rgb"] = np.clip(np.asarray(fr["rgb"]).astype(np.float32) * 0.42,
+                             0, 255).astype(np.uint8)
+        dark.append(got)
+    cams = [f["camera"] for f in dark]
+    agree = m.paint_agreement([{"role": "left", "truth_points": truth}],
+                              dark, cams)
+    checked = sum(v["checked"] for v in agree.values())
+    like = sum(v["like"] for v in agree.values())
+    assert checked > 0
+    assert like / checked >= 0.9, agree
+    # 同一批点、不传 label（旧判据）：压暗后线 100/97/50 过不了绝对门
+    old_checked = old_like = 0
+    for fr, cam in zip(dark, cams):
+        for p in truth:
+            u, v = project_point(p["world"], cam)
+            got = m.paint_like(fr["rgb"], u, v)
+            if got is None:
+                continue
+            old_checked += 1
+            old_like += int(got)
+    assert old_checked > 0 and old_like / old_checked < 0.5
 
 
 def _struct_rec(frames: list, *, structures: list, after_px: float = 0.5):
