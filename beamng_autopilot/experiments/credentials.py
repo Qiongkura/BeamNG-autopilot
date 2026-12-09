@@ -126,3 +126,45 @@ def read_dir_credentials(d: str | Path) -> dict | None:
         return rec
     return None
 
+
+def folder_road_credential(folder: str | Path) -> dict:
+    """目录的凭证文件对**路面真值**说了什么：``{"has_credential", "status"}``。
+
+    与 :func:`read_dir_credentials` 的区别：这里把「凭证文件在不在」和
+    「凭证能不能读」分开说。内容不是对象的凭证文件在 ``read_dir_credentials``
+    里当作没有凭证；路面准入要的是「文件在就算有凭证」，因为文件在而读不出
+    ROAD 状态的目录不得按「没有凭证」只查规则。
+
+    ``has_credential``：目录里或它的父目录里有 ``annotation.json`` / ``meta.json``
+    （查找顺序与 :func:`read_dir_credentials` 相同）。
+    ``status``：凭证文件里**明确写着**的 ROAD 状态，先看顶层 ``channels``，
+    没有再看 ``truth_provenance.labels.channel_valid_area``。没有凭证文件、
+    凭证读不出来、凭证里没有这两项时都是 ``unknown``——这里不按标签内容
+    推一个状态出来。
+
+    第一个存在的凭证文件读不出来（不是 JSON、读盘失败）时直接返回
+    ``unknown``，不去看下一个候选文件：目录自己的凭证损坏时，不能拿父目录
+    的凭证来放行。
+    """
+    d = Path(folder)
+    candidates = [d / name for name in CREDENTIAL_FILES]
+    candidates += [d.parent / name for name in CREDENTIAL_FILES]
+    files = [p for p in candidates if p.is_file()]
+    if not files:
+        return {"has_credential": False, "status": "unknown"}
+    p = files[0]
+    try:
+        blob = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"has_credential": True, "status": "unknown"}
+    raw = blob.get("channels") if isinstance(blob, dict) else None
+    if not isinstance(raw, dict) and isinstance(blob, dict):
+        prov = blob.get("truth_provenance") or {}
+        labels = prov.get("labels") if isinstance(prov, dict) else None
+        raw = (labels or {}).get("channel_valid_area") \
+            if isinstance(labels, dict) else None
+    value = raw.get("ROAD") if isinstance(raw, dict) else None
+    status = str(value.get("status") or "unknown") if isinstance(value, dict) \
+        else str(value or "unknown")
+    return {"has_credential": True, "status": status}
+

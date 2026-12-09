@@ -1336,6 +1336,100 @@ def _frame_label_counts(label) -> dict:
             "background": total - road - line - ignore, "total": total}
 
 
+#: 路面真值的三条质量规则（逐帧）。阈值在 2026-12-08 对原训练池 71 个目录
+#: 218 帧的全池核查中定下，并在已知的好帧上对照过（好帧离阈值很远）。
+#: 一帧命中任何一条，它的路面标签就不能当路面真值训练或评测。
+#:
+#: * ``ROAD_EMPTY_FRAC``：路面像素占画面的比例低于它 = 画面里几乎没有铺装
+#:   路面（车停在土路或非铺装地面上）。``ROAD_MIN_PX`` 只看像素个数，一帧
+#:   有 480–800 个路面像素、占画面不到 3% 的帧能过它（实测踩到）；
+#: * ``SKY_FRAC``：调色板里天空色的像素占画面的比例高于它 = 相机在朝天看；
+#: * ``ROAD_CHECKER_FRAC``：四邻域里含非路面像素的路面像素占路面像素的比例
+#:   高于它 = 路面标注在两种类色之间逐像素交替（转换后成点阵）。
+ROAD_EMPTY_FRAC = 0.05
+SKY_FRAC = 0.60
+ROAD_CHECKER_FRAC = 0.40
+#: 路面像素少于这个数时不判棋盘格：占比在几十个像素上没有意义，而且这样
+#: 的帧已经命中空路面规则。
+ROAD_CHECKER_MIN_PX = 50
+#: 调色板里天空类的类名：Tech 的 ``get_annotations`` 写 ``SKY``，合成批次写 ``sky``。
+SKY_CLASS_NAMES = ("SKY", "sky")
+ROAD_QUALITY_UNCHECKED = "unchecked"
+
+
+def sky_color(palette) -> tuple | None:
+    """调色板里天空类的颜色；调色板里没有天空类时返回 ``None``（不猜）。"""
+    classes = palette_classes(palette)
+    for name in SKY_CLASS_NAMES:
+        colors = classes.get(name) or ()
+        if colors:
+            return tuple(int(v) for v in colors[0])
+    return None
+
+
+def road_salt_share(road) -> float:
+    """四邻域里含非路面像素的路面像素，占路面像素的比例。"""
+    road = np.asarray(road, dtype=bool)
+    if road.ndim != 2 or not road.any():
+        return 0.0
+    padded = np.pad(road, 1, constant_values=False)
+    other = np.zeros_like(road)
+    h, w = road.shape
+    for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        other |= ~padded[1 + dy:1 + dy + h, 1 + dx:1 + dx + w]
+    return float((road & other).sum() / road.sum())
+
+
+def road_truth_quality(label, annotation=None, palette=None) -> dict:
+    """一帧的路面标签能不能当路面真值：三条规则逐条给出数值和是否命中。
+
+    参数是训练帧已经带的三样东西：``label``（HxW uint8，1 = 路面）、
+    ``annotation``（HxWx3 uint8 调色板图，可缺）、``palette``（带类名的调色
+    板，可缺）。导出器、训练脚本和数据集审计都调用这一个函数，三处的判定
+    不会各算各的。
+
+    返回::
+
+        {"road_frac": float, "empty": bool,
+         "checker_frac": float, "checker": bool,
+         "sky_frac": float | None, "sky": bool,
+         "sky_checked": bool, "bad": list[str], "ok": bool}
+
+    * ``bad`` 是命中的规则名（``empty`` / ``sky`` / ``checker``）；
+    * ``ok`` 为真只表示**已检查的规则**都没有命中。调色板里没有天空类、
+      或者没有 ``annotation`` 时，看天这条规则查不了：``sky_checked`` 为假、
+      ``sky_frac`` 为 ``None``、``sky`` 为假。查不了不等于通过，调用方要向
+      使用数据的人报告有多少帧没查（训练脚本会打印这个数）。
+
+    ``label`` 不是二维数组时三条规则都按命中处理：没有标签就没有路面真值。
+    """
+    lab = np.asarray(label) if label is not None else None
+    out = {"road_frac": 0.0, "empty": True,
+           "checker_frac": 0.0, "checker": False,
+           "sky_frac": None, "sky": False, "sky_checked": False,
+           "bad": [], "ok": False}
+    if lab is None or lab.ndim != 2 or lab.size == 0:
+        out["bad"] = ["empty", "checker"]
+        return out
+    road = lab == 1
+    n_road = int(road.sum())
+    out["road_frac"] = float(n_road / lab.size)
+    out["empty"] = out["road_frac"] < ROAD_EMPTY_FRAC
+    if n_road >= ROAD_CHECKER_MIN_PX:
+        out["checker_frac"] = road_salt_share(road)
+        out["checker"] = out["checker_frac"] > ROAD_CHECKER_FRAC
+    color = sky_color(palette) if palette is not None else None
+    if color is not None and annotation is not None:
+        ann = np.asarray(annotation)
+        if ann.ndim == 3 and ann.shape[2] >= 3 and ann.shape[:2] == lab.shape:
+            out["sky_frac"] = float((ann[:, :, :3] == color).all(axis=2).mean())
+            out["sky_checked"] = True
+            out["sky"] = out["sky_frac"] > SKY_FRAC
+    out["bad"] = [name for name in ("empty", "sky", "checker") if out[name]]
+    out["ok"] = not out["bad"]
+    return out
+
+
 def channel_eligibility(batch, *, frame_info=None) -> dict:
     """逐通道资格：``{channel: {status, why, n}}``，通道 = LINE/ROAD/SHOULDER/ROLE。
 
@@ -1356,7 +1450,22 @@ def channel_eligibility(batch, *, frame_info=None) -> dict:
     label_counts = [_frame_label_counts(f.get("label")) for f in frames]
     line_px = sum(c["line"] for c in label_counts)
     road_px = sum(c["road"] for c in label_counts)
-    n_road_frames = sum(1 for c in label_counts if c["road"] >= ROAD_MIN_PX)
+    # 路面合格的帧 = 路面像素够 **且** 三条质量规则（空路面 / 看天 / 棋盘格）没有
+    # 命中。verify_batch 先用 _attach_road_quality 把逐帧结果放进
+    # frame_info[i]["road_quality"]（规则算不出来的帧在那里按不合格记录）；
+    # 单独调用本函数时 frame_info 里没有结果，就地算（不当作通过）。
+    road_quality = []
+    for i, f in enumerate(frames):
+        got = (info.get(i) or {}).get("road_quality")
+        if not isinstance(got, Mapping):
+            got = road_truth_quality(f.get("label"), f.get("annotation"), palette)
+        road_quality.append(got)
+    n_road_frames = sum(
+        1 for c, q in zip(label_counts, road_quality)
+        if c["road"] >= ROAD_MIN_PX and bool(q.get("ok")))
+    road_bad = {str(frames[i].get("frame_id")): sorted(q.get("bad") or [])
+                for i, q in enumerate(road_quality) if not q.get("ok")}
+    road_sky_unchecked = sum(1 for q in road_quality if not q.get("sky_checked"))
     n_line_truth_frames = sum(1 for f in frames if _line_truth_points(f))
     n_line_verified = sum(1 for i in range(len(frames))
                           if (info.get(i) or {}).get("projection_line_verified"))
@@ -1387,10 +1496,28 @@ def channel_eligibility(batch, *, frame_info=None) -> dict:
                         f"({road_px} px total) with palette checks available",
                         n_road_frames)
     else:
-        road = _channel("unknown",
-                        f"road class present in only {n_road_frames}/{n} frames "
-                        f"(>= {ROAD_MIN_PX} px per frame required)",
-                        n_road_frames)
+        # 命中规则的帧和规则算不出来的帧分开报：后者不是命中，原因里照实写
+        road_failed = {str(frames[i].get("frame_id"))
+                       for i, q in enumerate(road_quality) if q.get("road_quality_failed")}
+        n_rule = sum(1 for q in road_quality
+                     if not q.get("ok") and not q.get("road_quality_failed"))
+        rule_names = {"empty": "empty road", "sky": "sky", "checker": "checkerboard"}
+        detail = "; ".join(
+            f"{fid}: {', '.join(rule_names.get(r, r) for r in rules)}"
+            for fid, rules in sorted(road_bad.items())
+            if fid not in road_failed)[:600]
+        why = (f"road class present in only {n_road_frames}/{n} frames "
+               f"(>= {ROAD_MIN_PX} px per frame and no road quality rule hit "
+               f"required); {n_rule} frame(s) hit a road quality rule"
+               + (f": {detail}" if detail else ""))
+        if road_failed:
+            why += (f"; the road quality rules could not be computed on "
+                    f"{len(road_failed)} frame(s) (counted as not usable)")
+        if road_sky_unchecked:
+            why += (f"; the sky rule could not be checked on "
+                    f"{road_sky_unchecked} frame(s) (palette has no sky class "
+                    "or the frame has no annotation)")
+        road = _channel("unknown", why, n_road_frames)
 
     if declared_no_line and line_px == 0 and n_line_truth_frames == 0:
         line = _channel("not_applicable",
@@ -1512,6 +1639,47 @@ def _safe(fn, code: str, frame_id, rejections: list, stats: dict):
             {"frame_id": frame_id, "code": code,
              "error": f"{type(exc).__name__}: {exc}"})
         return None
+
+
+def _valid_area(area_road: int, area_line: int, area_ignore: int,
+                area_total: int) -> dict:
+    """有效面积：ignore 像素既不算假阳也不算漏检，但它有多少必须看得见，
+    不能混进「有效面积」里（冻结文档 §3.4）。"""
+    return {"road_px": area_road, "line_px": area_line, "ignore_px": area_ignore,
+            "total_px": area_total,
+            "valid_px": area_total - area_ignore,
+            "ignore_frac": round(area_ignore / area_total, 5) if area_total else None}
+
+
+def _road_quality_failed() -> dict:
+    """规则算不出来时这一帧的结果：不合格，并且标明是计算失败而不是命中规则。"""
+    return {"road_frac": 0.0, "empty": True, "checker_frac": 0.0,
+            "checker": False, "sky_frac": None, "sky": False,
+            "sky_checked": False, "bad": ["empty"],
+            "road_quality_failed": True, "ok": False}
+
+
+def _attach_road_quality(batch, frame_info: dict, rejections: list, stats: dict) -> None:
+    """逐帧算路面质量规则，结果放进 ``frame_info[i]["road_quality"]``（批次判定
+    读它）和 ``stats["road_quality"]``（读报告的人看得到每一帧的数值）。
+
+    规则计算抛异常时按「这项检查不成立」处理：记一条拒绝（``UNKNOWN_CLASS``），
+    并给这一帧写一个**不合格**的结果（``road_quality_failed``），不是留空。
+    留空的话批次判定会就地把这一帧再算一遍，同一个异常会在那里第二次抛出，
+    而那里没有保护。
+    """
+    frames = [f for f in (batch.get("frames") or []) if isinstance(f, Mapping)]
+    palette = batch.get("palette") if isinstance(batch.get("palette"), Mapping) else {}
+    out = []
+    for i, frame in enumerate(frames):
+        got = _safe(lambda f=frame, p=palette: road_truth_quality(
+            f.get("label"), f.get("annotation"), p),
+            UNKNOWN_CLASS, frame.get("frame_id"), rejections, stats)
+        if not isinstance(got, Mapping):
+            got = _road_quality_failed()
+        frame_info.setdefault(i, {})["road_quality"] = got
+        out.append(dict(got))
+    stats["road_quality"] = out
 
 
 def verify_batch(batch, *, expected=None,
@@ -1702,13 +1870,11 @@ def verify_batch(batch, *, expected=None,
             "projection": frame_info.get(i, {}).get("projection_status", ""),
         })
 
+    _attach_road_quality(batch, frame_info, rejections, stats)
     channels = channel_eligibility(batch, frame_info=frame_info)
     # 有效面积与拒绝率分开统计（冻结文档 §3.4）：ignore 像素既不算假阳也不算
     # 漏检，但它有多少必须看得见，不能混进"有效面积"里。
-    area = {"road_px": area_road, "line_px": area_line, "ignore_px": area_ignore,
-            "total_px": area_total,
-            "valid_px": area_total - area_ignore,
-            "ignore_frac": round(area_ignore / area_total, 5) if area_total else None}
+    area = _valid_area(area_road, area_line, area_ignore, area_total)
     rejected_frames = {str(r["frame_id"]) for r in rejections
                        if r.get("frame_id") is not None}
     stats.update({
