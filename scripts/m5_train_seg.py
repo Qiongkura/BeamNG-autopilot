@@ -1280,6 +1280,54 @@ def bn_anchor_orig(model, frames, to_tensor, device, *, max_frames: int = 400,
             "method": "reset_running_stats+momentum=None"}
 
 
+def reanchor_checkpoint_pair(out_dir, model, frames, to_tensor, device, *,
+                             max_frames: int = 400, batch: int = 8,
+                             orig_runs_count: int = 0) -> dict:
+    """把 ``checkpoint_last.pt`` 与 ``best.pt`` 的 BN 统计锚定到原池帧。
+
+    2026-12-10 修正：旧实现先对内存中的**最后一轮**模型锚定一次，再把
+    ``model.state_dict()`` 同时写进两个文件。若 ``best.pt`` 是早停选出的
+    非最后一轮，它的权重会被最后一轮静默覆盖，``best.pt`` 名不副实
+    （§8.81（六）记录的隐患）。现在两个文件各用**自己的 state_dict** 重新
+    锚定：last 用内存模型，best 先 ``load_state_dict`` 再跑一次 BN 重估；
+    非 BN 权重逐位保持。锚定只改 running stats，两个文件的其他字段（含
+    ``train_args``）原样保留。
+
+    返回 ``{"checkpoint_last": report}``；若 ``best.pt`` 存在再加 ``"best"``。
+    """
+    out: dict = {}
+    last_path = Path(out_dir) / "checkpoint_last.pt"
+    if last_path.is_file():
+        doc = torch.load(last_path, map_location="cpu", weights_only=False)
+        rep = bn_anchor_orig(model, frames, to_tensor, device,
+                             max_frames=max_frames, batch=batch)
+        rep["orig_runs_count"] = int(orig_runs_count)
+        rep["candidate_frames"] = len(frames)
+        doc["state_dict"] = model.state_dict()
+        ta = dict(doc.get("train_args") or {})
+        ta["bn_anchor_orig"] = dict(rep)
+        doc["train_args"] = ta
+        torch.save(doc, last_path)
+        out["checkpoint_last"] = rep
+    best_path = Path(out_dir) / "best.pt"
+    if best_path.is_file():
+        doc = torch.load(best_path, map_location="cpu", weights_only=False)
+        # 关键：先把 best 自己的权重装回模型，再锚定。直接沿用内存中的
+        # 最后一轮 state_dict 会把早停选出的 best 权重换掉。
+        model.load_state_dict(doc["state_dict"])
+        rep = bn_anchor_orig(model, frames, to_tensor, device,
+                             max_frames=max_frames, batch=batch)
+        rep["orig_runs_count"] = int(orig_runs_count)
+        rep["candidate_frames"] = len(frames)
+        doc["state_dict"] = model.state_dict()
+        ta = dict(doc.get("train_args") or {})
+        ta["bn_anchor_orig"] = dict(rep)
+        doc["train_args"] = ta
+        torch.save(doc, best_path)
+        out["best"] = rep
+    return out
+
+
 def refuse_silent_overwrite(out_dir, *, resume: bool,
                             overwrite: bool) -> None:
     """拒绝把新训练写进已有臂产物的目录（防静默覆盖，纯函数，可单测）。
@@ -2734,32 +2782,30 @@ def main() -> None:
     # 因为 legacy 不逐帧记账，用池大小冒充 unique_seen 是明令禁止的）。
     bn_anchor = {"applied": False, "why": "not requested"}
     if args.bn_anchor_orig:
-        # 循环内已落盘的 best.pt/checkpoint_last.pt 带的是**未锚定**统计，
-        # 所以这里重估后必须把两份文件的 state_dict 一起改写（其余字段与
-        # 落盘时完全相同），否则评测读到的还是漂移值。
+        # 循环内落盘的两份 checkpoint 带的是**未锚定**统计。这里各用
+        # 自己的 state_dict 重估：last 用内存中的最后一轮模型，best 先装回
+        # 它自己的权重再锚定，避免把早停选出的 best 覆盖成最后一轮
+        # （2026-12-10 修正；旧实现见 §8.81（六））。
         _anchor_frames = orig_pool_frames(
             train_frames, train_bounds, per_run,
             int(args.orig_runs_count or 0))
-        bn_anchor = bn_anchor_orig(model, _anchor_frames, to_tensor, device,
-                                   max_frames=int(args.bn_anchor_frames),
-                                   batch=int(args.batch))
-        bn_anchor["orig_runs_count"] = int(args.orig_runs_count or 0)
-        bn_anchor["candidate_frames"] = len(_anchor_frames)
+        _reps = reanchor_checkpoint_pair(
+            out_dir, model, _anchor_frames, to_tensor, device,
+            max_frames=int(args.bn_anchor_frames),
+            batch=int(args.batch),
+            orig_runs_count=int(args.orig_runs_count or 0))
+        bn_anchor = dict(_reps.get("checkpoint_last")
+                         or {"applied": False,
+                             "why": "checkpoint_last.pt missing"})
+        if "best" in _reps:
+            bn_anchor["best"] = dict(_reps["best"])
         print(f"[train] --bn-anchor-orig：BN 统计已锚定到原池训练帧 "
               f"({bn_anchor.get('frames')} / {len(_anchor_frames)} 帧)",
               flush=True)
-        for _name in ("checkpoint_last.pt", "best.pt"):
-            _p = out_dir / _name
-            if not _p.is_file():
-                continue
-            _doc = torch.load(_p, map_location="cpu", weights_only=False)
-            _doc["state_dict"] = model.state_dict()
-            _ta = dict(_doc.get("train_args") or {})
-            _ta["bn_anchor_orig"] = dict(bn_anchor)
-            _doc["train_args"] = _ta
-            torch.save(_doc, _p)
-            print(f"[train]   已回写 {_p.name}（锚定后 state_dict）",
-                  flush=True)
+        for _name in ("checkpoint_last", "best"):
+            if _name in _reps:
+                print(f"[train]   {_name}.pt 已按自身权重重新锚定 "
+                      f"({_reps[_name].get('frames')} 帧)", flush=True)
     (out_dir / "bn_anchor.json").write_text(
         json.dumps(bn_anchor, ensure_ascii=False, indent=1), encoding="utf-8")
     hist["bn_anchor_orig"] = dict(bn_anchor)

@@ -147,3 +147,59 @@ def test_orig_pool_frames_keeps_all_when_count_not_given():
     bounds = [(0, 3), (3, 6)]
     assert m.orig_pool_frames(frames, bounds, {}, n_orig_runs=0) == frames
     assert m.orig_pool_frames(frames, bounds, {}, n_orig_runs=9) == frames
+
+
+def test_reanchor_pair_keeps_each_checkpoints_own_weights(tmp_path):
+    """best.pt 必须用自身权重重锚，不能被最后一轮 state_dict 覆盖。
+
+    2026-12-10 的缺陷：锚定块把内存中的最后一轮 ``model.state_dict()``
+    同时写进 ``checkpoint_last.pt`` 和 ``best.pt``。当 best 来自更早的
+    epoch 时，best 的权重被静默换掉。该测试让两个 checkpoint 的权重明显
+    不同，要求重锚后非 BN 参数逐位保持各自原值。
+    """
+    m = _load_trainer()
+    last = _tiny_net()
+    with torch.no_grad():
+        for p in last.parameters():
+            p.fill_(0.25)
+    last_state = {k: v.clone() for k, v in last.state_dict().items()}
+    best = _tiny_net()
+    with torch.no_grad():
+        for p in best.parameters():
+            p.fill_(0.75)
+    best_state = {k: v.clone() for k, v in best.state_dict().items()}
+
+    torch.save({"state_dict": last_state, "train_args": {"tag": "last"}},
+               tmp_path / "checkpoint_last.pt")
+    torch.save({"state_dict": best_state, "train_args": {"tag": "best"}},
+               tmp_path / "best.pt")
+
+    reps = m.reanchor_checkpoint_pair(
+        tmp_path, last, _frames(8), _to_tensor, "cpu", max_frames=8, batch=4)
+    assert reps["checkpoint_last"]["applied"] is True
+    assert reps["best"]["applied"] is True
+
+    last_doc = torch.load(tmp_path / "checkpoint_last.pt",
+                          map_location="cpu", weights_only=False)
+    best_doc = torch.load(tmp_path / "best.pt",
+                          map_location="cpu", weights_only=False)
+
+    def params_only(state):
+        return {k: v for k, v in state.items()
+                if not k.endswith(("running_mean", "running_var",
+                                   "num_batches_tracked"))}
+
+    for k, v in params_only(last_state).items():
+        assert torch.equal(last_doc["state_dict"][k], v), f"last {k} 被改动"
+    for k, v in params_only(best_state).items():
+        assert torch.equal(best_doc["state_dict"][k], v), f"best {k} 被覆盖"
+
+    assert not torch.equal(best_doc["state_dict"]["0.weight"],
+                           last_doc["state_dict"]["0.weight"])
+    # 两个模型的权重不同，BN 重估后的统计也必须不同；若 best 的统计
+    # 与 last 相同，说明第二次锚定实际用的是 last 的权重。
+    assert not torch.allclose(best_doc["state_dict"]["1.running_mean"],
+                              last_doc["state_dict"]["1.running_mean"])
+
+    assert best_doc["train_args"]["tag"] == "best"
+    assert best_doc["train_args"]["bn_anchor_orig"]["applied"] is True
