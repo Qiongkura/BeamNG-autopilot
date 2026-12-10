@@ -25,6 +25,10 @@ weights/
 probe_out.txt
 probe_route.json
 
+# BeamNG.tech 许可证密钥：绝不入库（公开仓库；密钥只放在安装目录）
+tech.key
+*.key
+
 # Large or generated data files (keep the small sample track)
 data/*
 !data/track_smallgrid.npz
