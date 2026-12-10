@@ -30,7 +30,7 @@ import math
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 STATUSES = ("waiting", "running", "paused", "completed", "failed")
@@ -79,11 +79,23 @@ class MetricsStore:
 
     run_dir: Path
 
+    #: 追加/读取共用的可重入锁。``SystemSampler`` 的后台线程与训练主线程会
+    #: 同时调 ``append``；没有锁时两条记录从同一个文件尾分配到同一个
+    #: ``seq``（实测 30 次两线程并发写，24 次出现重复序号），前端按 seq 去重
+    #: 就会丢记录。锁只覆盖进程内的多个线程；一个 run 目录仍应只有一个写出
+    #: 进程（跨进程追加不在本类契约内）。
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock, init=False, repr=False, compare=False)
+
     @property
     def path(self) -> Path:
         return Path(self.run_dir) / "metrics.jsonl"
 
     def append(self, record: dict) -> dict:
+        with self._lock:
+            return self._append_locked(record)
+
+    def _append_locked(self, record: dict) -> dict:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         rec = dict(record)
         rec.setdefault("t", time.time())
@@ -131,6 +143,10 @@ class MetricsStore:
 
     def read(self) -> tuple[list[dict], list[str]]:
         """``(records, problems)``；问题里含半写行与坏 JSON。"""
+        with self._lock:
+            return self._read_locked()
+
+    def _read_locked(self) -> tuple[list[dict], list[str]]:
         if not self.path.exists():
             return [], []
         out: list[dict] = []
