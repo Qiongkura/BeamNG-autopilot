@@ -449,6 +449,24 @@ def grid_occupied_at(grid, x: float, y: float) -> bool | None:
     return bool(occ[r, c] > 0)
 
 
+def _finite_track_rows(tracks):
+    """Return the tracks whose x/y can be projected, plus their coordinates.
+
+    One non-finite coordinate must not blind the whole scan (2026-12-10):
+    the caller grades the surviving rows instead of returning an empty
+    verdict.  The row order is preserved.
+    """
+    trs = list(tracks or ())
+    xy = np.array([[float(getattr(t, "x", 0.0) or 0.0),
+                    float(getattr(t, "y", 0.0) or 0.0)] for t in trs],
+                  dtype=float)
+    keep = np.isfinite(xy).all(axis=1)
+    if not keep.all():
+        trs = [t for t, ok in zip(trs, keep) if ok]
+        xy = xy[keep]
+    return trs, xy
+
+
 def assess_obstacles(tracks, pos, heading: float,
                      ego_speed_mps: float = 0.0, *,
                      corridor_half_m: float = CORRIDOR_HALF_WIDTH_M,
@@ -479,10 +497,8 @@ def assess_obstacles(tracks, pos, heading: float,
     left = np.array([-fwd[1], fwd[0]])
     ego_vel = fwd * max(0.0, float(ego_speed_mps))
 
-    xy = np.array([[float(getattr(t, "x", 0.0) or 0.0),
-                    float(getattr(t, "y", 0.0) or 0.0)] for t in trs],
-                  dtype=float)
-    if not np.isfinite(xy).all():
+    trs, xy = _finite_track_rows(trs)
+    if not trs:
         return out
     if path is not None:
         pth = np.asarray(path, dtype=float)[:, :2]

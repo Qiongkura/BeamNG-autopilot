@@ -215,6 +215,32 @@ def test_a_real_object_just_ahead_is_still_graded() -> None:
     assert risk.stop is True
 
 
+def test_one_non_finite_track_does_not_hide_the_valid_ones() -> None:
+    """A NaN/Inf coordinate must cost only that row, not the whole scan.
+
+    Before the fix any non-finite track made ``assess_obstacles`` return an
+    empty verdict, so a real object right ahead went ungraded - fail-open on
+    exactly the frame the tracker produced a bad coordinate.
+    """
+    valid = _track(2.0, 0.0, matches=6, track_id=7)
+    bad = _track(float("nan"), 1.0, matches=6, track_id=8)
+    inf = _track(3.0, float("inf"), matches=6, track_id=9)
+    risk = assess_obstacles([bad, valid, inf], (0.0, 0.0), 0.0, 0.0)
+    assert [item.track_id for item in risk.items] == [7]
+    assert risk.kind == RISK_HARD_COLLISION
+    assert risk.stop is True
+
+
+def test_all_non_finite_tracks_stay_neutral() -> None:
+    """No usable row leaves the verdict empty - never a phantom stop."""
+    risk = assess_obstacles(
+        [_track(float("nan"), 0.0), _track(1.0, float("-inf"))],
+        (0.0, 0.0), 0.0, 6.0)
+    assert risk.items == []
+    assert risk.stop is False
+    assert math.isinf(risk.target_speed_cap)
+
+
 def test_closing_vehicle_brakes_on_ttc() -> None:
     """A vehicle closing head-on caps the speed BELOW the current one."""
     # 12 m away, closing at 12 m/s (6 ego + 6 oncoming) -> TTC 1.0 s
