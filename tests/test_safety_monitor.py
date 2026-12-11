@@ -169,6 +169,37 @@ def test_stale_stop_holds_through_the_release_debounce() -> None:
     assert v.target_speed == pytest.approx(12.0)
 
 
+def test_stale_stop_updates_road_and_body_evidence() -> None:
+    """The sustained-stale stop must not skip the evidence gates.
+
+    The first version returned BEFORE ``_road_surface_gate`` and
+    ``_body_coverage_gate``.  During the 0.8 s release debounce a FRESH
+    tick was therefore published with the constructor defaults
+    (``road_surface=unknown``, empty body status), and a stale tick never
+    interrupted an in-progress ON confirmation (2026-12-11).
+    """
+    mon = SafetyMonitor(max_speed=6.0, road_surface_gate=True)
+    path = _straight()
+    mon.evaluate(_road_scene(), path, snapshot_age_s=2.0, now_s=0.0)
+    v = mon.evaluate(_road_scene(), path, snapshot_age_s=2.0, now_s=1.0)
+    assert v.stale_stop is True
+
+    # Release debounce: fresh frame, stop still held, real readings.
+    v = mon.evaluate(_road_scene(), path, now_s=1.1)
+    assert v.stale_stop is True
+    assert v.road_surface == "on_road"
+    assert v.road_checked is True
+    assert v.body_cov_checked is True
+    assert v.body_cov_status != ""
+    assert mon._road_last_on_s == pytest.approx(1.1)
+
+    # A stale read inside the debounce must interrupt the ON confirmation.
+    v = mon.evaluate(_road_scene(), path, snapshot_age_s=2.0, now_s=1.2)
+    assert v.stale_stop is True
+    assert v.road_checked is False
+    assert mon._road_last_on_s is None
+
+
 def test_no_path_minimal_risk() -> None:
     mon = SafetyMonitor()
     v = mon.evaluate(_scene(), None)

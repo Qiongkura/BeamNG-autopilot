@@ -1267,7 +1267,14 @@ class SafetyMonitor:
 
     def _apply_stale_verdict(self, v: "SafetyVerdict", stale_sensor: bool,
                              stale_planner: bool, now_s: float | None):
-        """Cap one stale tick; return a stop once staleness is sustained."""
+        """Cap one stale tick; return a stop once staleness is sustained.
+
+        The caller must run the road-surface and body-coverage evidence
+        updates BEFORE returning this stop: a stale read still has to
+        interrupt the ON-confirmation timer (``fresh=False``), and the
+        release-debounce fresh ticks have to publish their real readings
+        instead of the constructor defaults (2026-12-11).
+        """
         stale_now = bool(stale_sensor or stale_planner)
         stale_for_s = self._advance_stale_clock(stale_now, now_s)
         v.stale_for_s = float(stale_for_s)
@@ -1480,8 +1487,6 @@ class SafetyMonitor:
 
         _stale_v = self._apply_stale_verdict(
             v, stale_sensor, stale_planner, now_s)
-        if _stale_v is not None:
-            return _stale_v
 
         v.rules_evaluated.append("path_hold")
         if served is not None:
@@ -1512,6 +1517,8 @@ class SafetyMonitor:
         v.body_cov_observed_frac = _bc.get("observed_frac")
         v.body_cov_low_s = round(float(body_low_s), 2)
         v.body_cov_checked = bool(body_checked)
+        if _stale_v is not None:
+            return _stale_v
 
         v.rules_evaluated.append("no_drivable_path")
         if path is None or len(path) < 2:
