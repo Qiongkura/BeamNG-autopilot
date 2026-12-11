@@ -161,6 +161,16 @@
   sunny 273 / shadow 40 / mixed 82；与 `west_a` 合并、0.5 m/2° 位姿去重
   3 帧后 507：sunny 340 / shadow 67 / mixed 100，90 条道路。拼图
   `montage_12.png` 目检 12 帧均为右车道、双黄线在画面中线左侧。
+- 训练 5 趟完成（`west_a/b`、`east_a/b/c`，原始 291/707/590/875/861
+  = 3324 帧）：审计保留 1932，位姿去重后 **1909**；sunny 1025 /
+  shadow 286 / mixed 598；144 条道路；0 形状错误、0 哈希/成对重复、
+  0 无标线入池。逐运行保留：west_a 115、west_b 395、east_a 465、
+  east_b 549、east_c 408。`east_c` 用 seed 20261220（原表未占用）。
+- 段级配额**未达标**：23 个有保留帧的段中 sunny 9、shadow 1、mixed 13；
+  要求 ≥4 个 shadow 段。按冻结的 40% 段阈值，最接近的是 east_b 段 5
+  （32/86=37%）与 east_c 段 0（24/72=33%），均不四舍五入。帧级
+  sunny/shadow 各 ≥250 已满足（1025/286）。按 A3 末条：停止并报告，
+  不放宽阈值、不挑段、不把 mixed 段改判 shadow。
 - 启动 `east_a` 前发现残留目录 `run_native536_pool_east_a`（300 帧，
   时间戳 17:16–17:19，无 `meta.json`，无法验证 `drive_in_lane` 与地图
   来源），已移至
