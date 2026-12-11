@@ -608,6 +608,47 @@ def _nearest_seg_along_cos(mw, point, fwd) -> float:
     return abs(float(seg @ np.asarray(fwd, dtype=float)) / n)
 
 
+def _projection_error(exc) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _project_painted_lines(sem, cam, pos, heading):
+    """Project the semantic line pixels; return ``(marks, error_text)``.
+
+    An error is returned as text rather than raised: a visible line mask
+    that could not be placed must stop the car (2026-12-10), not drive on
+    with the painted-line body gate silently absent.
+    """
+    try:
+        marks = painted_line_markings(
+            sem, cam, pos, float(heading),
+            ground_z=(float(pos[2]) - config.EGO_ORIGIN_GROUND_GAP_M
+                      if len(pos) > 2 else None))
+        return marks, ""
+    except Exception as exc:
+        return None, _projection_error(exc)
+
+
+def _project_body_cross(marks, pos, heading):
+    """Evaluate the painted body gate; return ``(crossed, error_text)``.
+
+    An error is not "not crossing": the caller fails closed on it.
+    """
+    try:
+        return bool(_painted_body_cross(marks, pos, float(heading))), ""
+    except Exception as exc:
+        return False, _projection_error(exc)
+
+
+def _stop_who(pl_fail_closed, painted_body_cross, minimal) -> str:
+    """Attribution label for a force-stop trigger (empty = no stop)."""
+    if pl_fail_closed:
+        return "painted_line_error"
+    if painted_body_cross:
+        return "body_cross"
+    return "minimal" if minimal else ""
+
+
 def _painted_body_cross(marks, pos, heading) -> bool:
     """Whether the ego body sits ACROSS a painted line the sensor can see.
 
@@ -3565,24 +3606,21 @@ class FSDriveSession:
                 _plmarks = None
                 # funnel counters: WHERE do painted-line frames drop?
                 # (mask -> world markings -> near field) 2026-09-06 diagnosis
-                _pl_mask = _pl_marks = _pl_near = False
+                _pl_mask = _pl_marks = _pl_near = _pl_fail_closed = False
                 if out is not None and out.cam is not None and                     getattr(out, "head_outputs", None):
                     _semx = out.head_outputs.get("semantic")
                     _linem = (getattr(_semx, "masks", {}) or {}).get("line")                     if _semx is not None else None
                     _pl_mask = _linem is not None and bool(
                         np.asarray(_linem).any())
                     if _pl_mask:
-                        try:
-                            _plmarks = painted_line_markings(
-                                _semx, out.cam, pos, float(heading),
-                                ground_z=(float(pos[2])
-                                          - config.EGO_ORIGIN_GROUND_GAP_M
-                                          if len(pos) > 2 else None))
-                            _pl_marks = bool(_plmarks)
-                        except Exception as _ple:
-                            _plmarks = None
+                        _plmarks, _pl_err = _project_painted_lines(
+                            _semx, out.cam, pos, heading)
+                        _pl_marks = bool(_plmarks)
+                        if _pl_err:
+                            _pl_fail_closed = True
+                            out.meta["painted_line_error"] = _pl_err
                             print(f"[fsd-drive] painted-line projection "
-                                  f"error: {_ple}")
+                                  f"error: {_pl_err}")
                         if _pl_marks:
                             _p2 = np.asarray(pos[:2], dtype=float)
                             for _mk in _plmarks:
@@ -3598,11 +3636,11 @@ class FSDriveSession:
                 # even though lane_left is absent or not covered.
                 painted_body_cross = False
                 if _plmarks:
-                    try:
-                        painted_body_cross = _painted_body_cross(
-                            _plmarks, pos, float(heading))
-                    except Exception:
-                        painted_body_cross = False
+                    painted_body_cross, _pl_err = _project_body_cross(
+                        _plmarks, pos, heading)
+                    if _pl_err:
+                        _pl_fail_closed = True
+                        out.meta["painted_line_error"] = _pl_err
 
                 # safety arbitration on the chosen path: evaluate against the
                 # SAME world model the planner planned against - one Scene
@@ -4724,10 +4762,12 @@ class FSDriveSession:
                 # line had its correction rejected on every frame, so it was
                 # force-stopped on every frame and could never drive back.
                 # The telemetry field is kept for diagnosis.
-                force_stop = bool(
-                    painted_body_cross or verd.level == "minimal_risk")
+                _stop_who_label = _stop_who(
+                    _pl_fail_closed, painted_body_cross,
+                    verd.level == "minimal_risk")
+                force_stop = bool(_stop_who_label)
                 if force_stop:
-                    target = _SpeedCap(0.0, "body_cross" if painted_body_cross else "minimal")
+                    target = _SpeedCap(0.0, _stop_who_label)
                 fwd_clear = float("inf")
                 clear_src = "none"
                 clear_valid = False
@@ -5687,6 +5727,7 @@ class FSDriveSession:
         _no_path_mech = ns["_no_path_mech"]
         _pl_marks = ns["_pl_marks"]
         _pl_mask = ns["_pl_mask"]
+        _pl_fail_closed = ns["_pl_fail_closed"]
         _pl_near = ns["_pl_near"]
         _plc_active = ns["_plc_active"]
         _plc_desired = ns["_plc_desired"]
@@ -5898,6 +5939,7 @@ class FSDriveSession:
             "plc_rejected": int(plc_rejected),
             "end_rejected": int(end_rejected),
             "pl_mask": int(_pl_mask),
+            "pl_fail_closed": int(_pl_fail_closed),
             "pl_marks": int(_pl_marks),
             "pl_near": int(_pl_near),
             "cls_guardrail_d": _cls_near.get("guardrail"),

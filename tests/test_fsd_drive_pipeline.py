@@ -147,6 +147,7 @@ class Stack:
 
 def drive(monkeypatch, tmp_path, *, caps=(3.3,), delays=None,
           levels=None, speed=0.0, obstacle=None, dqn=False, painted=False,
+          painted_error=False, painted_body_error=False,
           route_end=100.0, heading=0.0, ref_authority=None, lateral=0.0,
           max_wall_s=None, expected_rc=0, expected_frames=None, probe_geometry=False,
           attach=True, replay_capture=False, provide_scene=True,
@@ -217,7 +218,18 @@ def drive(monkeypatch, tmp_path, *, caps=(3.3,), delays=None,
     if painted:
         marking = SimpleNamespace(world=np.column_stack([
             np.linspace(-5.0, 20.0, 26), np.full(26, 0.5)]))
-        monkeypatch.setattr(fd, "painted_line_markings", lambda *a, **k: [marking])
+        if painted_error:
+            def _fail_projection(*args, **kwargs):
+                raise RuntimeError("fixture painted-line projection")
+            monkeypatch.setattr(fd, "painted_line_markings",
+                                _fail_projection)
+        else:
+            monkeypatch.setattr(fd, "painted_line_markings",
+                                lambda *a, **k: [marking])
+        if painted_body_error:
+            def _fail_body(*args, **kwargs):
+                raise RuntimeError("fixture painted-body projection")
+            monkeypatch.setattr(fd, "_painted_body_cross", _fail_body)
     output = tmp_path / "drive.json"
     args = SimpleNamespace(runtime="tech", attach=attach, map=None,
                            teleport=None, speed=6.0, strict=True,
@@ -317,6 +329,34 @@ def test_real_painted_stop_survives_clear_grid_check(monkeypatch, tmp_path):
     assert frames[0]["final_stop"]
     assert frames[0]["throttle"] == 0.0
     assert frames[0]["brake"] == 1.0
+
+
+def test_painted_line_projection_error_fails_closed(monkeypatch, tmp_path):
+    """A visible line mask whose projection throws is not "no line".
+
+    The old path printed the error, dropped the markings and drove on
+    with the painted-line body gate silently absent.
+    """
+    frames, _ = drive(monkeypatch, tmp_path, caps=(6.0,), painted=True,
+                      painted_error=True)
+    frame = frames[0]
+    assert frame["pl_mask"] == 1
+    assert frame["pl_fail_closed"] == 1
+    assert frame["final_stop"] is True
+    assert frame["final_target_speed"] == 0.0
+    assert frame["throttle"] == 0.0 and frame["brake"] == 1.0
+
+
+def test_painted_body_projection_error_fails_closed(monkeypatch, tmp_path):
+    """The markings projected, but the body-cross test threw: stop."""
+    frames, _ = drive(monkeypatch, tmp_path, caps=(6.0,), painted=True,
+                      painted_body_error=True)
+    frame = frames[0]
+    assert frame["pl_mask"] == 1
+    assert frame["pl_fail_closed"] == 1
+    assert frame["final_stop"] is True
+    assert frame["final_target_speed"] == 0.0
+    assert frame["throttle"] == 0.0 and frame["brake"] == 1.0
 
 
 def test_real_loop_watchdog_brakes_without_substep_slack(monkeypatch, tmp_path):
