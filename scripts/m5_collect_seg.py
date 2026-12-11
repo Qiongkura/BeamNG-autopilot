@@ -118,6 +118,18 @@ def _moved_far_enough(last_xy, xy, min_dist_m: float) -> bool:
     return d >= float(min_dist_m)
 
 
+def _road_id_at(roadnet, xy) -> str:
+    """Raw road key of the nearest network node ('' without a roadnet)."""
+    if roadnet is None or not getattr(roadnet, "node_roads", None):
+        return ""
+    nodes = np.asarray(roadnet.nodes, dtype=float)
+    if len(nodes) == 0:
+        return ""
+    i = int(np.argmin(np.hypot(nodes[:, 0] - float(xy[0]),
+                              nodes[:, 1] - float(xy[1]))))
+    return str(roadnet.node_roads[i])
+
+
 def _warmup(conn, seconds: float, no_step: bool) -> tuple[float, float]:
     """让 AI 先开 ``seconds`` 秒再开始录帧；返回 ``(wall_s, moved_m)``。
 
@@ -287,7 +299,7 @@ def main() -> None:
             "rate": args.rate, "seed": args.seed,
             "warmup_s": args.warmup_s, "min_dist_m": args.min_dist_m,
             "drive_in_lane": False, "warmups": [], "min_dist_skips": 0,
-            "frames": [], "segment_starts": [],
+            "frames": [], "segment_starts": [], "segment_road_ids": [],
             "map_name": map_name,
             "map_name_source": map_name_source,
             "requested_map": str(args.map),
@@ -297,9 +309,10 @@ def main() -> None:
     line_px_total = 0
     frame_i = 0
     seg_start_xy = None
+    seg_road_id = ""
 
     def start_segment(seg: int) -> None:
-        nonlocal seg_start_xy
+        nonlocal seg_start_xy, seg_road_id
         if roadnet is not None:
             st = conn.get_state()
             x, y, z, hdg = _random_road_point(
@@ -307,11 +320,14 @@ def main() -> None:
                 center=area_center, radius=area_radius,
                 min_dist=min_seg_dist, pool=node_pool)
             _teleport_to(conn, (x, y, z), hdg, no_step=args.no_step)
+            seg_road_id = _road_id_at(roadnet, (x, y))
             print(f"[collect] segment {seg}: teleport -> "
-                  f"({x:.0f}, {y:.0f})")
+                  f"({x:.0f}, {y:.0f}) road_id={seg_road_id}")
             meta["segment_starts"].append([round(x, 1), round(y, 1)])
+            meta["segment_road_ids"].append(seg_road_id)
         else:
             meta["segment_starts"].append(None)
+            meta["segment_road_ids"].append("")
         try:
             with conn.io_lock:
                 conn.vehicle.ai.set_mode("span")
@@ -358,6 +374,7 @@ def main() -> None:
                     out_dir / f"frame_{frame_i:05d}.npz", **sample)
                 meta["frames"].append({
                     "i": frame_i, "seg": seg,
+                    "road_id": _road_id_at(roadnet, xy),
                     "pos": [round(float(v), 2) for v in st.pos],
                     "heading": round(float(st.heading), 4),
                     "t_wall": round(float(time.time()), 3),

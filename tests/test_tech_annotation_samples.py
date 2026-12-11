@@ -122,6 +122,8 @@ def test_collector_records_annotation_and_cleans_up(tmp_path, monkeypatch, missi
     assert meta["drive_in_lane"] is True
     assert meta["warmup_s"] == 0.0
     assert meta["min_dist_m"] == 0.0
+    if not missing:
+        assert meta["frames"][0]["road_id"] == ""
     assert len(meta["frames"]) == (0 if missing else 1)
     if not missing:
         with np.load(output / "frame_00000.npz") as d:
@@ -201,3 +203,13 @@ def test_min_dist_gate_keeps_first_and_far_frames():
     assert not collector._moved_far_enough((0.0, 0.0), (3.0, 4.0), 8.0)
     assert collector._moved_far_enough((0.0, 0.0), (6.0, 8.0), 8.0)
     assert collector._moved_far_enough((0.0, 0.0), (0.1, 0.0), 0.0)
+
+
+def test_road_id_at_uses_nearest_node():
+    from scripts import m5_collect_seg as collector
+    roadnet = SimpleNamespace(
+        nodes=np.array([[0.0, 0.0], [10.0, 0.0]]),
+        node_roads=["road1", "road2"])
+    assert collector._road_id_at(roadnet, (9.0, 0.0)) == "road2"
+    assert collector._road_id_at(roadnet, (1.0, 0.0)) == "road1"
+    assert collector._road_id_at(None, (0.0, 0.0)) == ""
