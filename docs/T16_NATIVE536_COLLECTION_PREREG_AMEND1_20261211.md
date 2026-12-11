@@ -1,0 +1,118 @@
+# 原生 536×403 训练集采集预注册 · 修订 1（2026-12-11）
+
+> 状态：**已预注册，未执行**。本修订只改采集协议与审计门，**不放宽**原预注册
+> `docs/T16_NATIVE536_COLLECTION_PREREG_20261211.md` 的任何配额、切分或判据；
+> 冲突处以本文件为准，未提及处原文继续有效。
+> 触发：2026-12-11 目检发现采集车长期骑双黄线（用户截图两幅）。根因是
+> `m5_collect_seg.py` 只开 `span` 模式，没有设置 `drive_in_lane`，AI 沿路网
+> 中心线行驶。修复提交 `6974a48`（右车道、预热、最小位移门）与 `819cfe8`
+> （逐帧 `road_id` 供泄漏审计）。
+
+## A1. 事故批次与隔离
+
+以下批次**已移出** `logs/m5_seg/` 主目录，永久不得进入训练/验证/任何分层
+（包括“中心线视角分层”）：
+
+| 批次 | 原路径 | 隔离路径 | 原因 |
+|---|---|---|---|
+| west A | `logs/m5_seg/run_native536_west_a_20261211` | `logs/m5_seg/_quarantine_centerline_20261211/` | 骑中线，900 帧 |
+| west B | `logs/m5_seg/run_native536_west_b_20261211` | 同上 | 骑中线，900 帧 |
+| smoke 1–4 | `logs/m5_seg/run_native536_smoke*_20261211` | `logs/m5_seg/_quarantine_smoke_20261211/` | 协议验证帧，含原地 20 帧 |
+
+隔离批次不计入 ≥1000，不进入验证，不用于调参；`west_coast_usa` 按 A2 重采。
+隔离目录保留原 `meta.json` 以证明问题，不删除、不修改。
+
+## A2. 右车道采集协议（先定死，再放量）
+
+统一命令（每个地图第一条带 `--launch --map`，第二条 attach 复用会话）：
+
+```
+.venv\Scripts\python.exe scripts\m5_collect_seg.py --runtime tech ^
+  --map west_coast_usa --launch ^
+  --segments 3 --frames-per-seg 300 --rate 4.0 --speed 8.0 ^
+  --warmup-s 4.0 --min-dist-m 8.0 ^
+  --seed 20261212 --run native536_pool_west_a
+```
+
+- **右车道**：采集器必须调用 `vehicle.ai.drive_in_lane(True)`；`meta.json`
+  的 `drive_in_lane` 必须为 `true`。为 `false` 或缺失的运行整批作废并隔离，
+  不进入审计后的池子（当前 beamngpy 1.35.1 提供该接口）。
+- **每段预热**：`--warmup-s 4.0`（≥2.5–3.0 s 且 8 m/s 下 ≥15 m 的审阅下限；
+  本协议取 4 s 留余量）。预热在每段 teleport 之后、第 0 帧之前执行；
+  `meta.warmups[seg].m` 记录实际位移。
+- **最小位移门**：`--min-dist-m 8.0`；不足 8 m 的尝试不落盘，计入
+  `meta.min_dist_skips`。默认值 0 保持旧调用行为。
+- **段长**：`--frames-per-seg 300` 是每段**落盘上限**，不是尝试次数；因
+  位移门/卡死，实际落盘可能少于 300。`--segments 3`（训练）/`2`（验证）
+  不变；原始帧数按落盘实际值报告。
+- **地图身份**：会话读取；`meta.map_name == bng.scenario.get_current().level`，
+  `map_name_source` 必须为会话来源。`--map` 在 attach 模式只做期望校验。
+- **道路 provenance**：`meta.segment_road_ids` 与逐帧 `frames[i].road_id`
+  来自构建路网的原始 road key（`RoadNetwork.node_roads`，提交 `5cacd2d`），
+  审计时两侧统一归一化后再比较。
+
+若某段预热后位移 <5 m，该段大概率卡死；允许运行自然结束，按 A3 的有效帧
+规则处理，**不**在现场改预热/位移参数。
+
+## A3. 产出下限与补采（不改阈值）
+
+- 训练：4 次运行（west a/b、east a/b），每次 ≥150 张通过 A4 的保留帧；
+  合计位姿去重后 ≥1000。
+- 验证：4 次运行（italy a/b、utah a/b），合计保留 150–200 帧，覆盖两图，
+  sunny/shadow 各 ≥60（按原 §3 分类器与配额）。
+- 单次运行若 `pose_bad + corridor_bad > 50%` 或保留帧 <20%，整批隔离并在
+  同地图补采一次；补采沿用 A2 参数，不改阈值、不挑帧。
+- 任一 split 仍凑不满：停止并报告，**不**移动 §3 阈值、不换判据、不把
+  隔离批次或旧 270 帧混入。
+
+## A4. 审计门（采集后、训练前，全部通过才可提交审阅）
+
+1. **形状断言**：逐帧 `colour (403,536,3)`、`label (403,536)`、
+   `annotation_raw (806,1076,3)`；`bad=0`，输出留档。
+2. **数据审计**：`scripts/m5_seg_dataset_audit.py --runs ... --digest-scan`，
+   无泄漏组、通道覆盖达标、路面真值质量达标。
+3. **三条坏路规则 + 右车道位姿**：用每条运行 `meta.json` 的实时 palette 调
+   `road_truth_quality`；位姿门沿用已批准口径：前向底带 `front_road_share
+   >= 0.50`、本车道 5–10 m ±1.25 m 走廊 `corridor_road_share >= 0.95`；
+   有标线时中位 x 落在 `0.08W–0.42W`（仅报告，不因无标线负帧直接剔除，
+   负帧占比按原 §2 上限 20%）。
+4. **泄漏审计**（脚本：`logs/experiments/shadow_fix/audit_native536_pool.py`，
+   只读；随审计 JSON 留档）：
+   - 同图坐标池（本次解析出的真实 ego，不是场景锚点）：
+     `west_coast_usa` 21 点/21 条路、`east_coast_usa` 26 点/18 条路、
+     `utah` 11 点/9 条路、`italy` 2 点/2 条路；`s51_x236` 记录趟 69 点。
+     P fold 无位姿，仅参与图像哈希比对。
+   - 排除：同图距冻结帧 <30 m；距记录趟 <50 m；east 测试框 <150 m；
+     `road_id` 命中同图冻结道路集合；`colour` 精确哈希命中任一冻结池
+     （B_shadow / holdout_west_clean / P_fold / recorded trip）。
+   - 报告漏斗：原始 → 形状 → 真值/位姿/走廊 → 泄漏/哈希 → 池内精确/成对
+     → 0.5 m/2° 位姿去重；按地图/类别/道路统计保留数。
+   - 已知限制：B_shadow 的 6 个 recover 目录旧场景文件没有 `ego_pos`，
+     其坐标无法解析；这些目录仍由图像哈希与 reclaim `road_id` 覆盖。
+5. **拼图目检**：每条运行抽 ≥12 帧拼图，检查双黄线稳定在画面中线左侧、
+   本车道前向路面完整、无路口横跨/大块路面空洞；发现骑线即停止并报告，
+   不把问题帧“挑掉”后继续。
+6. **配额**：原 §3 的段级 sunny/shadow 配额与 no-line 20% 上限不变。
+
+审计 JSON、形状断言输出、拼图路径、`git rev-parse HEAD` 一并留档。
+
+## A5. 本修订仍不授权
+
+- 不启动训练、不跑 3 seed、不替换部署权重（哈希仍为
+  `fb643d5af3d5967e61a623df9265344567ea933fa0b89c1635307dc463d47e22`）。
+- 不改 `s57_async2v2_prereg.json`、s57 三条判据、趟次/顺序/2.0 Hz/阈值/模型。
+- 不修改 `beamng_autopilot/`、`scripts/m5_train_seg.py`、训练器边角修复，
+  直到本采集与审计通过并另获批准。
+- 不把隔离的中心线批次、smoke 批次或旧 270 帧以任何形式混入。
+- 不碰 `tech.key`，不回拨时钟，不绕许可。
+
+## A6. provenance
+
+- 修复提交：`6974a48`（右车道/预热/位移门）、`819cfe8`（逐帧 road_id）。
+- 审计工具：`logs/experiments/shadow_fix/audit_native536_pool.py`（未跟踪，
+  随审计结果归档；复用 `curate_native536_shadow.py` 的 `road_truth_quality`、
+  `corridor_road_share`、`shadow_of` 与 `shadow_leak_audit.py` 的哈希口径）。
+- 审计池解析口径：旧 export `session meta -> export_report.batch ->
+  batch/scene_report.json -> scenes[scene].ego_pos`；B_shadow 白名单场景
+  用同一 `_scene_ego` 路径。固定池大小在审计 JSON 的
+  `holdout_positions` / `holdout_roads` 字段中逐次复核。
