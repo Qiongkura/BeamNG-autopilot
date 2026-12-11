@@ -14,6 +14,10 @@ attach 到已运行会话，`--map` 只做期望值校验。
 用法（Tech 实例需在运行，默认端口 47000）:
     .venv\Scripts\python.exe scripts\m5_collect_seg.py --segments 4 --frames-per-seg 225
     .venv\Scripts\python.exe scripts\m5_collect_seg.py --map west_coast_usa --launch
+    .venv\Scripts\python.exe scripts\m5_collect_seg.py --warmup-s 3 --min-dist-m 8
+
+`--warmup-s` 为每段起步预热（秒，0=旧行为）；`--min-dist-m` 为相邻落盘帧
+最小位移（米，0=旧行为）。两者默认 0，只有显式传入才改变采样。
 """
 
 from __future__ import annotations
@@ -105,6 +109,37 @@ def _teleport_to(conn, xyz, heading, lift: float = 0.6,
             conn.step(30)
 
 
+def _moved_far_enough(last_xy, xy, min_dist_m: float) -> bool:
+    """True when the next frame is far enough from the last kept one."""
+    if last_xy is None or min_dist_m <= 0:
+        return True
+    d = float(np.hypot(*(np.asarray(xy, dtype=float)
+                         - np.asarray(last_xy, dtype=float))))
+    return d >= float(min_dist_m)
+
+
+def _warmup(conn, seconds: float, no_step: bool) -> tuple[float, float]:
+    """让 AI 先开 ``seconds`` 秒再开始录帧；返回 ``(wall_s, moved_m)``。
+
+    ``drive_in_lane`` 生效需要时间，teleport 后立刻落盘的前几帧仍会骑线
+    （§8.78 的 road29440 f86–f89 已实测）。这里按**仿真时间**步进
+    ``seconds * 60`` tick，和真实驾驶的 3 s 等价；共享 step 模式只能
+    墙钟等待，移动量由调用方如实记录。
+    """
+    if seconds <= 0:
+        return 0.0, 0.0
+    st0 = conn.get_state()
+    p0 = np.asarray(st0.pos[:2], dtype=float)
+    t0 = time.time()
+    if no_step:
+        time.sleep(float(seconds))
+    else:
+        conn.step(int(round(float(seconds) * 60.0)))
+    st = conn.get_state()
+    moved = float(np.hypot(*(np.asarray(st.pos[:2], dtype=float) - p0)))
+    return time.time() - t0, moved
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="分割数据采集")
     ap.add_argument("--port", type=int, default=None,
@@ -125,6 +160,10 @@ def main() -> None:
                     help="每段帧数（默认 225）")
     ap.add_argument("--rate", type=float, default=4.0)
     ap.add_argument("--speed", type=float, default=8.0)
+    ap.add_argument("--warmup-s", type=float, default=0.0,
+                    help="每段起步预热秒数（新采集建议 3.0；0=兼容旧调用）")
+    ap.add_argument("--min-dist-m", type=float, default=0.0,
+                    help="相邻落盘帧最小位移米（0=不门控；新采集建议 8.0）")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--town", action="store_true",
                     help="只采集 italy 城镇区域（(781,748) 半径 160m 内随机路点，"
@@ -141,6 +180,8 @@ def main() -> None:
     args = ap.parse_args()
     if args.rate <= 0 or (args.frames is not None and args.frames <= 0):
         ap.error("--rate and --frames must be positive")
+    if args.warmup_s < 0 or args.min_dist_m < 0:
+        ap.error("--warmup-s and --min-dist-m must be non-negative")
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -244,6 +285,8 @@ def main() -> None:
             "classes": ["background", "asphalt", "line"],
             "segments": segments, "frames_per_seg": per_seg,
             "rate": args.rate, "seed": args.seed,
+            "warmup_s": args.warmup_s, "min_dist_m": args.min_dist_m,
+            "drive_in_lane": False, "warmups": [], "min_dist_skips": 0,
             "frames": [], "segment_starts": [],
             "map_name": map_name,
             "map_name_source": map_name_source,
@@ -273,23 +316,43 @@ def main() -> None:
             with conn.io_lock:
                 conn.vehicle.ai.set_mode("span")
                 conn.vehicle.ai.set_speed(args.speed, mode="limit")
+                lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
+                if callable(lane):
+                    lane(True)
+                    meta["drive_in_lane"] = True
         except Exception as exc:
             print(f"[collect] WARNING: AI 启动失败 ({exc})，原地采集")
 
     try:
         for seg in range(segments):
+            if frame_i >= total:
+                break
             start_segment(seg)
+            if args.warmup_s > 0:
+                w_s, w_m = _warmup(conn, args.warmup_s, args.no_step)
+                meta["warmups"].append({"seg": seg, "s": round(w_s, 2),
+                                        "m": round(w_m, 1)})
+                print(f"[collect] segment {seg}: warmup {w_s:.1f}s "
+                      f"moved {w_m:.1f}m")
+            last_xy = None
             seg_frames = min(per_seg, total - frame_i)
             for k in range(seg_frames):
                 t0 = time.time()
                 if not args.no_step:
                     conn.step(10)
+                st = conn.get_state()
+                xy = np.asarray(st.pos[:2], dtype=float)
+                if not _moved_far_enough(last_xy, xy, args.min_dist_m):
+                    meta["min_dist_skips"] += 1
+                    rem = 1.0 / args.rate - (time.time() - t0)
+                    if rem > 0:
+                        time.sleep(rem)
+                    continue
                 with conn.io_lock:
                     data = cam.poll()
                 sample, audit = prepare_annotation_sample(
                     data.get("colour"), data.get("annotation"), width=W, height=H,
                     palette=palette)
-                st = conn.get_state()
 
                 np.savez_compressed(
                     out_dir / f"frame_{frame_i:05d}.npz", **sample)
@@ -300,6 +363,7 @@ def main() -> None:
                     "t_wall": round(float(time.time()), 3),
                     **audit,
                 })
+                last_xy = xy
                 line_px_total += audit["line_pixels"]
                 frame_i += 1
 

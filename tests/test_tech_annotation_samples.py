@@ -77,6 +77,8 @@ def test_collector_records_annotation_and_cleans_up(tmp_path, monkeypatch, missi
             events.append(mode)
         def set_speed(self, *args, **kwargs):
             pass
+        def drive_in_lane(self, on):
+            events.append(("drive_in_lane", on))
     class Connector:
         def __init__(self, *args, **kwargs):
             self.io_lock = threading.RLock()
@@ -117,6 +119,9 @@ def test_collector_records_annotation_and_cleans_up(tmp_path, monkeypatch, missi
     meta = json.loads((output / "meta.json").read_text(encoding="utf-8"))
     assert meta["label_source"] == LABEL_SOURCE
     assert meta["label_usage"] == "training_evaluation_only"
+    assert meta["drive_in_lane"] is True
+    assert meta["warmup_s"] == 0.0
+    assert meta["min_dist_m"] == 0.0
     assert len(meta["frames"]) == (0 if missing else 1)
     if not missing:
         with np.load(output / "frame_00000.npz") as d:
@@ -157,3 +162,42 @@ def test_session_map_name_falls_back_on_empty_level():
         get_current=lambda: SimpleNamespace(level="")))
     assert collector.session_map_name(bng, "utah") == (
         "utah", "argument-fallback")
+
+
+def test_warmup_steps_sim_time_and_reports_movement():
+    from scripts import m5_collect_seg as collector
+
+    class Conn:
+        def __init__(self):
+            self.pos = np.zeros(3)
+            self.steps = []
+
+        def step(self, n):
+            self.steps.append(n)
+            self.pos[0] += 8.0 * n / 60.0
+
+        def get_state(self):
+            return SimpleNamespace(pos=self.pos.copy(), heading=0.0)
+
+    conn = Conn()
+    _, moved = collector._warmup(conn, 1.0, no_step=False)
+    assert conn.steps == [60]
+    assert moved == pytest.approx(8.0, rel=1e-3)
+
+
+def test_warmup_zero_is_a_noop():
+    from scripts import m5_collect_seg as collector
+
+    class Conn:
+        def step(self, n):
+            raise AssertionError("zero warmup must not step")
+
+    assert collector._warmup(Conn(), 0.0, no_step=False) == (0.0, 0.0)
+
+
+def test_min_dist_gate_keeps_first_and_far_frames():
+    from scripts import m5_collect_seg as collector
+    assert collector._moved_far_enough(None, (0.0, 0.0), 8.0)
+    assert not collector._moved_far_enough((0.0, 0.0), (3.0, 4.0), 8.0)
+    assert collector._moved_far_enough((0.0, 0.0), (6.0, 8.0), 8.0)
+    assert collector._moved_far_enough((0.0, 0.0), (0.1, 0.0), 0.0)
