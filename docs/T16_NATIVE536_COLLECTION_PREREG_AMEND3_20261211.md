@@ -159,4 +159,6 @@
 - 未训练、未替换部署权重（哈希仍为
   `fb643d5af3d5967e61a623df9265344567ea933fa0b89c1635307dc463d47e22`）、
   未改 `s57_async2v2_prereg.json`/阈值/模型。
+- 后续 3 种子训练预注册：
+  `docs/T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md`。
 
