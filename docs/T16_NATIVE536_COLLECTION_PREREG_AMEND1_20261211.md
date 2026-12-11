@@ -30,10 +30,10 @@
 ```
 .venv\Scripts\python.exe scripts\m5_collect_seg.py --runtime tech ^
   --map west_coast_usa --launch ^
-  --segments 3 --frames-per-seg 180 --max-attempt-factor 4 ^
-  --rate 4.0 --speed 8.0 ^
+  --segments 6 --frames-per-seg 180 --max-attempt-factor 4 ^
+  --stall-attempts 90 --rate 4.0 --speed 8.0 ^
   --warmup-s 4.0 --min-dist-m 8.0 --probe-tries 10 ^
-  --seed 20261212 --run native536_pool_west_a
+  --seed 20261212 --run native536_pool_west_b
 ```
 
 验证图命令另加 `--probe-allow-no-line --frames-per-seg 80`（见下）。
@@ -59,8 +59,10 @@
   `meta.min_dist_skips`。默认值 0 保持旧调用行为。
 - **段长**：`--frames-per-seg` 是每段**落盘帧数上限**；循环按
   `saved < frames-per-seg` 计数，`--max-attempt-factor 4` 给出最大尝试次数
-  `frames-per-seg × 4`（防卡死）。训练用 180、验证用 80；`--segments 3`
-  （训练）/`2`（验证）不变。`meta.segment_attempts` 记录每段
+  `frames-per-seg × 4`（防卡死）。训练用 180、验证用 80；`--segments 6`
+  （训练，west_a 为修订前 3 段短运行）/`2`（验证）不变。
+  `--stall-attempts 90`：连续 90 次尝试没有落盘即结束该段（west_a 实测
+  卡死段会烧掉 17 min；90 次约 2 min）。`meta.segment_attempts` 记录每段
   `saved/attempts`，原始帧数按落盘实际值报告。
 - **地图身份**：会话读取；`meta.map_name == bng.scenario.get_current().level`，
   `map_name_source` 必须为会话来源。`--map` 在 attach 模式只做期望校验。
@@ -74,8 +76,10 @@
 
 ## A3. 产出下限与补采（不改阈值）
 
-- 训练：4 次运行（west a/b、east a/b）×3 段×180 落盘上限 = 2160 原始帧；
-  每次运行 ≥150 张通过 A4 的保留帧；合计位姿去重后 ≥1000。
+- 训练：`west_a` 保留为修订前 3 段短运行（原始 291 / 保留 115）；其余
+  `west_b`、`east_a`、`east_b`、`east_c` 每次 6 段×180 落盘上限
+  = 约 870–1080 原始帧。5 次运行合计位姿去重后 ≥1000；单次运行保留帧
+  目标 ≥150，`west_a` 的 115 作为已采样本保留，不重复采集。
 - 验证：4 次运行（italy a/b、utah a/b）×2 段×80 落盘上限 = 640 原始帧；
   合计保留 150–200 帧，覆盖两图，sunny/shadow 各 ≥60（按原 §3 分类器与
   配额）。
@@ -147,6 +151,11 @@
   采集需按 A3 保留数而不是落盘数计数）。
 - 门禁：`ea0a433` 全门禁 pytest 5143 passed / offline_validate PASS /
   debt PASS / docs_index PASS。
+- 首个放量运行：`run_native536_pool_west_a`（3 段，原始 291 帧，审计
+  115 保留：sunny 69 / shadow 27 / mixed 19，24 条道路；`holdout_bad=21`、
+  `road_overlap=5`、`line_pose_bad=114` 均被排除；0 形状错误、0 泄漏入池）。
+  该运行暴露卡死段：段 2 的 720 次尝试 0 落盘，故新增 `--stall-attempts 90`
+  与 `acafac1`（全门禁 pytest 5144 passed）。
 - 审计工具：`logs/experiments/shadow_fix/audit_native536_pool.py`（未跟踪，
   随审计结果归档；复用 `curate_native536_shadow.py` 的 `road_truth_quality`、
   `corridor_road_share`、`shadow_of` 与 `shadow_leak_audit.py` 的哈希口径）。
