@@ -7,8 +7,13 @@
 --segments > 1 时为多样采集：每段从路网随机节点出发（远离当前点），
 AI 沿路行驶 frames-per-seg 帧，覆盖不同路段，提升模型泛化。
 
+地图身份以运行会话为准（`bng.scenario.get_current().level`），不靠参数猜。
+`--launch --map <map>` 由本脚本启动并加载目标地图；不带 `--launch` 时
+attach 到已运行会话，`--map` 只做期望值校验。
+
 用法（Tech 实例需在运行，默认端口 47000）:
     .venv\Scripts\python.exe scripts\m5_collect_seg.py --segments 4 --frames-per-seg 225
+    .venv\Scripts\python.exe scripts\m5_collect_seg.py --map west_coast_usa --launch
 """
 
 from __future__ import annotations
@@ -35,6 +40,27 @@ from beamng_autopilot_tech.annotations import annotation_palette
 W, H = 536, 403  # 半分辨率（原始 1076x806）
 
 MIN_SEGMENT_DIST_M = 200.0  # 新段起点至少离当前位置这么远
+
+
+def session_map_name(bng, fallback: str) -> tuple[str, str]:
+    """``(map_name, source)`` read from the RUNNING session, not the argument.
+
+    Measured defect (m5_collect_seg_ring.py, 2026-11): a collector wrote the
+    literal ``"italy"`` while the session had ``east_coast_usa`` loaded, so
+    the run's map identity was wrong and could not be used for a leak-safe
+    split.  ``--map`` is only what the loader was TOLD to load; on attach it
+    says nothing about the live session.  The source is returned so a reader
+    can tell a real identity from a fallback.
+    """
+    try:
+        sc = getattr(bng, "scenario", None)
+        cur = sc.get_current() if sc is not None else None
+        level = str(getattr(cur, "level", "") or "")
+        if level:
+            return level, "session.get_current().level"
+    except Exception:                        # noqa: BLE001
+        pass
+    return str(fallback), "argument-fallback"
 
 
 def _random_road_point(roadnet: RoadNetwork, cur_xy, rng,
@@ -87,6 +113,10 @@ def main() -> None:
     ap.add_argument("--runtime", choices=("auto", "steam", "tech"),
                     default="tech",
                     help="game runtime: tech (default) or steam")
+    ap.add_argument("--map", default=config.DEFAULT_MAP,
+                    help="地图：--launch 时加载它；attach 时只做期望值校验")
+    ap.add_argument("--launch", action="store_true",
+                    help="启动游戏并加载 --map（默认 attach 运行中的会话）")
     ap.add_argument("--frames", type=int, default=None,
                     help="总帧数（默认 segments x frames-per-seg）")
     ap.add_argument("--segments", type=int, default=1,
@@ -148,9 +178,25 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=False)
 
     conn = BeamNGConnector(
+        str(args.map), "etk800",
         port=(args.port or config.runtime_port(args.runtime)),
         home=config.runtime_home(args.runtime))
-    conn.open(launch=False)
+    conn.open(launch=args.launch)
+    try:
+        conn.attach_vehicle(already_open=True)
+    except Exception:
+        # Attach 失败时按 --map 加载场景；地图身份随后仍从会话复核。
+        conn.map_name = str(args.map)
+        conn.load_scenario()
+        conn.step(60)
+    map_name, map_name_source = session_map_name(conn.bng, "")
+    if not map_name:
+        conn.close()
+        raise SystemExit(
+            "[collect] 无法从运行会话读取地图名；拒绝写入错标数据")
+    if str(args.map) != map_name:
+        print(f"[collect] WARNING: --map={args.map} 与会话地图={map_name} "
+              f"不一致；以会话为准")
     # Resolve the live Tech palette once.  In the current italy session,
     # (128,196,255) is SKY; using the old static fallback would contaminate
     # the road class with sky pixels.
@@ -160,11 +206,6 @@ def main() -> None:
         with conn.io_lock:
             tech_annotations = get_annotations()
     palette = annotation_palette(tech_annotations)
-    try:
-        conn.attach_vehicle(already_open=True)
-    except Exception:
-        conn.load_scenario()
-        conn.step(60)
 
     cam = Camera("seg_collect_cam", conn.bng, conn.vehicle,
                  requested_update_time=0.05, pos=CAMERA_POS, dir=CAMERA_DIR,
@@ -202,8 +243,12 @@ def main() -> None:
     meta = {"port": args.port, "speed": args.speed, "w": W, "h": H,
             "classes": ["background", "asphalt", "line"],
             "segments": segments, "frames_per_seg": per_seg,
+            "rate": args.rate, "seed": args.seed,
             "frames": [], "segment_starts": [],
-            "map_name": str(getattr(args, "map", "") or "italy"),
+            "map_name": map_name,
+            "map_name_source": map_name_source,
+            "requested_map": str(args.map),
+            "launched": bool(args.launch),
             "source_id": f"collect_{time.strftime('%Y%m%d_%H%M%S')}",
             **annotation_metadata(tech_annotations)}
     line_px_total = 0
@@ -212,7 +257,7 @@ def main() -> None:
 
     def start_segment(seg: int) -> None:
         nonlocal seg_start_xy
-        if seg > 0 and roadnet is not None:
+        if roadnet is not None:
             st = conn.get_state()
             x, y, z, hdg = _random_road_point(
                 roadnet, st.pos[:2], rng,

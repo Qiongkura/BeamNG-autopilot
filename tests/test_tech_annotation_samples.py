@@ -78,9 +78,12 @@ def test_collector_records_annotation_and_cleans_up(tmp_path, monkeypatch, missi
         def set_speed(self, *args, **kwargs):
             pass
     class Connector:
-        def __init__(self, **kwargs):
+        def __init__(self, *args, **kwargs):
             self.io_lock = threading.RLock()
-            self.bng = object()
+            self.bng = SimpleNamespace(
+                scenario=SimpleNamespace(
+                    get_current=lambda: SimpleNamespace(level="italy")))
+            self.map_name = "italy"
             self.vehicle = SimpleNamespace(ai=AI())
         def open(self, **kwargs):
             pass
@@ -124,3 +127,33 @@ def test_collector_records_annotation_and_cleans_up(tmp_path, monkeypatch, missi
     with pytest.raises(FileExistsError):
         collector.main()
     assert events == []
+
+
+def test_session_map_name_reads_live_session():
+    """The collected map identity must come from the running session."""
+    from scripts import m5_collect_seg as collector
+    bng = SimpleNamespace(scenario=SimpleNamespace(
+        get_current=lambda: SimpleNamespace(level="east_coast_usa")))
+    assert collector.session_map_name(bng, "italy") == (
+        "east_coast_usa", "session.get_current().level")
+
+
+def test_session_map_name_falls_back_when_session_is_unavailable():
+    from scripts import m5_collect_seg as collector
+
+    def boom():
+        raise RuntimeError("no scenario loaded")
+
+    bng = SimpleNamespace(scenario=SimpleNamespace(get_current=boom))
+    assert collector.session_map_name(bng, "italy") == (
+        "italy", "argument-fallback")
+    assert collector.session_map_name(SimpleNamespace(), "west_coast_usa") == (
+        "west_coast_usa", "argument-fallback")
+
+
+def test_session_map_name_falls_back_on_empty_level():
+    from scripts import m5_collect_seg as collector
+    bng = SimpleNamespace(scenario=SimpleNamespace(
+        get_current=lambda: SimpleNamespace(level="")))
+    assert collector.session_map_name(bng, "utah") == (
+        "utah", "argument-fallback")
