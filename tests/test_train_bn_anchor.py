@@ -203,3 +203,100 @@ def test_reanchor_pair_keeps_each_checkpoints_own_weights(tmp_path):
 
     assert best_doc["train_args"]["tag"] == "best"
     assert best_doc["train_args"]["bn_anchor_orig"]["applied"] is True
+
+
+def test_anchor_empty_frames_keeps_running_stats():
+    """空候选集必须不碰 BN 统计（旧实现会清成 0/1 后直接返回）。"""
+    m = _load_trainer()
+    net = _tiny_net()
+    net.train()
+    with torch.no_grad():
+        net(torch.rand(8, 3, 16, 16) * 3.0 + 7.0)
+    bn = net[1]
+    mean_before = bn.running_mean.clone()
+    var_before = bn.running_var.clone()
+    rep = m.bn_anchor_orig(net, [], _to_tensor, "cpu", max_frames=10)
+    assert rep["applied"] is False
+    assert rep["frames"] == 0
+    assert torch.equal(bn.running_mean, mean_before)
+    assert torch.equal(bn.running_var, var_before)
+
+
+def test_anchor_zero_max_frames_keeps_running_stats():
+    """max_frames<=0 等同空集：不得 reset 统计。"""
+    m = _load_trainer()
+    net = _tiny_net()
+    net.train()
+    with torch.no_grad():
+        net(torch.rand(4, 3, 16, 16) * 2.0 - 1.0)
+    bn = net[1]
+    mean_before = bn.running_mean.clone()
+    rep = m.bn_anchor_orig(net, _frames(6), _to_tensor, "cpu", max_frames=0)
+    assert rep["applied"] is False
+    assert rep["frames"] == 0
+    assert torch.equal(bn.running_mean, mean_before)
+
+
+def test_reanchor_is_idempotent_and_skips_write_when_not_applied(tmp_path):
+    """重复锚定结果一致；未应用时不得回写 checkpoint。"""
+    m = _load_trainer()
+    net = _tiny_net()
+    torch.save({"state_dict": net.state_dict(),
+                "train_args": {"arch_args": {"width": 1.0}}},
+               tmp_path / "checkpoint_last.pt")
+
+    frames = _frames(8)
+    first = m.reanchor_checkpoint_pair(tmp_path, net, frames, _to_tensor,
+                                       "cpu", max_frames=8, batch=4)
+    assert first["checkpoint_last"]["applied"] is True
+    doc1 = torch.load(tmp_path / "checkpoint_last.pt", map_location="cpu",
+                      weights_only=False)
+    mean1 = doc1["state_dict"]["1.running_mean"].clone()
+
+    second = m.reanchor_checkpoint_pair(tmp_path, net, frames, _to_tensor,
+                                        "cpu", max_frames=8, batch=4)
+    assert second["checkpoint_last"]["applied"] is True
+    doc2 = torch.load(tmp_path / "checkpoint_last.pt", map_location="cpu",
+                      weights_only=False)
+    assert torch.allclose(doc2["state_dict"]["1.running_mean"], mean1,
+                          atol=1e-6)
+
+    # 空集：报告 not applied，且文件逐字节不变（跳过回写）
+    raw_before = (tmp_path / "checkpoint_last.pt").read_bytes()
+    third = m.reanchor_checkpoint_pair(tmp_path, net, [], _to_tensor, "cpu",
+                                       max_frames=8, batch=4)
+    assert third["checkpoint_last"]["applied"] is False
+    assert (tmp_path / "checkpoint_last.pt").read_bytes() == raw_before
+    doc3 = torch.load(tmp_path / "checkpoint_last.pt", map_location="cpu",
+                      weights_only=False)
+    assert doc3["train_args"]["bn_anchor_orig"]["applied"] is True
+    assert doc3["train_args"]["arch_args"]["width"] == 1.0
+
+
+def test_write_no_val_best_inherits_train_args_and_reanchors(tmp_path):
+    """无 val 的 best.pt 必须继承完整 train_args，并可在随后被锚定。"""
+    m = _load_trainer()
+    net = _tiny_net()
+    torch.save({"state_dict": net.state_dict(),
+                "train_args": {"arch_args": {"width": 1.0, "arch": "plain"},
+                               "aug_dappled_shadow": True,
+                               "n_val": 0}},
+               tmp_path / "checkpoint_last.pt")
+    doc = m.write_no_val_best(tmp_path, [0.1, 0.2, 0.7])
+    best = torch.load(tmp_path / "best.pt", map_location="cpu",
+                      weights_only=False)
+    assert doc["train_args"] == best["train_args"]
+    assert best["train_args"]["arch_args"]["width"] == 1.0
+    assert best["train_args"]["aug_dappled_shadow"] is True
+    assert best["train_args"]["n_val"] == 0
+    assert best["val_miou"] is None
+    assert best["weights"] == [0.1, 0.2, 0.7]
+
+    reps = m.reanchor_checkpoint_pair(tmp_path, net, _frames(8), _to_tensor,
+                                      "cpu", max_frames=8, batch=4)
+    assert reps["checkpoint_last"]["applied"] is True
+    assert reps["best"]["applied"] is True
+    best2 = torch.load(tmp_path / "best.pt", map_location="cpu",
+                       weights_only=False)
+    assert best2["train_args"]["arch_args"]["width"] == 1.0
+    assert best2["train_args"]["bn_anchor_orig"]["applied"] is True

@@ -1256,13 +1256,19 @@ def bn_anchor_orig(model, frames, to_tensor, device, *, max_frames: int = 400,
             if isinstance(m, _torch.nn.BatchNorm2d)]
     if not mods:
         return {"applied": False, "why": "no BatchNorm2d"}
+    limit = min(len(frames), int(max_frames))
+    if limit <= 0:
+        # 空候选集或 max_frames<=0：必须在 reset_running_stats() **之前**
+        # 返回。否则统计被清成 (0, 1) 且没有任何前向写入，等于静默把
+        # checkpoint 的 BN 统计毁掉（2026-12-10 查出的边角）。
+        return {"applied": False, "frames": 0,
+                "why": "no candidate frames (empty frames or max_frames<=0)"}
     saved = [(m.momentum, m.training) for m in mods]
     for m in mods:
         m.reset_running_stats()
         m.momentum = None
     model.train()
     n = 0
-    limit = min(len(frames), int(max_frames))
     try:
         with _torch.no_grad():
             for i in range(0, limit, int(batch)):
@@ -1299,15 +1305,19 @@ def reanchor_checkpoint_pair(out_dir, model, frames, to_tensor, device, *,
     last_path = Path(out_dir) / "checkpoint_last.pt"
     if last_path.is_file():
         doc = torch.load(last_path, map_location="cpu", weights_only=False)
+        # 幂等：始终从**该文件自己的权重**出发重估，不依赖调用时内存模型
+        # 恰好处于什么状态（重复调用/恢复流程下都能得到同一结果）。
+        model.load_state_dict(doc["state_dict"])
         rep = bn_anchor_orig(model, frames, to_tensor, device,
                              max_frames=max_frames, batch=batch)
         rep["orig_runs_count"] = int(orig_runs_count)
         rep["candidate_frames"] = len(frames)
-        doc["state_dict"] = model.state_dict()
-        ta = dict(doc.get("train_args") or {})
-        ta["bn_anchor_orig"] = dict(rep)
-        doc["train_args"] = ta
-        torch.save(doc, last_path)
+        if rep.get("applied"):
+            doc["state_dict"] = model.state_dict()
+            ta = dict(doc.get("train_args") or {})
+            ta["bn_anchor_orig"] = dict(rep)
+            doc["train_args"] = ta
+            torch.save(doc, last_path)
         out["checkpoint_last"] = rep
     best_path = Path(out_dir) / "best.pt"
     if best_path.is_file():
@@ -1319,13 +1329,39 @@ def reanchor_checkpoint_pair(out_dir, model, frames, to_tensor, device, *,
                              max_frames=max_frames, batch=batch)
         rep["orig_runs_count"] = int(orig_runs_count)
         rep["candidate_frames"] = len(frames)
-        doc["state_dict"] = model.state_dict()
-        ta = dict(doc.get("train_args") or {})
-        ta["bn_anchor_orig"] = dict(rep)
-        doc["train_args"] = ta
-        torch.save(doc, best_path)
+        if rep.get("applied"):
+            doc["state_dict"] = model.state_dict()
+            ta = dict(doc.get("train_args") or {})
+            ta["bn_anchor_orig"] = dict(rep)
+            doc["train_args"] = ta
+            torch.save(doc, best_path)
         out["best"] = rep
     return out
+
+
+def write_no_val_best(out_dir, weights) -> dict:
+    """无验证集时把 ``checkpoint_last.pt`` 的最终权重写成 ``best.pt``。
+
+    必须在 BN 锚定**之前**调用：锚定步骤随后会把 ``best.pt`` 当成独立
+    checkpoint 再锚定一次。``train_args`` 直接继承 ``checkpoint_last``
+    的完整字段（保留 ``arch_args`` 等），只把 ``n_val`` 置 0——旧实现
+    手工构造子集，会静默丢掉 ``arch_args`` 与 ``bn_anchor_orig`` 谱系。
+    """
+    final_ckpt = torch.load(Path(out_dir) / "checkpoint_last.pt",
+                            map_location="cpu", weights_only=False)
+    final_args = dict(final_ckpt.get("train_args") or {})
+    final_args["n_val"] = 0
+    doc = {
+        "state_dict": final_ckpt["state_dict"],
+        "n_classes": N_CLASSES,
+        "class_names": CLASS_NAMES,
+        "val_miou": None, "val_ious": [], "val_acc": None,
+        "weights": (weights.tolist() if hasattr(weights, "tolist")
+                    else list(weights)),
+        "train_args": final_args,
+    }
+    torch.save(doc, Path(out_dir) / "best.pt")
+    return doc
 
 
 def refuse_silent_overwrite(out_dir, *, resume: bool,
@@ -2780,6 +2816,16 @@ def main() -> None:
     # 不给 --total-steps 时也写——legacy 也必须有可读的"实际步数/停止原因"，
     # 只是值描述旧协议（total_steps=0、stopped_by=epochs、sampler_report=None，
     # 因为 legacy 不逐帧记账，用池大小冒充 unique_seen 是明令禁止的）。
+    if not val_frames:
+        # With train-only manual runs there is no validation split; the
+        # normal best_miou=0.0 comparison would leave best.pt at epoch 0
+        # while checkpoint_last.pt contains the learned final weights.
+        # 必须在 BN 锚定**之前**落盘：这样 reanchor_checkpoint_pair 会把
+        # best.pt 当成独立 checkpoint 再锚定一次。
+        write_no_val_best(out_dir, weights)
+        print(f"[train] 无验证集，best.pt 使用最终 epoch 权重 -> "
+              f"{out_dir / 'best.pt'}", flush=True)
+
     bn_anchor = {"applied": False, "why": "not requested"}
     if args.bn_anchor_orig:
         # 循环内落盘的两份 checkpoint 带的是**未锚定**统计。这里各用
@@ -2843,47 +2889,6 @@ def main() -> None:
     except Exception as exc:
         print(f"[train] 曲线保存失败: {exc}", flush=True)
 
-    if not val_frames:
-        # With train-only manual runs there is no validation split; the
-        # normal best_miou=0.0 comparison would leave best.pt at epoch 0
-        # while checkpoint_last.pt contains the learned final weights.
-        final_ckpt = torch.load(out_dir / "checkpoint_last.pt",
-                                map_location=device, weights_only=False)
-        torch.save({
-            "state_dict": final_ckpt["state_dict"],
-            "n_classes": N_CLASSES,
-            "class_names": CLASS_NAMES,
-            "val_miou": None, "val_ious": [], "val_acc": None,
-            "weights": weights.tolist(),
-            "train_args": {"line_weight": args.line_weight,
-                           "line_tversky_weight": args.line_tversky_weight,
-                           "line_cldice_weight": args.line_cldice_weight,
-                           "line_boundary_weight": args.line_boundary_weight,
-                           "band_loss_weight": args.band_loss_weight,
-                           "band_loss_range": [args.band_loss_lo,
-                                               args.band_loss_hi],
-                           "white_line_weight": args.white_line_weight,
-                           "white_line_oversample": args.white_line_oversample,
-                           "white_line_aug": args.white_line_aug,
-                           "aug_dappled_shadow": bool(args.aug_dappled_shadow),
-                           "line_tversky_alpha": args.line_tversky_alpha,
-                           "line_tversky_beta": args.line_tversky_beta,
-                           "line_morph": args.line_morph,
-                           "amp": use_amp, "epochs": args.epochs,
-                           "batch": args.batch, "lr": args.lr,
-                           "val_frac": args.val_frac, "seed": args.seed,
-                           "runs": [str(p) for p in args.runs],
-                           "split": args.split,
-                           "min_line_frac": args.min_line_frac,
-                           "balance_runs": args.balance_runs,
-                           "line_only_runs": list(args.line_only_runs),
-                           "thin_line_labels": int(args.thin_line_labels or 0),
-                           "train_only_runs": list(args.train_only_runs),
-                           "n_train": len(train_frames), "n_val": 0,
-                           **t16_train_args()},
-        }, out_dir / "best.pt")
-        print(f"[train] 无验证集，best.pt 使用最终 epoch 权重 -> "
-              f"{out_dir / 'best.pt'}", flush=True)
     if mon["store"] is not None:
         mon["sampler"].stop()
         mon["store"].append(task_record(
