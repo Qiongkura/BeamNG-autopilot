@@ -839,6 +839,57 @@ def test_strict_tick_without_perception_lane_has_no_route_plan(
     assert out.meta.get("plan_blocked") == "no_perception_lane"
 
 
+def test_plan_blocked_authority_matches_the_arbiter() -> None:
+    """The stack must accept exactly the lane sources the arbiter accepts.
+
+    Divergence is a real failure: the arbiter reads
+    ``plan_blocked="no_perception_lane"`` as "the lane itself is missing"
+    and refuses the legal degradation, even when the lane was a valid
+    corridor/paved perception candidate.
+    """
+    import beamng_autopilot.fsd_stack as fs
+    from beamng_autopilot.planning.arbiter import strict_lane_unavailable
+
+    for src in ("sensor", "corridor", "paved", "none", "map", "",
+                "unavailable", None):
+        assert ((not fs._lane_authorizes_plan(src))
+                == strict_lane_unavailable(True, "", src)), src
+
+
+def test_corridor_and_paved_are_not_labelled_no_perception_lane(
+        monkeypatch) -> None:
+    """A blocked corridor/paved tick keeps its legal degradation.
+
+    ``arbiter.strict_lane_unavailable`` accepts sensor, corridor and paved
+    as perception authorities.  The stack used to publish
+    ``plan_blocked="no_perception_lane"`` for every non-sensor source, and
+    the arbiter then refused the fallback as if the lane were missing.
+    """
+    import beamng_autopilot.fsd_stack as fs
+    from beamng_autopilot.lane.reference import LaneReference
+    from beamng_autopilot.planning.arbiter import strict_lane_unavailable
+
+    route = np.column_stack([np.linspace(0.0, 40.0, 41),
+                             np.zeros(41)])
+    for src in ("corridor", "paved"):
+        st = _stack()
+        st.lane_mode = "sensor"
+        st.strict_sensor = True
+        ref = LaneReference(
+            center=route, left=route + np.array([0.0, 1.75]),
+            right=route - np.array([0.0, 1.75]), width=3.5, src=src,
+            strict=True, boundaries=True, two_sided=True, fresh_obs=True)
+        monkeypatch.setattr(fs, "select_lane_reference",
+                            lambda *args, **kwargs: ref)
+        monkeypatch.setattr(fs, "select_trajectory",
+                            lambda *args, **kwargs: (None, {}))
+        out = st.tick(route_ref=route)
+        assert out.best_path is None
+        assert out.meta.get("plan_blocked") != "no_perception_lane"
+        assert strict_lane_unavailable(
+            True, out.meta.get("plan_blocked"), src) is False
+
+
 def test_tick_freezes_the_snapshot_before_planning(monkeypatch) -> None:
     """The planner must consume the SAME perception snapshot the tick
     published - the snapshot is frozen before planning runs, so planning is

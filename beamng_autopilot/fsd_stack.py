@@ -553,6 +553,8 @@ def compensate_range_motion(sample: RangeSample | None,
         meta=dict(getattr(sample, "meta", {}) or {}))
 from beamng_autopilot.vision.hydra import FrameContext, HydraNet
 from beamng_autopilot.fsd_realism import (
+    SRC_CORRIDOR,
+    SRC_PAVED,
     SRC_SENSOR,
     SRC_UNAVAILABLE,
 )
@@ -882,6 +884,18 @@ def _publish_lateral_risk(out, lane_ref_out, pos, heading, st, stack) -> None:
         history_only_frac=(_sup.get("history_only_frac")
                            if isinstance(_sup, dict) else None))
     out.meta["lateral_risk"] = _risk.as_dict()
+
+
+def _lane_authorizes_plan(lane_src_sel) -> bool:
+    """Perception lanes the point guard accepts as lateral authority.
+
+    Must stay identical to ``planning.arbiter.strict_lane_unavailable``:
+    ``sensor``, ``corridor`` and ``paved`` are perception candidates, so a
+    blocked tick on one of them is a planner refusal (curvature, obstacle),
+    NOT ``no_perception_lane``.  Labelling it missing made the runtime
+    refuse its legal degradation (2026-12-10).
+    """
+    return str(lane_src_sel or "") in (SRC_SENSOR, SRC_CORRIDOR, SRC_PAVED)
 
 
 def _publish_lane_reference(out, lane_ref_out) -> None:
@@ -2510,7 +2524,7 @@ class FSDStack:
         # the runtime has nothing to steer and the stack degrades to the
         # legal set - stop, hold heading, or a safe road point
         # (docs/fsd_realism.md §4).
-        if best is None and strict_lane and lane_src_sel != SRC_SENSOR:
+        if best is None and strict_lane and not _lane_authorizes_plan(lane_src_sel):
             out.meta["plan_blocked"] = "no_perception_lane"
         # Path-aware forward clearance: safety layer evaluates the chosen
         # trajectory corridor instead of the raw heading corridor, so a
