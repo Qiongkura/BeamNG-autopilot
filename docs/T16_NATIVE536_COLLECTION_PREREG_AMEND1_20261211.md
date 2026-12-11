@@ -156,6 +156,16 @@
   `road_overlap=5`、`line_pose_bad=114` 均被排除；0 形状错误、0 泄漏入池）。
   该运行暴露卡死段：段 2 的 720 次尝试 0 落盘，故新增 `--stall-attempts 90`
   与 `acafac1`（全门禁 pytest 5144 passed）。
+- 第二个放量运行：`run_native536_pool_west_b`（6 段，原始 707 帧；段 5
+  探针通过后 90 次无落盘，由 `--stall-attempts` 结束）。审计 395 保留：
+  sunny 273 / shadow 40 / mixed 82；与 `west_a` 合并、0.5 m/2° 位姿去重
+  3 帧后 507：sunny 340 / shadow 67 / mixed 100，90 条道路。拼图
+  `montage_12.png` 目检 12 帧均为右车道、双黄线在画面中线左侧。
+- 启动 `east_a` 前发现残留目录 `run_native536_pool_east_a`（300 帧，
+  时间戳 17:16–17:19，无 `meta.json`，无法验证 `drive_in_lane` 与地图
+  来源），已移至
+  `logs/m5_seg/_quarantine_incomplete_20261211/run_native536_pool_east_a_no_meta_1716`；
+  不计入任何池，`east_a` 按 A2 重跑。
 - 审计工具：`logs/experiments/shadow_fix/audit_native536_pool.py`（未跟踪，
   随审计结果归档；复用 `curate_native536_shadow.py` 的 `road_truth_quality`、
   `corridor_road_share`、`shadow_of` 与 `shadow_leak_audit.py` 的哈希口径）。
