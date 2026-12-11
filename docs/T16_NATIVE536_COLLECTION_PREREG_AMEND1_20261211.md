@@ -30,7 +30,7 @@
 .venv\Scripts\python.exe scripts\m5_collect_seg.py --runtime tech ^
   --map west_coast_usa --launch ^
   --segments 3 --frames-per-seg 300 --rate 4.0 --speed 8.0 ^
-  --warmup-s 4.0 --min-dist-m 8.0 ^
+  --warmup-s 4.0 --min-dist-m 8.0 --probe-tries 6 ^
   --seed 20261212 --run native536_pool_west_a
 ```
 
@@ -40,6 +40,12 @@
 - **每段预热**：`--warmup-s 4.0`（≥2.5–3.0 s 且 8 m/s 下 ≥15 m 的审阅下限；
   本协议取 4 s 留余量）。预热在每段 teleport 之后、第 0 帧之前执行；
   `meta.warmups[seg].m` 记录实际位移。
+- **节点探针**：`--probe-tries 6`。随机路网节点包含停车场/土路（smoke5
+  实测 5 帧仅 1 帧可用），因此每段预热后先 poll 一帧，要求
+  `road_pixels/(W*H) >= 0.06`、下半幅标线像素 `>=30` 且标线中位 x 落在
+  `0.08W–0.42W`；失败则换随机点重试（同段最多 6 次），全部失败则跳过
+  该段。探针帧不落盘；`meta.segment_probes` 逐次记录
+  `road_frac/line_px/line_x/ok`。探针只用于起点准入，不改任何落盘阈值。
 - **最小位移门**：`--min-dist-m 8.0`；不足 8 m 的尝试不落盘，计入
   `meta.min_dist_skips`。默认值 0 保持旧调用行为。
 - **段长**：`--frames-per-seg 300` 是每段**落盘上限**，不是尝试次数；因
@@ -52,7 +58,8 @@
   审计时两侧统一归一化后再比较。
 
 若某段预热后位移 <5 m，该段大概率卡死；允许运行自然结束，按 A3 的有效帧
-规则处理，**不**在现场改预热/位移参数。
+规则处理，**不**在现场改预热/位移/探针参数。探针全部失败的段直接跳过，
+在 `meta.segment_probes` 留证，不计入有效帧，也不为它单独补采。
 
 ## A3. 产出下限与补采（不改阈值）
 
@@ -108,7 +115,11 @@
 
 ## A6. provenance
 
-- 修复提交：`6974a48`（右车道/预热/位移门）、`819cfe8`（逐帧 road_id）。
+- 修复提交：`6974a48`（右车道/预热/位移门）、`819cfe8`（逐帧 road_id）、
+  `72a2278`（起步探针；smoke5 停车场/土路实证后加入）。
+- 协议验证：`run_native536_pool_smoke6_20261211`（west，2 段×20 次尝试，
+  8 帧落盘、7 帧通过审计；段 0 第 1/2 次探针失败后第 3 次通过，段 1
+  首次通过；拼图确认双黄线稳定在画面中线左侧、本车道完整）。
 - 审计工具：`logs/experiments/shadow_fix/audit_native536_pool.py`（未跟踪，
   随审计结果归档；复用 `curate_native536_shadow.py` 的 `road_truth_quality`、
   `corridor_road_share`、`shadow_of` 与 `shadow_leak_audit.py` 的哈希口径）。
