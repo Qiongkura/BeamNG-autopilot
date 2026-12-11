@@ -234,6 +234,9 @@ def main() -> None:
                     help="每段落盘帧数上限（默认 225；位移门会减少实际值）")
     ap.add_argument("--max-attempt-factor", type=int, default=4,
                     help="每段最大尝试次数 = frames-per-seg × 本值（默认 4）")
+    ap.add_argument("--stall-attempts", type=int, default=0,
+                    help="连续多少次尝试没有落盘就结束该段（0=旧行为；"
+                         "新采集建议 90，避免卡死段烧掉整段预算）")
     ap.add_argument("--rate", type=float, default=4.0)
     ap.add_argument("--speed", type=float, default=8.0)
     ap.add_argument("--warmup-s", type=float, default=0.0,
@@ -267,6 +270,8 @@ def main() -> None:
         ap.error("--probe-tries must be non-negative")
     if args.max_attempt_factor < 1:
         ap.error("--max-attempt-factor must be at least 1")
+    if args.stall_attempts < 0:
+        ap.error("--stall-attempts must be non-negative")
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -374,6 +379,7 @@ def main() -> None:
             "probe_tries": args.probe_tries,
             "probe_allow_no_line": bool(args.probe_allow_no_line),
             "max_attempt_factor": args.max_attempt_factor,
+            "stall_attempts": args.stall_attempts,
             "drive_in_lane": False, "warmups": [], "min_dist_skips": 0,
             "segment_probes": [], "segment_attempts": [],
             "frames": [], "segment_starts": [], "segment_road_ids": [],
@@ -474,8 +480,15 @@ def main() -> None:
                                seg_frames * args.max_attempt_factor)
             saved = 0
             attempts = 0
+            last_saved = 0
             while saved < seg_frames and attempts < max_attempts:
                 attempts += 1
+                if (args.stall_attempts > 0
+                        and attempts - last_saved >= args.stall_attempts):
+                    print(f"[collect] segment {seg}: stall "
+                          f"({attempts - last_saved} attempts without a frame), "
+                          f"moving on")
+                    break
                 t0 = time.time()
                 if not args.no_step:
                     conn.step(10)
@@ -507,6 +520,7 @@ def main() -> None:
                 line_px_total += audit["line_pixels"]
                 frame_i += 1
                 saved += 1
+                last_saved = attempts
 
                 if (frame_i) % 25 == 0 or frame_i == total:
                     print(f"[collect] {frame_i}/{total}  段 {seg + 1}/{segments}  "

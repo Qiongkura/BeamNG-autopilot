@@ -350,6 +350,73 @@ def test_collector_saved_count_not_attempt_count(tmp_path, monkeypatch):
     assert meta["frames"][1]["pos"][0] == pytest.approx(12.0)
 
 
+def test_collector_stall_break_ends_stuck_segment(tmp_path, monkeypatch):
+    """A stuck car must not burn the whole max-attempt budget."""
+    from scripts import m5_collect_seg as collector
+    import beamngpy.sensors
+    events = []
+
+    class AI:
+        def set_mode(self, mode):
+            events.append(mode)
+
+        def set_speed(self, *args, **kwargs):
+            pass
+
+        def drive_in_lane(self, on):
+            pass
+
+    class Connector:
+        def __init__(self, *args, **kwargs):
+            self.io_lock = threading.RLock()
+            self.bng = SimpleNamespace(scenario=SimpleNamespace(
+                get_current=lambda: SimpleNamespace(level="italy")))
+            self.map_name = "italy"
+            self.vehicle = SimpleNamespace(ai=AI())
+            self.pos = np.zeros(3)
+
+        def open(self, **kwargs):
+            pass
+
+        def attach_vehicle(self, **kwargs):
+            pass
+
+        def step(self, n):
+            self.pos[0] += 1.0      # 1 m/attempt: only one frame passes 8 m
+
+        def get_state(self):
+            return SimpleNamespace(pos=self.pos.copy(), heading=0.0)
+
+        def close(self):
+            events.append("closed")
+
+    class Camera:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            rgb, ann = pair()
+            return {"colour": rgb, "annotation": ann}
+
+        def remove(self):
+            events.append("removed")
+
+    monkeypatch.setattr(collector, "BeamNGConnector", Connector)
+    monkeypatch.setattr(beamngpy.sensors, "Camera", Camera)
+    monkeypatch.setattr(collector.config, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(collector.sys, "argv", [
+        "collect", "--runtime", "tech", "--frames", "3",
+        "--frames-per-seg", "3", "--max-attempt-factor", "4",
+        "--stall-attempts", "3", "--min-dist-m", "8",
+        "--run", "stall", "--rate", "100000"])
+    collector.main()
+    meta = json.loads((tmp_path / "m5_seg" / "run_stall" / "meta.json")
+                      .read_text(encoding="utf-8"))
+    assert len(meta["frames"]) == 1
+    assert meta["segment_attempts"] == [
+        {"seg": 0, "saved": 1, "attempts": 4}]
+
+
 def test_collector_probe_skips_bad_segment(tmp_path, monkeypatch):
     """A node with no paved/lane surface must not write frames."""
     from scripts import m5_collect_seg as collector
