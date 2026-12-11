@@ -53,8 +53,9 @@ MIN_SEGMENT_DIST_M = 200.0  # 新段起点至少离当前位置这么远
 # the probe requires paved road, painted line, and the line left of centre.
 PROBE_MIN_ROAD_FRAC = 0.06
 PROBE_MIN_LINE_PX = 30
-PROBE_LINE_MIN_X = 0.08
-PROBE_LINE_MAX_X = 0.42
+PROBE_LINE_MIN_X = 0.06
+PROBE_LINE_MAX_X = 0.44
+PROBE_NO_LINE_MIN_ROAD_FRAC = 0.25
 
 
 def session_map_name(bng, fallback: str) -> tuple[str, str]:
@@ -163,12 +164,18 @@ def _warmup(conn, seconds: float, no_step: bool) -> tuple[float, float]:
     return time.time() - t0, moved
 
 
-def _pose_probe(conn, cam, palette, no_step: bool) -> dict:
+def _pose_probe(conn, cam, palette, no_step: bool,
+                allow_no_line: bool = False) -> dict:
     """Poll one frame after warm-up and judge the lane pose.
 
     Random road nodes include parking lots / dirt tracks.  A segment that
     starts on those wastes every frame, so gate the segment before recording
     (opt-in with ``--probe-tries``).  The probe frame is not saved.
+
+    Only left-half paint is used for the centre-line test: a normal right-lane
+    pose has the double yellow left of centre, while a right white edge line
+    or arrow must not pull the median right.  ``--probe-allow-no-line`` admits
+    paved unmarked roads (validation maps) when no paint is present at all.
     """
     if not no_step:
         conn.step(10)
@@ -180,22 +187,30 @@ def _pose_probe(conn, cam, palette, no_step: bool) -> dict:
             width=W, height=H, palette=palette)
     except Exception as exc:                         # noqa: BLE001
         return {"ok": False, "why": f"probe poll failed: {exc}",
-                "road_frac": 0.0, "line_px": 0, "line_x": None}
+                "road_frac": 0.0, "line_px": 0, "line_px_all": 0,
+                "line_x": None}
     label = np.asarray(sample["label"])
     h, w = label.shape
     lower = label[int(h * 0.55):, :]
-    line_px = int((lower == 2).sum())
+    all_mask = lower == 2
+    line_px_all = int(all_mask.sum())
+    left_mask = all_mask.copy()
+    left_mask[:, int(w * 0.48):] = False
+    line_px = int(left_mask.sum())
     line_x = None
     if line_px:
-        _ys, xs = np.where(lower == 2)
+        _ys, xs = np.where(left_mask)
         line_x = float(np.median(xs)) / float(w)
     road_frac = float(audit["road_pixels"]) / float(W * H)
-    ok = (road_frac >= PROBE_MIN_ROAD_FRAC
-          and line_px >= PROBE_MIN_LINE_PX
-          and line_x is not None
-          and PROBE_LINE_MIN_X <= line_x < PROBE_LINE_MAX_X)
+    line_ok = (line_px >= PROBE_MIN_LINE_PX
+               and line_x is not None
+               and PROBE_LINE_MIN_X <= line_x < PROBE_LINE_MAX_X)
+    no_line_ok = (allow_no_line and line_px_all == 0
+                  and road_frac >= PROBE_NO_LINE_MIN_ROAD_FRAC)
+    ok = road_frac >= PROBE_MIN_ROAD_FRAC and (line_ok or no_line_ok)
     return {"ok": bool(ok),
             "road_frac": round(road_frac, 4), "line_px": line_px,
+            "line_px_all": line_px_all,
             "line_x": None if line_x is None else round(line_x, 3)}
 
 
@@ -216,7 +231,9 @@ def main() -> None:
     ap.add_argument("--segments", type=int, default=1,
                     help="多样采集段数（每段从路网随机节点出发，>1 提升泛化）")
     ap.add_argument("--frames-per-seg", type=int, default=225,
-                    help="每段帧数（默认 225）")
+                    help="每段落盘帧数上限（默认 225；位移门会减少实际值）")
+    ap.add_argument("--max-attempt-factor", type=int, default=4,
+                    help="每段最大尝试次数 = frames-per-seg × 本值（默认 4）")
     ap.add_argument("--rate", type=float, default=4.0)
     ap.add_argument("--speed", type=float, default=8.0)
     ap.add_argument("--warmup-s", type=float, default=0.0,
@@ -225,7 +242,9 @@ def main() -> None:
                     help="相邻落盘帧最小位移米（0=不门控；新采集建议 8.0）")
     ap.add_argument("--probe-tries", type=int, default=0,
                     help="每段起步探针次数：预热后检查铺装/标线/右车道位姿，"
-                         "失败则换点重试（0=旧行为；新采集建议 6）")
+                         "失败则换点重试（0=旧行为；新采集建议 10）")
+    ap.add_argument("--probe-allow-no-line", action="store_true",
+                    help="探针允许完全无标线的铺装路（验证图有大量无标线路段）")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--town", action="store_true",
                     help="只采集 italy 城镇区域（(781,748) 半径 160m 内随机路点，"
@@ -246,6 +265,8 @@ def main() -> None:
         ap.error("--warmup-s and --min-dist-m must be non-negative")
     if args.probe_tries < 0:
         ap.error("--probe-tries must be non-negative")
+    if args.max_attempt_factor < 1:
+        ap.error("--max-attempt-factor must be at least 1")
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -351,8 +372,10 @@ def main() -> None:
             "rate": args.rate, "seed": args.seed,
             "warmup_s": args.warmup_s, "min_dist_m": args.min_dist_m,
             "probe_tries": args.probe_tries,
+            "probe_allow_no_line": bool(args.probe_allow_no_line),
+            "max_attempt_factor": args.max_attempt_factor,
             "drive_in_lane": False, "warmups": [], "min_dist_skips": 0,
-            "segment_probes": [],
+            "segment_probes": [], "segment_attempts": [],
             "frames": [], "segment_starts": [], "segment_road_ids": [],
             "map_name": map_name,
             "map_name_source": map_name_source,
@@ -423,7 +446,8 @@ def main() -> None:
                           f"moved {w_m:.1f}m")
                 if args.probe_tries <= 0:
                     break
-                probe = _pose_probe(conn, cam, palette, args.no_step)
+                probe = _pose_probe(conn, cam, palette, args.no_step,
+                                    allow_no_line=args.probe_allow_no_line)
                 meta["segment_probes"].append(
                     {"seg": seg, "try": attempt, **probe})
                 print(f"[collect] segment {seg}: probe try {attempt} "
@@ -438,13 +462,20 @@ def main() -> None:
             if not accepted:
                 print(f"[collect] segment {seg}: probe failed after {tries} "
                       f"tries, segment skipped")
+                meta["segment_attempts"].append(
+                    {"seg": seg, "saved": 0, "attempts": 0})
                 continue
             last_xy = None
             if args.probe_tries > 0:
                 st = conn.get_state()
                 last_xy = np.asarray(st.pos[:2], dtype=float)
             seg_frames = min(per_seg, total - frame_i)
-            for k in range(seg_frames):
+            max_attempts = max(seg_frames,
+                               seg_frames * args.max_attempt_factor)
+            saved = 0
+            attempts = 0
+            while saved < seg_frames and attempts < max_attempts:
+                attempts += 1
                 t0 = time.time()
                 if not args.no_step:
                     conn.step(10)
@@ -475,6 +506,7 @@ def main() -> None:
                 last_xy = xy
                 line_px_total += audit["line_pixels"]
                 frame_i += 1
+                saved += 1
 
                 if (frame_i) % 25 == 0 or frame_i == total:
                     print(f"[collect] {frame_i}/{total}  段 {seg + 1}/{segments}  "
@@ -485,6 +517,8 @@ def main() -> None:
                     time.sleep(rem)
                 if frame_i >= total:
                     break
+            meta["segment_attempts"].append(
+                {"seg": seg, "saved": saved, "attempts": attempts})
 
     finally:
         try:

@@ -254,6 +254,102 @@ def test_pose_probe_accepts_right_lane_and_rejects_no_line():
     assert probe["road_frac"] == 0.0
 
 
+def test_pose_probe_no_line_fallback_is_opt_in():
+    from scripts import m5_collect_seg as collector
+
+    class Cam:
+        def poll(self):
+            ann = np.zeros((4, 6, 4), np.uint8)
+            ann[:, :, :3] = (128, 196, 255)          # paved, no paint
+            ann[:, :, 3] = 255
+            return {"colour": np.full((4, 6, 4), 100, np.uint8),
+                    "annotation": ann}
+
+    class Conn:
+        io_lock = threading.RLock()
+
+        def step(self, n):
+            pass
+
+        def get_state(self):
+            return SimpleNamespace(pos=np.zeros(3), heading=0.0)
+
+    assert collector._pose_probe(
+        Conn(), Cam(), None, no_step=True)["ok"] is False
+    probe = collector._pose_probe(
+        Conn(), Cam(), None, no_step=True, allow_no_line=True)
+    assert probe["ok"] is True
+    assert probe["line_px_all"] == 0
+
+
+def test_collector_saved_count_not_attempt_count(tmp_path, monkeypatch):
+    """--frames-per-seg counts saved frames; 8 m gate may skip attempts."""
+    from scripts import m5_collect_seg as collector
+    import beamngpy.sensors
+    events = []
+
+    class AI:
+        def set_mode(self, mode):
+            events.append(mode)
+
+        def set_speed(self, *args, **kwargs):
+            pass
+
+        def drive_in_lane(self, on):
+            events.append(("drive_in_lane", on))
+
+    class Connector:
+        def __init__(self, *args, **kwargs):
+            self.io_lock = threading.RLock()
+            self.bng = SimpleNamespace(scenario=SimpleNamespace(
+                get_current=lambda: SimpleNamespace(level="italy")))
+            self.map_name = "italy"
+            self.vehicle = SimpleNamespace(ai=AI())
+            self.pos = np.zeros(3)
+
+        def open(self, **kwargs):
+            pass
+
+        def attach_vehicle(self, **kwargs):
+            pass
+
+        def step(self, n):
+            self.pos[0] += 4.0      # 8 m gate needs two attempts per frame
+
+        def get_state(self):
+            return SimpleNamespace(pos=self.pos.copy(), heading=0.0)
+
+        def close(self):
+            events.append("closed")
+
+    class Camera:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            rgb, ann = pair()
+            return {"colour": rgb, "annotation": ann}
+
+        def remove(self):
+            events.append("removed")
+
+    monkeypatch.setattr(collector, "BeamNGConnector", Connector)
+    monkeypatch.setattr(beamngpy.sensors, "Camera", Camera)
+    monkeypatch.setattr(collector.config, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(collector.sys, "argv", [
+        "collect", "--runtime", "tech", "--frames", "2",
+        "--frames-per-seg", "2", "--max-attempt-factor", "4",
+        "--min-dist-m", "8", "--run", "saved_count", "--rate", "100000"])
+    collector.main()
+    meta = json.loads((tmp_path / "m5_seg" / "run_saved_count" / "meta.json")
+                      .read_text(encoding="utf-8"))
+    assert len(meta["frames"]) == 2
+    assert meta["segment_attempts"] == [
+        {"seg": 0, "saved": 2, "attempts": 3}]
+    assert meta["frames"][0]["pos"][0] == pytest.approx(4.0)
+    assert meta["frames"][1]["pos"][0] == pytest.approx(12.0)
+
+
 def test_collector_probe_skips_bad_segment(tmp_path, monkeypatch):
     """A node with no paved/lane surface must not write frames."""
     from scripts import m5_collect_seg as collector
@@ -316,9 +412,9 @@ def test_collector_probe_skips_bad_segment(tmp_path, monkeypatch):
     assert meta["frames"] == []
     assert meta["segment_probes"] == [
         {"seg": 0, "try": 0, "ok": False, "road_frac": 0.0, "line_px": 0,
-         "line_x": None},
+         "line_px_all": 0, "line_x": None},
         {"seg": 0, "try": 1, "ok": False, "road_frac": 0.0, "line_px": 0,
-         "line_x": None},
+         "line_px_all": 0, "line_x": None},
     ]
     assert meta["segment_starts"] == [None]
     assert events[-3:] == ["disabled", "removed", "closed"]
