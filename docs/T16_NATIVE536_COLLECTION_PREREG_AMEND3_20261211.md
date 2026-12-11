@@ -46,7 +46,26 @@
   `fb643d5af3d5967e61a623df9265344567ea933fa0b89c1635307dc463d47e22`）。
 - 不碰 `tech.key`、不回拨时钟、不绕许可。
 
-## C3. provenance
+## C3. 执行结果（2026-12-11，训练池已冻结）
+
+- `native536_pool_west_shadow_c`（(-114,1632) r120，6×25）：原始 138 /
+  保留 78（sunny 47 / shadow 21 / mixed 9，8 条新道路）；段 1
+  （12/23=52%）与段 2（9/21=43%）为 shadow 段，0 位姿重复。
+- `native536_pool_east_shadow_c`（(200,197) r100，6×25）：原始 141 /
+  保留 115（sunny 14 / shadow 49 / mixed 33，road 30080）；段 0/1/2/3/5
+  为 shadow 段（最高 13/19=68%），19 帧位姿重复。
+- 合并 9 趟：原始 4226，池审计保留 2578，0.5 m/2° 位姿去重后
+  **2410** 帧（sunny 1199 / shadow 435 / mixed 776，154 条道路；
+  0 哈希/成对重复、0 无标线入池）。
+- 段级：46 段中 **sunny 14 / shadow 8** / mixed 24，两项均 ≥4；
+  硬止损未触发。训练池坐标与 `road_id` 清单冻结在
+  `logs/experiments/shadow_fix/native536_train_manifest_frozen.json`
+  （含 2578 个保留帧的 file/pos/road_id/map_key/cls，作为跨 split
+  500 m 排斥集；位姿去重后的 2410 帧以审计 JSON 的 `total_final` 为准）。
+- 审计 JSON：`logs/experiments/shadow_fix/native536_pool_audit_train9_final.json`
+  （逐运行漏斗、段级来源、0 泄漏计数）。
+
+## C4. provenance
 
 - 审阅：Antigravity `ddd8ac15-0841-4618-add2-c2eca298677f`
   （2026-12-11，批准最多 2 趟短段补采与硬止损）。
