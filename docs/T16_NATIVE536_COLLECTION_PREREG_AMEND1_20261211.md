@@ -176,6 +176,33 @@
   来源），已移至
   `logs/m5_seg/_quarantine_incomplete_20261211/run_native536_pool_east_a_no_meta_1716`；
   不计入任何池，`east_a` 按 A2 重跑。
+- 验证采集（2×80，`--probe-allow-no-line`）与 A3 补采：
+  - `italy_a` 116 原始 / 111 保留（no_line 105，1 条路）；`italy_b`
+    134 / 75（no_line 60，5 条路）。意大利合计 186 保留，其中 165
+    无标线（88.7%），shadow 0。
+  - `utah_a` 首采 57 帧（50 帧长隧道），左线位姿仅 4 帧保留
+    （7.0% < 20%）→ 隔离；seed 20261222 补采 63 → 25（全部有线、
+    sunny，1 条路）。
+  - `utah_b` 首采两段预热位移 0，0 帧 → 隔离；seed 20261221 补采
+    60 → 17（全部无标线、sunny，1 条路）。
+  - 验证合计 228 保留（位姿去重 0），182 无标线（79.8%），
+    sunny 222 / mixed 6 / shadow 0，7 条路。按冻结的 20% 无标线上限
+    只剩 46 个有线帧；验证要求 150–200 帧且 shadow ≥60 →
+    **不达标，按 A3 末条停止并报告**，未放宽上限、未改判无标线。
+- A4.2 数据集审计**阻断**：对训练 5 趟执行
+  `scripts/m5_seg_dataset_audit.py --runs ... --digest-scan` 得到
+  `verdict: REFUSED`，3324 帧全部 `credential ROAD=unknown`。原因：
+  `folder_road_credential` 把 run 根目录的采集 `meta.json` 当作凭证文件
+  （`has_credential=True`），但其中没有 `channels.ROAD`
+  （也没有 `truth_provenance.labels.channel_valid_area`），于是按
+  “凭证存在但状态未知”整批拒绝。`scripts/m5_train_seg.py` 的
+  `_road_admission` 使用同一判据，照现状训练会以同一原因跳过全部帧。
+  另 paint 通道 `paint_ok=0`（engine annotation's paint class exists）。
+  未改训练器、未补写/伪造 `annotation.json`、未重命名 `meta.json`；
+  凭证口径待审阅决定。
+- 隔离清单：`logs/m5_seg/_quarantine_incomplete_20261211/`
+  （east_a 无 meta 300 帧）、`logs/m5_seg/_quarantine_failed_20261211/`
+  （utah_b 空跑、utah_a 隧道 4/57）。
 - 审计工具：`logs/experiments/shadow_fix/audit_native536_pool.py`（未跟踪，
   随审计结果归档；复用 `curate_native536_shadow.py` 的 `road_truth_quality`、
   `corridor_road_share`、`shadow_of` 与 `shadow_leak_audit.py` 的哈希口径）。
