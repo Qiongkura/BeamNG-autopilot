@@ -1,6 +1,7 @@
 # 原生 536×403 训练集采集预注册 · 修订 3（2026-12-11）
 
-> 状态：**已预注册，未执行**。承接修订 2
+> 状态：**已执行，训练池与验证集已冻结，最终准入 PASS（见 C5）**。
+> 承接修订 2
 > （`docs/T16_NATIVE536_COLLECTION_PREREG_AMEND2_20261211.md`）。
 > 触发：AMEND2 B2 两趟定向补采（6 段×60）后 shadow 段仍 1/4；审计证实
 > 根因是段长与林荫物理长度错配（前 25 帧 shadow 48%/56%，整段被 ~480 m
@@ -73,3 +74,89 @@
   （7 趟 2248 final，34 段 sunny 11 / shadow 1 / mixed 22；137 位姿重复）。
 - 起始 HEAD：`af8a8dc`（AMEND2 ROAD/LINE 判据冻结；代码门禁仍为
   `acafac1` 的 pytest 5144 passed / offline / debt / docs PASS）。
+
+## C5. 验证采集与最终准入结果（2026-12-12，已到收手点）
+
+### C5.1 补充验证趟次
+
+- `native536_pool_val_shadow_west_d`（区域 (110,865) r70，6×30，seed
+  20261232）：原始 91 帧；跨 split 保留 8（sunny 5 / shadow 3），
+  `road_overlap=20`、跨 split `dist_bad=42` 的帧被剔除。
+- `native536_pool_val_shadow_west_e`（区域 (150,798) r70，6×30，seed
+  20261233）：原始 123 帧；跨 split 保留 64，位姿去重后 55（sunny 28 /
+  shadow 26 / mixed 1）。
+- A–E 五趟验证树影帧按 0.5 m/2° 跨趟位姿去重后 **84 个唯一 shadow 帧**；
+  最近训练帧 502.4 m，同图 `road_id` 交集 0，图像哈希交集 0。
+- 每趟均通过 `drive_in_lane=True`、会话地图来源、形状断言、路面规则与
+  左半幅探针；未改段长、阈值或探针参数。
+
+### C5.2 清洗导出与凭证
+
+- 输出 `logs/m5_seg/curated_native536_20261211/{train,val}/<run>/`；
+  逐帧复制 colour/label/annotation/annotation_raw，形状断言 `bad=0`。
+- **训练 2397 帧**：冻结 2410 帧中 13 帧未过冻结 LINE 外观判据
+  （`paint_like` 0.42–0.59 或 luma/sat 对比不足），按 B4 剔除并记录；
+  其余 2397（sunny 1199 / shadow 427 / mixed 771；154 条道路；46 段
+  sunny 15 / shadow 8 / mixed 23；east 1818 / west 579）。
+- **验证 161 帧**：sunny 77 / shadow 84 / no_line 0；地图 Utah 65 /
+  west 96；7 个运行。组成：
+  - Utah 有线 70 帧中 5 帧 LINE<30 px（无有效线监督，按冻结探针的
+    30 px 下限）不导出 → 65；
+  - Italy 三目录按 B4 不签发：`italy_a`/`italy_b` 有效线帧分别为 1 与 9
+    （均 <12，不足分层目检下限），`italy_line_a` 自动外观通过率
+    21/28=75%（<95%）；Italy 不进入验证；
+  - 补 12 帧 west 隔离晴天帧作为 sunny 层（12/12 目检）。
+- **跨 split 硬检**：验证帧到训练帧最小距离 **502.4 m**；同图
+  `road_id` 交集 **0**；图像哈希交集 **0**。
+- **LINE 分层目检**：9 个“地图×光照”层各抽 12 帧（west val sunny
+  12/12；run D 全部 3 帧另做单独拼图），LINE 绿色叠加与真实漆线一致，
+  全部通过。记录 `reviewer`/`reviewed_at`/帧表/覆盖率于各目录
+  `annotation.json` 与
+  `logs/experiments/shadow_fix/line_review_20261211/review_record.json`。
+  **审阅者为 ZCode 代理的视觉拼图目检，不是人工复核**；晋升前仍需
+  人工签认。
+- 16 个导出目录的 `annotation.json` 均为 `truth_contract="v1"`、
+  `label_source="engine_verified"`、六块 provenance、
+  `channels.ROAD/LINE="measured"`、`report.verified=true`；全部通过
+  `truth_verified` 与 `folder_road_credential=measured`。
+
+### C5.3 最终准入审计（收手点）
+
+```
+.venv\Scripts\python.exe scripts\m5_seg_dataset_audit.py \
+  --runs logs\m5_seg\curated_native536_20261211\train\* \
+         logs\m5_seg\curated_native536_20261211\val\* \
+  --dev-group utah/collect_20261211_214151 \
+  --dev-group utah/collect_20261211_230442 \
+  --dev-group west_coast_usa/collect_20261211_224909 \
+  --dev-group west_coast_usa/collect_20261211_231050 \
+  --dev-group west_coast_usa/collect_20261211_232232 \
+  --dev-group west_coast_usa/collect_20261211_233710 \
+  --dev-group west_coast_usa/collect_20261211_234822 \
+  --digest-scan
+```
+
+- **`verdict: PASS`**：records 2558 / rejected 0；train 2397、dev 161；
+  `road_ok=paint_ok=trainable` 全部通过，`masked_line_px=0`；
+  `bad_road_frames=0`、`group_overlap=0`、`content_overlap=0`；
+  `--digest-scan` 2558 帧全部唯一、0 重复组。
+- `sky_rule_unchecked=2558` 仅因数据集审计入口不带调色板；导出验证已对
+  每帧用运行 `meta.json` 的实时 palette 检查 `bad==[]` 且
+  `sky_checked=True`。
+- 审计 JSON：`logs/experiments/shadow_fix/native536_dataset_audit_curated.json`；
+  汇总：`native536_curated_final_summary.json`；导出报告：
+  `native536_curated_export_stats.json`。
+
+### C5.4 与预注册的偏差（未改任何判据）
+
+- 验证折原定 italy+utah；Italy 在冻结 LINE 外观判据下没有可签发的
+  ≥12 帧目录，按 B4 不签发、不进入验证。验证仍覆盖 ≥2 图
+  （utah + west），150–200、sunny≥60、shadow≥60、no_line≤20% 全部满足。
+- 为补足唯一 shadow 帧，验证树影侧增加 D/E 两趟；未改段长、阈值、
+  探针或判据，A–E 合并跨趟位姿去重后 shadow 仍 ≥60。
+- 训练 2410→2397 是 B4 LINE 逐帧剔除，不是重新挑帧；冻结清单
+  `native536_train_manifest_frozen.json` 仍是 2578 kept 的上界。
+- 未训练、未替换部署权重（哈希仍为
+  `fb643d5af3d5967e61a623df9265344567ea933fa0b89c1635307dc463d47e22`）、
+  未改 `s57_async2v2_prereg.json`/阈值/模型。
+
