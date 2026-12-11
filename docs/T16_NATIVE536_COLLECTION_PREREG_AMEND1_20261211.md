@@ -24,15 +24,19 @@
 
 ## A2. 右车道采集协议（先定死，再放量）
 
-统一命令（每个地图第一条带 `--launch --map`，第二条 attach 复用会话）：
+统一命令（本次执行每条运行都带 `--launch --map`：采集器 `close()` 会结束
+由它启动的 Tech 会话；只有外部脚本保持会话时才用 attach 复用）：
 
 ```
 .venv\Scripts\python.exe scripts\m5_collect_seg.py --runtime tech ^
   --map west_coast_usa --launch ^
-  --segments 3 --frames-per-seg 300 --rate 4.0 --speed 8.0 ^
-  --warmup-s 4.0 --min-dist-m 8.0 --probe-tries 6 ^
+  --segments 3 --frames-per-seg 180 --max-attempt-factor 4 ^
+  --rate 4.0 --speed 8.0 ^
+  --warmup-s 4.0 --min-dist-m 8.0 --probe-tries 10 ^
   --seed 20261212 --run native536_pool_west_a
 ```
+
+验证图命令另加 `--probe-allow-no-line --frames-per-seg 80`（见下）。
 
 - **右车道**：采集器必须调用 `vehicle.ai.drive_in_lane(True)`；`meta.json`
   的 `drive_in_lane` 必须为 `true`。为 `false` 或缺失的运行整批作废并隔离，
@@ -40,17 +44,24 @@
 - **每段预热**：`--warmup-s 4.0`（≥2.5–3.0 s 且 8 m/s 下 ≥15 m 的审阅下限；
   本协议取 4 s 留余量）。预热在每段 teleport 之后、第 0 帧之前执行；
   `meta.warmups[seg].m` 记录实际位移。
-- **节点探针**：`--probe-tries 6`。随机路网节点包含停车场/土路（smoke5
+- **节点探针**：`--probe-tries 10`。随机路网节点包含停车场/土路（smoke5
   实测 5 帧仅 1 帧可用），因此每段预热后先 poll 一帧，要求
-  `road_pixels/(W*H) >= 0.06`、下半幅标线像素 `>=30` 且标线中位 x 落在
-  `0.08W–0.42W`；失败则换随机点重试（同段最多 6 次），全部失败则跳过
-  该段。探针帧不落盘；`meta.segment_probes` 逐次记录
-  `road_frac/line_px/line_x/ok`。探针只用于起点准入，不改任何落盘阈值。
+  `road_pixels/(W*H) >= 0.06`，且**左半幅**（x < 0.48W）标线像素 `>=30`、
+  左半幅标线中位 x 落在 `0.06W–0.44W`；右侧白边线/箭头不参与中位计算。
+  失败则换随机点重试（同段最多 10 次），全部失败则跳过该段。探针帧不落盘；
+  `meta.segment_probes` 逐次记录 `road_frac/line_px/line_px_all/line_x/ok`。
+  探针只用于起点准入，不改任何落盘阈值。
+- **无标线兜底（仅验证图）**：`--probe-allow-no-line` 允许
+  `line_px_all == 0` 且 `road_frac >= 0.25` 的铺装路作为段起点（italy
+  有无标线路段）；训练图不开此开关。启用该兜底的运行必须逐帧拼图目检，
+  无标线帧仍受原 §2 的 20% 上限约束。
 - **最小位移门**：`--min-dist-m 8.0`；不足 8 m 的尝试不落盘，计入
   `meta.min_dist_skips`。默认值 0 保持旧调用行为。
-- **段长**：`--frames-per-seg 300` 是每段**落盘上限**，不是尝试次数；因
-  位移门/卡死，实际落盘可能少于 300。`--segments 3`（训练）/`2`（验证）
-  不变；原始帧数按落盘实际值报告。
+- **段长**：`--frames-per-seg` 是每段**落盘帧数上限**；循环按
+  `saved < frames-per-seg` 计数，`--max-attempt-factor 4` 给出最大尝试次数
+  `frames-per-seg × 4`（防卡死）。训练用 180、验证用 80；`--segments 3`
+  （训练）/`2`（验证）不变。`meta.segment_attempts` 记录每段
+  `saved/attempts`，原始帧数按落盘实际值报告。
 - **地图身份**：会话读取；`meta.map_name == bng.scenario.get_current().level`，
   `map_name_source` 必须为会话来源。`--map` 在 attach 模式只做期望校验。
 - **道路 provenance**：`meta.segment_road_ids` 与逐帧 `frames[i].road_id`
@@ -63,10 +74,11 @@
 
 ## A3. 产出下限与补采（不改阈值）
 
-- 训练：4 次运行（west a/b、east a/b），每次 ≥150 张通过 A4 的保留帧；
-  合计位姿去重后 ≥1000。
-- 验证：4 次运行（italy a/b、utah a/b），合计保留 150–200 帧，覆盖两图，
-  sunny/shadow 各 ≥60（按原 §3 分类器与配额）。
+- 训练：4 次运行（west a/b、east a/b）×3 段×180 落盘上限 = 2160 原始帧；
+  每次运行 ≥150 张通过 A4 的保留帧；合计位姿去重后 ≥1000。
+- 验证：4 次运行（italy a/b、utah a/b）×2 段×80 落盘上限 = 640 原始帧；
+  合计保留 150–200 帧，覆盖两图，sunny/shadow 各 ≥60（按原 §3 分类器与
+  配额）。
 - 单次运行若 `pose_bad + corridor_bad > 50%` 或保留帧 <20%，整批隔离并在
   同地图补采一次；补采沿用 A2 参数，不改阈值、不挑帧。
 - 任一 split 仍凑不满：停止并报告，**不**移动 §3 阈值、不换判据、不把
@@ -80,20 +92,28 @@
    无泄漏组、通道覆盖达标、路面真值质量达标。
 3. **三条坏路规则 + 右车道位姿**：用每条运行 `meta.json` 的实时 palette 调
    `road_truth_quality`；位姿门沿用已批准口径：前向底带 `front_road_share
-   >= 0.50`、本车道 5–10 m ±1.25 m 走廊 `corridor_road_share >= 0.95`；
-   有标线时中位 x 落在 `0.08W–0.42W`（仅报告，不因无标线负帧直接剔除，
-   负帧占比按原 §2 上限 20%）。
+   >= 0.50`、本车道 5–10 m ±1.25 m 走廊 `corridor_road_share >= 0.95`。
+   标线位姿用**左半幅**（x < 0.48W）下 45% 区域硬门：
+   `left_px >= 30`、中位 x ∈ `0.06W–0.44W`、标线覆盖的下半幅行比例
+   `rows >= 0.25`；右侧白线/箭头不参与中位。该连续性门用于剔除路口
+   箭头/斑马线/横跨帧。训练运行要求标线位姿通过；验证运行仅在
+   `--probe-allow-no-line` 且全幅无任何标线（`all_px == 0`）时允许
+   无标线帧，且仍需逐帧拼图目检。
 4. **泄漏审计**（脚本：`logs/experiments/shadow_fix/audit_native536_pool.py`，
    只读；随审计 JSON 留档）：
    - 同图坐标池（本次解析出的真实 ego，不是场景锚点）：
      `west_coast_usa` 21 点/21 条路、`east_coast_usa` 26 点/18 条路、
      `utah` 11 点/9 条路、`italy` 2 点/2 条路；`s51_x236` 记录趟 69 点。
-     P fold 无位姿，仅参与图像哈希比对。
-   - 排除：同图距冻结帧 <30 m；距记录趟 <50 m；east 测试框 <150 m；
+     P fold 为 `gridmap_v2` 合成 P 场地（`probe.json.map="gridmap_v2"`），
+     与四张采集图不同图，坐标不参与比较，仅参与图像哈希比对。
+   - 排除：同图距冻结帧 <80 m；距记录趟 <100 m；east 测试框 <150 m；
      `road_id` 命中同图冻结道路集合；`colour` 精确哈希命中任一冻结池
      （B_shadow / holdout_west_clean / P_fold / recorded trip）。
+   - 每帧必须 `drive_in_lane is True`、`map_name_source` 为会话来源、
+     路面像素 `>=21600`（536×403 的 10%）；任一不满足的运行整批不入选。
    - 报告漏斗：原始 → 形状 → 真值/位姿/走廊 → 泄漏/哈希 → 池内精确/成对
-     → 0.5 m/2° 位姿去重；按地图/类别/道路统计保留数。
+     → 0.5 m/2° 位姿去重；按地图/类别/道路统计保留数。`no_line` 只统计
+     `line_pixels == 0`，与“有线但中位 x 越窗”分开报。
    - 已知限制：B_shadow 的 6 个 recover 目录旧场景文件没有 `ego_pos`，
      其坐标无法解析；这些目录仍由图像哈希与 reclaim `road_id` 覆盖。
 5. **拼图目检**：每条运行抽 ≥12 帧拼图，检查双黄线稳定在画面中线左侧、
@@ -116,10 +136,17 @@
 ## A6. provenance
 
 - 修复提交：`6974a48`（右车道/预热/位移门）、`819cfe8`（逐帧 road_id）、
-  `72a2278`（起步探针；smoke5 停车场/土路实证后加入）。
+  `72a2278`（起步探针；smoke5 停车场/土路实证后加入）、`ea0a433`
+  （段长按落盘计数；探针只看左半幅；验证图无标线兜底）。
 - 协议验证：`run_native536_pool_smoke6_20261211`（west，2 段×20 次尝试，
-  8 帧落盘、7 帧通过审计；段 0 第 1/2 次探针失败后第 3 次通过，段 1
+  8 帧落盘、7 帧通过旧审计；段 0 第 1/2 次探针失败后第 3 次通过，段 1
   首次通过；拼图确认双黄线稳定在画面中线左侧、本车道完整）。
+- 修订后验证：`run_native536_pool_smoke7_20261211`（west，2 段×10 落盘
+  上限，20 帧；段 0 三次探针后通过、段 1 首次通过；左半幅线 x=0.142/
+  0.140；路口连续性门把 20 帧筛到 6 帧，说明路口帧确实会被剔除，长段
+  采集需按 A3 保留数而不是落盘数计数）。
+- 门禁：`ea0a433` 全门禁 pytest 5143 passed / offline_validate PASS /
+  debt PASS / docs_index PASS。
 - 审计工具：`logs/experiments/shadow_fix/audit_native536_pool.py`（未跟踪，
   随审计结果归档；复用 `curate_native536_shadow.py` 的 `road_truth_quality`、
   `corridor_road_share`、`shadow_of` 与 `shadow_leak_audit.py` 的哈希口径）。
