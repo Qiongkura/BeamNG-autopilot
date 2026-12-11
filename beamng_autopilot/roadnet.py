@@ -24,6 +24,11 @@ class RoadNetwork:
         self.heights: np.ndarray | None = None  # N, road-surface z per node
         self.lefts: np.ndarray | None = None  # Nx2 road LEFT edge (world)
         self.rights: np.ndarray | None = None  # Nx2 road RIGHT edge (world)
+        # N road identities, parallel to ``nodes``.  The value is the raw
+        # ``roads`` key (usually the DecalRoad id); callers comparing it with
+        # frozen holdout ids must normalize both sides.  This lets a collector
+        # record provenance for a leak audit, not only coordinates.
+        self.node_roads: list[str] = []
         self.adj: dict[int, list[tuple[int, float]]] = {}
         self.ready = False
         self.info = "no road data"
@@ -112,6 +117,7 @@ class RoadNetwork:
                 heights.extend(row_heights)
                 lefts.extend(row_lefts)
                 rights.extend(row_rights)
+                self.node_roads.extend([str(road_id)] * len(row_pts))
                 for i in range(len(row_pts) - 1):
                     edges.append((base + i, base + i + 1))
                 n_used += 1

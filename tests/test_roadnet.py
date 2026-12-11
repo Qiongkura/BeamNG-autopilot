@@ -58,3 +58,23 @@ def test_no_route_before_stitch() -> None:
     # without stitching the two components are disconnected -> no route
     route = rn.route((0.0, 0.0), (5.0, 10.0), step=1.0)
     assert route is None
+
+
+def test_build_records_raw_road_id_per_node() -> None:
+    """Each node keeps the raw road key so collectors can audit leakage."""
+    class Scenario:
+        def get_road_network(self, **kwargs):
+            return {
+                "road30193": {"edges": [{"middle": [0, 0, 0]},
+                                        {"middle": [1, 0, 0]}]},
+                "30200": {"edges": [{"middle": [0, 5, 0]},
+                                    {"middle": [2, 5, 0]}]},
+            }
+
+    class BNG:
+        scenario = Scenario()
+
+    rn = RoadNetwork()
+    assert rn.build(BNG())
+    assert len(rn.node_roads) == len(rn.nodes)
+    assert rn.node_roads == ["road30193", "road30193", "30200", "30200"]
