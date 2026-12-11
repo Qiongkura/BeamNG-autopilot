@@ -85,6 +85,15 @@ STALE_RANGE_S = 2.0
 # own bound instead - above every healthy observed tick, below the Lua
 # watchdog's 2.5 s heartbeat abort (``watchdog.timeout``).
 STALE_PIPELINE_S = 1.5
+# A stale FRAME is capped (above), but a stale STRETCH is a different
+# failure: the controller would keep issuing commands against a frozen
+# picture.  Escalate to a full stop after this much continuous staleness,
+# and keep the stop until this much fresh evaluation has accrued
+# (debounce), so one recovered frame cannot release the brake.  1.0 s sits
+# inside the 0.8-1.5 s band and below the wire-level STALE_PIPELINE_S hard
+# stop in fsd_drive, so the monitor acts before the send path has to.
+STALE_ESCALATE_S = 1.0
+STALE_RELEASE_S = 0.8
 # Fraction of path samples inside occupied cells that triggers "blocked".
 # Town roads are lined by trees/curbs whose clustered boxes overlap the
 # lane margin, so a 0.10 threshold made every FSD path "graze obstacle"
@@ -413,6 +422,11 @@ class SafetyVerdict:
     bev_age_s: float | None = None
     lane_age_s: float | None = None
     range_age_s: float | None = None
+    # Continuous staleness behind the two flags above, and the timed stop
+    # it produced.  ``stale_stop`` stays true through the release debounce
+    # so one fresh frame cannot release a stop (2026-12-10).
+    stale_for_s: float = 0.0
+    stale_stop: bool = False
     corridor_open: bool = True
     # P2.3: the structured answer behind `corridor_open`, when there is
     # one.  "unknown" is a real state here and must not read as open.
@@ -774,6 +788,17 @@ def _perception_freshness(scene, snapshot_age_s: float) -> dict:
             "max_s": max(vals, default=0.0)}
 
 
+def _stale_flags(freshness: dict, snapshot_age_s: float | None,
+                 planner_age_s: float, stale_s: float) -> tuple[bool, bool]:
+    """Per-tick staleness of the sensor modalities and the planner output."""
+    stale_sensor = (
+        _modality_age(freshness, snapshot_age_s) > float(stale_s)
+        or (freshness.get("range_age_s") is not None
+            and float(freshness["range_age_s"]) > STALE_RANGE_S)
+        or float(snapshot_age_s or 0.0) > STALE_PIPELINE_S)
+    return bool(stale_sensor), bool(float(planner_age_s) > float(stale_s))
+
+
 def _modality_age(freshness: dict, snapshot_age_s: float | None) -> float:
     """Age of the required road-driving modalities.
 
@@ -892,6 +917,13 @@ class SafetyMonitor:
         self.lane_degrade_m = lane_dev_degrade_m
         self.lane_stop_m = lane_dev_stop_m
         self.stale_s = stale_snapshot_s
+        # Staleness is a STATE, not just a per-tick bool: see
+        # STALE_ESCALATE_S / STALE_RELEASE_S.  ``_stale_since`` is the
+        # wall/``now_s`` instant the current stale stretch started;
+        # ``_fresh_since`` is the first fresh tick of the release window.
+        self._stale_since: float | None = None
+        self._fresh_since: float | None = None
+        self._stale_stop = False
         self.max_speed = float(max_speed)
         self.min_risk_speed = float(min_risk_speed)
         # When the forward corridor is verified OPEN, roadside clutter
@@ -1207,6 +1239,56 @@ class SafetyMonitor:
         if level == "degraded":
             v.level = "degraded"
 
+    def _advance_stale_clock(self, stale_now: bool,
+                             now_s: float | None) -> float:
+        """Advance the sustained-staleness state; return the stale age.
+
+        A stale FRAME is capped on every tick; a stale STRETCH must stop
+        the car.  The stop is held until ``STALE_RELEASE_S`` of fresh
+        evaluations has accrued, so one fresh frame cannot release it.
+        """
+        now = time.time() if now_s is None else float(now_s)
+        if stale_now:
+            self._fresh_since = None
+            if self._stale_since is None:
+                self._stale_since = now
+            stale_for = max(0.0, now - float(self._stale_since))
+            if stale_for >= STALE_ESCALATE_S:
+                self._stale_stop = True
+            return stale_for
+        self._stale_since = None
+        if self._stale_stop:
+            if self._fresh_since is None:
+                self._fresh_since = now
+            if now - float(self._fresh_since) >= STALE_RELEASE_S:
+                self._stale_stop = False
+                self._fresh_since = None
+        return 0.0
+
+    def _apply_stale_verdict(self, v: "SafetyVerdict", stale_sensor: bool,
+                             stale_planner: bool, now_s: float | None):
+        """Cap one stale tick; return a stop once staleness is sustained."""
+        stale_now = bool(stale_sensor or stale_planner)
+        stale_for_s = self._advance_stale_clock(stale_now, now_s)
+        v.stale_for_s = float(stale_for_s)
+        v.stale_stop = bool(self._stale_stop)
+        v.rules_evaluated.append("stale_sensor_planner")
+        if stale_now:
+            self._cap_verdict(
+                v, self.min_risk_speed * 2.0,
+                f"stale {'sensor' if stale_sensor else 'planner'}")
+        if not self._stale_stop:
+            return None
+        if stale_now:
+            v.reason = (f"stale {'sensor' if stale_sensor else 'planner'} "
+                        f"sustained {stale_for_s:.1f}s")
+        else:
+            v.reason = "stale hold (release debounce)"
+        v.level = "minimal_risk"
+        v.effective_rule = "stale_sensor_planner"
+        v.target_speed = 0.0
+        return self._finish(v)
+
     def _finish(self, v: "SafetyVerdict") -> "SafetyVerdict":
         """Publish explicit coverage and the actual winning rule."""
         fired = v.effective_rule or rule_for_reason(v.reason)
@@ -1308,13 +1390,8 @@ class SafetyMonitor:
         # the live modalities, the reusable range, and the composite
         # pipeline latency (see the constants above).
         sensor_age = float(freshness["max_s"])
-        range_age = freshness.get("range_age_s")
-        stale_sensor = (
-            _modality_age(freshness, snapshot_age_s) > self.stale_s
-            or (range_age is not None
-                and float(range_age) > STALE_RANGE_S)
-            or float(snapshot_age_s or 0.0) > STALE_PIPELINE_S)
-        stale_planner = planner_age_s > self.stale_s
+        stale_sensor, stale_planner = _stale_flags(
+            freshness, snapshot_age_s, planner_age_s, self.stale_s)
         served = None
         _hold_refuse: list = []
         if (path is None or len(path) < 2) and not stale_sensor and not stale_planner:
@@ -1401,11 +1478,10 @@ class SafetyMonitor:
             finally:
                 v.assessment_geometry_ms = 1000.0 * (time.perf_counter() - _capture_t0)
 
-        v.rules_evaluated.append("stale_sensor_planner")
-        if stale_sensor or stale_planner:
-            self._cap_verdict(
-                v, self.min_risk_speed * 2.0,
-                f"stale {'sensor' if stale_sensor else 'planner'}")
+        _stale_v = self._apply_stale_verdict(
+            v, stale_sensor, stale_planner, now_s)
+        if _stale_v is not None:
+            return _stale_v
 
         v.rules_evaluated.append("path_hold")
         if served is not None:

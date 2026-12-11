@@ -107,6 +107,68 @@ def test_stale_sensor_degrades() -> None:
     assert "stale" in v.reason
 
 
+def test_stale_sensor_escalates_to_stop_after_sustained_window() -> None:
+    """One stale frame caps; one second of stale frames must stop.
+
+    The cap alone keeps re-issuing commands against a frozen picture at
+    4 m/s, and fsd_drive's wire-level check only fires at 1.5 s.  The
+    monitor escalates at 1.0 s so the brake is applied before the send
+    path has to force it.
+    """
+    mon = SafetyMonitor(max_speed=12.0)
+    scene, path = _scene(), _straight()
+    v = mon.evaluate(scene, path, snapshot_age_s=2.0, now_s=100.0)
+    assert v.degraded and not v.stale_stop
+    assert v.target_speed == pytest.approx(mon.min_risk_speed * 2.0)
+    v = mon.evaluate(scene, path, snapshot_age_s=2.0, now_s=100.9)
+    assert v.degraded and not v.stale_stop
+    v = mon.evaluate(scene, path, snapshot_age_s=2.0, now_s=101.0)
+    assert v.stale_stop is True
+    assert v.level == "minimal_risk"
+    assert v.target_speed == 0.0
+    assert "sustained" in v.reason
+
+
+def test_stale_planner_uses_the_same_timed_escalation() -> None:
+    mon = SafetyMonitor(max_speed=12.0)
+    scene, path = _scene(), _straight()
+    v = mon.evaluate(scene, path, planner_age_s=0.9, now_s=300.0)
+    assert v.stale_planner and v.degraded and not v.stale_stop
+    v = mon.evaluate(scene, path, planner_age_s=0.9, now_s=301.0)
+    assert v.stale_stop is True
+    assert v.level == "minimal_risk"
+
+
+def test_range_age_escalates_on_the_same_timer() -> None:
+    """> 2.0 s of range age is the range modality's own stale bound."""
+    mon = SafetyMonitor(max_speed=12.0)
+    scene, path = _scene(), _straight()
+    scene.meta = {"range_age_s": 2.5}
+    v = mon.evaluate(scene, path, now_s=400.0)
+    assert v.stale_sensor and v.degraded and not v.stale_stop
+    v = mon.evaluate(scene, path, now_s=401.0)
+    assert v.stale_stop is True
+    assert v.level == "minimal_risk"
+
+
+def test_stale_stop_holds_through_the_release_debounce() -> None:
+    """One fresh frame must not release a sustained-stale stop."""
+    mon = SafetyMonitor(max_speed=12.0)
+    scene, path = _scene(), _straight()
+    mon.evaluate(scene, path, snapshot_age_s=2.0, now_s=200.0)
+    mon.evaluate(scene, path, snapshot_age_s=2.0, now_s=201.0)
+    v = mon.evaluate(scene, path, snapshot_age_s=0.0, now_s=201.1)
+    assert v.stale_stop is True
+    assert v.level == "minimal_risk" and v.target_speed == 0.0
+    assert "debounce" in v.reason
+    v = mon.evaluate(scene, path, snapshot_age_s=0.0, now_s=201.8)
+    assert v.stale_stop is True          # only 0.7 s of fresh ticks
+    v = mon.evaluate(scene, path, snapshot_age_s=0.0, now_s=201.9)
+    assert v.stale_stop is False
+    assert v.level == "safe"
+    assert v.target_speed == pytest.approx(12.0)
+
+
 def test_no_path_minimal_risk() -> None:
     mon = SafetyMonitor()
     v = mon.evaluate(_scene(), None)
