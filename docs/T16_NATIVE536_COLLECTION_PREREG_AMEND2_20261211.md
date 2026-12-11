@@ -77,18 +77,27 @@
 - 形状断言：导出逐帧 `colour (403,536,3)`、`label (403,536)`、
   `annotation_raw (806,1076,3)`，`bad=0` 才继续。
 - **ROAD 凭证**：对导出帧用运行 `meta.json` 的实时 palette 调
-  `road_truth_quality`；通过者签发 `annotation.json` 的
-  `channels.ROAD.status="measured"`（`truth_contract="v1"`，含
-  generator/asset/run/camera/labels/report 六块 provenance）。不通过者
-  不导出、不签名。**不得**在原始采集目录自签 `ROAD=measured`，**不得**
-  修改 `credentials.py` 或让读取器跳过 `meta.json`。
+  `road_truth_quality(label, annotation_raw, palette)`；要求每帧
+  `bad == []` 且 `sky_checked is True`，否则该帧不导出。全目录通过后签发
+  `annotation.json` 的 `channels.ROAD.status="measured"`
+  （`truth_contract="v1"`，含 generator/asset/run/camera/labels/report
+  六块 provenance）。**不得**在原始采集目录自签 `ROAD=measured`，
+  **不得**修改 `credentials.py` 或让读取器跳过 `meta.json`。
 - **LINE 凭证**：只有同时通过以下两项核验的目录才可签
   `channels.LINE.status="measured"`：
-  1. 自动外观一致性：逐帧统计 label 中 LINE 类像素与 colour 中漆线外观
-     像素的重合率（亮/饱和漆色占比），低于冻结下限的帧剔除并记录；
+  1. 自动外观一致性（逐帧，先于人工）：令 `luma = 0.299R+0.587G+0.114B`，
+     `sat = (max-min)/max`（max>0）。对 label 中 LINE 类像素与 ROAD 类像素：
+     `paint_like = fraction(luma >= 90 或 sat >= 0.35)`（LINE 像素内）；
+     要求 `paint_like >= 0.60` **且**（`median(luma_line) >=
+     median(luma_road) + 10` 或 `median(sat_line) >=
+     median(sat_road) + 0.10`）。`LINE` 像素为 0 的帧不适用本项，
+     记为无标线帧；不适用帧不参与分母。不通过的帧剔除出导出并记录
+     文件名与数值。目录级要求：所有导出帧中满足本项的 LINE 帧比例
+     `>= 0.95`。
   2. 分层人工抽检：按地图×光照（sunny/shadow/mixed）分层抽 ≥12 帧/层，
      拼图目检 LINE 标注与真实漆线一致；在 `annotation.json` 记录
-     `reviewer`、`reviewed_at`、抽检覆盖率与结论。
+     `reviewer`、`reviewed_at`、抽检帧清单与覆盖率（抽检帧/该层导出帧）。
+     任一层目检不通过则 `LINE.status="unknown"`，目录不得进入训练。
   任一不满足则 `LINE.status="unknown"`，该目录不得进入训练（全量纯
   536 训练会把 class 2 置 255，等于零标线监督）。
 - `annotation.json` 的 schema 参照既有 `clean_retrain_runs_B.json` 的
