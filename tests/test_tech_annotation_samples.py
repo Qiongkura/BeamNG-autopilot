@@ -213,3 +213,112 @@ def test_road_id_at_uses_nearest_node():
     assert collector._road_id_at(roadnet, (9.0, 0.0)) == "road2"
     assert collector._road_id_at(roadnet, (1.0, 0.0)) == "road1"
     assert collector._road_id_at(None, (0.0, 0.0)) == ""
+
+
+def test_pose_probe_accepts_right_lane_and_rejects_no_line():
+    from scripts import m5_collect_seg as collector
+
+    class Cam:
+        def __init__(self, ann):
+            self.ann = ann
+
+        def poll(self):
+            return {"colour": np.full((4, 6, 4), 100, np.uint8),
+                    "annotation": self.ann}
+
+    class Conn:
+        io_lock = threading.RLock()
+
+        def step(self, n):
+            pass
+
+        def get_state(self):
+            return SimpleNamespace(pos=np.zeros(3), heading=0.0)
+
+    good_ann = np.zeros((4, 6, 4), np.uint8)
+    good_ann[:, 2:6, :3] = (128, 196, 255)   # road right of the line
+    good_ann[:, 1:2, :3] = (255, 196, 128)   # centre line left of image centre
+    good_ann[:, :, 3] = 255
+    good = Cam(good_ann)
+    probe = collector._pose_probe(Conn(), good, None, no_step=True)
+    assert probe["ok"] is True
+    assert probe["line_px"] > 0
+    assert 0.2 < probe["road_frac"] < 0.8
+    assert collector.PROBE_LINE_MIN_X <= probe["line_x"] < collector.PROBE_LINE_MAX_X
+
+    _rgb, bad = pair()
+    bad[:, :, :3] = (12, 34, 56)
+    probe = collector._pose_probe(Conn(), Cam(bad), None, no_step=True)
+    assert probe["ok"] is False
+    assert probe["line_px"] == 0
+    assert probe["road_frac"] == 0.0
+
+
+def test_collector_probe_skips_bad_segment(tmp_path, monkeypatch):
+    """A node with no paved/lane surface must not write frames."""
+    from scripts import m5_collect_seg as collector
+    import beamngpy.sensors
+    events = []
+
+    class AI:
+        def set_mode(self, mode):
+            events.append(mode)
+
+        def set_speed(self, *args, **kwargs):
+            pass
+
+        def drive_in_lane(self, on):
+            events.append(("drive_in_lane", on))
+
+    class Connector:
+        def __init__(self, *args, **kwargs):
+            self.io_lock = threading.RLock()
+            self.bng = SimpleNamespace(scenario=SimpleNamespace(
+                get_current=lambda: SimpleNamespace(level="west_coast_usa")))
+            self.map_name = "west_coast_usa"
+            self.vehicle = SimpleNamespace(ai=AI())
+
+        def open(self, **kwargs):
+            pass
+
+        def attach_vehicle(self, **kwargs):
+            pass
+
+        def get_state(self):
+            return SimpleNamespace(pos=np.zeros(3), heading=0.0)
+
+        def close(self):
+            events.append("closed")
+
+    class Camera:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def poll(self):
+            _rgb, ann = pair()
+            ann[:, :, :3] = (12, 34, 56)
+            return {"colour": np.full((4, 6, 4), 100, np.uint8),
+                    "annotation": ann}
+
+        def remove(self):
+            events.append("removed")
+
+    monkeypatch.setattr(collector, "BeamNGConnector", Connector)
+    monkeypatch.setattr(beamngpy.sensors, "Camera", Camera)
+    monkeypatch.setattr(collector.config, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(collector.sys, "argv", [
+        "collect", "--runtime", "tech", "--frames", "2",
+        "--probe-tries", "2", "--run", "probe_bad", "--rate", "100000",
+        "--no-step"])
+    collector.main()
+    output = tmp_path / "m5_seg" / "run_probe_bad"
+    meta = json.loads((output / "meta.json").read_text(encoding="utf-8"))
+    assert meta["frames"] == []
+    assert meta["segment_probes"] == [
+        {"seg": 0, "try": 0, "ok": False, "road_frac": 0.0, "line_px": 0,
+         "line_x": None},
+        {"seg": 0, "try": 1, "ok": False, "road_frac": 0.0, "line_px": 0,
+         "line_x": None},
+    ]
+    assert meta["segment_starts"] == [None]
+    assert events[-3:] == ["disabled", "removed", "closed"]

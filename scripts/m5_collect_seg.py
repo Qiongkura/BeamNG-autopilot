@@ -12,12 +12,14 @@ AI 沿路行驶 frames-per-seg 帧，覆盖不同路段，提升模型泛化。
 attach 到已运行会话，`--map` 只做期望值校验。
 
 用法（Tech 实例需在运行，默认端口 47000）:
-    .venv\Scripts\python.exe scripts\m5_collect_seg.py --segments 4 --frames-per-seg 225
-    .venv\Scripts\python.exe scripts\m5_collect_seg.py --map west_coast_usa --launch
-    .venv\Scripts\python.exe scripts\m5_collect_seg.py --warmup-s 3 --min-dist-m 8
+    .venv\Scripts\python.exe scripts/m5_collect_seg.py --segments 4 --frames-per-seg 225
+    .venv\Scripts\python.exe scripts/m5_collect_seg.py --map west_coast_usa --launch
+    .venv\Scripts\python.exe scripts/m5_collect_seg.py --warmup-s 3 --min-dist-m 8 ^
+        --probe-tries 6
 
 `--warmup-s` 为每段起步预热（秒，0=旧行为）；`--min-dist-m` 为相邻落盘帧
-最小位移（米，0=旧行为）。两者默认 0，只有显式传入才改变采样。
+最小位移（米，0=旧行为）；`--probe-tries` 为每段起步探针（0=旧行为）。
+三者默认 0，只有显式传入才改变采样。
 """
 
 from __future__ import annotations
@@ -44,6 +46,15 @@ from beamng_autopilot_tech.annotations import annotation_palette
 W, H = 536, 403  # 半分辨率（原始 1076x806）
 
 MIN_SEGMENT_DIST_M = 200.0  # 新段起点至少离当前位置这么远
+
+# Segment-start pose probe (opt-in via --probe-tries): random road-network
+# nodes include parking lots and dirt tracks, and those segments produce no
+# usable lane frames (2026-12-11 smoke5: 1 kept frame of 5).  After warm-up
+# the probe requires paved road, painted line, and the line left of centre.
+PROBE_MIN_ROAD_FRAC = 0.06
+PROBE_MIN_LINE_PX = 30
+PROBE_LINE_MIN_X = 0.08
+PROBE_LINE_MAX_X = 0.42
 
 
 def session_map_name(bng, fallback: str) -> tuple[str, str]:
@@ -152,6 +163,42 @@ def _warmup(conn, seconds: float, no_step: bool) -> tuple[float, float]:
     return time.time() - t0, moved
 
 
+def _pose_probe(conn, cam, palette, no_step: bool) -> dict:
+    """Poll one frame after warm-up and judge the lane pose.
+
+    Random road nodes include parking lots / dirt tracks.  A segment that
+    starts on those wastes every frame, so gate the segment before recording
+    (opt-in with ``--probe-tries``).  The probe frame is not saved.
+    """
+    if not no_step:
+        conn.step(10)
+    with conn.io_lock:
+        data = cam.poll()
+    try:
+        sample, audit = prepare_annotation_sample(
+            data.get("colour"), data.get("annotation"),
+            width=W, height=H, palette=palette)
+    except Exception as exc:                         # noqa: BLE001
+        return {"ok": False, "why": f"probe poll failed: {exc}",
+                "road_frac": 0.0, "line_px": 0, "line_x": None}
+    label = np.asarray(sample["label"])
+    h, w = label.shape
+    lower = label[int(h * 0.55):, :]
+    line_px = int((lower == 2).sum())
+    line_x = None
+    if line_px:
+        _ys, xs = np.where(lower == 2)
+        line_x = float(np.median(xs)) / float(w)
+    road_frac = float(audit["road_pixels"]) / float(W * H)
+    ok = (road_frac >= PROBE_MIN_ROAD_FRAC
+          and line_px >= PROBE_MIN_LINE_PX
+          and line_x is not None
+          and PROBE_LINE_MIN_X <= line_x < PROBE_LINE_MAX_X)
+    return {"ok": bool(ok),
+            "road_frac": round(road_frac, 4), "line_px": line_px,
+            "line_x": None if line_x is None else round(line_x, 3)}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="分割数据采集")
     ap.add_argument("--port", type=int, default=None,
@@ -176,6 +223,9 @@ def main() -> None:
                     help="每段起步预热秒数（新采集建议 3.0；0=兼容旧调用）")
     ap.add_argument("--min-dist-m", type=float, default=0.0,
                     help="相邻落盘帧最小位移米（0=不门控；新采集建议 8.0）")
+    ap.add_argument("--probe-tries", type=int, default=0,
+                    help="每段起步探针次数：预热后检查铺装/标线/右车道位姿，"
+                         "失败则换点重试（0=旧行为；新采集建议 6）")
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--town", action="store_true",
                     help="只采集 italy 城镇区域（(781,748) 半径 160m 内随机路点，"
@@ -194,6 +244,8 @@ def main() -> None:
         ap.error("--rate and --frames must be positive")
     if args.warmup_s < 0 or args.min_dist_m < 0:
         ap.error("--warmup-s and --min-dist-m must be non-negative")
+    if args.probe_tries < 0:
+        ap.error("--probe-tries must be non-negative")
 
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -298,7 +350,9 @@ def main() -> None:
             "segments": segments, "frames_per_seg": per_seg,
             "rate": args.rate, "seed": args.seed,
             "warmup_s": args.warmup_s, "min_dist_m": args.min_dist_m,
+            "probe_tries": args.probe_tries,
             "drive_in_lane": False, "warmups": [], "min_dist_skips": 0,
+            "segment_probes": [],
             "frames": [], "segment_starts": [], "segment_road_ids": [],
             "map_name": map_name,
             "map_name_source": map_name_source,
@@ -311,8 +365,10 @@ def main() -> None:
     seg_start_xy = None
     seg_road_id = ""
 
-    def start_segment(seg: int) -> None:
+    def teleport_segment(seg: int, attempt: int = 0):
+        """Pick a random node and put the car there; return (x, y, road_id)."""
         nonlocal seg_start_xy, seg_road_id
+        node = None
         if roadnet is not None:
             st = conn.get_state()
             x, y, z, hdg = _random_road_point(
@@ -320,14 +376,15 @@ def main() -> None:
                 center=area_center, radius=area_radius,
                 min_dist=min_seg_dist, pool=node_pool)
             _teleport_to(conn, (x, y, z), hdg, no_step=args.no_step)
+            seg_start_xy = (x, y)
             seg_road_id = _road_id_at(roadnet, (x, y))
-            print(f"[collect] segment {seg}: teleport -> "
+            print(f"[collect] segment {seg}: teleport"
+                  f"{' retry' if attempt else ''} -> "
                   f"({x:.0f}, {y:.0f}) road_id={seg_road_id}")
-            meta["segment_starts"].append([round(x, 1), round(y, 1)])
-            meta["segment_road_ids"].append(seg_road_id)
+            node = (x, y, seg_road_id)
         else:
-            meta["segment_starts"].append(None)
-            meta["segment_road_ids"].append("")
+            seg_start_xy = None
+            seg_road_id = ""
         try:
             with conn.io_lock:
                 conn.vehicle.ai.set_mode("span")
@@ -338,19 +395,54 @@ def main() -> None:
                     meta["drive_in_lane"] = True
         except Exception as exc:
             print(f"[collect] WARNING: AI 启动失败 ({exc})，原地采集")
+        return node
+
+    def record_segment_node(seg: int, node) -> None:
+        if node is None:
+            meta["segment_starts"].append(seg_start_xy)
+            meta["segment_road_ids"].append("")
+        else:
+            meta["segment_starts"].append([round(node[0], 1), round(node[1], 1)])
+            meta["segment_road_ids"].append(node[2])
 
     try:
         for seg in range(segments):
             if frame_i >= total:
                 break
-            start_segment(seg)
-            if args.warmup_s > 0:
-                w_s, w_m = _warmup(conn, args.warmup_s, args.no_step)
-                meta["warmups"].append({"seg": seg, "s": round(w_s, 2),
-                                        "m": round(w_m, 1)})
-                print(f"[collect] segment {seg}: warmup {w_s:.1f}s "
-                      f"moved {w_m:.1f}m")
+            tries = max(1, args.probe_tries)
+            accepted = True
+            node = None
+            for attempt in range(tries):
+                node = teleport_segment(seg, attempt)
+                if args.warmup_s > 0:
+                    w_s, w_m = _warmup(conn, args.warmup_s, args.no_step)
+                    meta["warmups"].append({"seg": seg, "try": attempt,
+                                            "s": round(w_s, 2),
+                                            "m": round(w_m, 1)})
+                    print(f"[collect] segment {seg}: warmup {w_s:.1f}s "
+                          f"moved {w_m:.1f}m")
+                if args.probe_tries <= 0:
+                    break
+                probe = _pose_probe(conn, cam, palette, args.no_step)
+                meta["segment_probes"].append(
+                    {"seg": seg, "try": attempt, **probe})
+                print(f"[collect] segment {seg}: probe try {attempt} "
+                      f"{'OK' if probe['ok'] else 'FAIL'} "
+                      f"road_frac={probe['road_frac']} "
+                      f"line_px={probe['line_px']} "
+                      f"line_x={probe['line_x']}")
+                accepted = bool(probe["ok"])
+                if accepted:
+                    break
+            record_segment_node(seg, node)
+            if not accepted:
+                print(f"[collect] segment {seg}: probe failed after {tries} "
+                      f"tries, segment skipped")
+                continue
             last_xy = None
+            if args.probe_tries > 0:
+                st = conn.get_state()
+                last_xy = np.asarray(st.pos[:2], dtype=float)
             seg_frames = min(per_seg, total - frame_i)
             for k in range(seg_frames):
                 t0 = time.time()
