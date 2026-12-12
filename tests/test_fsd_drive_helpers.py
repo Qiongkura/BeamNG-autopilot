@@ -187,6 +187,18 @@ def test_map_body_edge_over_is_unknown_without_map_geometry() -> None:
         route, left[:1], right, pos, 0.0) is None
 
 
+def test_map_edge_metrics_reports_centre_and_worst_body_overshoot() -> None:
+    route, left, right = _map_edges()
+    dist, over, body = fsd_drive._map_edge_metrics(
+        route, left, right, np.array([10.0, 3.2, 0.0]), 0.0)
+    assert dist == pytest.approx(3.2, abs=1e-3)
+    assert over == 0.0
+    assert body == pytest.approx(0.6, abs=1e-3)
+    assert fsd_drive._map_edge_metrics(
+        None, None, None, np.array([10.0, 0.0, 0.0]), 0.0) == (
+            None, None, None)
+
+
 # --- _endzone_align_yaw_dev --------------------------------------------
 def test_endzone_align_uses_perceived_lane_direction() -> None:
     # Straight ahead, lane bearing 0 -> nothing to straighten.

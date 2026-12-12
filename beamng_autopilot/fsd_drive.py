@@ -739,6 +739,39 @@ def _map_body_edge_over(nav_route, road_left, road_right, pos, heading):
         return None
 
 
+def _map_edge_metrics(nav_route, road_left, road_right, pos, heading):
+    """Map-truth metrics: centre distance plus body/centre pavement overshoot.
+
+    Returns ``(route_dist, edge_over, body_edge_over)``.  Every value is
+    only a METRIC (never a lateral reference) and ``None`` means the map
+    geometry could not measure it - UNKNOWN, never "on the road".
+    """
+    route_dist = None
+    edge_over = None
+    if nav_route is not None and len(nav_route) >= 2:
+        route = np.asarray(nav_route[:, :2], dtype=float)
+        point = np.asarray(pos[:2], dtype=float)
+        dist = np.linalg.norm(route - point[None, :], axis=1)
+        index = int(np.argmin(dist))
+        route_dist = round(float(dist[index]), 3)
+        if (road_left is not None and road_right is not None
+                and index < len(road_left) and index < len(road_right)):
+            left = np.asarray(road_left[index], dtype=float)[:2]
+            right = np.asarray(road_right[index], dtype=float)[:2]
+            if np.isfinite(left).all() and np.isfinite(right).all():
+                half = 0.5 * float(np.linalg.norm(left - right))
+                tangent = route[min(index + 1, len(route) - 1)] - route[index]
+                length = float(np.linalg.norm(tangent))
+                if length > 1e-9 and half > 1e-6:
+                    lateral = float(
+                        (point - route[index])
+                        @ np.array([-tangent[1], tangent[0]]) / length)
+                    edge_over = round(max(0.0, abs(lateral) - half), 3)
+    body_edge_over = _map_body_edge_over(
+        nav_route, road_left, road_right, pos, heading)
+    return route_dist, edge_over, body_edge_over
+
+
 def _semantic_label_from_outputs(sem_out, frame):
     """3-class training label (0 bg / 1 road / 2 line) or None.
 
@@ -1748,9 +1781,22 @@ def exclusivity_preflight(*, pid=None, procs=None) -> dict:
     try:
         from beamng_autopilot.run_manifest import exclusivity
         return exclusivity(pid=pid, procs=procs)
-    except Exception as exc:  # noqa: BLE001 - an unavailable check is UNKNOWN
+    except (ImportError, RuntimeError, OSError, AttributeError,
+            TypeError) as exc:
         return {"ok": False, "status": "unknown", "others": [],
                 "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def refuse_unless_exclusive(record: dict) -> int | None:
+    """Apply the gate to a session record; log and return 7 when it refuses."""
+    gate = exclusivity_preflight()
+    refusal = record_exclusivity_preflight(record, gate)
+    if refusal is not None:
+        logger.error(
+            "[fsd-drive] REFUSING to start: controller exclusivity "
+            "status=%s others=%d reason=%s", gate.get("status"),
+            len(gate.get("others") or []), gate.get("reason") or "-")
+    return refusal
 
 
 def record_exclusivity_preflight(record: dict, gate: dict) -> int | None:
@@ -3120,13 +3166,8 @@ class FSDriveSession:
         monitor = SafetyMonitor(max_speed=args.speed,
                                 capture_geometry=bool(getattr(args, "probe_geometry", False)))
         try:
-            _exc_gate = exclusivity_preflight()
-            _exc_rc = record_exclusivity_preflight(_run_record, _exc_gate)
+            _exc_rc = refuse_unless_exclusive(_run_record)
             if _exc_rc is not None:
-                print(f"[fsd-drive] REFUSING to start: controller exclusivity "
-                      f"status={_exc_gate.get('status')} "
-                      f"others={len(_exc_gate.get('others') or [])} "
-                      f"reason={_exc_gate.get('reason') or '-'}", flush=True)
                 return _exc_rc
             _launch_t = time.time()
             conn.open(launch=not args.attach)
@@ -5402,31 +5443,9 @@ class FSDriveSession:
                 # never as a lateral reference): route_dist = distance
                 # from the road centreline; edge_over = metres beyond the
                 # road's own edge polylines (0.0 while between them).
-                _route_dist = None
-                _edge_over = None
-                _body_edge_over = None
-                if nav_route is not None and len(nav_route) >= 2:
-                    _rn = np.asarray(nav_route[:, :2], dtype=float)
-                    _rp = np.asarray(pos[:2], dtype=float)
-                    _d = np.linalg.norm(_rn - _rp[None, :], axis=1)
-                    _k = int(np.argmin(_d))
-                    _route_dist = round(float(_d[_k]), 3)
-                    if (road_left is not None and road_right is not None
-                            and _k < len(road_left) and _k < len(road_right)):
-                        _le = np.asarray(road_left[_k], dtype=float)[:2]
-                        _re = np.asarray(road_right[_k], dtype=float)[:2]
-                        if np.isfinite(_le).all() and np.isfinite(_re).all():
-                            _half = 0.5 * float(np.linalg.norm(_le - _re))
-                            _tan = _rn[min(_k + 1, len(_rn) - 1)] - _rn[_k]
-                            _L = float(np.linalg.norm(_tan))
-                            if _L > 1e-9 and _half > 1e-6:
-                                _lat = float(
-                                    (_rp - _rn[_k])
-                                    @ np.array([-_tan[1], _tan[0]]) / _L)
-                                _edge_over = round(
-                                    max(0.0, abs(_lat) - _half), 3)
-                _body_edge_over = _map_body_edge_over(
-                    nav_route, road_left, road_right, pos, heading)
+                _route_dist, _edge_over, _body_edge_over =\
+                    _map_edge_metrics(
+                        nav_route, road_left, road_right, pos, heading)
                 # snapshot for offline stability evaluation (safe / degraded
                 # ratio over a long route); written once at the end.
                 _vis_flag = bool(
@@ -5797,6 +5816,7 @@ class FSDriveSession:
         _damage_total = ns["_damage_total"]
         _dir_src = ns["_dir_src"]
         _edge_over = ns["_edge_over"]
+        _body_edge_over = ns["_body_edge_over"]
         _end_ref = ns["_end_ref"]
         _f0 = ns["_f0"]
         _lat_rl = ns["_lat_rl"]
