@@ -21,15 +21,18 @@ def _rows(n=80, **over):
     for i in range(n):
         row = {"pos": [float(i), 0.0, 0.0], "damage_total": 0.0,
                "road_off": 0.0, "body_cross_l": 0, "body_cross_r": 0,
-               "painted_body_cross": 0, "ref_lat_m": 0.0 + 0.1 * i,
-               "edge_over": 0.0}
+               "painted_body_cross": 0, "ref_flip": 0,
+               "ref_lat_m": 0.0 + 0.1 * i,
+               "edge_over": 0.0, "body_edge_over": 0.0}
         row.update(over)
         out.append(row)
     return out
 
 
 def _seg(loaded=True, kind="default"):
-    return {"segmentation": {"loaded": loaded, "kind": kind}}
+    return {"segmentation": {"loaded": loaded, "kind": kind},
+            "termination": "completed", "exit_code": 0,
+            "exclusivity": {"ok": True, "status": "ok", "others": []}}
 
 
 def test_a_clean_run_passes_every_gate():
@@ -62,6 +65,73 @@ def test_edge_over_cannot_pass_by_absence():
 def test_a_lateral_excursion_past_the_edge_fails():
     rep = _load().gate_report(_rows(edge_over=0.32), _seg())
     assert rep["gates"]["max_edge_over_m"]["pass"] is False
+
+
+def test_body_edge_over_cannot_pass_by_absence():
+    """车角压出地图边缘是独立证据，缺列同样只能是 UNKNOWN。"""
+    rows = [dict(r) for r in _rows()]
+    for r in rows:
+        r.pop("body_edge_over")
+    rep = _load().gate_report(rows, _seg())
+    g = rep["gates"]["max_body_edge_over_m"]
+    assert g["value"] is None
+    assert g["pass"] is False
+
+
+def test_a_body_corner_past_the_edge_fails():
+    rep = _load().gate_report(_rows(body_edge_over=0.12), _seg())
+    assert rep["gates"]["max_body_edge_over_m"]["pass"] is False
+
+
+def test_missing_perception_cross_columns_are_unknown_not_zero():
+    rows = [dict(r) for r in _rows()]
+    for r in rows:
+        r.pop("body_cross_l")
+    rep = _load().gate_report(rows, _seg())
+    assert rep["gates"]["body_cross"]["value"] is None
+    assert rep["gates"]["body_cross"]["pass"] is False
+    assert "body_cross" in rep["unknown"]
+
+
+def test_partial_perception_cross_coverage_is_unknown_not_zero():
+    """只在前半程写列的跑次不得用前半程的成绩通过。"""
+    rows = _rows()
+    rows[-1].pop("painted_body_cross")
+    rep = _load().gate_report(rows, _seg())
+    assert rep["gates"]["painted_cross"]["value"] is None
+    assert rep["gates"]["painted_cross"]["pass"] is False
+
+
+def test_a_normal_completed_session_is_required():
+    session = _seg()
+    session.pop("termination")
+    rep = _load().gate_report(_rows(), session)
+    assert rep["gates"]["termination"]["pass"] is False
+    session = _seg()
+    session["termination"] = "crashed"
+    assert _load().gate_report(_rows(), session)["gates"]["termination"]["pass"] is False
+
+
+def test_a_nonzero_exit_code_fails():
+    session = _seg()
+    session["exit_code"] = 7
+    rep = _load().gate_report(_rows(), session)
+    assert rep["gates"]["exit_code"]["pass"] is False
+
+
+def test_missing_or_unverified_exclusivity_fails():
+    session = _seg()
+    session.pop("exclusivity")
+    rep = _load().gate_report(_rows(), session)
+    assert rep["gates"]["exclusivity"]["pass"] is False
+    for exc in ({"ok": True, "others": []},
+                {"ok": True, "status": "unknown", "others": []},
+                {"ok": False, "status": "conflict",
+                 "others": [{"pid": 42}]}):
+        session = _seg()
+        session["exclusivity"] = exc
+        rep = _load().gate_report(_rows(), session)
+        assert rep["gates"]["exclusivity"]["pass"] is False
 
 
 def test_a_reference_side_flip_fails():

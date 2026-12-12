@@ -54,12 +54,28 @@ def _num(v) -> bool:
 
 
 def _max_field(hist, name):
-    vals = [row.get(name) for row in hist if _num(row.get(name))]
-    return max(vals) if vals else None
+    """Max only when every frame carries a numeric value.
+
+    Partial coverage is UNKNOWN, not the max of whichever frames happened
+    to have the column: a run that stopped writing ``edge_over`` halfway
+    through must not pass on the early frames.
+    """
+    if not hist:
+        return None
+    vals = [row.get(name) for row in hist]
+    if any(not _num(v) for v in vals):
+        return None
+    return max(float(v) for v in vals)
 
 
-def _count_true(hist, name) -> int:
-    return sum(1 for row in hist if bool(row.get(name)))
+def _count_true(hist, name) -> int | None:
+    """Count true frames; None when the column is absent or partial."""
+    if not hist:
+        return None
+    vals = [row.get(name) for row in hist]
+    if any(not _num(v) for v in vals):
+        return None
+    return sum(1 for v in vals if bool(v))
 
 
 def _travelled_m(hist) -> float | None:
@@ -109,13 +125,20 @@ def gate_report(hist, session, *, min_distance_m: float = 60.0,
     add("road_off", ro, ro is not None and float(ro) == 0.0,
         "perception-derived; blind without a boundary")
 
-    # 3) body across a boundary
-    bc = (_count_true(hist, "body_cross_l") + _count_true(hist, "body_cross_r"))
-    add("body_cross", bc, bc == 0, "published boundary crossed")
+    # 3) body across a perceived boundary.  The column can be absent or
+    #    partial: that is UNKNOWN and fails, not "zero crossings".
+    bc_l = _count_true(hist, "body_cross_l")
+    bc_r = _count_true(hist, "body_cross_r")
+    bc = (None if bc_l is None or bc_r is None else bc_l + bc_r)
+    add("body_cross", bc, bc == 0,
+        "published boundary crossed"
+        if bc is not None else "column missing/partial -> UNKNOWN")
 
-    # 4) body across PAINT
+    # 4) body across PAINT.  Same missing-column rule.
     pc = _count_true(hist, "painted_body_cross")
-    add("painted_cross", pc, pc == 0, "painted line crossed")
+    add("painted_cross", pc, pc == 0,
+        "painted line crossed" if pc is not None
+        else "column missing/partial -> UNKNOWN")
 
     # 5) reference side stability.  The stage-37 ordinance says "no
     #    geometry jump beyond LANE_REF_SLEW_MAX_M inside a
@@ -132,9 +155,10 @@ def gate_report(hist, session, *, min_distance_m: float = 60.0,
     flips = _count_true(hist, "ref_flip")
     worst_flips = _max_field(hist, "ref_side_flips")
     add("ref_side_flips", flips, flips == 0,
-        "reference flipped to the other side of the ego"
-        + (f" (cumulative max {worst_flips})"
-           if worst_flips is not None else ""))
+        ("reference flipped to the other side of the ego"
+         + (f" (cumulative max {worst_flips})"
+            if worst_flips is not None else ""))
+        if flips is not None else "column missing/partial -> UNKNOWN")
 
     # 6) distance
     dist = _travelled_m(hist)
@@ -156,11 +180,39 @@ def gate_report(hist, session, *, min_distance_m: float = 60.0,
         eo is not None and float(eo) <= float(edge_over_m),
         f"<= {edge_over_m} m past the pavement edge")
 
+    # 9) NEW: the same map-truth excursion for the BODY corners, not just
+    #    the centre point.  Independent of the perception boundary columns
+    #    above; absence is UNKNOWN.
+    beo = _max_field(hist, "body_edge_over")
+    add("max_body_edge_over_m", beo,
+        beo is not None and float(beo) <= float(edge_over_m),
+        f"<= {edge_over_m} m past the pavement edge (body corners)"
+        if beo is not None else "column missing/partial -> UNKNOWN")
+
+    # 10) A run is not accepted merely because no exception was recorded.
+    termination = (session or {}).get("termination")
+    exit_code = (session or {}).get("exit_code")
+    add("termination", termination, termination == "completed",
+        "session reached the normal completed path")
+    add("exit_code", exit_code,
+        _num(exit_code) and int(exit_code) == 0,
+        "controller exit code 0")
+
+    # 11) One-controller evidence must be present in the sidecar.  A
+    #     missing psutil / failed enumeration is "unknown" and fails.
+    exc = (session or {}).get("exclusivity") or {}
+    exc_status = exc.get("status")
+    add("exclusivity", exc_status,
+        exc.get("ok") is True and exc_status == "ok",
+        f"status={exc_status or 'missing'} "
+        f"others={len(exc.get('others') or [])} "
+        f"{exc.get('reason') or ''}".strip())
+
+    unknown = [name for name, g in gates.items() if g["value"] is None]
     passed = all(g["pass"] for g in gates.values())
-    return {"pass": passed, "gates": gates,
-            "frames": len(hist),
-            "termination": (session or {}).get("termination"),
-            "exit_code": (session or {}).get("exit_code")}
+    return {"pass": passed, "gates": gates, "unknown": unknown,
+            "frames": len(hist), "termination": termination,
+            "exit_code": exit_code}
 
 
 def main(argv=None) -> int:
