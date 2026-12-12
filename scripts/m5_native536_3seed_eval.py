@@ -50,6 +50,8 @@ SEEDS = train_tool.SEEDS
 
 PREREG_REF = ROOT / "logs" / "experiments" / "shadow_fix" / "clean_retrain_prereg.json"
 PREREG_REF_SHA = "24ee6584f8cdcf06e8af75a3e16e4210fdf2220d56f7ae0d4224256f2fecd6eb"
+PREREG_DOC = ROOT / "docs" / "T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md"
+RUNNER = ROOT / "scripts" / "m5_native536_3seed_train.py"
 LANE_REF = (ROOT / "logs" / "experiments" / "shadow_fix"
             / "lane_ahead_deployed_repro.json")
 LANE_REF_SHA = "d26f0a3bdb57795db87ccaba20172cb4039d6ac4651122c762ff5a5ba349bca6"
@@ -109,6 +111,16 @@ def require_file(path: Path, expected_sha: str | None = None) -> None:
         raise EvalIncomplete(f"missing required file: {path}")
     if expected_sha is not None and sha256_file(path) != expected_sha:
         raise EvalIncomplete(f"frozen file changed: {path}")
+
+
+def source_identity() -> dict:
+    """Hashes of the prereg (JSON + doc) and both versioned entry points."""
+    return {
+        "prereg_sha256": sha256_file(PREREG_REF),
+        "doc_prereg_sha256": sha256_file(PREREG_DOC),
+        "runner_sha256": sha256_file(RUNNER),
+        "evaluator_sha256": sha256_file(Path(__file__).resolve()),
+    }
 
 
 def models() -> dict[str, Path]:
@@ -626,13 +638,13 @@ def evaluate(out_dir: Path) -> dict:
             ROOT / "scripts/m5_train_seg.py"),
         "training_summary_sha256": sha256_file(
             BASE / "run_summary.json"),
-        "prereg_sha256": sha256_file(PREREG_REF),
         "lane_reference_sha256": sha256_file(LANE_REF),
         "class_reference_sha256": sha256_file(CLASS_REF),
         "band_reference_sha256": sha256_file(BANDS_REF),
         "holdout_list_sha256": sha256_file(HOLDOUT_JSON),
         "argv": sys.argv,
     }
+    identity_blob.update(source_identity())
     write_json(out_dir / "run_identity.json", identity_blob)
 
     m1 = _matrix_env(paths, "run1", out_dir)

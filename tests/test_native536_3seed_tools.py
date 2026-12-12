@@ -328,3 +328,17 @@ def test_band_frames_match_the_frozen_1_based_reference(ev):
     """
     assert ev.band_frame_path(44).name == "frame_d00044.npz"
     assert ev.band_frame_path(56).name == "frame_d00056.npz"
+
+
+def test_run_identity_covers_both_preregs_and_both_entry_points(ev):
+    """The identity block must hash the doc prereg and both tools (§5.3)."""
+    ids = ev.source_identity()
+    assert set(ids) == {"prereg_sha256", "doc_prereg_sha256",
+                        "runner_sha256", "evaluator_sha256"}
+    assert ids["prereg_sha256"] == ev.PREREG_REF_SHA
+    assert ids["doc_prereg_sha256"] == hashlib.sha256(
+        ev.PREREG_DOC.read_bytes()).hexdigest()
+    assert ids["runner_sha256"] == hashlib.sha256(
+        ev.RUNNER.read_bytes()).hexdigest()
+    assert ids["evaluator_sha256"] == hashlib.sha256(
+        Path(ev.__file__).read_bytes()).hexdigest()
