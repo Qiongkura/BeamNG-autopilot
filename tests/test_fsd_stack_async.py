@@ -248,6 +248,62 @@ def test_teleport_drops_a_pre_teleport_async_result() -> None:
     assert out.meta["head_age_s"]["object"] is None
 
 
+class _StatefulSlowHead(_SlowHead):
+    """Writes internal state at the END of a slow run (teleport race)."""
+
+    def __init__(self, seconds: float):
+        super().__init__("object", seconds)
+        self.state = None
+        self.resets = 0
+
+    def run(self, ctx):
+        self.runs += 1
+        time.sleep(self.seconds)
+        self.state = "stale-pose"
+        h, w = ctx.frame_rgb.shape[:2]
+        return TaskOutput(masks={"road": np.ones((h, w), dtype=bool)},
+                          meta={"slow_head": self.name})
+
+    def reset(self):
+        self.resets += 1
+        self.state = "reset"
+
+
+def test_teleport_while_running_and_pending_drops_both() -> None:
+    """The running job cannot be killed, but neither job may land.
+
+    The runner's generation fence drops the old result; the pending job
+    is discarded outright; a head whose slow run writes internal state
+    is reset again before its next post-teleport output is accepted.
+    """
+    slow = _StatefulSlowHead(0.3)
+    st = _stack(slow)
+    st.tick()
+    runner = st._head_workers["object"]
+    assert runner.busy
+    pending_token = runner.submit(lambda: "pending-old-pose")
+    assert runner.has_pending
+    assert "object" in st._last_heads or runner.busy
+
+    st.reset_temporal()
+    assert not runner.has_pending
+    assert st._last_heads == {}
+    assert getattr(st, "_range_job_t", 0.0) == 0.0
+    # The head was reset immediately, but the old run can still write;
+    # the tick while it is busy serves nothing.
+    while runner.busy:
+        out = st.tick()
+        assert out.meta["head_age_s"]["object"] is None
+    # Once the worker is idle the control thread resets the head again,
+    # AFTER the stale write and BEFORE any post-teleport job.
+    out = st.tick()
+    assert slow.state == "reset"
+    assert out.meta["head_age_s"]["object"] is None
+    assert runner.discarded == 1
+    assert runner.poll() is None
+    assert pending_token > 0
+
+
 # ---------------------------------------------------------------------------
 # range split (LiDAR fetch/cluster decoupling, plan A4)
 # ---------------------------------------------------------------------------
@@ -440,6 +496,32 @@ def test_async_range_worker_is_drained_on_teleport() -> None:
     assert out.meta["range_sched"]["state"] == "first_sample"
     assert out.meta["range_age_s"] == pytest.approx(0.0, abs=0.2)
     assert out.ray_hits
+
+
+def test_teleport_while_range_worker_runs_never_starves_the_tick() -> None:
+    """Dropping the cache while a fenced worker runs must not yield None.
+
+    The old generation's clustering still occupies the worker.  The cache
+    is location-bound and was cleared, so the tick must take one
+    synchronous scan at the NEW pose instead of serving (or waiting for)
+    the old cloud.
+    """
+    prov = _SplitRange(cpu_seconds=0.35)
+    st = _stack(_SlowHead("object", 0.0))
+    st.range_prov = prov
+    st.tick()                            # first sample, synchronous
+    st.tick()                            # submit the slow clustering
+    worker = st._range_worker
+    assert worker.busy
+    st.reset_temporal()
+    assert not worker.has_pending
+    out = st.tick()
+    assert out.ray_hits
+    assert out.meta["range_sched"]["state"] == "first_sample"
+    assert worker.join(timeout=5.0)
+    assert worker.discarded == 1
+    assert worker.poll() is None
+    assert st.tick().ray_hits
 
 
 def test_the_head_switch_alone_does_not_turn_range_async_on(monkeypatch) -> None:

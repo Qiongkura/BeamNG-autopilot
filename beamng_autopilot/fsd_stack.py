@@ -1139,24 +1139,28 @@ class FSDStack:
             # its bound either (the same rule the synchronous path and the
             # every-n throttle obey).
             _forced = _keepalive_expired("range", _age)
-            _no_cache = getattr(self, "_last_range", None) is None
-            if _no_cache:
-                # FIRST sample: there is nothing to serve while a worker
-                # runs, and the caller raises on a None sample, so the
-                # initial fetch+cluster is taken synchronously here.
-                # ``providers.scan`` IS ``process(fetch(...))`` - the same
-                # work on this thread, not a second acquisition - which is
-                # why this is a fallback and not a duplicate read.
-                _t_scan = time.perf_counter()
-                _scan_started_t = time.time()
-                rng = self.range_prov.scan(pos)
-                ran_ms = round(
-                    (time.perf_counter() - _t_scan) * 1000.0, 1)
-                self._last_range = rng
-                self._last_range_t = _scan_started_t
-                _scanned = True
-                _first_sample = True
-            elif (budget is not None and (time.time() - tick_t0) > budget
+        _no_cache = getattr(self, "_last_range", None) is None
+        if _no_cache:
+            # FIRST sample, or the cache was just dropped by a teleport
+            # while an old-generation worker is still busy.  There is
+            # nothing to serve and the caller raises on a None sample, so
+            # the initial fetch+cluster is taken synchronously here.
+            # ``providers.scan`` IS ``process(fetch(...))`` - the same
+            # work on this thread, not a second acquisition - which is
+            # why this is a fallback and not a duplicate read.  It must
+            # not wait for the fenced worker: that result belongs to the
+            # old pose anyway.
+            _t_scan = time.perf_counter()
+            _scan_started_t = time.time()
+            rng = self.range_prov.scan(pos)
+            ran_ms = round(
+                (time.perf_counter() - _t_scan) * 1000.0, 1)
+            self._last_range = rng
+            self._last_range_t = _scan_started_t
+            _scanned = True
+            _first_sample = True
+        elif not runner.busy:
+            if (budget is not None and (time.time() - tick_t0) > budget
                     and not _forced):
                 # over budget this tick: keep the compensated cache, fetch
                 # on the next affordable tick (same rule as the sync path)
@@ -1220,6 +1224,7 @@ class FSDStack:
         ``_new_heads``) are mutated in place, so they are inputs only;
         the lap timer ``_tw`` is the one scalar this phase advances.
         """
+        self._settle_head_resets()
         _heads_t0 = time.perf_counter()
         role = "front_main" if "front_main" in snap \
             else next(iter(snap))
@@ -2953,32 +2958,81 @@ class FSDStack:
         self._pair_memory = {}
         # Drop any in-flight/received async head output: a result computed
         # from a pre-teleport frame must never be adopted at the new pose.
-        for _r in getattr(self, "_head_workers", {}).values():
+        # ``invalidate`` retires the running job's generation (it cannot be
+        # killed) and drops both the pending job and any finished result.
+        _reset_after_stale: set[str] = set()
+        for _n, _r in (getattr(self, "_head_workers", {}) or {}).items():
             try:
-                _r.poll()
+                _r.invalidate()
             except Exception:
                 pass
+            if getattr(_r, "busy", False):
+                # The old job is still running.  Its eventual result is
+                # fenced, but it may still mutate the head's internal
+                # state AFTER the reset below; reset that head again on
+                # the first tick after the worker is idle.
+                _reset_after_stale.add(str(_n))
+        self._head_reset_pending = _reset_after_stale
         _rr = getattr(self, "_range_worker", None)
         if _rr is not None:
             try:
-                _rr.poll()
+                _rr.invalidate()
             except Exception:
                 pass
             self._last_range = None
             self._last_range_t = 0.0
-        for _n in getattr(self, "_head_async", ()) or ():
-            for _d in (getattr(self, "_head_timestamps", None),
-                       getattr(self, "_head_job_frame_t", None)):
-                try:
-                    _d.pop(_n, None)
-                except Exception:
-                    pass
+            self._range_job_t = 0.0
+        # Every published/cached head value belongs to the old pose.
+        self._last_heads = {}
+        self._head_timestamps = {}
+        self._head_job_frame_t = {}
+        self._head_job_traces = {}
+        self._head_result_seq = {}
+        self._head_retry = set()
+        self._head_skip = {}
         # Heads may hold location-bound temporal state of their own
         # (semantic head: world-space line evidence) - clear it too.
-        for _h in getattr(self, "heads", None) or []:
+        _heads = list(getattr(self, "heads", None) or ())
+        if getattr(self, "hydra", None) is not None:
+            _heads += list((self.hydra._heads or {}).values())
+        _seen: set[int] = set()
+        for _h in _heads:
+            if id(_h) in _seen:
+                continue
+            _seen.add(id(_h))
             _rst = getattr(_h, "reset", None)
             if callable(_rst):
-                _rst()
+                try:
+                    _rst()
+                except Exception:
+                    pass
+
+    def _settle_head_resets(self) -> None:
+        """Re-reset heads whose pre-teleport worker was still running.
+
+        Called from the control thread at the start of perception.  The
+        runner refuses to publish the old generation's result, and a new
+        job cannot start while the old one is busy, so once ``busy`` is
+        false this reset is ordered after the stale job's last write and
+        before any post-teleport job.
+        """
+        _pending = getattr(self, "_head_reset_pending", None)
+        if not _pending:
+            return
+        _heads = getattr(getattr(self, "hydra", None), "_heads", {}) or {}
+        _workers = getattr(self, "_head_workers", {}) or {}
+        for _n in list(_pending):
+            _r = _workers.get(_n)
+            if _r is not None and getattr(_r, "busy", False):
+                continue
+            _h = _heads.get(_n)
+            _rst = getattr(_h, "reset", None)
+            if callable(_rst):
+                try:
+                    _rst()
+                except Exception:
+                    pass
+            _pending.discard(_n)
 
     def close(self) -> None:
         if self.ring is not None:
