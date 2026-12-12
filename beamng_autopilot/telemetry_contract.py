@@ -201,6 +201,15 @@ LATERAL_FIELD_SPECS: dict[str, dict] = {
         "zero": "the car is between the map road edges",
         "none": "no route / no map edges",
     },
+    "body_edge_over": {
+        "reference": "map DecalRoad edge polylines, worst of the four body "
+                     "corners - METRIC ONLY, never a lateral control input",
+        "frame": "world body footprint",
+        "sign": ">= 0 distance beyond the road's own edge",
+        "unit": "m", "coverage": "frames with a route and both map edges",
+        "zero": "every body corner is between the map road edges",
+        "none": "no route / no map edges (UNKNOWN, never 'on road')",
+    },
 }
 
 
