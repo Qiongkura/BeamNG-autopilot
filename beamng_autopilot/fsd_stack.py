@@ -2962,10 +2962,9 @@ class FSDStack:
         # killed) and drops both the pending job and any finished result.
         _reset_after_stale: set[str] = set()
         for _n, _r in (getattr(self, "_head_workers", {}) or {}).items():
-            try:
-                _r.invalidate()
-            except Exception:
-                pass
+            _invalidate = getattr(_r, "invalidate", None)
+            if callable(_invalidate):
+                _invalidate()
             if getattr(_r, "busy", False):
                 # The old job is still running.  Its eventual result is
                 # fenced, but it may still mutate the head's internal
@@ -2975,10 +2974,9 @@ class FSDStack:
         self._head_reset_pending = _reset_after_stale
         _rr = getattr(self, "_range_worker", None)
         if _rr is not None:
-            try:
-                _rr.invalidate()
-            except Exception:
-                pass
+            _invalidate = getattr(_rr, "invalidate", None)
+            if callable(_invalidate):
+                _invalidate()
             self._last_range = None
             self._last_range_t = 0.0
             self._range_job_t = 0.0
@@ -3002,10 +3000,7 @@ class FSDStack:
             _seen.add(id(_h))
             _rst = getattr(_h, "reset", None)
             if callable(_rst):
-                try:
-                    _rst()
-                except Exception:
-                    pass
+                _rst()
 
     def _settle_head_resets(self) -> None:
         """Re-reset heads whose pre-teleport worker was still running.
@@ -3028,10 +3023,7 @@ class FSDStack:
             _h = _heads.get(_n)
             _rst = getattr(_h, "reset", None)
             if callable(_rst):
-                try:
-                    _rst()
-                except Exception:
-                    pass
+                _rst()
             _pending.discard(_n)
 
     def close(self) -> None:
