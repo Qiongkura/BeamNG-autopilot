@@ -84,8 +84,16 @@ CONTROLLER_MARKERS = (
     "m5_fsd_benchmark",
     "m5_drive_test",
     "m5_e2e_test",
+    "m5_shadow_drive",
+    "m5_autopilot",
+    "m5_launcher",
     "fsd_drive",
 )
+
+
+class ExclusivityUnavailable(RuntimeError):
+    """The process list could not be read; absence of rivals is unverified."""
+
 
 # Files whose identity must be part of the record.  Missing entries are
 # reported as absent, not skipped silently.
@@ -255,13 +263,17 @@ def other_controller_processes(pid: int | None = None,
     if procs is None:
         try:
             import psutil
-        except ImportError:
-            return found
+        except ImportError as exc:
+            raise ExclusivityUnavailable(
+                "psutil is not installed; controller exclusivity is UNKNOWN"
+            ) from exc
         try:
             procs = list(psutil.process_iter(
                 attrs=["pid", "name", "cmdline", "create_time"]))
-        except psutil.Error:
-            return found
+        except psutil.Error as exc:
+            raise ExclusivityUnavailable(
+                f"process enumeration failed ({type(exc).__name__}: {exc}); "
+                f"controller exclusivity is UNKNOWN") from exc
     for p in procs or ():
         try:
             info = p.info if hasattr(p, "info") else dict(p)
@@ -288,9 +300,21 @@ def other_controller_processes(pid: int | None = None,
 
 
 def exclusivity(pid: int | None = None, procs=None) -> dict:
-    """``{"ok": bool, "others": [...]}`` - is this the only controller?"""
-    others = other_controller_processes(pid=pid, procs=procs)
-    return {"ok": not others, "others": others}
+    """Is this the only controller?  Unreadable process state is NOT "alone".
+
+    ``status`` is one of ``ok`` / ``conflict`` / ``unknown``.  A missing
+    psutil or a failed process enumeration previously returned an empty list,
+    which downstream read as ``ok=True`` - exactly the fail-open this gate
+    exists to prevent.
+    """
+    try:
+        others = other_controller_processes(pid=pid, procs=procs)
+    except ExclusivityUnavailable as exc:
+        return {"ok": False, "status": "unknown", "reason": str(exc),
+                "others": []}
+    return {"ok": not others,
+            "status": "ok" if not others else "conflict",
+            "others": others}
 
 
 def tech_version(home) -> str | None:

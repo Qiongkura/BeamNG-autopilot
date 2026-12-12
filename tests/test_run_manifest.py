@@ -7,17 +7,20 @@ from __future__ import annotations
 
 import hashlib
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 from beamng_autopilot.run_manifest import (
     BEHAVIOUR_SWITCHES,
     DECLARED_SWITCHES,
+    ExclusivityUnavailable,
     artifact_identity,
     build_manifest,
     exclusivity,
     git_state,
     other_controller_processes,
-    own_process_lineage,
     own_process_lineage,
     switch_state,
     tech_version,
@@ -145,7 +148,8 @@ class TestExclusivity:
 
     def test_no_other_controller_is_ok(self):
         procs = [_FakeProc(12, ["python", "scripts/m5_lane_metrics.py"])]
-        assert exclusivity(pid=99, procs=procs)["ok"] is True
+        e = exclusivity(pid=99, procs=procs)
+        assert e["ok"] is True and e["status"] == "ok"
 
     def test_two_controllers_is_not_ok(self):
         procs = [
@@ -153,8 +157,38 @@ class TestExclusivity:
             _FakeProc(13, ["python", "scripts/m5_e2e_test.py"]),
         ]
         e = exclusivity(pid=99, procs=procs)
-        assert e["ok"] is False
+        assert e["ok"] is False and e["status"] == "conflict"
         assert [r["pid"] for r in e["others"]] == [11, 13]
+
+    def test_the_other_driving_entry_points_are_controllers(self):
+        procs = [
+            _FakeProc(21, ["python", "scripts/m5_autopilot.py"]),
+            _FakeProc(22, ["python", "scripts/m5_launcher.py"]),
+            _FakeProc(23, ["python", "scripts/m5_shadow_drive.py"]),
+        ]
+        got = other_controller_processes(pid=99, procs=procs)
+        assert [r["pid"] for r in got] == [21, 22, 23]
+
+    def test_missing_psutil_is_unknown_not_alone(self, monkeypatch):
+        """The old empty-list fallback read as ok=True - a fail-open."""
+        monkeypatch.setitem(sys.modules, "psutil", None)
+        e = exclusivity(pid=99)
+        assert e["ok"] is False and e["status"] == "unknown"
+        assert "psutil" in e["reason"]
+
+    def test_enumeration_failure_raises_instead_of_returning_empty(self,
+                                                                  monkeypatch):
+        class _Broken:
+            class Error(RuntimeError):
+                pass
+
+            @staticmethod
+            def process_iter(*args, **kwargs):
+                raise _Broken.Error("access denied")
+
+        monkeypatch.setitem(sys.modules, "psutil", _Broken)
+        with pytest.raises(ExclusivityUnavailable):
+            other_controller_processes(pid=99, kin={99})
 
 
 class TestBuildManifest:
