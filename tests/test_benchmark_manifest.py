@@ -83,14 +83,22 @@ def test_manifest_reports_a_missing_artifact_instead_of_skipping_it(tmp_path):
 
 # ------------------------------------------------------------ exclusivity
 
-def test_exclusivity_passes_when_no_manifest():
-    """A missing record must not block a run."""
-    assert _mod().check_exclusivity(None) is True
+def test_exclusivity_missing_manifest_is_unknown():
+    """A missing record is unverified, not permission to run."""
+    assert _mod().check_exclusivity(None) is False
 
 
 def test_exclusivity_passes_when_alone():
     assert _mod().check_exclusivity(
-        {"exclusivity": {"ok": True, "others": []}}) is True
+        {"exclusivity": {"ok": True, "status": "ok", "others": []}}) is True
+
+
+def test_exclusivity_rejects_ok_without_verified_status():
+    """``ok=True`` without a status predates the fail-closed record."""
+    assert _mod().check_exclusivity(
+        {"exclusivity": {"ok": True, "others": []}}) is False
+    assert _mod().check_exclusivity(
+        {"exclusivity": {"ok": True, "status": "unknown", "others": []}}) is False
 
 
 def test_exclusivity_flags_another_controller():

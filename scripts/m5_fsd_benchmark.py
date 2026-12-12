@@ -288,24 +288,32 @@ def write_manifest(out_dir: Path, ts: int, names: list[str], base: dict,
 
 
 def check_exclusivity(man: dict | None) -> bool:
-    """True when this is the only controller on the machine (plan P0-2).
+    """True only when this is verified to be the only controller.
 
     Two controllers on one port drive the same vehicle through two teleports
     and the run belongs to neither experiment - that already cost four runs
-    (town_1789889000/_9006/_9171/_9172).  The earlier detector compared log
-    mtimes, which only fires when the runs overlap to the second.
+    (town_1789889000/_9006/_9171/_9172).  A missing manifest, a missing
+    psutil, or an unreadable process list means "not verified", never "alone".
+    ``--allow-contaminated`` remains the explicit escape hatch.
     """
     if not man:
-        return True                    # no record -> nothing to contradict
+        print("[benchmark] !! no run manifest: controller exclusivity is "
+              "UNKNOWN (refusing unless --allow-contaminated)")
+        return False
     exc = man.get("exclusivity") or {}
-    if exc.get("ok", True):
+    status = exc.get("status")
+    if exc.get("ok") is True and status == "ok":
         return True
     others = exc.get("others") or []
-    print(f"[benchmark] !! {len(others)} OTHER controller process(es) running "
-          f"- a run started now is contaminated:")
-    for o in others:
-        print(f"[benchmark]      pid={o.get('pid')} "
-              f"{' '.join(str(c) for c in (o.get('cmdline') or ()))}")
+    if status == "conflict" or others:
+        print(f"[benchmark] !! {len(others)} OTHER controller process(es) "
+              f"running - a run started now is contaminated:")
+        for o in others:
+            print(f"[benchmark]      pid={o.get('pid')} "
+                  f"{' '.join(str(c) for c in (o.get('cmdline') or ()))}")
+    else:
+        print(f"[benchmark] !! controller exclusivity UNKNOWN: "
+              f"{exc.get('reason') or 'no verified status'}")
     return False
 
 
