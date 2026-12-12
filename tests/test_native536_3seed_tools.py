@@ -293,3 +293,13 @@ class TestMatrixAndPromotion:
         criteria["s1337_last"]["2"]["pass"] = False
         ok, failures = ev.promotion_verdict(criteria)
         assert not ok and any("s1337_last C2" in f for f in failures)
+
+
+def test_band_frames_match_the_frozen_1_based_reference(ev):
+    """The frozen band JSON labels frame 56 with data/frame_d00056.npz.
+
+    ``lane_ahead`` is 0-based (frame 0 -> d00001); the band series is not.
+    Mixing them silently shifts every f56 diagnosis by one frame.
+    """
+    assert ev.band_frame_path(44).name == "frame_d00044.npz"
+    assert ev.band_frame_path(56).name == "frame_d00056.npz"

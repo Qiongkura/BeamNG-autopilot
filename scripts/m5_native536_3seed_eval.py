@@ -514,10 +514,19 @@ def _lane_share(seg, frame, cam, pos, heading) -> float:
     return share
 
 
+def band_frame_path(index: int) -> Path:
+    """Frozen band diagnostics number frames 1-based: frame 56 -> d00056.
+
+    This differs from ``lane_ahead.py``'s 0-based row index (frame 0 ->
+    d00001) and is exactly how ``bands_series_deployed.json`` was made.
+    """
+    return TRIP_FRAMES / f"frame_d{index:05d}.npz"
+
+
 def bands_for(seg) -> list[dict]:
     rows = []
     for index in BAND_FRAMES:
-        path = TRIP_FRAMES / f"frame_d{index + 1:05d}.npz"
+        path = band_frame_path(index)
         if not path.is_file():
             raise EvalIncomplete(f"missing band frame: {path}")
         with np.load(path, allow_pickle=True) as data:
