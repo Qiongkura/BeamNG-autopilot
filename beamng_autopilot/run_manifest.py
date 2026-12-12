@@ -254,8 +254,7 @@ def other_controller_processes(pid: int | None = None,
     drive the same vehicle through two teleports, and the resulting run
     belongs to neither experiment - the earlier detection method compared
     log mtimes, which only fires when the two runs overlap to the second.
-    ``procs`` lets a test inject a fake process list, ``kin`` the set of
-    pids to treat as self.
+    ``procs`` injects a fake process list; ``kin`` is the self-pid set.
     """
     me = os.getpid() if pid is None else int(pid)
     kin = own_process_lineage(pid) if kin is None else set(kin)
@@ -265,21 +264,18 @@ def other_controller_processes(pid: int | None = None,
             import psutil
         except ImportError as exc:
             raise ExclusivityUnavailable(
-                "psutil is not installed; controller exclusivity is UNKNOWN"
-            ) from exc
+                "psutil missing; controller exclusivity is UNKNOWN") from exc
         try:
             procs = list(psutil.process_iter(
                 attrs=["pid", "name", "cmdline", "create_time"]))
         except psutil.Error as exc:
             raise ExclusivityUnavailable(
-                f"process enumeration failed ({type(exc).__name__}: {exc}); "
-                f"controller exclusivity is UNKNOWN") from exc
+                f"process enumeration failed: {exc}") from exc
     for p in procs or ():
         try:
             info = p.info if hasattr(p, "info") else dict(p)
         except (AttributeError, TypeError, ValueError):
-            # 注入的假进程可能不是映射；跳过它是预期行为，
-            # 但别的异常说明这里真的坏了，不该再被吞掉。
+            # 注入的假进程可能不是映射；故意跳过，别的异常不吞。
             continue
         try:
             ppid = int(info.get("pid"))
