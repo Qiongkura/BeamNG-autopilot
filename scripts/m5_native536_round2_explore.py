@@ -196,6 +196,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("input identity failed: " + "; ".join(errors))
     if ev.sha256_file(ev.DEPLOYED) != ev.DEPLOYED_SHA:
         raise SystemExit("deployed weights SHA256 changed before exploration")
+    games = train_tool.running_game_processes()
+    if games:
+        raise SystemExit(f"game is running before exploration: {games}")
     record = _run(train, val, out_dir)
     if record["errors"]:
         (out_dir / "summary.json").write_text(
