@@ -1145,7 +1145,8 @@ def _augment(frame, rng: np.random.Generator,
             py_t = (oh - nh) // 2
             pad = (py_t, oh - nh - py_t)
             colour = np.pad(colour, (pad, (0, 0), (0, 0)), mode="edge")
-            label = np.pad(label, (pad,), mode="edge")
+            label = np.pad(label, ((py_t, oh - nh - py_t), (0, 0)),
+                           mode="edge")
         if nw >= ow:
             x0 = int(rng.integers(0, nw - ow + 1))
             colour, label = colour[:, x0:x0 + ow], label[:, x0:x0 + ow]
@@ -1154,6 +1155,10 @@ def _augment(frame, rng: np.random.Generator,
             pad = (px_t, ow - nw - px_t)
             colour = np.pad(colour, ((0, 0), pad, (0, 0)), mode="edge")
             label = np.pad(label, ((0, 0), pad), mode="edge")
+        if colour.shape[:2] != label.shape[:2]:
+            raise RuntimeError(
+                "augment geometry lost colour/label alignment: "
+                f"{colour.shape[:2]} vs {label.shape[:2]}")
     if rng.random() < 0.7:                      # 随机裁剪后缩放回原尺寸
         h, w = colour.shape[:2]
         ch, cw = int(h * 0.85), int(w * 0.85)
