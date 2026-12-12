@@ -66,3 +66,22 @@ def test_bad_model_spec_is_rejected():
         assert "NAME=PATH" in str(exc)
     else:
         raise AssertionError("bad --model spec was accepted")
+
+
+def test_c2_table_without_deployed_reference_is_omitted():
+    """--skip-defaults runs have no deployed row; render must not KeyError."""
+    diag = _diag()
+    assert diag._c2_table({"control": {"trip": []}}, ["control"]) == [
+        "(no deployed reference in this run; C2 table omitted)"]
+
+
+def test_render_without_deployed_reference_omits_deployed_sections():
+    diag = _diag()
+    zero = {"line_iou": 0.0, "line_precision": 0.0, "line_recall": 0.0,
+            "pred_line_px": 0, "true_line_px": 0}
+    report = {"control": {"trip": [], "line": {
+        "holdout_west_clean": zero, "P_noon_clear": zero,
+        "P_night_clear": zero}}}
+    text = diag.render(report, ["control"])
+    assert "no deployed reference" in text
+    assert "Trip line area vs deployed" not in text

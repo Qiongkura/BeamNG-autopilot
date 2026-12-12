@@ -136,6 +136,8 @@ def model_report(seg) -> dict:
 
 
 def _c2_table(report: dict, names: list[str]) -> list[str]:
+    if "deployed" not in report:
+        return ["(no deployed reference in this run; C2 table omitted)"]
     lines = ["| frame | dep c1 | dep c12 | " + " | ".join(
         f"{n} c1 / Δ / c12 / Δ" for n in names) + " |",
         "|---|---|---|" + "---|" * len(names)]
@@ -179,18 +181,19 @@ def render(report: dict, names: list[str]) -> str:
                 f"| {name} | {set_name} | {row['line_iou']:.4f} | "
                 f"{row['line_precision']:.4f} | {row['line_recall']:.4f} | "
                 f"{ratio:.4f} |")
-    lines += [
-        "",
-        "## Trip line area vs deployed (unlabelled s51_x236)",
-        "",
-        "| model | pred line px / frame | ratio vs deployed |",
-        "|---|---|---|",
-    ]
-    dep = sum(row["line_px"] for row in report["deployed"]["trip"])
-    for name in names:
-        total = sum(row["line_px"] for row in report[name]["trip"])
-        lines.append(f"| {name} | {total / ev.EXPECTED_TRIP_FRAMES:.1f} | "
-                     f"{total / dep if dep else 0.0:.4f} |")
+    if "deployed" in report:
+        lines += [
+            "",
+            "## Trip line area vs deployed (unlabelled s51_x236)",
+            "",
+            "| model | pred line px / frame | ratio vs deployed |",
+            "|---|---|---|",
+        ]
+        dep = sum(row["line_px"] for row in report["deployed"]["trip"])
+        for name in names:
+            total = sum(row["line_px"] for row in report[name]["trip"])
+            lines.append(f"| {name} | {total / ev.EXPECTED_TRIP_FRAMES:.1f} | "
+                         f"{total / dep if dep else 0.0:.4f} |")
     return "\n".join(lines) + "\n"
 
 
