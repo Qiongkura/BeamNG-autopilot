@@ -70,10 +70,11 @@ class LatestJobRunner:
         self.name = str(name)
         self.timeout_s = float(timeout_s)
         self._lock = threading.Lock()
-        self._pending: tuple[Callable, tuple, dict, int] | None = None
+        self._pending: tuple[Callable, tuple, dict, int, int] | None = None
         self._running = False
         self._done: JobResult | None = None
         self._token = 0
+        self._generation = 0
         self._started_at = 0.0
         self._thread: threading.Thread | None = None
         # counters (telemetry / tests)
@@ -82,6 +83,7 @@ class LatestJobRunner:
         self.completed = 0
         self.timeouts = 0
         self.errors = 0
+        self.discarded = 0
 
     # ------------------------------------------------------------------
     def submit(self, fn: Callable, *args, **kwargs) -> int:
@@ -89,6 +91,8 @@ class LatestJobRunner:
 
         Returns immediately; running jobs are never waited for, and a
         job that has not started yet is replaced (nothing queues up).
+        The submission is tagged with the current generation, so a later
+        :meth:`invalidate` can refuse to publish its eventual result.
         """
         with self._lock:
             self._token += 1
@@ -96,10 +100,27 @@ class LatestJobRunner:
             self.submitted += 1
             if self._running and self._pending is not None:
                 self.replaced += 1
-            self._pending = (fn, args, kwargs, token)
+            self._pending = (fn, args, kwargs, token, self._generation)
             if not self._running:
                 self._start_locked()
             return token
+
+    def invalidate(self) -> int:
+        """Drop every pending/finished job and fence the running one.
+
+        A teleport changes the world, so a result computed from the old
+        pose must never be adopted at the new one.  A running Python
+        thread cannot be killed; instead its generation is retired: the
+        result is discarded on completion (``discarded``), while a job
+        submitted AFTER this call belongs to the new generation and runs
+        normally.  Returns the new generation.  Never joins the worker
+        (the live control path must not wait).
+        """
+        with self._lock:
+            self._generation += 1
+            self._pending = None
+            self._done = None
+            return self._generation
 
     def _start_locked(self) -> None:
         job = self._pending
@@ -115,7 +136,7 @@ class LatestJobRunner:
         thread.start()
 
     def _run(self, fn: Callable, args: tuple, kwargs: dict,
-             token: int) -> None:
+             token: int, generation: int) -> None:
         started = time.perf_counter()
         try:
             value = fn(*args, **kwargs)
@@ -127,7 +148,13 @@ class LatestJobRunner:
                                token=token, started_at=started,
                                finished_at=time.perf_counter())
         with self._lock:
-            self._done = result
+            if generation != self._generation:
+                # The caller invalidated this generation (teleport): do
+                # not publish the old-pose result, even if it is the last
+                # job to finish.  A newer pending submission still runs.
+                self.discarded += 1
+            else:
+                self._done = result
             self._running = False
             self.completed += 1
             if not result.ok:
@@ -179,10 +206,13 @@ class LatestJobRunner:
         """JSON-safe health summary for telemetry."""
         return {
             "busy": int(self.busy),
+            "pending": int(self.has_pending),
             "in_flight_s": round(self.in_flight_s(now), 3),
             "submitted": int(self.submitted),
             "replaced": int(self.replaced),
             "completed": int(self.completed),
+            "discarded": int(self.discarded),
+            "generation": int(self._generation),
             "timeouts": int(self.timeouts),
             "errors": int(self.errors),
         }

@@ -135,3 +135,50 @@ def test_caller_thread_is_never_the_worker_thread() -> None:
     runner.submit(_job)
     runner.join(timeout=2.0)
     assert seen["thread"] != here
+
+
+def test_invalidate_drops_running_and_pending_results() -> None:
+    """Teleport fencing: neither the running nor the queued job may land.
+
+    The running thread cannot be killed, so its generation is retired;
+    the pending job is dropped outright.  A job submitted AFTER the
+    invalidation belongs to the new world and must still run.
+    """
+    release = threading.Event()
+    ran: dict = {}
+
+    def _blocked():
+        release.wait(timeout=2.0)
+        ran["old"] = ran.get("old", 0) + 1
+        return "old-pose"
+
+    def _queued():
+        ran["queued"] = ran.get("queued", 0) + 1
+        return "queued-old-pose"
+
+    runner = LatestJobRunner("semantic")
+    old_token = runner.submit(_blocked)
+    runner.submit(_queued)
+    assert runner.busy and runner.has_pending
+
+    generation = runner.invalidate()
+    assert generation == 1
+    assert not runner.has_pending
+    assert runner.poll() is None
+    release.set()
+    assert runner.join(timeout=2.0)
+    for _ in range(200):
+        if not runner.busy:
+            break
+        time.sleep(0.01)
+    assert runner.poll() is None, "old-pose result was published"
+    assert runner.discarded == 1
+    assert ran.get("old") == 1
+    assert ran.get("queued") is None, "pending pre-teleport job still ran"
+
+    new_token = runner.submit(_slow("new-pose", 0.0))
+    assert new_token > old_token
+    assert runner.join(timeout=2.0)
+    res = runner.poll()
+    assert res is not None and res.value == "new-pose"
+    assert res.token == new_token
