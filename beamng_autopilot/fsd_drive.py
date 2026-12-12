@@ -700,6 +700,45 @@ def _painted_body_cross(marks, pos, heading) -> bool:
     return False
 
 
+def _map_body_edge_over(nav_route, road_left, road_right, pos, heading):
+    """Map-truth metres any body corner lies beyond the pavement edge.
+
+    This is a METRIC only (AGENTS.md allows map geometry as truth), never a
+    lateral reference.  Unlike ``body_cross_*`` it does not read a perceived
+    boundary, so losing lane perception cannot turn it into a zero.  Returns
+    None when the map geometry is unavailable: absence is UNKNOWN, not 0.
+    """
+    if nav_route is None or len(nav_route) < 2 \
+            or road_left is None or road_right is None:
+        return None
+    try:
+        route = np.asarray(nav_route[:, :2], dtype=float)
+        worst = None
+        for corner in footprint_corners(np.asarray(pos[:2], dtype=float),
+                                        float(heading)):
+            distances = np.linalg.norm(route - corner[None, :], axis=1)
+            index = int(np.argmin(distances))
+            if index >= len(road_left) or index >= len(road_right):
+                return None
+            left = np.asarray(road_left[index], dtype=float)[:2]
+            right = np.asarray(road_right[index], dtype=float)[:2]
+            if not np.isfinite(left).all() or not np.isfinite(right).all():
+                return None
+            half = 0.5 * float(np.linalg.norm(left - right))
+            tangent = route[min(index + 1, len(route) - 1)] - route[index]
+            length = float(np.linalg.norm(tangent))
+            if length <= 1e-9 or half <= 1e-6:
+                return None
+            lateral = float(
+                (corner - route[index])
+                @ np.array([-tangent[1], tangent[0]]) / length)
+            over = max(0.0, abs(lateral) - half)
+            worst = over if worst is None else max(worst, over)
+        return None if worst is None else round(float(worst), 3)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
 def _semantic_label_from_outputs(sem_out, frame):
     """3-class training label (0 bg / 1 road / 2 line) or None.
 
@@ -1702,6 +1741,34 @@ class _CommandStream:
             "consumed": consumed_from_head_sched(head_sched, self.sent_t),
             **self.controls,
         }
+
+
+def exclusivity_preflight(*, pid=None, procs=None) -> dict:
+    """Read the controller-exclusivity gate without ever treating doubt as OK."""
+    try:
+        from beamng_autopilot.run_manifest import exclusivity
+        return exclusivity(pid=pid, procs=procs)
+    except Exception as exc:  # noqa: BLE001 - an unavailable check is UNKNOWN
+        return {"ok": False, "status": "unknown", "others": [],
+                "reason": f"{type(exc).__name__}: {exc}"}
+
+
+def record_exclusivity_preflight(record: dict, gate: dict) -> int | None:
+    """Publish the gate in the session record; return a refusal code if needed.
+
+    ``ok`` alone is not enough: only the explicit ``status == "ok"`` means
+    the process table was read and no sibling controller was found.  A
+    missing psutil or a failed enumeration is ``unknown`` and refuses.
+    """
+    record["exclusivity"] = dict(gate)
+    if gate.get("ok") is True and gate.get("status") == "ok":
+        return None
+    status = str(gate.get("status") or "unknown")
+    record["exit_code"] = 7
+    record["termination"] = (
+        "exclusivity_conflict" if status == "conflict"
+        else "exclusivity_unavailable")
+    return 7
 
 
 class FSDriveSession:
@@ -3053,6 +3120,14 @@ class FSDriveSession:
         monitor = SafetyMonitor(max_speed=args.speed,
                                 capture_geometry=bool(getattr(args, "probe_geometry", False)))
         try:
+            _exc_gate = exclusivity_preflight()
+            _exc_rc = record_exclusivity_preflight(_run_record, _exc_gate)
+            if _exc_rc is not None:
+                print(f"[fsd-drive] REFUSING to start: controller exclusivity "
+                      f"status={_exc_gate.get('status')} "
+                      f"others={len(_exc_gate.get('others') or [])} "
+                      f"reason={_exc_gate.get('reason') or '-'}", flush=True)
+                return _exc_rc
             _launch_t = time.time()
             conn.open(launch=not args.attach)
             if not args.attach:
@@ -5329,6 +5404,7 @@ class FSDriveSession:
                 # road's own edge polylines (0.0 while between them).
                 _route_dist = None
                 _edge_over = None
+                _body_edge_over = None
                 if nav_route is not None and len(nav_route) >= 2:
                     _rn = np.asarray(nav_route[:, :2], dtype=float)
                     _rp = np.asarray(pos[:2], dtype=float)
@@ -5349,6 +5425,8 @@ class FSDriveSession:
                                     @ np.array([-_tan[1], _tan[0]]) / _L)
                                 _edge_over = round(
                                     max(0.0, abs(_lat) - _half), 3)
+                _body_edge_over = _map_body_edge_over(
+                    nav_route, road_left, road_right, pos, heading)
                 # snapshot for offline stability evaluation (safe / degraded
                 # ratio over a long route); written once at the end.
                 _vis_flag = bool(
@@ -6281,6 +6359,7 @@ class FSDriveSession:
             # lateral reference.
             "route_dist": _route_dist,
             "edge_over": _edge_over,
+            "body_edge_over": _body_edge_over,
             "off_recover": int(off_recover),
             "rem_end": (round(float(rem_end), 2)
                         if rem_end is not None else None),

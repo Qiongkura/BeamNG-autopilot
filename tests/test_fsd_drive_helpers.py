@@ -155,6 +155,38 @@ def test_perception_off_road_reports_worst_corner() -> None:
     assert off == pytest.approx(0.4, abs=1e-6)
 
 
+# --- _map_body_edge_over: map truth, metric only -----------------------
+def _map_edges():
+    route = np.column_stack([np.linspace(0, 60, 61), np.zeros(61)])
+    left = np.column_stack([np.linspace(0, 60, 61), np.full(61, 3.5)])
+    right = np.column_stack([np.linspace(0, 60, 61), np.full(61, -3.5)])
+    return route, left, right
+
+
+def test_map_body_edge_over_is_zero_inside_the_pavement() -> None:
+    route, left, right = _map_edges()
+    assert fsd_drive._map_body_edge_over(
+        route, left, right, np.array([10.0, 0.0, 0.0]), 0.0) == 0.0
+
+
+def test_map_body_edge_over_measures_the_worst_corner() -> None:
+    route, left, right = _map_edges()
+    over = fsd_drive._map_body_edge_over(
+        route, left, right, np.array([10.0, 3.2, 0.0]), 0.0)
+    assert over == pytest.approx(0.6, abs=1e-3)
+
+
+def test_map_body_edge_over_is_unknown_without_map_geometry() -> None:
+    route, left, right = _map_edges()
+    pos = np.array([10.0, 0.0, 0.0])
+    assert fsd_drive._map_body_edge_over(
+        None, left, right, pos, 0.0) is None
+    assert fsd_drive._map_body_edge_over(
+        route, None, right, pos, 0.0) is None
+    assert fsd_drive._map_body_edge_over(
+        route, left[:1], right, pos, 0.0) is None
+
+
 # --- _endzone_align_yaw_dev --------------------------------------------
 def test_endzone_align_uses_perceived_lane_direction() -> None:
     # Straight ahead, lane bearing 0 -> nothing to straighten.
@@ -1201,6 +1233,44 @@ def test_abort_with_park_survives_a_disconnected_runtime():
     assert fsd_drive._abort_with_park(Dead(), rec, exit_code=5,
                                termination="scenario_reference_unavailable") == 5
     assert rec["exit_code"] == 5
+
+
+# --- controller exclusivity preflight ----------------------------------
+def test_exclusivity_preflight_passes_only_a_verified_alone_result():
+    gate = fsd_drive.exclusivity_preflight(procs=[])
+    assert gate["ok"] is True and gate["status"] == "ok"
+    rec: dict = {}
+    assert fsd_drive.record_exclusivity_preflight(rec, gate) is None
+    assert rec["exclusivity"]["status"] == "ok"
+
+
+def test_exclusivity_preflight_turns_an_exception_into_unknown():
+    import beamng_autopilot.run_manifest as rm
+
+    def boom(**kw):
+        raise RuntimeError("cannot read process table")
+
+    old = rm.exclusivity
+    rm.exclusivity = boom
+    try:
+        gate = fsd_drive.exclusivity_preflight()
+    finally:
+        rm.exclusivity = old
+    assert gate["ok"] is False and gate["status"] == "unknown"
+    assert "cannot read process table" in gate["reason"]
+
+
+def test_exclusivity_preflight_refuses_unknown_and_conflict():
+    for gate, termination in (
+            ({"ok": False, "status": "unknown", "others": [],
+              "reason": "psutil missing"}, "exclusivity_unavailable"),
+            ({"ok": False, "status": "conflict",
+              "others": [{"pid": 42}]}, "exclusivity_conflict")):
+        rec: dict = {}
+        assert fsd_drive.record_exclusivity_preflight(rec, gate) == 7
+        assert rec["exit_code"] == 7
+        assert rec["termination"] == termination
+        assert rec["exclusivity"] == gate
 
 
 def _arc(radius: float, t_max: float = 1.2, n: int = 40) -> np.ndarray:
