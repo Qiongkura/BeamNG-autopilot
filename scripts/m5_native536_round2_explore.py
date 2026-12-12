@@ -38,19 +38,21 @@ SEED = 42
 AUG = 0.35
 
 
-def _argv(train: list[Path], val: list[Path], out_dir: Path) -> list[str]:
+def _argv(train: list[Path], val: list[Path], out_dir: Path,
+          aug: float) -> list[str]:
     return (train_tool._common_argv(train, val)
-            + ["--white-line-aug", repr(AUG),
+            + ["--white-line-aug", repr(aug),
                "--seed", str(SEED), "--out", str(out_dir)])
 
 
-def _run(train: list[Path], val: list[Path], out_dir: Path) -> dict:
+def _run(train: list[Path], val: list[Path], out_dir: Path,
+         aug: float) -> dict:
     out_dir.mkdir(parents=True, exist_ok=False)
     log = out_dir / "train.log"
     t0 = time.time()
     res = subprocess.run(
         [sys.executable, str(train_tool.TRAINER)]
-        + _argv(train, val, out_dir),
+        + _argv(train, val, out_dir, aug),
         cwd=train_tool.ROOT, capture_output=True, text=True,
         encoding="utf-8", errors="replace",
         env={**os.environ, "PYTHONUTF8": "1",
@@ -145,7 +147,7 @@ def render(record: dict, comparison: dict) -> str:
         "# Round-2 white-line-aug single-seed exploration (diagnostic only)",
         "",
         f"- seed: {SEED}",
-        f"- white_line_aug: {AUG}",
+        f"- white_line_aug: {record.get('white_line_aug', AUG)}",
         f"- promotion: **never** (this checkpoint cannot be deployed)",
         f"- training errors: {record.get('errors')}",
         "",
@@ -184,8 +186,12 @@ def render(record: dict, comparison: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-base", type=Path, default=DEFAULT_OUT)
+    ap.add_argument("--aug", type=float, default=AUG,
+                    help="white-line brightness/contrast jitter (0=control)")
     args = ap.parse_args(argv)
-    out_dir = args.out_base / f"seed{SEED}_whiteaug{int(AUG * 100):03d}"
+    if not 0.0 <= args.aug <= 1.0:
+        raise SystemExit("--aug must be within [0, 1]")
+    out_dir = args.out_base / f"seed{SEED}_whiteaug{int(args.aug * 100):03d}"
     if out_dir.exists() and any(out_dir.iterdir()):
         raise SystemExit(f"{out_dir} already holds files; refusing to reuse")
     train, val = train_tool.curate_dirs()
@@ -199,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
     games = train_tool.running_game_processes()
     if games:
         raise SystemExit(f"game is running before exploration: {games}")
-    record = _run(train, val, out_dir)
+    record = _run(train, val, out_dir, args.aug)
     if record["errors"]:
         (out_dir / "summary.json").write_text(
             json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -215,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
     del seg
     s42 = _s42_last_report()
     comparison = _compare(explore, deployed, s42)
-    record.update({"exploration": True, "seed": SEED, "white_line_aug": AUG,
+    record.update({"exploration": True, "seed": SEED,
+                   "white_line_aug": args.aug,
                    "checkpoint": str(ckpt),
                    "deployed_sha256": ev.DEPLOYED_SHA,
                    "dataset_id": train_tool.DATASET_ID,

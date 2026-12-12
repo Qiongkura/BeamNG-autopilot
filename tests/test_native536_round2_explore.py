@@ -65,8 +65,8 @@ def test_compare_omits_missing_s42_baseline():
 def test_exploration_argv_adds_only_the_white_line_augmentation(tmp_path):
     ex = _explore()
     argv = ex._argv([tmp_path / "train"], [tmp_path / "val"],
-                    tmp_path / "out")
+                    tmp_path / "out", 0.0)
     assert "--white-line-aug" in argv
-    assert argv[argv.index("--white-line-aug") + 1] == "0.35"
+    assert argv[argv.index("--white-line-aug") + 1] == "0.0"
     assert argv[argv.index("--seed") + 1] == "42"
     assert "--line-weight" in argv and argv[argv.index("--line-weight") + 1] == "2.0"
