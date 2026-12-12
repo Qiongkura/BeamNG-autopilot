@@ -147,11 +147,13 @@ class LatestJobRunner:
             result = JobResult(error=str(exc) or exc.__class__.__name__,
                                token=token, started_at=started,
                                finished_at=time.perf_counter())
+        self._finish(result, generation)
+
+    def _finish(self, result: JobResult, generation: int) -> None:
         with self._lock:
             if generation != self._generation:
-                # The caller invalidated this generation (teleport): do
-                # not publish the old-pose result, even if it is the last
-                # job to finish.  A newer pending submission still runs.
+                # Teleport retired this generation: never publish the
+                # old-pose result.  A newer pending job still runs.
                 self.discarded += 1
             else:
                 self._done = result
