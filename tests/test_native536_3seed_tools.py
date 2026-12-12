@@ -104,7 +104,7 @@ class TestInputIdentity:
 
 class TestTrainHistory:
     def _hist(self, slots=102320, step=12000, stop="epochs", masked=0,
-              line=None, ignored=None):
+              line=None, ignored=None, source_unchanged=True):
         return {
             "steps_done": step,
             "stopped_by": stop,
@@ -119,6 +119,9 @@ class TestTrainHistory:
                 },
             },
             "line_ignored_frames": ignored,
+            "source_before": {"sha256": "source-abc", "commit": "deadbeef"},
+            "source_after": {"sha256": "source-abc", "commit": "deadbeef"},
+            "source_unchanged": source_unchanged,
         }
 
     def test_complete_history_passes(self, train):
@@ -131,6 +134,7 @@ class TestTrainHistory:
         ({"masked": 1}, "masked_frames"),
         ({"line": {"measured": 102319, "unknown": 1}}, "LINE"),
         ({"ignored": 1}, "line_ignored"),
+        ({"source_unchanged": False}, "source_unchanged"),
     ])
     def test_each_missing_condition_is_an_error(self, train, change, needle):
         errs = train.verify_hist(self._hist(**change))
@@ -156,6 +160,8 @@ class TestCheckpointIdentity:
                 "arch_args": {"arch": "strip", "width": 1.0,
                               "adapters": False},
                 "init_from": str(train.INIT),
+                "init_sha16": "cec09dacbc238edf",
+                "source_sha256": "source-abc",
                 "channel_qualification": {"frames": 102320},
             },
         }
@@ -163,7 +169,26 @@ class TestCheckpointIdentity:
     def test_valid_checkpoint_passes(self, train):
         assert train.verify_checkpoint(self._ck(train), 42) == []
 
-    def test_wrong_seed_or_source_is_an_error(self, train):
+    def test_best_is_diagnostic_and_need_not_carry_final_totals(self, train):
+        # best.pt is written at the best epoch (here 10200 steps) and its
+        # qualification totals cover fewer frames than the full 40 epochs.
+        ck = self._ck(train)
+        ck["steps_done"] = 10200
+        ck["stopped_by"] = None
+        ck["train_args"]["channel_qualification"] = {"frames": 86972}
+        assert train.verify_checkpoint(ck, 42, final=False) == []
+        errs = train.verify_checkpoint(ck, 42, final=True)
+        assert any("steps_done" in e for e in errs)
+        assert any("qualification frames" in e for e in errs)
+
+    def test_checkpoint_source_is_checked_against_the_run_history(self, train):
+        assert train.verify_checkpoint(
+            self._ck(train), 42, source_sha256="source-abc") == []
+        errs = train.verify_checkpoint(
+            self._ck(train), 42, source_sha256="source-changed")
+        assert any("source_sha256" in e for e in errs)
+
+    def test_wrong_seed_or_paint_source_is_an_error(self, train):
         ck = self._ck(train)
         ck["train_args"]["seed"] = 43
         ck["train_args"]["paint_source"] = "engine_annotation"

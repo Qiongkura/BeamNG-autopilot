@@ -247,15 +247,26 @@ def verify_hist(hist: dict) -> list[str]:
                       f"{EXPECTED_FRAME_SLOTS} measured")
     if hist.get("line_ignored_frames") not in (None, 0):
         errors.append(f"line_ignored_frames={hist.get('line_ignored_frames')}")
+    before = (hist.get("source_before") or {}).get("sha256")
+    after = (hist.get("source_after") or {}).get("sha256")
+    if hist.get("source_unchanged") is not True or not before or before != after:
+        errors.append("source_unchanged is not True; the training source "
+                      "changed during the run")
     return errors
 
 
-def verify_checkpoint(ckpt: dict, seed: int, *,
-                      trainer_sha: str | None = None,
+def verify_checkpoint(ckpt: dict, seed: int, *, final: bool = True,
+                      source_sha256: str | None = None,
                       init_sha16: str | None = None) -> list[str]:
+    """Check one checkpoint; ``final=False`` is the diagnostic best.pt.
+
+    The prereg freezes checkpoint_last as the only candidate.  best.pt is
+    written at the best epoch and therefore cannot carry the final step
+    count or the full-run qualification totals.
+    """
     errors = []
     args = ckpt.get("train_args") or {}
-    checks = (
+    checks = [
         ("seed", args.get("seed"), seed),
         ("n_train", args.get("n_train"), EXPECTED["train"]),
         ("n_val", args.get("n_val"), EXPECTED["val"]),
@@ -265,12 +276,15 @@ def verify_checkpoint(ckpt: dict, seed: int, *,
         ("line_weight", args.get("line_weight"), 2.0),
         ("paint_source", args.get("paint_source"), "engine_verified"),
         ("aug_dappled_shadow", bool(args.get("aug_dappled_shadow")), True),
-        ("steps_done", ckpt.get("steps_done", args.get("steps_done")),
-         EXPECTED_STEPS),
-        ("stopped_by", ckpt.get("stopped_by", args.get("stopped_by")),
-         "epochs"),
         ("dataset_id", ckpt.get("dataset_id"), DATASET_ID),
-    )
+    ]
+    if final:
+        checks += [
+            ("steps_done", ckpt.get("steps_done", args.get("steps_done")),
+             EXPECTED_STEPS),
+            ("stopped_by", ckpt.get("stopped_by", args.get("stopped_by")),
+             "epochs"),
+        ]
     for name, got, expected in checks:
         if got != expected:
             errors.append(f"{name}={got!r}, expected {expected!r}")
@@ -283,16 +297,17 @@ def verify_checkpoint(ckpt: dict, seed: int, *,
         errors.append("arch_args.adapters is enabled")
     if not _same_path(args.get("init_from"), INIT):
         errors.append(f"init_from={args.get('init_from')!r}, expected {INIT}")
-    if trainer_sha is not None and ckpt.get("source_sha256") != trainer_sha:
-        errors.append(f"checkpoint source_sha256={ckpt.get('source_sha256')}, "
-                      f"current trainer sha={trainer_sha}")
+    if source_sha256 is not None and args.get("source_sha256") != source_sha256:
+        errors.append(f"checkpoint source_sha256={args.get('source_sha256')}, "
+                      f"expected {source_sha256}")
     if init_sha16 is not None and args.get("init_sha16") != init_sha16:
         errors.append(f"checkpoint init_sha16={args.get('init_sha16')}, "
                       f"current init sha16={init_sha16}")
-    qual = args.get("channel_qualification") or {}
-    if int(qual.get("frames") or 0) != EXPECTED_FRAME_SLOTS:
-        errors.append(f"checkpoint qualification frames="
-                      f"{qual.get('frames')}, expected {EXPECTED_FRAME_SLOTS}")
+    if final:
+        qual = args.get("channel_qualification") or {}
+        if int(qual.get("frames") or 0) != EXPECTED_FRAME_SLOTS:
+            errors.append(f"checkpoint qualification frames="
+                          f"{qual.get('frames')}, expected {EXPECTED_FRAME_SLOTS}")
     return errors
 
 
@@ -312,16 +327,21 @@ def inspect_seed_output(out_dir: Path, seed: int, *,
     if not hist:
         return out
     errors.extend(f"train_hist: {e}" for e in verify_hist(hist))
+    hist_source = (hist.get("source_before") or {}).get("sha256")
+    if trainer_sha is not None and sha256_file(TRAINER) != trainer_sha:
+        errors.append("trainer file changed after the run was recorded")
     if best.is_file() or last.is_file():
         import torch
     if best.is_file():
         best_ck = torch.load(best, map_location="cpu", weights_only=False)
         errors.extend(f"best.pt: {e}" for e in verify_checkpoint(
-            best_ck, seed, trainer_sha=trainer_sha, init_sha16=init_sha16))
+            best_ck, seed, final=False, source_sha256=hist_source,
+            init_sha16=init_sha16))
     if last.is_file():
         last_ck = torch.load(last, map_location="cpu", weights_only=False)
         errors.extend(f"checkpoint_last.pt: {e}" for e in verify_checkpoint(
-            last_ck, seed, trainer_sha=trainer_sha, init_sha16=init_sha16))
+            last_ck, seed, final=True, source_sha256=hist_source,
+            init_sha16=init_sha16))
     return out
 
 
