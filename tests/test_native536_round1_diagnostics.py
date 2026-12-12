@@ -48,3 +48,21 @@ def test_models_are_deployed_plus_three_last_checkpoints():
     assert list(paths) == ["deployed", "s42_last", "s1337_last", "s2026_last"]
     assert all(paths[name].name == "checkpoint_last.pt"
                for name in list(paths)[1:])
+
+
+def test_extra_model_can_replace_defaults(tmp_path):
+    diag = _diag()
+    paths = diag.models([f"explore={tmp_path / 'last.pt'}"],
+                        skip_defaults=True)
+    assert list(paths) == ["explore"]
+    assert paths["explore"] == tmp_path / "last.pt"
+
+
+def test_bad_model_spec_is_rejected():
+    diag = _diag()
+    try:
+        diag.models(["missing-equals"], skip_defaults=True)
+    except SystemExit as exc:
+        assert "NAME=PATH" in str(exc)
+    else:
+        raise AssertionError("bad --model spec was accepted")

@@ -34,10 +34,17 @@ TRIP_FRAMES = ev.TRIP_FRAMES
 P_NAMES = ("noon_clear", "night_clear")
 
 
-def models() -> dict[str, Path]:
-    out = {"deployed": ev.DEPLOYED}
-    for seed in ev.SEEDS:
-        out[f"s{seed}_last"] = ev.BASE / f"seed{seed}" / "checkpoint_last.pt"
+def models(extra: list[str] | None = None,
+           skip_defaults: bool = False) -> dict[str, Path]:
+    out = {} if skip_defaults else {"deployed": ev.DEPLOYED}
+    if not skip_defaults:
+        for seed in ev.SEEDS:
+            out[f"s{seed}_last"] = ev.BASE / f"seed{seed}" / "checkpoint_last.pt"
+    for spec in extra or []:
+        name, sep, value = spec.partition("=")
+        if not sep or not name or not value:
+            raise SystemExit(f"--model expects NAME=PATH, got {spec!r}")
+        out[name] = Path(value)
     return out
 
 
@@ -190,6 +197,10 @@ def render(report: dict, names: list[str]) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--model", action="append", default=[], metavar="NAME=PATH",
+                    help="extra checkpoint to diagnose (repeatable)")
+    ap.add_argument("--skip-defaults", action="store_true",
+                    help="diagnose only --model checkpoints")
     args = ap.parse_args(argv)
     stamp = time.strftime("diagnostics_%Y%m%d_%H%M%S", time.localtime())
     out_dir = args.out_dir or (ev.BASE / stamp)
@@ -197,7 +208,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"{out_dir} already holds files")
     out_dir.mkdir(parents=True, exist_ok=True)
     from beamng_autopilot.vision.segmentation import Segmenter
-    paths = models()
+    paths = models(args.model, args.skip_defaults)
+    if not paths:
+        raise SystemExit("no checkpoints selected")
     report = {}
     for name, path in paths.items():
         print(f"[diag] {name}: {path}", flush=True)
