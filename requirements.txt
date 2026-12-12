@@ -7,3 +7,5 @@ opencv-python
 matplotlib
 torch
 torchvision
+
+psutil==7.2.2
