@@ -73,7 +73,8 @@ def _run(train: list[Path], val: list[Path], out_dir: Path,
         inspected = train_tool.inspect_seed_output(
             out_dir, SEED,
             trainer_sha=ev.sha256_file(train_tool.TRAINER),
-            init_sha16=ev.sha256_file(train_tool.INIT)[:16])
+            init_sha16=ev.sha256_file(train_tool.INIT)[:16],
+            expected_white_line_aug=aug)
         record["errors"].extend(inspected["errors"])
         record["checkpoint_sha256"] = inspected["last_sha256"]
         hist = inspected["train_hist"]

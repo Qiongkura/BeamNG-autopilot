@@ -1,12 +1,18 @@
 """Evaluate the deployed model and the three frozen native-536 seeds.
 
-Protocol: ``docs/T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md`` (AMEND 1).
+Default protocol: ``docs/T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md``
+(AMEND 1).  ``--base-dir`` and ``--prereg-doc`` select another frozen round;
+their defaults preserve the Round-1 invocation.
 
 The seven checkpoints are the deployed weights plus ``best.pt`` and
 ``checkpoint_last.pt`` of seeds 42 / 1337 / 2026.  The **only promotion
 candidates are the three ``checkpoint_last.pt`` files**; ``best.pt`` is
 diagnostic.  All three lasts must pass criteria 1-3 and all three last pairs
 must pass criterion 4.  Nothing is selected after seeing the result.
+
+Primary-candidate C2 failures additionally produce read-only four-panel
+overlays and deployed-minus-candidate BEV cell coordinates.  This evidence is
+generated after the frozen verdict and never changes C1-C4.
 
 The evaluator never reuses an output file: every invocation writes a new
 ``eval_<UTC timestamp>`` directory and records the full identity of its inputs.
@@ -98,6 +104,18 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def resolve_repo_path(path: Path) -> Path:
+    path = Path(path)
+    return (path if path.is_absolute() else ROOT / path).resolve()
+
+
+def repo_relative(path: Path) -> str:
+    try:
+        return resolve_repo_path(path).relative_to(ROOT.resolve()).as_posix()
+    except ValueError as exc:
+        raise EvalIncomplete(f"path must be inside the repo: {path}") from exc
+
+
 def write_json(path: Path, blob: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -113,26 +131,26 @@ def require_file(path: Path, expected_sha: str | None = None) -> None:
         raise EvalIncomplete(f"frozen file changed: {path}")
 
 
-def source_identity() -> dict:
+def source_identity(prereg_doc: Path = PREREG_DOC) -> dict:
     """Hashes of the prereg (JSON + doc) and both versioned entry points."""
     return {
         "prereg_sha256": sha256_file(PREREG_REF),
-        "doc_prereg_sha256": sha256_file(PREREG_DOC),
+        "doc_prereg_sha256": sha256_file(prereg_doc),
         "runner_sha256": sha256_file(RUNNER),
         "evaluator_sha256": sha256_file(Path(__file__).resolve()),
     }
 
 
-def models() -> dict[str, Path]:
+def models(base_dir: Path = BASE) -> dict[str, Path]:
     out = {"deployed": DEPLOYED}
     for seed in SEEDS:
-        out[f"s{seed}_best"] = BASE / f"seed{seed}" / "best.pt"
-        out[f"s{seed}_last"] = BASE / f"seed{seed}" / "checkpoint_last.pt"
+        out[f"s{seed}_best"] = base_dir / f"seed{seed}" / "best.pt"
+        out[f"s{seed}_last"] = base_dir / f"seed{seed}" / "checkpoint_last.pt"
     return out
 
 
-def primary_models() -> dict[str, Path]:
-    return {name: path for name, path in models().items()
+def primary_models(base_dir: Path = BASE) -> dict[str, Path]:
+    return {name: path for name, path in models(base_dir).items()
             if name.endswith("_last")}
 
 
@@ -551,14 +569,161 @@ def bands_for(seg) -> list[dict]:
     return rows
 
 
-def check_training_summary(paths: dict[str, Path]) -> dict:
-    path = BASE / "run_summary.json"
+def trip_frame_path(index: int) -> Path:
+    """C2/lane_ahead uses 0-based rows: frame 15 -> frame_d00016.npz."""
+    return TRIP_FRAMES / f"frame_d{index + 1:05d}.npz"
+
+
+def load_trip_frame(index: int) -> dict:
+    path = trip_frame_path(index)
+    if not path.is_file():
+        raise EvalIncomplete(f"missing C2 evidence frame: {path}")
+    with np.load(path, allow_pickle=True) as data:
+        return {"frame": np.asarray(data["frame"], dtype=np.uint8),
+                "pos": np.asarray(data["pos"], dtype=float),
+                "heading": float(data["heading"]), "cam": data["cam"][0],
+                "filename": path.name}
+
+
+def road_grid_evidence(seg, sample: dict):
+    """Read-only copy of the C2 projection, retaining image and BEV masks."""
+    from beamng_autopilot.occupancy import (OccupancyGrid,
+                                            project_road_mask_to_grid)
+    from beamng_autopilot.vision.segmentation import strip_soil_from_road
+    frame, pos = sample["frame"], sample["pos"]
+    probs = seg.probability_maps_small(frame)
+    road = strip_soil_from_road(probs.argmax(axis=0) == 1, frame)
+    grid = OccupancyGrid(n_rows=60, n_cols=60, res=0.5, origin=tuple(pos[:2]),
+                         heading=sample["heading"])
+    project_road_mask_to_grid(grid, road, sample["cam"], pos,
+                              sample["heading"], step=4,
+                              ground_z=float(pos[2]) - 0.17)
+    return road, grid
+
+
+def missing_band_cells(deployed_grid, candidate_grid) -> list[dict]:
+    """Cells supported by deployed but absent in the candidate's C2 band."""
+    if deployed_grid.drivable.shape != candidate_grid.drivable.shape:
+        raise EvalIncomplete("C2 evidence grids have different shapes")
+    grid = candidate_grid
+    missing = (band_ahead(grid) & (deployed_grid.drivable > 0)
+               & (candidate_grid.drivable <= 0))
+    forward = grid.extent - (np.arange(grid.n_rows) + 0.5) * grid.res
+    lateral = grid.extent - (np.arange(grid.n_cols) + 0.5) * grid.res
+    return [{"row": int(row), "col": int(col),
+             "fwd": round(float(forward[row]), 3),
+             "lat": round(float(lateral[col]), 3)}
+            for row, col in zip(*np.nonzero(missing))]
+
+
+def write_c2_overlay(path: Path, frame: np.ndarray,
+                     deployed_mask: np.ndarray,
+                     candidate_mask: np.ndarray) -> None:
+    """Write original / deployed / candidate / dep-minus-candidate panels."""
+    import cv2
+    height, width = frame.shape[:2]
+
+    def enlarged(mask):
+        return cv2.resize(np.asarray(mask, dtype=np.uint8), (width, height),
+                          interpolation=cv2.INTER_NEAREST).astype(bool)
+
+    def tinted(mask, colour):
+        out = frame.copy()
+        mask = enlarged(mask)
+        out[mask] = np.clip(out[mask].astype(float) * 0.35
+                            + np.asarray(colour) * 0.65, 0, 255).astype(np.uint8)
+        return out
+
+    deployed = enlarged(deployed_mask)
+    candidate = enlarged(candidate_mask)
+    panels = [frame.copy(), tinted(deployed_mask, (40, 140, 255)),
+              tinted(candidate_mask, (40, 220, 60)), frame.copy()]
+    difference = deployed & ~candidate
+    panels[3][difference] = (235, 35, 35)
+    labels = ("original", "deployed class-1 road",
+              "candidate class-1 road", "red = deployed=1 candidate=0")
+    for panel, label in zip(panels, labels):
+        cv2.rectangle(panel, (0, 0), (width, 28), (0, 0, 0), thickness=-1)
+        cv2.putText(panel, label, (8, 20), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.52, (255, 255, 255), 1, cv2.LINE_AA)
+    canvas = np.vstack((np.hstack(panels[:2]), np.hstack(panels[2:])))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        ok = cv2.imwrite(str(path), cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR))
+    except cv2.error as exc:
+        raise EvalIncomplete(f"cannot render C2 overlay {path}: {exc}") from exc
+    if not ok:
+        raise EvalIncomplete(f"cannot write C2 overlay: {path}")
+
+
+def c2_failure_evidence(criteria: dict, out_dir: Path,
+                        base_dir: Path = BASE) -> dict:
+    """Export visual/coordinate evidence for primary C2 failures only."""
+    jobs = {name: sorted(int(index) for index in criteria[name]["2"]["bad"])
+            for name in primary_models(base_dir)}
+    jobs = {name: indices for name, indices in jobs.items() if indices}
+    if not jobs:
+        return {}
+    from beamng_autopilot.vision.segmentation import Segmenter
+    indices = sorted({index for rows in jobs.values() for index in rows})
+    samples = {index: load_trip_frame(index) for index in indices}
+    deployed_seg = Segmenter(model_path=str(DEPLOYED))
+    deployed = {index: road_grid_evidence(deployed_seg, samples[index])
+                for index in indices}
+    del deployed_seg
+    report = {}
+    for name, rows in jobs.items():
+        seg = Segmenter(model_path=str(models(base_dir)[name]))
+        records = []
+        for index in rows:
+            candidate_mask, candidate_grid = road_grid_evidence(
+                seg, samples[index])
+            deployed_mask, deployed_grid = deployed[index]
+            band = band_ahead(candidate_grid)
+            candidate_cells = int((candidate_grid.drivable[band] > 0).sum())
+            deployed_cells = int((deployed_grid.drivable[band] > 0).sum())
+            verdict = criteria[name]["2"]["bad"][index]
+            if candidate_cells != verdict["cells"] or \
+                    deployed_cells != verdict["deployed_cells"]:
+                raise EvalIncomplete(
+                    f"C2 evidence projection differs at {name} frame {index}")
+            missing = missing_band_cells(deployed_grid, candidate_grid)
+            overlay = out_dir / "c2_fail_overlays" / f"{name}_f{index}.png"
+            write_c2_overlay(overlay, samples[index]["frame"],
+                             deployed_mask, candidate_mask)
+            records.append({"frame": index,
+                            "frame_npz": samples[index]["filename"],
+                            "cells": candidate_cells,
+                            "deployed_cells": deployed_cells,
+                            "reason": verdict["reason"],
+                            "missing_vs_deployed_count": len(missing),
+                            "missing_vs_deployed_cells": missing,
+                            "overlay": overlay.relative_to(out_dir).as_posix()})
+            print(f"[eval] C2 evidence {name} f{index}: "
+                  f"{len(missing)} missing cells", flush=True)
+        report[name] = records
+        del seg
+    return report
+
+
+def check_training_summary(paths: dict[str, Path], base_dir: Path = BASE,
+                           prereg_doc: Path = PREREG_DOC) -> dict:
+    path = base_dir / "run_summary.json"
     if not path.is_file():
         raise EvalIncomplete(f"missing training summary: {path}")
     summary = json.loads(path.read_text(encoding="utf-8"))
     if summary.get("input_manifest", {}).get("combined_sha256") != \
             train_tool.COMBINED_SHA:
         raise EvalIncomplete("training summary input manifest differs")
+    if summary.get("protocol") != repo_relative(prereg_doc):
+        raise EvalIncomplete("training summary protocol differs from --prereg-doc")
+    recorded_doc_sha = summary.get("prereg_doc_sha256")
+    current_doc_sha = sha256_file(prereg_doc)
+    if recorded_doc_sha is None and resolve_repo_path(prereg_doc) != \
+            resolve_repo_path(PREREG_DOC):
+        raise EvalIncomplete("non-default protocol lacks prereg_doc_sha256")
+    if recorded_doc_sha is not None and recorded_doc_sha != current_doc_sha:
+        raise EvalIncomplete("training summary prereg document SHA256 differs")
     for seed in SEEDS:
         record = (summary.get("seeds") or {}).get(f"seed{seed}") or {}
         if record.get("errors"):
@@ -581,7 +746,8 @@ def check_quiet_environment() -> None:
     except ImportError as exc:
         raise EvalIncomplete("psutil is required for the quiet check") from exc
     markers = ("pytest", "m5_train_seg.py", "m5_seg_eval_matrix.py",
-               "m5_native536_3seed_train.py")
+               "m5_native536_3seed_train.py", "m5_native536_round2_explore.py",
+               "train_road_perception.py", "eval_cross_domain.py")
     busy = []
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
@@ -591,7 +757,7 @@ def check_quiet_environment() -> None:
             name = proc.info.get("name") or ""
             low = (name + " " + cmd).lower()
             if any(marker in low for marker in markers) \
-                    or "beamng.tech" in low:
+                    or "beamng.tech" in low or "beamng.drive" in low:
                 busy.append(f"{proc.pid}:{name}")
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -600,11 +766,15 @@ def check_quiet_environment() -> None:
                              + ", ".join(busy))
 
 
-def evaluate(out_dir: Path) -> dict:
+def evaluate(out_dir: Path, base_dir: Path = BASE,
+             prereg_doc: Path = PREREG_DOC) -> dict:
+    out_dir = resolve_repo_path(out_dir)
+    base_dir = resolve_repo_path(base_dir)
+    prereg_doc = resolve_repo_path(prereg_doc)
     if out_dir.exists() and any(out_dir.iterdir()):
         raise EvalIncomplete(f"{out_dir} already holds files")
     require_file(PREREG_REF, PREREG_REF_SHA)
-    require_file(ROOT / "docs/T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md")
+    require_file(prereg_doc)
     if sha256_file(DEPLOYED) != DEPLOYED_SHA:
         raise EvalIncomplete("deployed weights SHA256 changed")
     check_quiet_environment()
@@ -615,18 +785,18 @@ def evaluate(out_dir: Path) -> dict:
     errors += identity["errors"]
     if errors:
         raise EvalIncomplete("input identity failed: " + "; ".join(errors))
-    paths = models()
+    paths = models(base_dir)
     missing = [str(p) for p in paths.values() if not p.is_file()]
     if missing:
         raise EvalIncomplete(f"missing checkpoints: {missing}")
     hashes = {name: sha256_file(path) for name, path in paths.items()}
-    training_summary = check_training_summary(paths)
+    training_summary = check_training_summary(paths, base_dir, prereg_doc)
     ref_lane = reference_lane()
     ref_classes = reference_classes()
     ref_bands = reference_bands()
     out_dir.mkdir(parents=True, exist_ok=True)
     identity_blob = {
-        "protocol": "docs/T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md",
+        "protocol": repo_relative(prereg_doc),
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "dataset_id": train_tool.DATASET_ID,
         "input_manifest": {
@@ -637,14 +807,14 @@ def evaluate(out_dir: Path) -> dict:
         "trainer_sha256": sha256_file(
             ROOT / "scripts/m5_train_seg.py"),
         "training_summary_sha256": sha256_file(
-            BASE / "run_summary.json"),
+            base_dir / "run_summary.json"),
         "lane_reference_sha256": sha256_file(LANE_REF),
         "class_reference_sha256": sha256_file(CLASS_REF),
         "band_reference_sha256": sha256_file(BANDS_REF),
         "holdout_list_sha256": sha256_file(HOLDOUT_JSON),
         "argv": sys.argv,
     }
-    identity_blob.update(source_identity())
+    identity_blob.update(source_identity(prereg_doc))
     write_json(out_dir / "run_identity.json", identity_blob)
 
     m1 = _matrix_env(paths, "run1", out_dir)
@@ -702,11 +872,12 @@ def evaluate(out_dir: Path) -> dict:
     promotion, failures = promotion_verdict(criteria)
     if sha256_file(DEPLOYED) != DEPLOYED_SHA:
         raise EvalIncomplete("deployed weights SHA256 changed during eval")
+    c2_evidence = c2_failure_evidence(criteria, out_dir, base_dir)
     report = {
         "evaluation_completed": True,
         "promotion_pass": promotion,
         "promotion_failures": failures,
-        "primary_models": sorted(primary_models()),
+        "primary_models": sorted(primary_models(base_dir)),
         "dataset_id": train_tool.DATASET_ID,
         "model_sha256": hashes,
         "matrix": {
@@ -723,6 +894,7 @@ def evaluate(out_dir: Path) -> dict:
                 },
             } for name in paths},
         "criteria": criteria,
+        "c2_fail_evidence": c2_evidence,
         "lane_ahead": lanes,
         "class_counts": counts,
         "bands": bands,
@@ -776,6 +948,19 @@ def render_markdown(report: dict) -> str:
         lines += [f"- {item}" for item in report["promotion_failures"]]
     else:
         lines.append("- none")
+    lines += ["", "## C2 failure evidence (primary candidates only)", ""]
+    evidence = report.get("c2_fail_evidence") or {}
+    if not evidence:
+        lines.append("- no primary C2 failures; no overlays required")
+    for name, records in evidence.items():
+        for row in records:
+            coords = [(cell["fwd"], cell["lat"])
+                      for cell in row["missing_vs_deployed_cells"]]
+            lines.append(
+                f"- {name} f{row['frame']} ({row['frame_npz']}): "
+                f"{row['cells']}/{row['deployed_cells']} cells; "
+                f"missing vs deployed={row['missing_vs_deployed_count']}; "
+                f"coords={coords}; overlay=`{row['overlay']}`")
     lines += ["", "## f56 / right shoulder-grass diagnostic (frames 44-68)", "",
               "| model | own median | right_half median | grass max | "
               "f56 own | f56 right_half | f56 grass |",
@@ -800,14 +985,19 @@ def render_markdown(report: dict) -> str:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", type=Path, default=None)
+    ap.add_argument("--base-dir", type=Path, default=BASE,
+                    help="directory containing the three seed outputs")
+    ap.add_argument("--prereg-doc", type=Path, default=PREREG_DOC,
+                    help="versioned protocol for this evaluation")
     ap.add_argument("--gate", action="store_true",
                     help="return 1 when the measurement is complete but the "
                          "three last checkpoints do not pass C1-C4")
     args = ap.parse_args(argv)
     stamp = time.strftime("eval_%Y%m%d_%H%M%S", time.localtime())
-    out_dir = args.out_dir or (BASE / stamp)
+    base_dir = resolve_repo_path(args.base_dir)
+    out_dir = args.out_dir or (base_dir / stamp)
     try:
-        report = evaluate(out_dir)
+        report = evaluate(out_dir, base_dir, args.prereg_doc)
     except EvalIncomplete as exc:
         out_dir.mkdir(parents=True, exist_ok=True)
         write_json(out_dir / "summary.json", {

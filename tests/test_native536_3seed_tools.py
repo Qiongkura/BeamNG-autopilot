@@ -12,7 +12,9 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +103,18 @@ class TestInputIdentity:
         with pytest.raises(ValueError):
             train.parse_counts("no counts here")
 
+    def test_prereg_identity_binds_repo_relative_name_and_hash(self, train,
+                                                                tmp_path):
+        identity = train.prereg_identity(train.DEFAULT_PREREG_DOC)
+        assert identity == {
+            "protocol": "docs/T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md",
+            "sha256": hashlib.sha256(
+                train.DEFAULT_PREREG_DOC.read_bytes()).hexdigest()}
+        outside = tmp_path / "protocol.md"
+        outside.write_text("outside", encoding="utf-8")
+        with pytest.raises(SystemExit):
+            train.prereg_identity(outside)
+
 
 class TestTrainHistory:
     def _hist(self, slots=102320, step=12000, stop="epochs", masked=0,
@@ -157,6 +171,8 @@ class TestCheckpointIdentity:
                 "batch": 8, "lr": 0.001, "line_weight": 2.0,
                 "paint_source": "engine_verified",
                 "aug_dappled_shadow": True,
+                "white_line_aug": 0.0,
+                "bn_anchor_orig_requested": False,
                 "arch_args": {"arch": "strip", "width": 1.0,
                               "adapters": False},
                 "init_from": str(train.INIT),
@@ -195,6 +211,24 @@ class TestCheckpointIdentity:
         errs = train.verify_checkpoint(ck, 42)
         assert any("seed" in e for e in errs)
         assert any("paint_source" in e for e in errs)
+
+    def test_white_line_augmentation_expectation_is_parameterized(self, train):
+        ck = self._ck(train)
+        ck["train_args"]["white_line_aug"] = 0.35
+        assert train.verify_checkpoint(ck, 42) == []
+        assert train.verify_checkpoint(
+            ck, 42, expected_white_line_aug=0.35) == []
+        errs = train.verify_checkpoint(ck, 42, expected_white_line_aug=0.0)
+        assert any("white_line_aug" in e for e in errs)
+
+    def test_bn_anchor_orig_must_be_recorded_false(self, train):
+        ck = self._ck(train)
+        ck["train_args"]["bn_anchor_orig_requested"] = True
+        errs = train.verify_checkpoint(ck, 42)
+        assert any("bn_anchor_orig_requested" in e for e in errs)
+        del ck["train_args"]["bn_anchor_orig_requested"]
+        errs = train.verify_checkpoint(ck, 42)
+        assert any("bn_anchor_orig_requested" in e for e in errs)
 
 
 class TestLaneCriteria:
@@ -342,3 +376,86 @@ def test_run_identity_covers_both_preregs_and_both_entry_points(ev):
         ev.RUNNER.read_bytes()).hexdigest()
     assert ids["evaluator_sha256"] == hashlib.sha256(
         Path(ev.__file__).read_bytes()).hexdigest()
+
+
+def test_trip_evidence_uses_zero_based_c2_row(ev):
+    assert ev.trip_frame_path(0).name == "frame_d00001.npz"
+    assert ev.trip_frame_path(15).name == "frame_d00016.npz"
+    assert ev.trip_frame_path(15) != ev.band_frame_path(15)
+
+
+def test_models_and_source_identity_honor_custom_round(ev, tmp_path):
+    paths = ev.models(tmp_path)
+    assert paths["s42_last"] == tmp_path / "seed42" / "checkpoint_last.pt"
+    assert set(ev.primary_models(tmp_path)) == {
+        "s42_last", "s1337_last", "s2026_last"}
+    doc = tmp_path / "round2.md"
+    doc.write_text("frozen protocol", encoding="utf-8")
+    identity = ev.source_identity(doc)
+    assert identity["doc_prereg_sha256"] == hashlib.sha256(
+        doc.read_bytes()).hexdigest()
+
+
+def test_missing_band_cells_report_forward_and_lateral(ev):
+    deployed = SimpleNamespace(n_rows=60, n_cols=60, res=0.5, extent=15.0,
+                               drivable=np.zeros((60, 60), dtype=np.uint8))
+    candidate = SimpleNamespace(n_rows=60, n_cols=60, res=0.5, extent=15.0,
+                                drivable=np.zeros((60, 60), dtype=np.uint8))
+    deployed.drivable[10, 32] = 1       # fwd=9.75, lat=-1.25
+    deployed.drivable[0, 0] = 1         # outside the C2 band
+    candidate.drivable[11, 32] = 1      # candidate-only: not a missing cell
+    assert ev.missing_band_cells(deployed, candidate) == [
+        {"row": 10, "col": 32, "fwd": 9.75, "lat": -1.25}]
+
+
+def test_c2_overlay_writes_four_panels(ev, tmp_path):
+    import cv2
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    frame[:, :, 1] = 80
+    deployed = np.ones((32, 32), dtype=bool)
+    candidate = np.zeros((32, 32), dtype=bool)
+    candidate[:, 16:] = True
+    out = tmp_path / "c2_fail_overlays" / "s42_last_f15.png"
+    ev.write_c2_overlay(out, frame, deployed, candidate)
+    image = cv2.imread(str(out))
+    assert image is not None and image.shape == (128, 128, 3)
+    assert out.stat().st_size > 100
+    # Bottom-right panel, below its label: deployed=1 / candidate=0 is red.
+    assert (image[100, 70] == [35, 35, 235]).all()
+
+
+def test_c2_evidence_skips_model_loading_when_nothing_failed(ev, tmp_path):
+    criteria = {f"s{seed}_last": {"2": {"bad": {}}} for seed in ev.SEEDS}
+    assert ev.c2_failure_evidence(criteria, tmp_path, tmp_path) == {}
+    assert not (tmp_path / "c2_fail_overlays").exists()
+
+
+def test_training_summary_binds_custom_base_and_protocol(ev, tmp_path):
+    base = tmp_path / "round2"
+    doc = ROOT / "docs" / "LONG_TERM_DEVELOPMENT_PLAN_20261213.md"
+    paths, records = {}, {}
+    for seed in ev.SEEDS:
+        checkpoint = base / f"seed{seed}" / "checkpoint_last.pt"
+        checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        checkpoint.write_bytes(f"seed-{seed}".encode("ascii"))
+        paths[f"s{seed}_last"] = checkpoint
+        records[f"seed{seed}"] = {
+            "errors": [], "last_sha256": ev.sha256_file(checkpoint),
+            "steps_done": 12000, "stopped_by": "epochs"}
+    summary = {"protocol": ev.repo_relative(doc),
+               "prereg_doc_sha256": ev.sha256_file(doc),
+               "input_manifest": {"combined_sha256": ev.train_tool.COMBINED_SHA},
+               "seeds": records}
+    (base / "run_summary.json").write_text(
+        json.dumps(summary), encoding="utf-8")
+    assert ev.check_training_summary(paths, base, doc)["seeds"] == records
+    with pytest.raises(ev.EvalIncomplete, match="protocol differs"):
+        ev.check_training_summary(paths, base, ev.PREREG_DOC)
+
+    # The original Round-1 summary predates prereg_doc_sha256; its protocol
+    # path still binds it, so the default invocation remains reproducible.
+    summary["protocol"] = ev.repo_relative(ev.PREREG_DOC)
+    del summary["prereg_doc_sha256"]
+    (base / "run_summary.json").write_text(
+        json.dumps(summary), encoding="utf-8")
+    assert ev.check_training_summary(paths, base, ev.PREREG_DOC)

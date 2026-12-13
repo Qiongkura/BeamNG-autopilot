@@ -44,6 +44,7 @@ TRAINER = ROOT / "scripts" / "m5_train_seg.py"
 INIT = ROOT / "logs" / "m5_seg" / "ssl_strip_W_43.pt"
 CURATED = ROOT / "logs" / "m5_seg" / "curated_native536_20261211"
 DEFAULT_OUT_BASE = ROOT / "logs" / "experiments" / "native536_3seed"
+DEFAULT_PREREG_DOC = ROOT / "docs" / "T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md"
 DEPLOYED = ROOT / "logs" / "m5_seg" / "seg_model" / "best.pt"
 
 DEPLOYED_SHA = "fb643d5af3d5967e61a623df9265344567ea933fa0b89c1635307dc463d47e22"
@@ -88,7 +89,8 @@ EXPECTED_STEPS = 12000
 EXPECTED_TRAIN_FRAME_SLOTS = 2397 * 40
 EXPECTED_VAL_FRAME_SLOTS = 161 * 40
 EXPECTED_FRAME_SLOTS = EXPECTED_TRAIN_FRAME_SLOTS + EXPECTED_VAL_FRAME_SLOTS
-GAME_EXES = ("BeamNG.tech.exe", "BeamNG.tech.x64.exe")
+GAME_EXES = ("BeamNG.tech.exe", "BeamNG.tech.x64.exe",
+             "BeamNG.drive.exe", "BeamNG.drive.x64.exe")
 
 
 def sha256_file(path: Path) -> str:
@@ -97,6 +99,21 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def prereg_identity(path: Path) -> dict:
+    """Bind a run to one versioned, repository-local protocol document."""
+    doc = Path(path)
+    if not doc.is_absolute():
+        doc = ROOT / doc
+    doc = doc.resolve()
+    if not doc.is_file():
+        raise SystemExit(f"missing prereg document: {doc}")
+    try:
+        name = doc.relative_to(ROOT.resolve()).as_posix()
+    except ValueError as exc:
+        raise SystemExit(f"prereg document must be inside the repo: {doc}") from exc
+    return {"protocol": name, "sha256": sha256_file(doc)}
 
 
 def curate_dirs() -> tuple[list[Path], list[Path]]:
@@ -257,7 +274,8 @@ def verify_hist(hist: dict) -> list[str]:
 
 def verify_checkpoint(ckpt: dict, seed: int, *, final: bool = True,
                       source_sha256: str | None = None,
-                      init_sha16: str | None = None) -> list[str]:
+                      init_sha16: str | None = None,
+                      expected_white_line_aug: float | None = None) -> list[str]:
     """Check one checkpoint; ``final=False`` is the diagnostic best.pt.
 
     The prereg freezes checkpoint_last as the only candidate.  best.pt is
@@ -288,6 +306,13 @@ def verify_checkpoint(ckpt: dict, seed: int, *, final: bool = True,
     for name, got, expected in checks:
         if got != expected:
             errors.append(f"{name}={got!r}, expected {expected!r}")
+    if args.get("bn_anchor_orig_requested") is not False:
+        errors.append("bn_anchor_orig_requested="
+                      f"{args.get('bn_anchor_orig_requested')!r}, expected False")
+    if expected_white_line_aug is not None and \
+            args.get("white_line_aug") != expected_white_line_aug:
+        errors.append(f"white_line_aug={args.get('white_line_aug')!r}, "
+                      f"expected {expected_white_line_aug!r}")
     arch = args.get("arch_args") or {}
     if arch.get("arch") != "strip":
         errors.append(f"arch_args.arch={arch.get('arch')!r}, expected 'strip'")
@@ -312,7 +337,8 @@ def verify_checkpoint(ckpt: dict, seed: int, *, final: bool = True,
 
 
 def inspect_seed_output(out_dir: Path, seed: int, *,
-                        trainer_sha: str, init_sha16: str) -> dict:
+                        trainer_sha: str, init_sha16: str,
+                        expected_white_line_aug: float | None = None) -> dict:
     hist_path = out_dir / "train_hist.json"
     best = out_dir / "best.pt"
     last = out_dir / "checkpoint_last.pt"
@@ -336,12 +362,14 @@ def inspect_seed_output(out_dir: Path, seed: int, *,
         best_ck = torch.load(best, map_location="cpu", weights_only=False)
         errors.extend(f"best.pt: {e}" for e in verify_checkpoint(
             best_ck, seed, final=False, source_sha256=hist_source,
-            init_sha16=init_sha16))
+            init_sha16=init_sha16,
+            expected_white_line_aug=expected_white_line_aug))
     if last.is_file():
         last_ck = torch.load(last, map_location="cpu", weights_only=False)
         errors.extend(f"checkpoint_last.pt: {e}" for e in verify_checkpoint(
             last_ck, seed, final=True, source_sha256=hist_source,
-            init_sha16=init_sha16))
+            init_sha16=init_sha16,
+            expected_white_line_aug=expected_white_line_aug))
     return out
 
 
@@ -406,12 +434,15 @@ def _preflight() -> tuple[list[Path], list[Path], dict]:
     return train, val, manifest
 
 
-def run_seeds(out_base: Path, seeds: tuple[int, ...]) -> dict:
+def run_seeds(out_base: Path, seeds: tuple[int, ...],
+              prereg_doc: Path = DEFAULT_PREREG_DOC) -> dict:
+    prereg = prereg_identity(prereg_doc)
     train, val, manifest = _preflight()
     out_base.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out_base / "input_manifest.json", manifest)
     summary = {
-        "protocol": "docs/T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md",
+        "protocol": prereg["protocol"],
+        "prereg_doc_sha256": prereg["sha256"],
         "dataset_id": DATASET_ID,
         "input_manifest": {
             "train_frames": manifest["train"]["frames"],
@@ -440,7 +471,8 @@ def run_seeds(out_base: Path, seeds: tuple[int, ...]) -> dict:
             raise SystemExit(f"game is running before {name}: {games}")
         if sha256_file(DEPLOYED) != DEPLOYED_SHA:
             raise SystemExit("deployed weights SHA256 changed before training")
-        argv = common + ["--seed", str(seed), "--out", str(out_dir)]
+        argv = common + ["--white-line-aug", "0.0",
+                         "--seed", str(seed), "--out", str(out_dir)]
         print(f"=== {name}: 9+7 dirs, {EXPECTED['train']}+{EXPECTED['val']} "
               f"frames; started {time.strftime('%H:%M:%S')}", flush=True)
         t0 = time.time()
@@ -468,7 +500,8 @@ def run_seeds(out_base: Path, seeds: tuple[int, ...]) -> dict:
             try:
                 inspected = inspect_seed_output(
                     out_dir, seed, trainer_sha=summary["trainer_sha256"],
-                    init_sha16=summary["init_sha256"][:16])
+                    init_sha16=summary["init_sha256"][:16],
+                    expected_white_line_aug=0.0)
                 record.update(_summary_record(inspected["train_hist"]))
                 record["best_sha256"] = inspected["best_sha256"]
                 record["last_sha256"] = inspected["last_sha256"]
@@ -494,6 +527,8 @@ def run_seeds(out_base: Path, seeds: tuple[int, ...]) -> dict:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-base", type=Path, default=DEFAULT_OUT_BASE)
+    ap.add_argument("--prereg-doc", type=Path, default=DEFAULT_PREREG_DOC,
+                    help="versioned protocol recorded in run_summary.json")
     ap.add_argument("--seeds", default=",".join(str(s) for s in SEEDS),
                     help="comma-separated seeds (default: 42,1337,2026)")
     ap.add_argument("--verify-only", action="store_true",
@@ -506,8 +541,11 @@ def main(argv: list[str] | None = None) -> int:
     if not seeds:
         raise SystemExit("no seeds selected")
     if args.verify_only:
+        prereg = prereg_identity(args.prereg_doc)
         train, val, manifest = _preflight()
         print(json.dumps({"verified": True,
+                          "protocol": prereg["protocol"],
+                          "prereg_doc_sha256": prereg["sha256"],
                           "input": {k: manifest[k] for k in
                                     ("train", "val", "combined_sha256")},
                           "dataset_id": DATASET_ID,
@@ -516,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
                           "init_sha256": sha256_file(INIT)},
                          ensure_ascii=False, indent=1))
         return 0
-    run_seeds(args.out_base, seeds)
+    run_seeds(args.out_base, seeds, args.prereg_doc)
     return 0
 
 
