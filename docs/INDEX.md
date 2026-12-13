@@ -3,7 +3,7 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **562** 篇：交接 5 / 其它 138 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 14 / 设计 2 / 证据 3 / 评审 11 / 预注册 168；预注册↔结果已配对 **236** 篇；**52** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **563** 篇：交接 5 / 其它 138 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 168；预注册↔结果已配对 **236** 篇；**52** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
@@ -12,7 +12,7 @@
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 6 |
-| 2026-12-12 | 预注册 | [T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md](T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md) | 原生 536×403 三种子训练预注册（2026-12-12） |  | 1 |
+| 2026-12-12 | 预注册 | [T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md](T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md) | 原生 536×403 三种子训练预注册（2026-12-12） |  | 2 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_20261211.md](T16_NATIVE536_COLLECTION_PREREG_20261211.md) | 原生 536×403 分割训练集采集预注册（2026-12-11） |  | 1 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_AMEND1_20261211.md](T16_NATIVE536_COLLECTION_PREREG_AMEND1_20261211.md) | 原生 536×403 训练集采集预注册 · 修订 1（2026-12-11） |  | 1 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_AMEND2_20261211.md](T16_NATIVE536_COLLECTION_PREREG_AMEND2_20261211.md) | 原生 536×403 训练集采集预注册 · 修订 2（2026-12-11） |  | 1 |
@@ -598,7 +598,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-11-04 | 其它 | [ROADMAP_20261104.md](ROADMAP_20261104.md) | 项目长远开发计划（2026-11-04） |  | 2 |
+| 2026-11-04 | 其它 | [ROADMAP_20261104.md](ROADMAP_20261104.md) | 项目长远开发计划（2026-11-04） |  | 3 |
 | 2026-09-12 | 其它 | [ROADMAP_20260912.md](ROADMAP_20260912.md) | 分阶段目标（2026-09-12） |  | 1 |
 
 ## ROUND（2）
@@ -662,7 +662,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| — | 计划 | [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) | 分阶段发展方案（2026-09-13 起） |  | 9 |
+| — | 计划 | [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) | 分阶段发展方案（2026-09-13 起） |  | 10 |
 
 ## EVIDENCE（1）
 
@@ -698,13 +698,19 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| — | 其它 | [HANDOVER_FOR_NEXT_AI.md](HANDOVER_FOR_NEXT_AI.md) | 虚实跨域道路标线与路面感知系统（CQ-RoadNet）AI 接力开发全景转接指南 |  | 0 |
+| — | 其它 | [HANDOVER_FOR_NEXT_AI.md](HANDOVER_FOR_NEXT_AI.md) | 虚实跨域道路标线与路面感知系统（CQ-RoadNet）AI 接力开发全景转接指南 |  | 1 |
 
 ## LATERAL（1）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| — | 其它 | [LATERAL_FIELD_CONTRACT.md](LATERAL_FIELD_CONTRACT.md) | 横向字段契约（P0-2） |  | 5 |
+| — | 其它 | [LATERAL_FIELD_CONTRACT.md](LATERAL_FIELD_CONTRACT.md) | 横向字段契约（P0-2） |  | 6 |
+
+## LONG（1）
+
+| 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
+| --- | --- | --- | --- | --- | ---: |
+| 2026-12-13 | 计划 | [LONG_TERM_DEVELOPMENT_PLAN_20261213.md](LONG_TERM_DEVELOPMENT_PLAN_20261213.md) | 长期开发方案（2026-12-13）：先造不可作弊的实验机器，再逐级扩大严格 FSD 能力边界 |  | 0 |
 
 ## LOWLIGHT（1）
 
@@ -794,7 +800,7 @@
 | — | 索引 | [COMMITS_INDEX_2026_10_11.md](COMMITS_INDEX_2026_10_11.md) | 提交索引（2026-10-18 ～ 2026-11-02） |
 | 2026-09-20 | 交接 | [HANDOFF_20260920.md](HANDOFF_20260920.md) | 交接：Tech 实车基线与剩余工作（2026-09-20） |
 | 2026-09-06 | 交接 | [HANDOFF_20260906.md](HANDOFF_20260906.md) | 交接文档（2026-09-06，标线识别与居中控制攻坚轮） |
-| — | 其它 | [HANDOVER_FOR_NEXT_AI.md](HANDOVER_FOR_NEXT_AI.md) | 虚实跨域道路标线与路面感知系统（CQ-RoadNet）AI 接力开发全景转接指南 |
+| 2026-12-13 | 计划 | [LONG_TERM_DEVELOPMENT_PLAN_20261213.md](LONG_TERM_DEVELOPMENT_PLAN_20261213.md) | 长期开发方案（2026-12-13）：先造不可作弊的实验机器，再逐级扩大严格 FSD 能力边界 |
 | 2026-11-11 | 状态 | [LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md](LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md) | 低光标线能力现状与部署缺口（2026-11-11） |
 | 2026-10-10 | 状态 | [PROJECT_STATUS_RECHECK_20261010.md](PROJECT_STATUS_RECHECK_20261010.md) | 当前项目状态复查（2026-10-10，E5 新资格入口之后） |
 | 2026-11-11 | 其它 | [REFACTOR_MAIN_CODE_20261111.md](REFACTOR_MAIN_CODE_20261111.md) | 主代码拆分轻量化记录（2026-11-11） |
