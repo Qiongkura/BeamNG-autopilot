@@ -3,7 +3,7 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **563** 篇：交接 5 / 其它 138 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 168；预注册↔结果已配对 **236** 篇；**52** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **563** 篇：交接 5 / 其它 138 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 168；预注册↔结果已配对 **236** 篇；**51** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
@@ -11,15 +11,15 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 6 |
+| — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 7 |
 | 2026-12-12 | 预注册 | [T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md](T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md) | 原生 536×403 三种子训练预注册（2026-12-12） |  | 2 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_20261211.md](T16_NATIVE536_COLLECTION_PREREG_20261211.md) | 原生 536×403 分割训练集采集预注册（2026-12-11） |  | 1 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_AMEND1_20261211.md](T16_NATIVE536_COLLECTION_PREREG_AMEND1_20261211.md) | 原生 536×403 训练集采集预注册 · 修订 1（2026-12-11） |  | 1 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_AMEND2_20261211.md](T16_NATIVE536_COLLECTION_PREREG_AMEND2_20261211.md) | 原生 536×403 训练集采集预注册 · 修订 2（2026-12-11） |  | 1 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_AMEND3_20261211.md](T16_NATIVE536_COLLECTION_PREREG_AMEND3_20261211.md) | 原生 536×403 训练集采集预注册 · 修订 3（2026-12-11） |  | 1 |
-| 2026-12-02 | 其它 | [T16_STAGE37_LIVE_20261202.md](T16_STAGE37_LIVE_20261202.md) | 阶段 37 实车验收：未达标，并定位到十二条缺陷（含我当天新写代码引入的三条） |  | 0 |
+| 2026-12-02 | 其它 | [T16_STAGE37_LIVE_20261202.md](T16_STAGE37_LIVE_20261202.md) | 阶段 37 实车验收：未达标，并定位到十二条缺陷（含我当天新写代码引入的三条） |  | 1 |
 | 2026-12-01 | 其它 | [T16_PROCESS_LEAK_FIX_20261201.md](T16_PROCESS_LEAK_FIX_20261201.md) | m5_fsd_drive 收尾残留 9 个进程：根因与修复 |  | 0 |
-| 2026-12-01 | 审计 | [T16_SEG_DEPLOY_AUDIT_20261201.md](T16_SEG_DEPLOY_AUDIT_20261201.md) | 审计：部署分割权重缺失与「静默退经典 CV」 |  | 2 |
+| 2026-12-01 | 审计 | [T16_SEG_DEPLOY_AUDIT_20261201.md](T16_SEG_DEPLOY_AUDIT_20261201.md) | 审计：部署分割权重缺失与「静默退经典 CV」 |  | 3 |
 | 2026-12-01 | 其它 | [T16_STAGE31_DIAGNOSIS_STALL_20261201.md](T16_STAGE31_DIAGNOSIS_STALL_20261201.md) | 阶段 31 诊断：为什么 s30 三次实跑仍跑不满（U-31-1 / U-31-2） |  | 2 |
 | 2026-12-01 | 结果 | [T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md](T16_STAGE31_RESULT_JAGGED_BOUNDARY_20261201.md) | 阶段 31 结果：锯齿右边界被配对成车道（U-31-1 收口） |  | 1 |
 | 2026-12-01 | 结果 | [T16_STAGE32_RESULT_PAIR_GEOMETRY_20261201.md](T16_STAGE32_RESULT_PAIR_GEOMETRY_20261201.md) | 阶段 32 结果：配对几何与进弯失效（U-31-3 / U-31-4 收口） |  | 1 |
@@ -507,8 +507,8 @@
 | — | 其它 | [compose/spec/yellow-semantic-head.md](compose/spec/yellow-semantic-head.md) | Yellow Paint in Semantic Head LINE Channel |  | 0 |
 | — | 其它 | [fsd_realism.md](fsd_realism.md) | FSD 底层拟真要求(FSD Realism Invariants) |  | 4 |
 | — | 其它 | [paper/README.md](paper/README.md) | T16 论文（英文版 + 中文版 + 补充材料 + 投稿源包） |  | 46 |
-| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 27 |
-| — | 其它 | [paper/paper_cq_roadnet.md](paper/paper_cq_roadnet.md) | Abstract |  | 3 |
+| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 28 |
+| — | 其它 | [paper/paper_cq_roadnet.md](paper/paper_cq_roadnet.md) | Abstract |  | 4 |
 | — | 其它 | [paper/paper_zh.md](paper/paper_zh.md) | 摘要 |  | 5 |
 | — | 其它 | [paper/submission/README.md](paper/submission/README.md) | 投稿源包（T16） |  | 47 |
 | — | 其它 | [paper/supplement.md](paper/supplement.md) | Abstract |  | 7 |
@@ -545,7 +545,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| — | 报告 | [REPORT_FORMAT.md](REPORT_FORMAT.md) | 汇报格式（评审硬性要求） |  | 12 |
+| — | 报告 | [REPORT_FORMAT.md](REPORT_FORMAT.md) | 汇报格式（评审硬性要求） |  | 13 |
 | 2026-09-21 | 报告 | [REPORT_20260921_round4.md](REPORT_20260921_round4.md) | 第四轮升级报告：硬约束、几何与证据链（2026-09-21） |  | 1 |
 | 2026-09-21 | 报告 | [REPORT_20260921_round5.md](REPORT_20260921_round5.md) | 第五轮报告：压线/出路面的实测归因、修复与新发现（2026-09-21） |  | 3 |
 | 2026-09-20 | 报告 | [REPORT_20260920_round3.md](REPORT_20260920_round3.md) | 2026-09-20 第三轮汇报 |  | 2 |
@@ -790,7 +790,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 2 |
 
-## 无正文入口（52）
+## 无正文入口（51）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -808,7 +808,6 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
-| 2026-12-02 | 其它 | [T16_STAGE37_LIVE_20261202.md](T16_STAGE37_LIVE_20261202.md) | 阶段 37 实车验收：未达标，并定位到十二条缺陷（含我当天新写代码引入的三条） |
 | 2026-12-01 | 其它 | [T16_PROCESS_LEAK_FIX_20261201.md](T16_PROCESS_LEAK_FIX_20261201.md) | m5_fsd_drive 收尾残留 9 个进程：根因与修复 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEER_AUDIT_20261201.md](T16_STAGE34_STEER_AUDIT_20261201.md) | 阶段 34 遗留项 A 复核：横向控制「请求恒定 −0.42」不成立 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEP1_AUDIT_20261201.md](T16_STAGE34_STEP1_AUDIT_20261201.md) | 阶段 34 Step 1：U-34-3 离线审计（转源闪跳 + 压线卡死） |
