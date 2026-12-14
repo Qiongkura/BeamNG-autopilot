@@ -104,8 +104,23 @@ def test_markdown_is_explicitly_diagnostic(tool):
     text = tool.render(summary)
     assert "diagnostic only" in text
     assert "no promotion decision" in text
+    assert "open-loop pairing diagnostic" in text
+    assert "not dynamic closed-loop" in text
     assert "| control |" in text
     assert "gridmap_test" in text
+
+
+def test_identity_record_excludes_mutable_status(tool):
+    summary = {"completed": False, "models": {"old": {}}, "error": "bad",
+               "input": {"frames": 2}, "diagnostic_only": True}
+    assert tool.identity_record(summary) == {
+        "input": {"frames": 2}, "diagnostic_only": True}
+
+
+def test_semantic_head_is_part_of_source_identity(tool):
+    identity = tool.source_identity()
+    assert "semantic" in identity
+    assert len(identity["semantic"]) == 64
 
 
 def test_input_identity_matches_manifest_hash_convention(tool, tmp_path):

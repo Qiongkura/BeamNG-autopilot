@@ -5,10 +5,13 @@ usable lane references.  This tool measures, without changing any threshold,
 the existing ``SemanticHead -> pair_lane_markings -> lane_frame_usable ->
 LaneTopologyHead`` path on the frozen 1,685-frame proving-conditions input.
 
-It is a diagnostic, never a promotion gate.  It does not train, connect to the
-game, write checkpoints, or touch deployed weights.  Every run records model,
-input and source hashes and starts with ``completed=false``; partial results
-cannot be mistaken for a completed report.
+It is a fixed/near-fixed-spawn, open-loop diagnostic, never a dynamic
+closed-loop driving evaluation or a promotion gate.  Placement changes only
+coordinates; it does not re-render the camera or run the planner, safety monitor,
+or control loop.  This tool does not train, connect to the game, write
+checkpoints, or touch deployed weights.  Every run records model, input and
+source hashes and starts with ``completed=false``; partial results cannot be
+mistaken for a completed report.
 
 Example::
 
@@ -110,6 +113,7 @@ def source_identity() -> dict:
         "offline_pairing_script": Path(__file__).resolve(),
         "replay_script": SCRIPTS / "eval_beamng_lane_pairing.py",
         "segmentation": ROOT / "beamng_autopilot" / "vision" / "segmentation.py",
+        "semantic": ROOT / "beamng_autopilot" / "vision" / "heads" / "semantic.py",
         "pairing": ROOT / "beamng_autopilot" / "lane" / "pairing.py",
         "topology": ROOT / "beamng_autopilot" / "vision" / "heads" / "topology.py",
         "painted_center": ROOT / "beamng_autopilot" / "vision" / "lanes.py",
@@ -136,11 +140,18 @@ def validate_result(result: dict, expected_total: int = EXPECTED_FRAMES,
             raise ev.EvalIncomplete(f"invalid replay metric {key}: {value!r}")
 
 
+def identity_record(summary: dict) -> dict:
+    """Keep run identity immutable and separate from mutable run status."""
+    return {key: value for key, value in summary.items()
+            if key not in {"completed", "models", "error"}}
+
+
 def render(summary: dict) -> str:
     lines = [
         "# native536 offline lane-pairing replay (diagnostic only)",
         "",
         "- no training, no game connection, no promotion decision",
+        "- fixed/near-fixed-spawn open-loop pairing diagnostic; not dynamic closed-loop",
         f"- completed: **{summary['completed']}**",
         f"- input frames: **{summary['input']['frames']}**",
         f"- input SHA256: `{summary['input']['sha256']}`",
@@ -195,6 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     summary = {
         "completed": False,
         "diagnostic_only": True,
+        "evaluation_scope": "fixed_or_near_fixed_spawn_offline_open_loop",
         "promotion_eligible": False,
         "created": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "argv": sys.argv,
@@ -207,7 +219,7 @@ def main(argv: list[str] | None = None) -> int:
     }
     out_dir.mkdir(parents=True, exist_ok=True)
     ev.write_json(out_dir / "input_manifest.json", identity)
-    ev.write_json(out_dir / "run_identity.json", summary)
+    ev.write_json(out_dir / "run_identity.json", identity_record(summary))
     ev.write_json(out_dir / "summary.json", summary)
     try:
         from beamng_autopilot.vision.heads.semantic import SemanticHead
