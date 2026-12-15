@@ -3,16 +3,17 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **564** 篇：交接 5 / 其它 138 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 169；预注册↔结果已配对 **236** 篇；**50** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **565** 篇：交接 5 / 其它 138 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 171 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 170；预注册↔结果已配对 **236** 篇；**50** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（456）
+## T16（457）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 7 |
-| 2026-12-13 | 预注册 | [T16_NATIVE536_ROUND2_3SEED_PREREG_20261213.md](T16_NATIVE536_ROUND2_3SEED_PREREG_20261213.md) | 原生 536×403 Round 2 三种子训练预注册（2026-12-13） |  | 1 |
+| 2026-12-15 | 预注册 | [T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215.md](T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215.md) | 原生 536×403 Round-3 单种子低光探索预注册（2026-12-15） |  | 0 |
+| 2026-12-13 | 预注册 | [T16_NATIVE536_ROUND2_3SEED_PREREG_20261213.md](T16_NATIVE536_ROUND2_3SEED_PREREG_20261213.md) | 原生 536×403 Round 2 三种子训练预注册（2026-12-13） |  | 2 |
 | 2026-12-12 | 预注册 | [T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md](T16_NATIVE536_3SEED_TRAINING_PREREG_20261212.md) | 原生 536×403 三种子训练预注册（2026-12-12） |  | 3 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_20261211.md](T16_NATIVE536_COLLECTION_PREREG_20261211.md) | 原生 536×403 分割训练集采集预注册（2026-12-11） |  | 1 |
 | 2026-12-11 | 预注册 | [T16_NATIVE536_COLLECTION_PREREG_AMEND1_20261211.md](T16_NATIVE536_COLLECTION_PREREG_AMEND1_20261211.md) | 原生 536×403 训练集采集预注册 · 修订 1（2026-12-11） |  | 1 |
@@ -256,7 +257,7 @@
 | 2026-11-11 | 预注册 | [T16_LOWLIGHT_NEWCOMP_REL_PREREG_20261111.md](T16_LOWLIGHT_NEWCOMP_REL_PREREG_20261111.md) | 低光新增假线的亮度对比判据：预注册（2026-11-11） |  | 3 |
 | 2026-11-11 | 结果 | [T16_TRAINING_SIDE_AUG_RESULT_20261111.md](T16_TRAINING_SIDE_AUG_RESULT_20261111.md) | 训练侧候选 A（真低光增强）验收：判负（2026-11-11） |  | 1 |
 | 2026-11-11 | 结果 | [T16_TRAINING_SIDE_BOUNDARY_RESULT_20261111.md](T16_TRAINING_SIDE_BOUNDARY_RESULT_20261111.md) | 训练侧候选 B（boundary loss）验收：判负（2026-11-11） |  | 2 |
-| 2026-11-11 | 预注册 | [T16_TRAINING_SIDE_LOWLIGHT_PREREG_20261111.md](T16_TRAINING_SIDE_LOWLIGHT_PREREG_20261111.md) | T16 低光训练侧改进预注册（2026-11-11） |  | 2 |
+| 2026-11-11 | 预注册 | [T16_TRAINING_SIDE_LOWLIGHT_PREREG_20261111.md](T16_TRAINING_SIDE_LOWLIGHT_PREREG_20261111.md) | T16 低光训练侧改进预注册（2026-11-11） |  | 3 |
 | 2026-11-10 | 预注册 | [T16_APPEARANCE_GATE_LOWLIGHT_PREREG_20261110.md](T16_APPEARANCE_GATE_LOWLIGHT_PREREG_20261110.md) | 低光外观门失效：光照无关判据的预注册（2026-11-10） |  | 4 |
 | 2026-11-10 | 预注册 | [T16_NIGHT_SOIL_STRIP_PREREG_20261110.md](T16_NIGHT_SOIL_STRIP_PREREG_20261110.md) | 夜间标线被"去土"后处理整段删除：预注册修复与验收（2026-11-10） |  | 1 |
 | 2026-11-08 | 预注册 | [T16_PROVING_CAPTURE_PREREG_V2_20261108.md](T16_PROVING_CAPTURE_PREREG_V2_20261108.md) | 试车场采集扩量预注册修订 v2（2026-11-08） |  | 4 |
@@ -663,7 +664,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| — | 计划 | [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) | 分阶段发展方案（2026-09-13 起） |  | 11 |
+| — | 计划 | [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) | 分阶段发展方案（2026-09-13 起） |  | 12 |
 
 ## EVIDENCE（1）
 
@@ -711,13 +712,13 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-12-13 | 计划 | [LONG_TERM_DEVELOPMENT_PLAN_20261213.md](LONG_TERM_DEVELOPMENT_PLAN_20261213.md) | 长期开发方案（2026-12-13）：先造不可作弊的实验机器，再逐级扩大严格 FSD 能力边界 |  | 1 |
+| 2026-12-13 | 计划 | [LONG_TERM_DEVELOPMENT_PLAN_20261213.md](LONG_TERM_DEVELOPMENT_PLAN_20261213.md) | 长期开发方案（2026-12-13）：先造不可作弊的实验机器，再逐级扩大严格 FSD 能力边界 |  | 2 |
 
 ## LOWLIGHT（1）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-11-11 | 状态 | [LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md](LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md) | 低光标线能力现状与部署缺口（2026-11-11） |  | 0 |
+| 2026-11-11 | 状态 | [LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md](LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md) | 低光标线能力现状与部署缺口（2026-11-11） |  | 1 |
 
 ## MAP（1）
 
@@ -801,13 +802,13 @@
 | — | 索引 | [COMMITS_INDEX_2026_10_11.md](COMMITS_INDEX_2026_10_11.md) | 提交索引（2026-10-18 ～ 2026-11-02） |
 | 2026-09-20 | 交接 | [HANDOFF_20260920.md](HANDOFF_20260920.md) | 交接：Tech 实车基线与剩余工作（2026-09-20） |
 | 2026-09-06 | 交接 | [HANDOFF_20260906.md](HANDOFF_20260906.md) | 交接文档（2026-09-06，标线识别与居中控制攻坚轮） |
-| 2026-11-11 | 状态 | [LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md](LOWLIGHT_LINE_CAPABILITY_STATUS_20261111.md) | 低光标线能力现状与部署缺口（2026-11-11） |
 | 2026-10-10 | 状态 | [PROJECT_STATUS_RECHECK_20261010.md](PROJECT_STATUS_RECHECK_20261010.md) | 当前项目状态复查（2026-10-10，E5 新资格入口之后） |
 | 2026-11-11 | 其它 | [REFACTOR_MAIN_CODE_20261111.md](REFACTOR_MAIN_CODE_20261111.md) | 主代码拆分轻量化记录（2026-11-11） |
 | 2026-09-26 | 报告 | [T14_S4_S5_ROUND_REPORT_20260926.md](T14_S4_S5_ROUND_REPORT_20260926.md) | 本轮报告（S4 看板 / S5 有效因子 / T10 / T15 / 审计后重测） |
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
+| 2026-12-15 | 预注册 | [T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215.md](T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215.md) | 原生 536×403 Round-3 单种子低光探索预注册（2026-12-15） |
 | 2026-12-01 | 其它 | [T16_PROCESS_LEAK_FIX_20261201.md](T16_PROCESS_LEAK_FIX_20261201.md) | m5_fsd_drive 收尾残留 9 个进程：根因与修复 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEER_AUDIT_20261201.md](T16_STAGE34_STEER_AUDIT_20261201.md) | 阶段 34 遗留项 A 复核：横向控制「请求恒定 −0.42」不成立 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEP1_AUDIT_20261201.md](T16_STAGE34_STEP1_AUDIT_20261201.md) | 阶段 34 Step 1：U-34-3 离线审计（转源闪跳 + 压线卡死） |
