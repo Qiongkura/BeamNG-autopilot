@@ -806,6 +806,10 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
             conn, (start["start_node_xy"][0], start["start_node_xy"][1],
                    start["start_z"] if start["start_z"] is not None else 0.0),
             start["start_heading"], no_step=False)
+        # Teleport may clear controls; re-apply brakes and settle before any
+        # static headlight capture so the vehicle cannot roll on a slope.
+        conn.control(throttle=0.0, steering=0.0, brake=1.0, parkingbrake=1.0)
+        conn.step(10)
         rec["start"] = dict(start)
         hl = int(probe["headlights"])
         effect = None
