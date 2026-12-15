@@ -83,6 +83,31 @@ def test_inspect_frame_and_isolation(tool, tmp_path):
     assert tool.check_frame_isolation(far, hit2, registry,
                                       index)["file_hash_collision"] is True
 
+    # new maps with zero exclusion metadata pass isolation vacuously
+    new_reg = {
+        "reserved_targets": {"targets": [
+            {"id": "N1", "map": "small_island", "road_id": "27782"}]},
+        "sets": {"demo": {"records": []}},
+    }
+    new_index = tool.registry_index(new_reg)
+    fresh = {"map": "small_island", "road_id": "27782", "pos": [0.0, 0.0]}
+    fresh_res = tool.check_frame_isolation(fresh, hashes, new_reg, new_index)
+    assert fresh_res["no_same_map_exclusions"] is True
+    assert fresh_res["distance_ok"] is True
+    assert fresh_res["ok"] is True
+    # partial map metadata (road ids but no positions) still fails closed
+    partial = {
+        "reserved_targets": {"targets": [
+            {"id": "N1", "map": "small_island", "road_id": "27782"}]},
+        "sets": {"demo": {"records": [
+            {"map": "small_island", "road_id": "99999"}]}},
+    }
+    partial_res = tool.check_frame_isolation(
+        fresh, hashes, partial, tool.registry_index(partial))
+    assert partial_res["no_same_map_exclusions"] is False
+    assert partial_res["distance_ok"] is False
+    assert partial_res["ok"] is False
+
 
 def _make_frame(path: Path, colour_value: int) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -260,3 +285,234 @@ def test_hist_image_uses_shared_luma_axis(tool, tmp_path):
                                  300 - tool.HIST_PLOT_RIGHT_PAD)
                   if px[x, y] != (250, 250, 250))
     assert changed > 20
+
+
+def _make_custom_frame(path: Path, road_value: int, bg_value: int) -> dict:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    h, w = 300, 400
+    colour = np.empty((h, w, 3), dtype=np.uint8)
+    colour[:150] = bg_value
+    colour[150:] = road_value
+    label = np.zeros((h, w), dtype=np.uint8)
+    label[150:] = 1
+    np.savez_compressed(path, colour=colour, label=label,
+                        label_source=np.asarray("beamng_tech_annotation"))
+    return {"colour": colour, "label": label}
+
+
+def _write_v2_audit_inputs(tool, base: Path, run_name: str = "pilot"):
+    collector = tool._load_collector()
+    base.mkdir(parents=True, exist_ok=True)
+    reg = {
+        "schema": "native536-p1-exclusion-registry-v2",
+        "reserved_targets": {
+            "status": "locked",
+            "validation": {"passed": True},
+            "targets": [{
+                "id": "T1", "map": "small_island", "road_id": "27782",
+                "asset": "A", "start_node_index": 353,
+                "start_direction": 1,
+            }],
+        },
+        "sets": {"demo": {"records": [
+            {"image_sha": "excluded-image", "file_sha256": "excluded-file",
+             "map": "small_island", "road_id": "99999", "pos": [0.0, 0.0]},
+        ]}},
+    }
+    reg_path = base / "registry_v2.json"
+    reg_path.write_text(json.dumps(reg), encoding="utf-8")
+    plan = {
+        "schema": "native536-p1-pilot-plan-v2",
+        "cells": [{
+            "cell": "L1", "asset": "B", "stratum": "lowlight",
+            "registry_target_id": "T1", "map": "small_island",
+            "road_id": "27782", "tod": "19:30",
+            "weather_preset": "sunny_evening", "headlights": 2,
+            "frames": 1, "quality_mode": "lowlight", "non_blocking": False,
+        }],
+    }
+    plan_path = base / "plan_v2.json"
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    pilot = base / run_name
+    frame_path = pilot / "L1" / "frame_00000.npz"
+    arrays = _make_custom_frame(frame_path, 60, 20)
+    frame_metrics = collector.brightness_metrics(arrays["colour"],
+                                                 arrays["label"])
+    frame_quality = collector.evaluate_truth_quality(
+        frame_metrics, "lowlight", True)
+    off_arrays = _make_custom_frame(
+        pilot / "evidence" / "L1" / "headlight_off.npz", 35, 10)
+    on_arrays = _make_custom_frame(
+        pilot / "evidence" / "L1" / "headlight_on.npz", 60, 10)
+    off_metrics = collector.brightness_metrics(off_arrays["colour"],
+                                               off_arrays["label"])
+    on_metrics = collector.brightness_metrics(on_arrays["colour"],
+                                              on_arrays["label"])
+    effect = {
+        "ok": True,
+        "road_luma_p50_delta": round(
+            float(on_metrics["road_luma_p50"])
+            - float(off_metrics["road_luma_p50"]), 3),
+        "bg_luma_p50_delta": round(
+            float(on_metrics["bg_luma_p50"])
+            - float(off_metrics["bg_luma_p50"]), 3),
+        "min_road_delta": 2.0,
+        "off": off_metrics,
+        "on": on_metrics,
+        "evidence": {
+            "off": {
+                "path": "evidence/L1/headlight_off.npz",
+                "sha256": _sha_file(
+                    pilot / "evidence/L1/headlight_off.npz"),
+            },
+            "on": {
+                "path": "evidence/L1/headlight_on.npz",
+                "sha256": _sha_file(
+                    pilot / "evidence/L1/headlight_on.npz"),
+            },
+        },
+    }
+    frame = {
+        "cell": "L1", "i": 0, "path": "L1/frame_00000.npz",
+        "pos": [1000.0, 0.0, 10.0], "heading": 0.0, "t_wall": 1.0,
+        "road_id_live": "27782", "road_id_target": "27782",
+        "route_road_id_ok": True, "brightness": frame_metrics,
+        "truth_quality": frame_quality, "eligible": bool(frame_quality["ok"]),
+    }
+    cell_rec = {
+        "cell": "L1", "asset": "B", "stratum": "lowlight",
+        "registry_target_id": "T1", "map": "small_island",
+        "road_id": "27782",
+        "requested": {
+            "tod": "19:30", "weather_preset": "sunny_evening",
+            "headlights": 2, "quality_mode": "lowlight", "frames": 1,
+            "non_blocking": False,
+        },
+        "status": "collected", "frames_saved": 1,
+        "environment": {
+            "valid": True, "weather_requested": "sunny_evening",
+            "weather_after": "sunny_evening", "tod_requested": "19:30",
+            "tod_after": "19:30:00", "weather_matches": True,
+            "tod_matches": True,
+        },
+        "lights_sent": True,
+        "lights_readback": {
+            "headlights": 2.0, "lowbeam": 1.0, "highbeam": 0.0,
+            "gear": "R", "parkingbrake": 1.0,
+        },
+        "headlights_verified": True, "pose_probe": {"ok": True},
+        "start_node_index": 353, "start_direction": 1,
+        "warmup_s": 8.0, "warmup_moved_m": 30.0, "drive_in_lane": True,
+        "driving_state_issues": [],
+        "driving_state": {"gear": "D", "parkingbrake": 0.0},
+        "lights_readback_driving": {
+            "headlights": 2.0, "lowbeam": 1.0, "highbeam": 0.0,
+            "lights": 2.0, "gear": "D", "parkingbrake": 0.0,
+        },
+        "headlight_effect": effect,
+        "parkingbrake_release": {"sent": True, "error": None},
+        "stationary_brake": {"sent": True, "error": None},
+    }
+    meta = {
+        "schema": "native536-p1-pilot-collect-v2",
+        "created_at_utc": "2026-12-15T00:00:00+00:00",
+        "script": {
+            "path": "scripts/m5_native536_p1_pilot_collect_v2.py",
+            "sha256": _sha_file(
+                ROOT / "scripts" / "m5_native536_p1_pilot_collect_v2.py"),
+        },
+        "registry": {"path": str(reg_path), "sha256": _sha_file(reg_path)},
+        "plan": {"path": str(plan_path), "sha256": _sha_file(plan_path)},
+        "map": "small_island", "cells": [cell_rec], "frames": [frame],
+        "annotation": {"label_source": "beamng_tech_annotation"},
+    }
+    (pilot / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return pilot, reg_path, plan_path
+
+
+def test_build_audit_v2_lowlight_valid_and_tamper(tool, tmp_path):
+    pilot, reg_path, plan_path = _write_v2_audit_inputs(tool, tmp_path)
+    out = tmp_path / "audit_v2"
+    audit = tool.build_audit(pilot, reg_path, plan_path, out)
+    checks = audit["checks"]
+    for key in (
+            "schema_ok", "registry_schema_ok", "locked_registry_ok",
+            "registry_sha_matches_meta", "plan_sha_matches_meta",
+            "collector_sha_matches_file", "label_source_ok",
+            "plan_cells_match", "fail_closed_skips_clean",
+            "env_readback_ok", "headlights_verified_ok",
+            "driving_state_ok", "start_pose_ok", "headlight_effect_ok",
+            "route_road_id_ok", "isolation_ok", "truth_recompute_ok",
+            "blocking_cells_complete", "blocking_cells_eligible_complete",
+            "pilot_integrity_pass"):
+        assert checks[key] is True, key
+    assert audit["totals"]["frames_saved"] == 1
+    assert audit["totals"]["frames_eligible"] == 1
+    assert audit["cells"][0]["headlight_effect_error"] is None
+
+    meta_path = pilot / "meta.json"
+    original = meta_path.read_text(encoding="utf-8")
+    meta = json.loads(original)
+    # tampered stored effect metric must fail evidence verification
+    meta["cells"][0]["headlight_effect"]["road_luma_p50_delta"] = 1.0
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    bad = tool.build_audit(pilot, reg_path, plan_path, tmp_path / "audit_eff")
+    assert bad["checks"]["headlight_effect_ok"] is False
+    assert bad["checks"]["pilot_integrity_pass"] is False
+    assert "headlight" in (bad["cells"][0]["headlight_effect_error"] or "")
+
+    # gear R / low warmup readback fails the driving-state check
+    meta = json.loads(original)
+    meta["cells"][0]["lights_readback_driving"]["gear"] = "R"
+    meta["cells"][0]["warmup_moved_m"] = 4.0
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    bad2 = tool.build_audit(pilot, reg_path, plan_path, tmp_path / "audit_drv")
+    assert bad2["checks"]["driving_state_ok"] is False
+    assert bad2["checks"]["pilot_integrity_pass"] is False
+
+    # tampered start pose fails
+    meta = json.loads(original)
+    meta["cells"][0]["start_node_index"] = 999
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    bad3 = tool.build_audit(pilot, reg_path, plan_path, tmp_path / "audit_pose")
+    assert bad3["checks"]["start_pose_ok"] is False
+    assert bad3["checks"]["pilot_integrity_pass"] is False
+
+    # tampered evidence file fails even with the stored sha unchanged
+    meta_path.write_text(original, encoding="utf-8")
+    ev_path = pilot / "evidence" / "L1" / "headlight_on.npz"
+    ev_original = ev_path.read_bytes()
+    with np.load(ev_path) as data:
+        colour = data["colour"].copy()
+        label = data["label"].copy()
+    colour[:] = 200
+    np.savez_compressed(ev_path, colour=colour, label=label)
+    bad4 = tool.build_audit(pilot, reg_path, plan_path, tmp_path / "audit_ev")
+    assert bad4["checks"]["headlight_effect_ok"] is False
+    assert "sha mismatch" in (bad4["cells"][0]["headlight_effect_error"] or "")
+    ev_path.write_bytes(ev_original)
+
+
+def test_build_multi_audit_combines_runs(tool, tmp_path):
+    pilot_a, reg_a, plan_a = _write_v2_audit_inputs(
+        tool, tmp_path / "a", run_name="runA")
+    pilot_b, _reg_b, plan_b = _write_v2_audit_inputs(
+        tool, tmp_path / "b", run_name="runB")
+    out = tmp_path / "multi_audit"
+    audit = tool.build_multi_audit(
+        [(pilot_a, plan_a), (pilot_b, plan_b)], reg_a, out)
+    assert audit["multi_run"] is True
+    assert audit["checks"]["pilot_integrity_pass"] is True
+    assert audit["checks"]["all_runs_integrity_pass"] is True
+    assert audit["checks"]["driving_state_ok"] is True
+    assert audit["checks"]["headlight_effect_ok"] is True
+    assert audit["totals"]["frames_saved"] == 2
+    assert audit["totals"]["frames_eligible"] == 2
+    assert sorted(c["run"] for c in audit["cells"]) == ["runA", "runB"]
+    assert len(audit["inputs"]["runs"]) == 2
+    assert (out / "contact_sheet.png").is_file()
+    assert (out / "lowlight_mosaic.png").is_file()
+    assert audit["mosaics"]["contact_sheet"]["sha256"]
+    assert audit["mosaics"]["lowlight_mosaic"]["sha256"]
+    md = tool.render_summary_md(audit)
+    assert "Runs:" in md and "runA" in md
