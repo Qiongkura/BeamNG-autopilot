@@ -1,0 +1,576 @@
+"""Read-only audit for the small P1 pilot collection.
+
+Verifies provenance/SHAs, locked reserved routes, registry leak/space
+isolation, environment and headlight readbacks, per-frame route identity,
+and recomputes the frozen brightness/truth-quality gate from each saved npz.
+Writes an immutable audit directory with summary.json, summary.md, manifest
+JSON and contact-sheet / lowlight-mosaic PNGs.  Never modifies pilot frames,
+the registry, or any frozen dataset/evaluation artifact.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import io
+import json
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+SCHEMA = "native536-p1-pilot-audit-v1"
+MIN_DIST_M = 500.0
+
+
+class AuditError(RuntimeError):
+    pass
+
+
+def _load_collector():
+    path = ROOT / "scripts" / "m5_native536_p1_pilot_collect.py"
+    spec = importlib.util.spec_from_file_location("_p1_pilot_collect_a", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["_p1_pilot_collect_a"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def rid_norm(value) -> str:
+    match = __import__("re").search(r"\d+", str(value or ""))
+    return match.group(0) if match else str(value or "").strip()
+
+
+def inspect_frame(path: Path) -> dict:
+    raw = path.read_bytes()
+    with np.load(io.BytesIO(raw), allow_pickle=True) as z:
+        files = set(z.files)
+        key = next((k for k in ("colour", "rgb", "frame") if k in files), None)
+        if key is None:
+            raise AuditError(f"no image array in {path}")
+        image = np.ascontiguousarray(z[key], dtype=np.uint8).tobytes()
+        label = (np.ascontiguousarray(z["label"], dtype=np.uint8).tobytes()
+                 if "label" in files else None)
+        colour = z[key]
+        lab = z["label"] if "label" in files else None
+        label_source = None
+        if "label_source" in files:
+            label_source = str(np.asarray(z["label_source"]).item())
+    return {
+        "file_sha256": sha256_bytes(raw),
+        "image_sha": sha256_bytes(image),
+        "label_sha": (sha256_bytes(label) if label is not None else None),
+        "label_source": label_source,
+        "colour": colour,
+        "label": lab,
+    }
+
+
+def registry_index(registry: dict) -> dict:
+    sets = registry.get("sets") or {}
+    content = set()
+    files = set()
+    roads: dict[str, set[str]] = defaultdict(set)
+    positions: dict[str, list] = defaultdict(list)
+    for payload in sets.values():
+        for rec in payload.get("records") or []:
+            if rec.get("image_sha"):
+                content.add(rec["image_sha"])
+            if rec.get("file_sha256"):
+                files.add(rec["file_sha256"])
+            if rec.get("road_id"):
+                roads[rec.get("map")].add(str(rec["road_id"]))
+            pos = rec.get("pos")
+            if (isinstance(pos, (list, tuple)) and len(pos) >= 2
+                    and rec.get("map")):
+                positions[rec["map"]].append([float(pos[0]), float(pos[1])])
+    return {"content_hashes": content, "file_hashes": files,
+            "roads_by_map": {k: sorted(v) for k, v in roads.items()},
+            "positions_by_map": {k: v for k, v in positions.items()}}
+
+
+def min_distance_to_map(pos, map_name: str, index: dict) -> float | None:
+    if not (isinstance(pos, (list, tuple)) and len(pos) >= 2):
+        return None
+    pts = index["positions_by_map"].get(map_name) or []
+    if not pts:
+        return None
+    arr = np.asarray(pts, dtype=float)
+    d = np.hypot(arr[:, 0] - float(pos[0]), arr[:, 1] - float(pos[1]))
+    return round(float(d.min()), 3)
+
+
+def check_frame_isolation(frame_rec: dict, hashes: dict, registry: dict,
+                          index: dict) -> dict:
+    map_name = str(frame_rec.get("map") or "")
+    rid = str(frame_rec.get("road_id") or "")
+    content_hit = hashes["image_sha"] in index["content_hashes"]
+    file_hit = hashes["file_sha256"] in index["file_hashes"]
+    road_hit = rid in set(index["roads_by_map"].get(map_name) or [])
+    dist = min_distance_to_map(frame_rec.get("pos"), map_name, index)
+    reserved = registry.get("reserved_targets") or {}
+    target_match = any(
+        t.get("map") == map_name and str(t.get("road_id")) == rid
+        for t in (reserved.get("targets") or []))
+    ok = (not content_hit and not file_hit and not road_hit
+          and dist is not None and dist >= MIN_DIST_M and target_match)
+    return {
+        "content_hash_collision": content_hit,
+        "file_hash_collision": file_hit,
+        "road_id_overlap": road_hit,
+        "min_distance_to_exclusions_m": dist,
+        "matches_reserved_target": target_match,
+        "ok": bool(ok),
+    }
+
+
+def _overlay(colour: np.ndarray, label: np.ndarray) -> np.ndarray:
+    arr = np.asarray(colour)[..., :3].astype(np.float32).copy()
+    road = label == 1
+    line = label == 2
+    arr[road] = 0.55 * arr[road] + 0.45 * np.array([0, 220, 120])
+    arr[line] = 0.30 * arr[line] + 0.70 * np.array([255, 40, 40])
+    return np.clip(arr, 0, 255).astype(np.uint8)
+
+
+def _hist_image(colour: np.ndarray, label: np.ndarray, collector,
+                width: int = 300, height: int = 225):
+    from PIL import Image, ImageDraw
+    metrics = collector.brightness_metrics(colour, label)
+    rgb = np.asarray(colour)[..., :3].astype(np.float32)
+    luma = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    img = Image.new("RGB", (width, height), (250, 250, 250))
+    draw = ImageDraw.Draw(img)
+    hist_top, hist_bottom = 20, height - 20
+    bins = 64
+    series = []
+    for name, mask, color in (
+            ("road", label == 1, (0, 140, 80)),
+            ("bg", label == 0, (110, 110, 110)),
+            ("line", label == 2, (220, 40, 40))):
+        vals = luma[mask]
+        if vals.size:
+            hist, _edges = np.histogram(np.clip(vals, 0, 255), bins=bins,
+                                        range=(0, 255))
+            series.append((name, hist.astype(float), color, vals.size))
+    max_frac = 0.0
+    normed = []
+    for name, hist, color, count in series:
+        frac = hist / max(1.0, float(count))
+        normed.append((name, frac, color, count))
+        max_frac = max(max_frac, float(frac.max()))
+    max_frac = max(max_frac, 1e-9)
+    for ci in range(len(normed)):
+        name, frac, color, count = normed[ci]
+        x0 = 2 + ci * (width - 4) // max(1, len(normed))
+        x1 = 2 + (ci + 1) * (width - 4) // max(1, len(normed))
+        for b in range(bins):
+            bx0 = x0 + b * (x1 - x0) / bins
+            bx1 = x0 + (b + 1) * (x1 - x0) / bins
+            value = frac[b] / max_frac
+            y0 = hist_bottom - value * (hist_bottom - hist_top)
+            draw.rectangle([bx0, y0, max(bx0, bx1 - 0.5), hist_bottom],
+                           fill=color)
+    # threshold reference line at luma 20 and 120 (scaled to width)
+    for value, color in ((20, (0, 0, 0)), (120, (150, 150, 255))):
+        x = 2 + value / 255.0 * (width - 4)
+        draw.line([x, hist_top, x, hist_bottom], fill=color)
+    road50 = metrics.get("road_luma_p50")
+    bg50 = metrics.get("bg_luma_p50")
+    line50 = metrics.get("line_luma_p50")
+    text = (f"road p50={road50} bg p50={bg50} line p50={line50}\n"
+            f"road_px={metrics.get('road_px')} line_px={metrics.get('line_px')}")
+    draw.text((4, 3), text, fill=(0, 0, 0))
+    draw.text((4, height - 14), "luma 0..255 (black=20, blue=120)",
+              fill=(60, 60, 60))
+    return img
+
+
+def _tile(colour: np.ndarray, label: np.ndarray, collector,
+          size=(300, 225)):
+    from PIL import Image
+    orig = Image.fromarray(np.asarray(colour)[..., :3].astype(np.uint8))
+    over = Image.fromarray(_overlay(colour, label))
+    hist = _hist_image(colour, label, collector, width=size[0],
+                       height=size[1])
+    return [orig.resize(size), over.resize(size), hist]
+
+
+def _sheet(rows: list[tuple[str, list]], path: Path) -> str:
+    from PIL import Image, ImageDraw
+    if not rows:
+        return ""
+    tile_w, tile_h = 300, 225
+    header_h = 24
+    width = tile_w * 3
+    height = sum(header_h + tile_h + 4 for _ in rows)
+    canvas = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(canvas)
+    y = 0
+    for label_text, tiles in rows:
+        draw.text((4, y + 4), label_text, fill=(0, 0, 0))
+        y += header_h
+        for ti, tile in enumerate(tiles[:3]):
+            canvas.paste(tile, (ti * tile_w, y))
+        y += tile_h + 4
+    path.parent.mkdir(parents=True, exist_ok=True)
+    canvas.save(path)
+    return sha256_file(path)
+
+
+def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
+                out_dir: Path) -> dict:
+    collector = _load_collector()
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    meta_path = pilot_dir / "meta.json"
+    if not meta_path.is_file():
+        raise AuditError(f"pilot meta.json missing: {meta_path}")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_sha = sha256_file(meta_path)
+    registry_sha = sha256_file(registry_path)
+    plan_sha = sha256_file(plan_path)
+    index = registry_index(registry)
+
+    checks = {
+        "schema_ok": meta.get("schema") == "native536-p1-pilot-collect-v1",
+        "registry_sha_matches_meta": (
+            (meta.get("registry") or {}).get("sha256") == registry_sha),
+        "plan_sha_matches_meta": (
+            (meta.get("plan") or {}).get("sha256") == plan_sha),
+        "collector_sha_matches_file": False,
+        "label_source_ok": (
+            (meta.get("annotation") or {}).get("label_source")
+            == "beamng_tech_annotation"),
+        "plan_cells_match": True,
+        "fail_closed_skips_clean": True,
+        "env_readback_ok": True,
+        "headlights_verified_ok": True,
+        "route_road_id_ok": True,
+        "isolation_ok": True,
+        "truth_recompute_ok": True,
+        "blocking_cells_complete": True,
+    }
+    script_rec = meta.get("script") or {}
+    script_rel = script_rec.get("path")
+    if script_rel:
+        sp = ROOT / str(script_rel)
+        if sp.is_file():
+            checks["collector_sha_matches_file"] = (
+                sha256_file(sp) == script_rec.get("sha256"))
+    plan_by = {c["cell"]: c for c in plan.get("cells") or []}
+    meta_cells = {c["cell"]: c for c in meta.get("cells") or []}
+    if set(plan_by) != set(meta_cells):
+        checks["plan_cells_match"] = False
+    frames_out = []
+    frame_by_cell: dict[str, list] = defaultdict(list)
+    for frame_rec in meta.get("frames") or []:
+        cid = frame_rec.get("cell")
+        rel = frame_rec.get("path")
+        if not cid or not rel:
+            checks["truth_recompute_ok"] = False
+            continue
+        fpath = pilot_dir / rel
+        if not fpath.is_file():
+            checks["truth_recompute_ok"] = False
+            continue
+        insp = inspect_frame(fpath)
+        colour = insp.pop("colour")
+        label = insp.pop("label")
+        metrics = collector.brightness_metrics(colour, label)
+        pid = (plan_by.get(cid) or {}).get("registry_target_id")
+        target = next((t for t in (registry.get("reserved_targets") or {}).get(
+            "targets") or [] if t.get("id") == pid), {})
+        cell_lookup = dict(frame_rec)
+        cell_lookup["map"] = target.get("map") or meta.get("map")
+        cell_lookup["road_id"] = (meta_cells.get(cid) or {}).get("road_id")
+        iso = check_frame_isolation(cell_lookup, insp, registry, index)
+        if not iso["ok"]:
+            checks["isolation_ok"] = False
+        quality_re = collector.evaluate_truth_quality(
+            metrics, (plan_by.get(cid) or {}).get("quality_mode", "day"),
+            bool((meta_cells.get(cid) or {}).get("headlights_verified")))
+        meta_q = frame_rec.get("truth_quality") or {}
+        match_quality = (
+            bool(meta_q.get("ok")) == bool(quality_re.get("ok"))
+            and list(meta_q.get("reasons") or []) == quality_re["reasons"])
+        if not match_quality:
+            checks["truth_recompute_ok"] = False
+        route_ok = bool(frame_rec.get("route_road_id_ok"))
+        if not route_ok:
+            checks["route_road_id_ok"] = False
+        if insp.get("label_source") not in (None, "beamng_tech_annotation"):
+            checks["label_source_ok"] = False
+        eligible = bool(meta_q.get("ok") and route_ok and iso["ok"])
+        out = dict(frame_rec)
+        out.update({
+            "cell": cid,
+            "file_sha256": insp["file_sha256"],
+            "image_sha": insp["image_sha"],
+            "label_sha": insp["label_sha"],
+            "brightness_recomputed": metrics,
+            "truth_quality_recomputed": quality_re,
+            "quality_recompute_matches_meta": match_quality,
+            "isolation": iso,
+            "eligible_audited": eligible,
+        })
+        frames_out.append(out)
+        frame_by_cell[cid].append({
+            "rec": out, "colour": colour, "label": label,
+        })
+
+    cells_out = []
+    for cell in plan.get("cells") or []:
+        cid = cell["cell"]
+        mrec = meta_cells.get(cid) or {}
+        saved = sum(1 for f in frames_out if f["cell"] == cid)
+        if not cell.get("non_blocking") and saved != int(cell.get("frames") or 0):
+            checks["blocking_cells_complete"] = False
+        eligible = sum(1 for f in frames_out
+                       if f["cell"] == cid and f["eligible_audited"])
+        failed = sum(1 for f in frames_out if f["cell"] == cid
+                     and not (f.get("truth_quality_recomputed") or {}).get("ok"))
+        env = mrec.get("environment") or {}
+        hl_req = int(cell.get("headlights") or 0)
+        hl_ok = bool(mrec.get("headlights_verified"))
+        if saved > 0 and not env.get("valid"):
+            checks["env_readback_ok"] = False
+        if saved > 0 and hl_req >= 1 and not hl_ok:
+            checks["headlights_verified_ok"] = False
+        if saved == 0 and mrec.get("status") in (
+                "env_invalid", "headlights_unverified", "pose_probe_failed",
+                "pilot_error", "runtime_error"):
+            # fail-closed skip must leave the cell dir empty
+            cell_dir = pilot_dir / cid
+            if cell_dir.is_dir() and any(cell_dir.glob("*.npz")):
+                checks["fail_closed_skips_clean"] = False
+        cells_out.append({
+            "cell": cid,
+            "asset": cell.get("asset"),
+            "stratum": cell.get("stratum"),
+            "registry_target_id": cell.get("registry_target_id"),
+            "map": cell.get("map"),
+            "road_id": cell.get("road_id"),
+            "requested": {
+                "tod": cell.get("tod"),
+                "weather_preset": cell.get("weather_preset"),
+                "headlights": hl_req,
+                "frames": cell.get("frames"),
+                "quality_mode": cell.get("quality_mode"),
+                "non_blocking": bool(cell.get("non_blocking")),
+            },
+            "status": mrec.get("status"),
+            "frames_saved": saved,
+            "eligible": eligible,
+            "quality_fail": failed,
+            "environment": env,
+            "lights_readback": mrec.get("lights_readback"),
+            "lights_sent": mrec.get("lights_sent"),
+            "headlights_verified": hl_ok,
+            "pose_probe": mrec.get("pose_probe"),
+            "attempts": mrec.get("attempts"),
+            "start_node_index": mrec.get("start_node_index"),
+            "warmup_s": mrec.get("warmup_s"),
+            "warmup_moved_m": mrec.get("warmup_moved_m"),
+            "drive_in_lane": mrec.get("drive_in_lane"),
+            "ai_error": mrec.get("ai_error"),
+            "error": mrec.get("error"),
+        })
+
+    # contact-sheet and lowlight mosaic
+    out_dir.mkdir(parents=True, exist_ok=False)
+    rows = []
+    low_rows = []
+    for cell in cells_out:
+        cid = cell["cell"]
+        items = frame_by_cell.get(cid) or []
+        if not items:
+            continue
+        chosen = sorted(items, key=lambda x: (
+            not bool(x["rec"].get("eligible_audited")), x["rec"].get("i", 0)))
+        mode = cell["requested"]["quality_mode"]
+        for item in chosen[:2]:
+            rec = item["rec"]
+            tiles = _tile(item["colour"], item["label"], collector)
+            q = rec.get("truth_quality_recomputed") or {}
+            text = (f"{cid} f{rec.get('i', 0):05d} "
+                    f"eligible={rec.get('eligible_audited')} "
+                    f"quality_ok={q.get('ok')} reasons={q.get('reasons')}")
+            rows.append((text, tiles))
+            if mode in ("lowlight", "diagnostic") or cid.startswith("L2_"):
+                low_rows.append((text, tiles))
+    contact_sha = _sheet(rows, out_dir / "contact_sheet.png")
+    low_sha = _sheet(low_rows, out_dir / "lowlight_mosaic.png")
+    checks["pilot_integrity_pass"] = all(
+        v for k, v in checks.items() if k not in ("truth_recompute_ok",)) and (
+        checks["truth_recompute_ok"])
+
+    total_saved = len(frames_out)
+    audit = {
+        "schema": SCHEMA,
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "inputs": {
+            "pilot_dir": str(pilot_dir),
+            "pilot_meta_sha256": meta_sha,
+            "registry": {"path": str(registry_path),
+                         "sha256": registry_sha},
+            "plan": {"path": str(plan_path), "sha256": plan_sha},
+            "collector_script": script_rec,
+        },
+        "checks": checks,
+        "totals": {
+            "cells_planned": len(plan.get("cells") or []),
+            "cells_with_frames": sum(1 for c in cells_out
+                                     if c["frames_saved"] > 0),
+            "frames_saved": total_saved,
+            "frames_eligible": sum(1 for f in frames_out
+                                   if f["eligible_audited"]),
+            "frames_quality_fail": sum(
+                1 for f in frames_out
+                if not (f.get("truth_quality_recomputed") or {}).get("ok")),
+        },
+        "cells": cells_out,
+        "frames": frames_out,
+        "mosaics": {
+            "contact_sheet": {
+                "path": str(out_dir / "contact_sheet.png"),
+                "sha256": contact_sha},
+            "lowlight_mosaic": {
+                "path": str(out_dir / "lowlight_mosaic.png"),
+                "sha256": low_sha},
+        },
+    }
+    return audit
+
+
+def render_summary_md(audit: dict) -> str:
+    lines = [
+        "# T16 原生 536×403 P1 Pilot 审计结果（2026-12-15）",
+        "",
+        "> 状态：只读 pilot 审计；不构成晋级、训练、放量采集或实车/部署依据。",
+        "> 依据预注册 `docs/T16_NATIVE536_P1_PILOT_PREREG_20261215.md`。",
+        "",
+        "## 1. 输入与整体状态",
+        "",
+        f"- Pilot meta SHA256: `{audit['inputs']['pilot_meta_sha256']}`",
+        f"- Registry SHA256: `{audit['inputs']['registry']['sha256']}`",
+        f"- Plan SHA256: `{audit['inputs']['plan']['sha256']}`",
+        f"- Collector script: "
+        f"`{(audit['inputs']['collector_script'] or {}).get('path')}` "
+        f"SHA256 `{(audit['inputs']['collector_script'] or {}).get('sha256')}`",
+        f"- Totals: cells={audit['totals']['cells_planned']}, "
+        f"with_frames={audit['totals']['cells_with_frames']}, "
+        f"saved={audit['totals']['frames_saved']}, "
+        f"eligible={audit['totals']['frames_eligible']}, "
+        f"quality_fail={audit['totals']['frames_quality_fail']}",
+        f"- Integrity checks: `{audit['checks']}`",
+        "",
+        "## 2. 逐格状态与可得性",
+        "",
+        "| cell | asset | target | status | saved | eligible | fail | env | lights |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |",
+    ]
+    for c in audit["cells"]:
+        env = c.get("environment") or {}
+        lines.append(
+            f"| `{c['cell']}` | {c['asset']} | {c['registry_target_id']} | "
+            f"{c['status']} | {c['frames_saved']} | {c['eligible']} | "
+            f"{c['quality_fail']} | "
+            f"valid={env.get('valid')} wx={env.get('weather_after')} "
+            f"tod={env.get('tod_after')} | "
+            f"hl={c['requested']['headlights']} verified={c['headlights_verified']} |")
+    lines += ["", "## 3. 逐帧亮度与真值质量（重点低光/诊断）", "",
+              "| cell | frame | mode | road_p50 | bg_p50 | road_near_black | "
+              "line_p50 | road_px | eligible | quality reasons |",
+              "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"]
+    plan_modes = {c["cell"]: c["requested"]["quality_mode"]
+                  for c in audit["cells"]}
+    for f in audit["frames"]:
+        b = f.get("brightness_recomputed") or {}
+        q = f.get("truth_quality_recomputed") or {}
+        if plan_modes.get(f["cell"]) not in ("lowlight", "diagnostic") \
+                and not f["cell"].startswith("L2_"):
+            continue
+        lines.append(
+            f"| `{f['cell']}` | {f.get('i')} | "
+            f"{q.get('mode')} | {b.get('road_luma_p50')} | "
+            f"{b.get('bg_luma_p50')} | {b.get('road_near_black_frac')} | "
+            f"{b.get('line_luma_p50')} | {b.get('road_px')} | "
+            f"{f.get('eligible_audited')} | {q.get('reasons')} |")
+    lines += ["", "## 4. 逐格失败/部分原因（原样留档）", "",
+              "| cell | status | saved/req | probe | warmup m | attempts | error |",
+              "| --- | --- | ---: | --- | ---: | ---: | --- |"]
+    for c in audit["cells"]:
+        if c["status"] == "collected":
+            continue
+        probe = c.get("pose_probe") or {}
+        req = c["requested"]["frames"]
+        lines.append(
+            f"| `{c['cell']}` | {c['status']} | {c['frames_saved']}/{req} | "
+            f"ok={probe.get('ok')} road_frac={probe.get('road_frac')} "
+            f"line_px={probe.get('line_px')} | {c.get('warmup_moved_m')} | "
+            f"{c.get('attempts')} | {c.get('error')} |")
+    lines += [
+        "", "## 5. 隔离与目检产物", "",
+        f"- 逐帧 registry 泄漏复核（content/file hash 零碰撞、road_id 零重叠、"
+        f"同图 ≥500 m、属于 locked 目标）：`isolation_ok={audit['checks']['isolation_ok']}`",
+        f"- 拼图：`{audit['mosaics']['contact_sheet']['path']}` "
+        f"SHA256 `{audit['mosaics']['contact_sheet']['sha256']}`",
+        f"- 低光拼图：`{audit['mosaics']['lowlight_mosaic']['path']}` "
+        f"SHA256 `{audit['mosaics']['lowlight_mosaic']['sha256']}`",
+        "",
+        "## 6. 解释与边界",
+        "",
+        "- 本审计只回答 pilot 路线/环境/灯光控制/亮度与真值质量可得性；"
+        "`eligible=false` 帧不计入任何资产 A/B 冻结帧数，不补采、不放宽阈值。",
+        "- 环境/车灯读回、路线 road_id、隔离或重算一致性任一失败即完整性失败；"
+        "L2 雨/雾为诊断层，非阻塞。",
+        "- 本结果不改变任何旧冻结预注册/结论，不授权放量采集、训练、Round-4、"
+        "部署或实车/在线驾驶；代理目检不构成人工 LINE 签认。",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--pilot-dir", type=Path, required=True)
+    ap.add_argument("--registry", type=Path, required=True)
+    ap.add_argument("--plan", type=Path, required=True)
+    ap.add_argument("--out-dir", type=Path, required=True)
+    args = ap.parse_args(argv)
+    audit = build_audit(args.pilot_dir, args.registry, args.plan,
+                        args.out_dir)
+    summary_path = args.out_dir / "summary.json"
+    summary_path.write_text(json.dumps(audit, ensure_ascii=False, indent=1,
+                                       allow_nan=False), encoding="utf-8")
+    md_path = args.out_dir / "summary.md"
+    md_path.write_text(render_summary_md(audit), encoding="utf-8")
+    print(f"[audit] wrote {summary_path} sha256={sha256_file(summary_path)}")
+    print(f"[audit] wrote {md_path} sha256={sha256_file(md_path)}")
+    print(f"[audit] frames={audit['totals']['frames_saved']} "
+          f"eligible={audit['totals']['frames_eligible']} "
+          f"integrity_pass={audit['checks']['pilot_integrity_pass']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
