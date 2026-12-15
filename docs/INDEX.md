@@ -3,16 +3,17 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **568** 篇：交接 5 / 其它 140 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 172 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 170；预注册↔结果已配对 **238** 篇；**50** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **569** 篇：交接 5 / 其它 140 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 172 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 171；预注册↔结果已配对 **238** 篇；**50** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（460）
+## T16（461）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 7 |
-| 2026-12-15 | 其它 | [T16_NATIVE536_C2_TRUTH_REFERENCE_PROPOSAL_20261215.md](T16_NATIVE536_C2_TRUTH_REFERENCE_PROPOSAL_20261215.md) | T16 原生 536×403 C2 口径修订提案：用独立真值路面边界替代“相对部署纯沥青”参考（2026-12-15） |  | 1 |
+| 2026-12-15 | 预注册 | [T16_NATIVE536_C2_TRUTH_AUDIT_PREREG_20261215.md](T16_NATIVE536_C2_TRUTH_AUDIT_PREREG_20261215.md) | 原生 536×403 C2 独立真值审计预注册（2026-12-15） |  | 1 |
+| 2026-12-15 | 其它 | [T16_NATIVE536_C2_TRUTH_REFERENCE_PROPOSAL_20261215.md](T16_NATIVE536_C2_TRUTH_REFERENCE_PROPOSAL_20261215.md) | T16 原生 536×403 C2 口径修订提案：用独立真值路面边界替代“相对部署纯沥青”参考（2026-12-15） |  | 2 |
 | 2026-12-15 | 其它 | [T16_NATIVE536_P1_HOLDOUT_PROPOSAL_20261215.md](T16_NATIVE536_P1_HOLDOUT_PROPOSAL_20261215.md) | T16 原生 536×403 P1 独立道路留出集与低光/土肩负例扩池提案（2026-12-15） |  | 1 |
 | 2026-12-15 | 预注册 | [T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215.md](T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215.md) | 原生 536×403 Round-3 单种子低光探索预注册（2026-12-15） | ↔ T16_NATIVE536_ROUND3_LOWLIGHT_RESULT_20261215 | 3 |
 | 2026-12-15 | 结果 | [T16_NATIVE536_ROUND3_LOWLIGHT_RESULT_20261215.md](T16_NATIVE536_ROUND3_LOWLIGHT_RESULT_20261215.md) | 原生 536×403 Round-3 单种子低光探索结果（2026-12-15） | ↔ T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215 | 0 |
@@ -667,7 +668,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| — | 计划 | [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) | 分阶段发展方案（2026-09-13 起） |  | 14 |
+| — | 计划 | [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md) | 分阶段发展方案（2026-09-13 起） |  | 15 |
 
 ## EVIDENCE（1）
 
@@ -715,7 +716,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-12-13 | 计划 | [LONG_TERM_DEVELOPMENT_PLAN_20261213.md](LONG_TERM_DEVELOPMENT_PLAN_20261213.md) | 长期开发方案（2026-12-13）：先造不可作弊的实验机器，再逐级扩大严格 FSD 能力边界 |  | 4 |
+| 2026-12-13 | 计划 | [LONG_TERM_DEVELOPMENT_PLAN_20261213.md](LONG_TERM_DEVELOPMENT_PLAN_20261213.md) | 长期开发方案（2026-12-13）：先造不可作弊的实验机器，再逐级扩大严格 FSD 能力边界 |  | 5 |
 
 ## LOWLIGHT（1）
 
