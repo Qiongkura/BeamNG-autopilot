@@ -611,6 +611,26 @@ def _snapshot_roadnet(roadnet, map_name: str, session_map: str,
             "node_count": len(blob["nodes"])}
 
 
+def _wait_port_closed(conn, timeout_s: float = 30.0) -> None:
+    """Wait for our own simulator port to close before launching another map."""
+    bng = getattr(conn, "bng", None)
+    if bng is None:
+        return
+    host = getattr(bng, "host", "127.0.0.1")
+    port = getattr(bng, "port", None)
+    if not port:
+        return
+    import socket
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        try:
+            with socket.create_connection((host, int(port)), timeout=0.5):
+                pass
+        except OSError:
+            return
+        time.sleep(0.5)
+
+
 @contextlib.contextmanager
 def map_session(map_name: str, args):
     from beamngpy.sensors import Camera, Electrics
@@ -723,11 +743,13 @@ def map_session(map_name: str, args):
                         conn.close()
                     except Exception:             # noqa: BLE001
                         pass
+                    _wait_port_closed(conn)
         elif conn is not None:
             try:
                 conn.close()
             except Exception:                     # noqa: BLE001
                 pass
+            _wait_port_closed(conn)
 
 
 def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
