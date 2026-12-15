@@ -49,6 +49,12 @@ def test_rid_and_map_normalisation(tool):
     assert tool.map_key("", "run_t16_utah_a") == "utah"
     assert tool.map_key("", "run_native536_pool_east_a") == "east_coast_usa"
     assert tool.map_key("gridmap_dawn_clear.frames") == "gridmap_v2"
+    assert tool.map_key("hirochi_raceway") == "hirochi_raceway"
+    assert tool.map_key("JungleRockIsland") == "jungle_rock_island"
+    assert tool.map_key("johnson_valley") == "johnson_valley"
+    assert tool.map_key("small_island") == "small_island"
+    assert tool.map_key("Industrial") == "industrial"
+    assert tool.map_key("glow_city") == "glow_city"
 
 
 def test_inspect_frame_hashes_and_pose(tool, tmp_path):
@@ -158,6 +164,119 @@ def test_reserved_targets_validate_distance_and_overlap(tool, tmp_path):
     assert t["radius_m"] == 5.0
     assert t["polyline_length_m"] == 10.0
     assert t["min_distance_to_exclusions_m"] >= tool.MIN_DIST_M
+
+
+def test_reserved_target_rejects_overlapping_decalroads(tool, tmp_path):
+    rf = tmp_path / "logs/experiments/shadow_fix"
+    rf.mkdir(parents=True)
+    target_nodes = [[1000.0 + 10.0 * i, 0.0] for i in range(10)]
+    # road 11 hits exactly one of 10 target nodes -> 10% within 5 m
+    (rf / "roadnet_utah.json").write_text(json.dumps({
+        "nodes": target_nodes + [[1000.0, 0.0], [2000.0, 0.0],
+                                 [5000.0, 0.0]],
+        "node_roads": (["10.0"] * 10
+                       + ["11.0", "11.0", "12.0"]),
+    }), encoding="utf-8")
+    spec = {"targets": [{
+        "id": "A1", "asset": "A", "stratum": "day", "map": "utah",
+        "road_id": "10"}]}
+    out = tool.enrich_reserved_targets(
+        tmp_path, spec, {"utah": [[0.0, 0.0]]}, {"utah": {"1"}})
+    t = out["targets"][0]
+    assert t["overlapping_decalroads"] == [{
+        "road_id": "11", "fraction_nodes_within_5m": 0.1,
+        "min_distance_m": 0.0}]
+    assert out["status"] == "validation_failed"
+    assert any("overlapping DecalRoad" in x
+               for x in out["validation"]["failures"])
+
+    # 1 of 20 nodes (5%) is below the 10% rejection threshold
+    many_nodes = [[1000.0 + 10.0 * i, 0.0] for i in range(20)]
+    (rf / "roadnet_utah.json").write_text(json.dumps({
+        "nodes": many_nodes + [[1000.0, 0.0], [2000.0, 0.0]],
+        "node_roads": ["10.0"] * 20 + ["11.0", "11.0"],
+    }), encoding="utf-8")
+    out2 = tool.enrich_reserved_targets(
+        tmp_path, spec, {"utah": [[0.0, 0.0]]}, {"utah": {"1"}})
+    assert out2["targets"][0]["overlapping_decalroads"] == []
+    assert out2["status"] == "locked"
+
+
+def test_reserved_target_v2_locked_start_and_prescreen_evidence(tool,
+                                                               tmp_path):
+    root = tmp_path
+    net_dir = root / "logs/experiments/native536_p1"
+    net_dir.mkdir(parents=True)
+    nodes = [[0.0, 0.0], [10.0, 0.0],
+             [1000.0, 0.0], [1010.0, 0.0], [1020.0, 0.0],
+             [1030.0, 0.0]]
+    (net_dir / "roadnet_utah.json").write_text(json.dumps({
+        "nodes": nodes,
+        "heights": [1.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        "node_roads": ["1.0", "1.0", "2.0", "2.0", "2.0", "2.0"],
+    }), encoding="utf-8")
+    prescreen_dir = net_dir / "prescreen"
+    prescreen_dir.mkdir(parents=True)
+    report = prescreen_dir / "report.json"
+    report.write_text(json.dumps({"schema": "prescreen"}), encoding="utf-8")
+    report_sha = hashlib.sha256(report.read_bytes()).hexdigest()
+    item = {
+        "id": "A1", "asset": "A", "stratum": "day", "map": "utah",
+        "road_id": "2", "start_node_index": 3, "start_direction": 1,
+        "prescreen_report": "logs/experiments/native536_p1/prescreen/report.json",
+        "prescreen_sha256": report_sha,
+        "prescreen": {"candidate_id": "utah:2"},
+    }
+    out = tool.enrich_reserved_targets(
+        root, {"targets": [item]}, {"utah": [[0.0, 0.0]]},
+        {"utah": {"1"}}, schema=tool.SCHEMA_V2)
+    assert out["status"] == "locked", out["validation"]
+    t = out["targets"][0]
+    assert t["start_node_index"] == 3
+    assert t["start_direction"] == 1
+    assert t["start_node_xy"] == [1010.0, 0.0]
+    assert t["start_z"] == 3.0
+    assert t["start_heading"] == pytest.approx(0.0)
+    assert t["start_edge_neighbor_index"] == 4
+    assert t["start_edge_kind"] == "adjacent"
+    assert t["prescreen_evidence"]["verified"] is True
+    assert t["prescreen"] == {"candidate_id": "utah:2"}
+    assert out["policy"]["locked_start_pose_required"] is True
+
+    # missing start pose or evidence fails v2 validation
+    bad_missing = dict(item)
+    bad_missing.pop("start_node_index")
+    out2 = tool.enrich_reserved_targets(
+        root, {"targets": [bad_missing]}, {"utah": [[0.0, 0.0]]},
+        {"utah": {"1"}}, schema=tool.SCHEMA_V2)
+    assert out2["status"] == "validation_failed"
+    assert any("missing locked start" in x
+               for x in out2["validation"]["failures"])
+    # either locked-start field alone must fail v2 validation
+    for key in ("start_node_index", "start_direction"):
+        partial = dict(item)
+        partial.pop(key)
+        out_partial = tool.enrich_reserved_targets(
+            root, {"targets": [partial]}, {"utah": [[0.0, 0.0]]},
+            {"utah": {"1"}}, schema=tool.SCHEMA_V2)
+        assert out_partial["status"] == "validation_failed"
+        assert any("missing locked start" in x
+                   for x in out_partial["validation"]["failures"])
+    bad_ev = dict(item, prescreen_sha256="0" * 64)
+    out3 = tool.enrich_reserved_targets(
+        root, {"targets": [bad_ev]}, {"utah": [[0.0, 0.0]]},
+        {"utah": {"1"}}, schema=tool.SCHEMA_V2)
+    assert out3["status"] == "validation_failed"
+    assert any("sha mismatch" in x
+               for x in out3["validation"]["failures"])
+    # start node belonging to another road fails
+    bad_start = dict(item, start_node_index=1)
+    out4 = tool.enrich_reserved_targets(
+        root, {"targets": [bad_start]}, {"utah": [[0.0, 0.0]]},
+        {"utah": {"1"}}, schema=tool.SCHEMA_V2)
+    assert out4["status"] == "validation_failed"
+    assert any("belongs to road" in x
+               for x in out4["validation"]["failures"])
 
 
 def test_write_registry_refuses_overwrite_and_writes_sidecar(tool, tmp_path):

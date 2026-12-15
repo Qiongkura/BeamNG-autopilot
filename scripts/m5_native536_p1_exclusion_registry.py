@@ -24,12 +24,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = (ROOT / "logs" / "experiments" / "native536_p1"
                / "exclusion_registry.json")
-SCHEMA = "native536-p1-exclusion-registry-v1"
+SCHEMA_V1 = "native536-p1-exclusion-registry-v1"
+SCHEMA_V2 = "native536-p1-exclusion-registry-v2"
+SCHEMA = SCHEMA_V2
 MIN_DIST_M = 500.0
+ROAD_OVERLAP_DIST_M = 5.0
+ROAD_OVERLAP_FRACTION = 0.10
 EXPECTED_COUNTS = {
     "frozen_2558": 2558,
     "p_fold": 24,
@@ -67,6 +72,15 @@ MAP_TOKENS = (
     ("west_coast_usa", "west_coast_usa"),
     ("utah", "utah"),
     ("italy", "italy"),
+    ("hirochi_raceway", "hirochi_raceway"),
+    ("hirochi", "hirochi_raceway"),
+    ("jungle_rock_island", "jungle_rock_island"),
+    ("jungle", "jungle_rock_island"),
+    ("johnson_valley", "johnson_valley"),
+    ("johnson", "johnson_valley"),
+    ("small_island", "small_island"),
+    ("industrial", "industrial"),
+    ("glow_city", "glow_city"),
 )
 
 
@@ -622,41 +636,55 @@ def build_raw_consumed(root: Path) -> tuple[list[dict], list[dict]]:
     return build_collection(root, dirs, role="raw_consumed_sources")
 
 
-def _roadnet_points(root: Path, map_name: str) -> dict[str, list[list[float]]]:
-    candidates = [
+def _roadnet_snapshot(root: Path, map_name: str,
+                      roadnet_dir: Path | None = None) -> dict | None:
+    candidates: list[Path] = []
+    if roadnet_dir is not None:
+        candidates.append(Path(roadnet_dir) / "roadnet_{}.json".format(map_name))
+    candidates.extend([
         root / "logs/experiments/shadow_fix/roadnet_{}.json".format(map_name),
         root / "logs/experiments/native536_p1/roadnet_{}.json".format(map_name),
         root / "logs/experiments/native536_c2_truth/"
                "road_geometry_{}.json".format(map_name),
-    ]
-    groups: dict[str, list[list[float]]] = defaultdict(list)
+    ])
     for path in candidates:
-        if not path.is_file():
-            continue
-        blob = load_json(path)
-        if "nodes" in blob and "node_roads" in blob:
-            for xy, rid in zip(blob["nodes"], blob["node_roads"]):
-                pair = _finite_pair(xy)
+        if path.is_file():
+            blob = load_json(path)
+            if isinstance(blob, dict):
+                return blob
+    return None
+
+
+def _roadnet_points(root: Path, map_name: str,
+                    roadnet_dir: Path | None = None
+                    ) -> dict[str, list[list[float]]]:
+    blob = _roadnet_snapshot(root, map_name, roadnet_dir)
+    if not blob:
+        return {}
+    groups: dict[str, list[list[float]]] = defaultdict(list)
+    if "nodes" in blob and "node_roads" in blob:
+        for xy, rid in zip(blob["nodes"], blob["node_roads"]):
+            pair = _finite_pair(xy)
+            if pair:
+                key = rid_norm(rid)
+                if key:
+                    groups[key].append(pair)
+        return dict(groups)
+    roads = blob.get("roads") or {}
+    for rid, meta in roads.items():
+        for edge in (meta or {}).get("edges") or []:
+            for key in ("middle", "left", "right"):
+                pair = _finite_pair(edge.get(key))
                 if pair:
-                    key = rid_norm(rid)
-                    if key:
-                        groups[key].append(pair)
-            return dict(groups)
-        roads = blob.get("roads") or {}
-        for rid, meta in roads.items():
-            for edge in (meta or {}).get("edges") or []:
-                for key in ("middle", "left", "right"):
-                    pair = _finite_pair(edge.get(key))
-                    if pair:
-                        groups[rid_norm(rid)].append(pair)
-        if groups:
-            return dict(groups)
-    return {}
+                    groups[rid_norm(rid)].append(pair)
+    return dict(groups)
 
 
 def nearest_road_ids(root: Path, map_name: str,
-                     positions: list[list[float]]) -> list[str | None]:
-    groups = _roadnet_points(root, map_name)
+                     positions: list[list[float]],
+                     roadnet_dir: Path | None = None
+                     ) -> list[str | None]:
+    groups = _roadnet_points(root, map_name, roadnet_dir)
     if not groups or not positions:
         return [None] * len(positions)
     nodes, rids = [], []
@@ -715,20 +743,176 @@ def build_exclusion_index(sets: dict[str, dict]) -> tuple[dict[str, list[list[fl
     return pos, roads
 
 
+def find_overlapping_roads(points: list[list[float]],
+                           other_groups: dict[str, list[list[float]]],
+                           *, exclude_rid: str = "",
+                           dist_m: float = ROAD_OVERLAP_DIST_M,
+                           min_fraction: float = ROAD_OVERLAP_FRACTION
+                           ) -> list[dict]:
+    """Return other DecalRoads sharing >=min_fraction of target nodes <dist_m."""
+    arr = np.asarray(points, dtype=float).reshape(-1, 2)
+    if not len(arr):
+        return []
+    hits = []
+    for other_rid, other_points in sorted(other_groups.items()):
+        if other_rid == exclude_rid or not other_points:
+            continue
+        other = np.asarray(other_points, dtype=float).reshape(-1, 2)
+        if not len(other):
+            continue
+        dists, _ = cKDTree(other).query(arr, k=1)
+        fraction = float(np.mean(dists < dist_m))
+        if fraction >= min_fraction:
+            hits.append({
+                "road_id": other_rid,
+                "fraction_nodes_within_5m": round(fraction, 6),
+                "min_distance_m": round(float(np.min(dists)), 3),
+            })
+    hits.sort(key=lambda h: (-h["fraction_nodes_within_5m"], h["road_id"]))
+    return hits
+
+
+def _verify_evidence_file(root: Path, *,
+                          rel_path: str | None,
+                          expected_sha: str | None,
+                          label: str,
+                          required: bool) -> tuple[dict, list[str]]:
+    rel = str(rel_path or "").strip().replace("\\", "/")
+    sha = str(expected_sha or "").strip().lower()
+    failures = []
+    info = {
+        "path": rel or None,
+        "sha256": sha or None,
+        "sha256_actual": None,
+        "verified": False,
+    }
+    if not rel:
+        if required:
+            failures.append(f"missing {label} path")
+        if sha:
+            failures.append(f"{label}_sha256 supplied without path")
+        return info, failures
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        if required:
+            failures.append(f"missing/invalid {label}_sha256")
+    path = Path(rel)
+    full = (path if path.is_absolute() else root / path).resolve()
+    try:
+        full.relative_to(root.resolve())
+    except ValueError:
+        failures.append(f"{label} path outside root: {rel}")
+        return info, failures
+    if not full.is_file():
+        failures.append(f"{label} missing: {rel}")
+        return info, failures
+    actual = sha256_file(full)
+    info["sha256_actual"] = actual
+    if sha and re.fullmatch(r"[0-9a-f]{64}", sha):
+        if actual != sha:
+            failures.append(
+                f"{label} sha mismatch: {actual} != {sha}")
+            return info, failures
+        info["verified"] = True
+    return info, failures
+
+
+def _locked_start_pose(snapshot: dict | None, rid: str,
+                       start_node_index, start_direction
+                       ) -> tuple[dict, list[str]]:
+    failures = []
+    info = {
+        "start_node_index": None,
+        "start_direction": None,
+        "start_node_xy": None,
+        "start_z": None,
+        "start_heading": None,
+        "start_edge_neighbor_index": None,
+        "start_edge_kind": None,
+    }
+    try:
+        idx = int(start_node_index)
+    except (TypeError, ValueError):
+        return info, ["invalid start_node_index"]
+    try:
+        direction = int(start_direction)
+    except (TypeError, ValueError):
+        return info, ["invalid start_direction"]
+    if direction not in (1, -1):
+        return info, [f"start_direction must be +1/-1, got {direction}"]
+    info["start_node_index"] = idx
+    info["start_direction"] = direction
+    if not isinstance(snapshot, dict) or not snapshot.get("nodes") \
+            or not snapshot.get("node_roads"):
+        return info, ["no node-index roadnet snapshot for locked start pose"]
+    nodes = snapshot["nodes"]
+    node_roads = snapshot["node_roads"]
+    if idx < 0 or idx >= len(nodes) or idx >= len(node_roads):
+        failures.append(f"start_node_index {idx} out of range")
+        return info, failures
+    if rid_norm(node_roads[idx]) != rid:
+        failures.append(
+            f"start_node_index {idx} belongs to road "
+            f"{rid_norm(node_roads[idx])!r}, not {rid!r}")
+        return info, failures
+    matches = [i for i, r in enumerate(node_roads) if rid_norm(r) == rid]
+    nbr = idx + direction
+    kind = "adjacent"
+    if nbr not in matches:
+        cands = [i for i in matches if i != idx]
+        if not cands:
+            failures.append(f"road {rid} has no neighbour for start {idx}")
+            return info, failures
+        nbr = min(cands, key=lambda i: float(np.linalg.norm(
+            np.asarray(nodes[i], dtype=float)
+            - np.asarray(nodes[idx], dtype=float))))
+        kind = "nearest_fallback"
+    xy = _finite_pair(nodes[idx])
+    nbr_xy = _finite_pair(nodes[nbr])
+    if xy is None or nbr_xy is None:
+        failures.append(f"invalid start coordinates at node {idx}")
+        return info, failures
+    dx = nbr_xy[0] - xy[0]
+    dy = nbr_xy[1] - xy[1]
+    if math.hypot(dx, dy) <= 1e-9:
+        failures.append(f"degenerate start edge at node {idx}")
+        return info, failures
+    info.update({
+        "start_node_xy": xy,
+        "start_z": (round(float(snapshot["heights"][idx]), 3)
+                    if snapshot.get("heights") is not None
+                    and idx < len(snapshot["heights"]) else None),
+        "start_heading": round(float(math.atan2(dy, dx)), 6),
+        "start_edge_neighbor_index": int(nbr),
+        "start_edge_kind": kind,
+    })
+    return info, failures
+
+
 def enrich_reserved_targets(root: Path, spec: dict | None,
                             pos_index: dict[str, list[list[float]]],
-                            road_index: dict[str, set[str]]) -> dict:
+                            road_index: dict[str, set[str]], *,
+                            schema: str = SCHEMA_V1,
+                            roadnet_dir: Path | None = None) -> dict:
+    if schema not in (SCHEMA_V1, SCHEMA_V2):
+        raise RegistryError(f"unsupported registry schema: {schema}")
     if not spec:
         return {"status": "not_configured", "targets": [],
                 "validation": {"passed": False,
                                "reason": "no reserved target spec supplied"}}
     targets = []
+    start_failures: list[str] = []
+    evidence_failures: list[str] = []
     net_cache: dict[str, dict[str, list[list[float]]]] = {}
+    snap_cache: dict[str, dict | None] = {}
     for item in spec.get("targets") or []:
         map_name = map_key(item.get("map"))
         rid = rid_norm(item.get("road_id"))
+        tid = str(item.get("id") or f"{map_name}:{rid}")
         if map_name not in net_cache:
-            net_cache[map_name] = _roadnet_points(root, map_name)
+            snap_cache[map_name] = _roadnet_snapshot(root, map_name,
+                                                     roadnet_dir)
+            net_cache[map_name] = _roadnet_points(root, map_name,
+                                                  roadnet_dir)
         points = net_cache[map_name].get(rid)
         if not points:
             raise RegistryError(
@@ -753,8 +937,49 @@ def enrich_reserved_targets(root: Path, spec: dict | None,
         else:
             min_dist = None
         overlap = rid in road_index.get(map_name, set())
-        targets.append({
-            "id": str(item.get("id") or f"{map_name}:{rid}"),
+        overlaps = find_overlapping_roads(
+            points, net_cache[map_name], exclude_rid=rid)
+
+        has_start = (item.get("start_node_index") is not None
+                     or item.get("start_direction") is not None)
+        start_info = {
+            "start_node_index": None, "start_direction": None,
+            "start_node_xy": None, "start_z": None,
+            "start_heading": None, "start_edge_neighbor_index": None,
+            "start_edge_kind": None,
+        }
+        if schema == SCHEMA_V2 and (
+                item.get("start_node_index") is None
+                or item.get("start_direction") is None):
+            start_failures.append(
+                f"{tid}: missing locked start_node_index/start_direction")
+        elif has_start:
+            start_info, errs = _locked_start_pose(
+                snap_cache[map_name], rid, item.get("start_node_index"),
+                item.get("start_direction"))
+            for msg in errs:
+                start_failures.append(f"{tid}: {msg}")
+
+        evidence, ev_errs = _verify_evidence_file(
+            root, rel_path=item.get("prescreen_report"),
+            expected_sha=item.get("prescreen_sha256"),
+            label="prescreen_report",
+            required=(schema == SCHEMA_V2))
+        for msg in ev_errs:
+            evidence_failures.append(f"{tid}: {msg}")
+        preview, pv_errs = _verify_evidence_file(
+            root, rel_path=item.get("preview"),
+            expected_sha=item.get("preview_sha256"),
+            label="preview", required=False)
+        for msg in pv_errs:
+            evidence_failures.append(f"{tid}: {msg}")
+        prescreen_meta = item.get("prescreen")
+        if prescreen_meta is not None and not isinstance(prescreen_meta, dict):
+            evidence_failures.append(f"{tid}: prescreen metadata must be dict")
+            prescreen_meta = {}
+
+        record = {
+            "id": tid,
             "asset": str(item.get("asset") or ""),
             "stratum": str(item.get("stratum") or ""),
             "map": map_name,
@@ -767,12 +992,32 @@ def enrich_reserved_targets(root: Path, spec: dict | None,
             "min_distance_to_exclusions_m": (
                 round(min_dist, 3) if min_dist is not None else None),
             "road_id_overlap": overlap,
+            "overlapping_decalroads": overlaps,
             "notes": str(item.get("notes") or ""),
-        })
-    failures = []
+            "prescreen_report": evidence["path"],
+            "prescreen_sha256": evidence["sha256"],
+            "prescreen_evidence": evidence,
+            "preview": preview["path"],
+            "preview_sha256": preview["sha256"],
+            "preview_evidence": preview,
+            "prescreen": prescreen_meta or {},
+        }
+        record.update(start_info)
+        targets.append(record)
+    failures = list(start_failures) + list(evidence_failures)
     for t in targets:
+        if t["map"] == "gridmap_v2":
+            failures.append(f"{t['id']}: map gridmap_v2 is excluded")
         if t["road_id_overlap"]:
             failures.append(f"{t['id']}: road_id {t['road_id']} overlaps exclusion")
+        if t["overlapping_decalroads"]:
+            desc = ", ".join(
+                f"{o['road_id']} ({o['fraction_nodes_within_5m']:.2f})"
+                for o in t["overlapping_decalroads"])
+            failures.append(
+                f"{t['id']}: overlapping DecalRoad >= "
+                f"{ROAD_OVERLAP_FRACTION:.0%} nodes <{ROAD_OVERLAP_DIST_M:g}m: "
+                f"{desc}")
         if t["min_distance_to_exclusions_m"] is None:
             failures.append(f"{t['id']}: no same-map exclusion positions to check")
         elif t["min_distance_to_exclusions_m"] < MIN_DIST_M:
@@ -780,7 +1025,7 @@ def enrich_reserved_targets(root: Path, spec: dict | None,
                 f"{t['id']}: min_dist={t['min_distance_to_exclusions_m']} < {MIN_DIST_M}")
     for i, a in enumerate(targets):
         for b in targets[i + 1:]:
-            if a["road_id"] == b["road_id"]:
+            if a["map"] == b["map"] and a["road_id"] == b["road_id"]:
                 failures.append(f"duplicate reserved road_id {a['road_id']}: "
                                 f"{a['id']} vs {b['id']}")
             if a["map"] != b["map"]:
@@ -795,20 +1040,33 @@ def enrich_reserved_targets(root: Path, spec: dict | None,
                     f"{a['id']} vs {b['id']}: distance {d:.1f} < {MIN_DIST_M}")
     return {
         "status": "locked" if not failures else "validation_failed",
-        "policy": {"min_distance_m": MIN_DIST_M,
-                   "zero_road_id_overlap": True},
+        "policy": {
+            "min_distance_m": MIN_DIST_M,
+            "zero_road_id_overlap": True,
+            "road_overlap": {
+                "other_road_node_distance_m": ROAD_OVERLAP_DIST_M,
+                "reject_fraction_at_or_above": ROAD_OVERLAP_FRACTION,
+            },
+            "locked_start_pose_required": schema == SCHEMA_V2,
+            "prescreen_evidence_sha_required": schema == SCHEMA_V2,
+            "target_schema": schema,
+        },
         "targets": targets,
         "validation": {"passed": not failures, "failures": failures},
     }
 
-
 def build_registry(root: Path, *, script_path: Path,
-                   reserved_spec: dict | None = None) -> dict:
+                   reserved_spec: dict | None = None,
+                   schema: str = SCHEMA,
+                   roadnet_dir: Path | None = None) -> dict:
+    if schema not in (SCHEMA_V1, SCHEMA_V2):
+        raise RegistryError(f"unsupported registry schema: {schema}")
     cache = SceneCache(root)
     p_fold = build_p_fold(root)
     s51 = build_s51(root)
     s51_positions = [r.get("pos") for r in s51]
-    s51_roads = nearest_road_ids(root, "east_coast_usa", s51_positions)
+    s51_roads = nearest_road_ids(root, "east_coast_usa", s51_positions,
+                                 roadnet_dir)
     for rec, rid in zip(s51, s51_roads):
         if rid:
             rec["road_id"] = rid
@@ -858,8 +1116,9 @@ def build_registry(root: Path, *, script_path: Path,
             raise RegistryError(
                 f"{name}: frame_count {got} != expected {expected}")
     pos_index, road_index = build_exclusion_index(sets)
-    reserved = enrich_reserved_targets(root, reserved_spec, pos_index,
-                                       road_index)
+    reserved = enrich_reserved_targets(
+        root, reserved_spec, pos_index, road_index, schema=schema,
+        roadnet_dir=roadnet_dir)
     if reserved.get("status") == "validation_failed":
         raise RegistryError("reserved targets failed validation: "
                             + "; ".join(reserved["validation"]["failures"]))
@@ -892,7 +1151,7 @@ def build_registry(root: Path, *, script_path: Path,
                         "content/file hash are all unavailable"),
     }
     return {
-        "schema": SCHEMA,
+        "schema": schema,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "script": {
             "path": rel_posix(script_path, root),
@@ -901,6 +1160,10 @@ def build_registry(root: Path, *, script_path: Path,
         "policy": {
             "min_spatial_distance_m": MIN_DIST_M,
             "same_map_road_id_zero_overlap": True,
+            "road_overlap": {
+                "other_road_node_distance_m": ROAD_OVERLAP_DIST_M,
+                "reject_fraction_at_or_above": ROAD_OVERLAP_FRACTION,
+            },
             "content_hash": "sha256(contiguous uint8 colour/rgb/frame bytes)",
             "file_hash": "sha256(file bytes)",
             "pose_missing_policy": pose_missing_policy,
@@ -942,12 +1205,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", type=Path, default=ROOT)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     ap.add_argument("--reserved-spec", type=Path, default=None)
+    ap.add_argument("--schema-version", choices=("1", "2"), default="2")
+    ap.add_argument("--roadnet-dir", type=Path, default=None)
     args = ap.parse_args(argv)
     root = args.root.resolve()
     out = args.out if args.out.is_absolute() else root / args.out
     spec = load_json(args.reserved_spec) if args.reserved_spec else None
+    schema = SCHEMA_V1 if args.schema_version == "1" else SCHEMA_V2
+    roadnet_dir = (args.roadnet_dir.resolve()
+                   if args.roadnet_dir is not None else None)
     blob = build_registry(root, script_path=Path(__file__).resolve(),
-                          reserved_spec=spec)
+                          reserved_spec=spec, schema=schema,
+                          roadnet_dir=roadnet_dir)
     digest, sidecar = write_registry(out, blob)
     u = blob["union"]
     print(f"[p1-registry] wrote {out}")
