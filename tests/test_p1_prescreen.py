@@ -1,0 +1,223 @@
+"""Pure unit tests for the read-only P1 route prescreen."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+
+@pytest.fixture(scope="module")
+def tool():
+    name = "_p1_prescreen_test"
+    spec = importlib.util.spec_from_file_location(
+        name, ROOT / "scripts" / "m5_native536_p1_prescreen.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _linear_nodes(x0, n, step=10.0):
+    return [[x0 + step * i, 0.0] for i in range(n)]
+
+
+def test_exclusion_index_and_road_geometry_gates(tool):
+    registry = {"sets": {
+        "s": {"road_ids_by_map": {"utah": ["1"]},
+              "positions_by_map": {"utah": [[0.0, 0.0]]}},
+    }}
+    ex_roads, ex_pos = tool.exclusion_index(registry)
+    assert ex_roads["utah"] == {"1"}
+    assert ex_pos["utah"] == [[0.0, 0.0]]
+    nodes = _linear_nodes(1000.0, 11, step=100.0)
+    groups = {"2": list(range(11))}
+    trees = tool.build_overlap_trees(groups, nodes)
+    rec = tool.evaluate_road_geometry(
+        map_name="utah", rid="2", nodes=nodes, heights=[1.0] * 11,
+        indices=list(range(11)), trees=trees, ex_roads=set(),
+        ex_positions=ex_pos["utah"],
+        raw_meta={"drivability": "0.8", "material": "AsphaltRoad"})
+    assert rec["geometry_ok"] is True
+    assert rec["polyline_length_m"] == pytest.approx(1000.0)
+    assert rec["min_distance_to_exclusions_m"] > 500.0
+    assert rec["start"]["start_node_index"] == 5
+    assert rec["start"]["start_direction"] == 1
+    assert rec["start"]["start_heading"] == pytest.approx(0.0)
+
+    # overlapping DecalRoad >= 10% nodes within 5 m rejects
+    overlap_nodes = nodes + nodes[:2]
+    overlap_node_roads = ["2.0"] * 11 + ["3.0", "3.0"]
+    groups2 = tool.road_groups_from_node_roads(overlap_node_roads)
+    trees2 = tool.build_overlap_trees(groups2, overlap_nodes)
+    rec2 = tool.evaluate_road_geometry(
+        map_name="utah", rid="2", nodes=overlap_nodes,
+        heights=[1.0] * len(overlap_nodes),
+        indices=groups2["2"], trees=trees2, ex_roads=set(),
+        ex_positions=ex_pos["utah"],
+        raw_meta={"drivability": "0.8", "material": "AsphaltRoad"})
+    assert rec2["geometry_ok"] is False
+    assert "overlapping_decalroad" in rec2["failures"]
+    assert rec2["overlapping_decalroads"][0]["road_id"] == "3"
+
+    # excluded road id / near exclusion / non-paved material / low drivability
+    near_nodes = [[0.0, 0.0], [10.0, 10.0]]
+    near_groups = {"2": [0, 1]}
+    near_trees = tool.build_overlap_trees(near_groups, near_nodes)
+    rec3 = tool.evaluate_road_geometry(
+        map_name="utah", rid="2", nodes=near_nodes, heights=[0.0, 1.0],
+        indices=[0, 1], trees=near_trees, ex_roads={"2"},
+        ex_positions=ex_pos["utah"],
+        raw_meta={"drivability": "0.2", "material": "dirt_track"})
+    failures = set(rec3["failures"])
+    assert "road_id_overlap_exclusion" in failures
+    assert "length_below_500m" in failures
+    assert "min_dist_below_500m" in failures
+    assert "drivability_missing_or_below_gate" in failures
+    assert rec3["material_suspect_advisory"] is True
+
+    # a new map with zero exclusions passes vacuous geometry (except length)
+    trees9 = tool.build_overlap_trees({"9": list(range(11))}, nodes)
+    rec4 = tool.evaluate_road_geometry(
+        map_name="hirochi_raceway", rid="9", nodes=nodes,
+        heights=[1.0] * 11, indices=list(range(11)), trees=trees9,
+        ex_roads=set(), ex_positions=[],
+        raw_meta={"drivability": "0.8", "material": "Concrete"})
+    assert rec4["geometry_ok"] is True
+    assert rec4["no_same_map_exclusions"] is True
+    assert rec4["min_distance_to_exclusions_m"] is None
+
+
+def test_select_candidates_spatial_separation(tool):
+    recs = [
+        {"road_id": str(i), "geometry_ok": True,
+         "polyline_length_m": 1000 - i, "center": [i * 100.0, 0.0]}
+        for i in range(8)
+    ]
+    recs.append({"road_id": "bad", "geometry_ok": False,
+                 "polyline_length_m": 9999, "center": [9000.0, 0.0]})
+    chosen = tool.select_candidates(recs, max_candidates=3,
+                                    min_sep_m=150.0)
+    assert [r["road_id"] for r in chosen] == ["0", "2", "4"]
+
+
+def test_start_pose_and_material_checks(tool):
+    nodes = [[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]]
+    heights = [1.0, 2.0, 3.0]
+    start, errs = tool.choose_start_pose(nodes, heights, [0, 1, 2], 1)
+    assert errs == []
+    assert start["start_node_index"] == 1
+    assert start["start_direction"] == 1
+    assert start["start_heading"] == pytest.approx(0.0)
+    assert start["start_z"] == 2.0
+    arr_start, arr_errs = tool.start_pose_at(
+        np.asarray(nodes, dtype=float), np.asarray(heights, dtype=float),
+        [0, 1, 2], 1, 1)
+    assert arr_errs == []
+    assert arr_start["start_heading"] == pytest.approx(0.0)
+    back, errs2 = tool.choose_start_pose(nodes, heights, [0, 1, 2], -1)
+    assert errs2 == []
+    assert back["start_node_index"] == 2
+    assert back["start_heading"] == pytest.approx(float(np.pi))
+    bad, berr = tool.start_pose_at(nodes, heights, [0, 1, 2], 9, 1)
+    assert bad is None and "not on target road" in berr[0]
+    assert tool.material_is_suspect("GravelRoad") is True
+    assert tool.material_is_suspect("road_invisible") is True
+    assert tool.material_is_suspect("AsphaltRoad_variation_01") is False
+
+
+def test_drive_gate_and_probe_gates(tool):
+    ok = tool.evaluate_drive_gate(10.0, [8.0, 8.1])
+    assert ok["ok"] is True
+    assert tool.evaluate_drive_gate(9.9, [8.0, 8.1])["ok"] is False
+    assert tool.evaluate_drive_gate(10.0, [8.0, 7.9])["ok"] is False
+    metrics = {
+        "road_px": 60000, "line_px": 0, "bg_px": 156008,
+        "road_frac": 0.30, "road_luma_p10": 80.0,
+        "road_luma_p50": 120.0, "road_luma_p90": 160.0,
+        "road_near_black_frac": 0.0, "bg_luma_p10": 70.0,
+        "bg_luma_p50": 100.0, "bg_luma_p90": 140.0,
+        "line_luma_p10": None, "line_luma_p50": None,
+        "line_luma_p90": None,
+    }
+    road = {"geometry_ok": True}
+    drive = {"warmup_moved_m": 12.0, "displacements_m": [9.0, 9.0],
+             "driving_state_issues": []}
+    gates = tool.evaluate_probe_gates(road, metrics, "day", True,
+                                      drive_result=drive)
+    assert gates["ok"] is True
+    low = dict(metrics, road_frac=0.10)
+    assert any("annotation_road_frac" in r
+               for r in tool.evaluate_probe_gates(
+                   road, low, "day", True)["reasons"])
+    lowlight = dict(metrics, bg_luma_p50=50.0, bg_luma_p90=210.0,
+                    road_luma_p50=35.0)
+    gl = tool.evaluate_probe_gates(road, lowlight, "lowlight", True)
+    assert gl["ok"] is True
+    assert any("glare" in x for x in gl["advisory"])
+    gl2 = tool.evaluate_probe_gates(road, lowlight, "lowlight", False)
+    assert gl2["ok"] is False
+    eff = tool.evaluate_probe_gates(
+        road, metrics, "day", True,
+        headlight_effect={"ok": False})
+    assert eff["ok"] is False
+
+
+def test_cross_target_validation(tool):
+    a = {"id": "A", "map": "utah", "road_id": "1",
+         "points": [[0.0, 0.0], [10.0, 0.0]]}
+    b = {"id": "B", "map": "utah", "road_id": "2",
+         "points": [[1000.0, 0.0], [1010.0, 0.0]]}
+    assert tool.cross_target_failures([a, b]) == []
+    near = dict(b, points=[[100.0, 0.0], [110.0, 0.0]])
+    fails = tool.cross_target_failures([a, near])
+    assert any("distance" in f for f in fails)
+    dup = dict(b, road_id="1", points=[[500.0, 0.0], [510.0, 0.0]])
+    fails2 = tool.cross_target_failures([a, dup])
+    assert any("duplicate reserved road_id" in f for f in fails2)
+    other_map = dict(near, map="italy")
+    assert tool.cross_target_failures([a, other_map]) == []
+
+
+def test_validate_probe_spec_and_mosaic(tool, tmp_path):
+    good = {
+        "schema": tool.PROBE_SPEC_SCHEMA,
+        "probes": [{
+            "probe_id": "p1", "target_id": "T1", "asset": "A",
+            "stratum": "day", "map": "utah", "road_id": "road30193",
+            "tod": "12:00", "weather_preset": "sunny",
+            "headlights": 0, "quality_mode": "day",
+            "drive_check": True, "headlight_effect": False,
+            "selected": True,
+        }],
+    }
+    probes = tool.validate_probe_spec(good)
+    assert probes[0]["road_id"] == "30193"
+    assert probes[0]["selected"] is True
+    bad = json.loads(json.dumps(good))
+    bad["probes"].append(dict(good["probes"][0]))
+    with pytest.raises(tool.PrescreenError):
+        tool.validate_probe_spec(bad)
+    bad2 = json.loads(json.dumps(good))
+    bad2["probes"][0]["tod"] = "25:00"
+    with pytest.raises(tool.PrescreenError):
+        tool.validate_probe_spec(bad2)
+    from PIL import Image
+    img_paths = []
+    for i in range(2):
+        p = tmp_path / f"p{i}.png"
+        Image.new("RGB", (64, 48), (i * 80, 100, 150)).save(p)
+        img_paths.append(p)
+    sha = tool.make_mosaic([("tile one", img_paths[0]),
+                            ("tile two", img_paths[1])],
+                           tmp_path / "mosaic.png", cols=2)
+    assert len(sha) == 64
+    assert (tmp_path / "mosaic.png").is_file()
