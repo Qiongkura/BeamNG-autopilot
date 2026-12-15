@@ -661,6 +661,19 @@ def build_multi_audit(runs: list[tuple[Path, Path]], registry_path: Path,
     checks["all_runs_integrity_pass"] = all(
         bool(rec["audit"]["checks"].get("pilot_integrity_pass"))
         for rec in sub)
+    registry_blob = json.loads(Path(registry_path).read_text(encoding="utf-8"))
+    reserved_ids = {
+        str(t.get("id")) for t in
+        (registry_blob.get("reserved_targets") or {}).get("targets") or []
+        if t.get("id")
+    }
+    planned_blocking_targets = {
+        str(c.get("registry_target_id"))
+        for rec in sub for c in rec["audit"]["cells"]
+        if not (c.get("requested") or {}).get("non_blocking")
+    }
+    checks["all_reserved_targets_have_blocking_cell"] = bool(
+        reserved_ids and reserved_ids <= planned_blocking_targets)
     cells = []
     frames = []
     for rec in sub:

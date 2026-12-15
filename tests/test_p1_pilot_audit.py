@@ -504,6 +504,7 @@ def test_build_multi_audit_combines_runs(tool, tmp_path):
     assert audit["multi_run"] is True
     assert audit["checks"]["pilot_integrity_pass"] is True
     assert audit["checks"]["all_runs_integrity_pass"] is True
+    assert audit["checks"]["all_reserved_targets_have_blocking_cell"] is True
     assert audit["checks"]["driving_state_ok"] is True
     assert audit["checks"]["headlight_effect_ok"] is True
     assert audit["totals"]["frames_saved"] == 2
