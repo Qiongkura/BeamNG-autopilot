@@ -409,6 +409,11 @@ def main(argv: list[str] | None = None) -> int:
                 native._teleport_to(
                     conn, (start["x"], start["y"], start["z"]),
                     start["heading"], no_step=False)
+                # Re-apply brakes after teleport (teleport may clear controls)
+                # and settle on the slope before static headlight captures.
+                conn.control(throttle=0.0, steering=0.0, brake=1.0,
+                             parkingbrake=1.0)
+                conn.step(10)
                 if cell["quality_mode"] == "lowlight" and cell["headlights"] >= 1:
                     try:
                         time.sleep(0.3)
