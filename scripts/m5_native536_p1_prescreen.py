@@ -797,7 +797,10 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                 conn.vehicle.ai.set_mode("disabled")
             except Exception:                     # noqa: BLE001
                 pass
-        conn.control(throttle=0.0, steering=0.0, brake=1.0, parkingbrake=0.0)
+        # Hold the vehicle with both brake and parking brake while teleporting
+        # and capturing static headlight evidence, otherwise slope rollback
+        # can start the AI drive in reverse.
+        conn.control(throttle=0.0, steering=0.0, brake=1.0, parkingbrake=1.0)
         conn.vehicle.set_lights(headlights=0)
         native._teleport_to(
             conn, (start["start_node_xy"][0], start["start_node_xy"][1],
@@ -958,7 +961,7 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                 with conn.io_lock:
                     conn.vehicle.ai.set_mode("disabled")
                 conn.control(throttle=0.0, steering=0.0, brake=1.0,
-                             parkingbrake=0.0)
+                             parkingbrake=1.0)
         except Exception:                         # noqa: BLE001
             pass
     except Exception as exc:                      # noqa: BLE001
