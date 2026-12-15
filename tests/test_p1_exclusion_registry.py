@@ -277,6 +277,28 @@ def test_reserved_target_v2_locked_start_and_prescreen_evidence(tool,
     assert out4["status"] == "validation_failed"
     assert any("belongs to road" in x
                for x in out4["validation"]["failures"])
+    # a map absent from all exclusion sets passes with an explicit vacuous flag
+    hirochi_path = root / "logs/experiments/native536_p1/roadnet_hirochi_raceway.json"
+    hirochi_path.write_text(json.dumps({
+        "nodes": [[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]],
+        "heights": [1.0, 1.0, 1.0],
+        "node_roads": ["7.0", "7.0", "7.0"],
+    }), encoding="utf-8")
+    new_item = dict(item, map="hirochi_raceway", road_id="7",
+                    start_node_index=1, start_direction=1)
+    out5 = tool.enrich_reserved_targets(
+        root, {"targets": [new_item]}, {"utah": [[0.0, 0.0]]},
+        {"utah": {"1"}}, schema=tool.SCHEMA_V2)
+    assert out5["status"] == "locked", out5["validation"]
+    assert out5["targets"][0]["no_same_map_exclusions"] is True
+    assert out5["targets"][0]["min_distance_to_exclusions_m"] is None
+    # partial exclusion metadata (map has IDs but no positions) still fails
+    out6 = tool.enrich_reserved_targets(
+        root, {"targets": [new_item]}, {}, {"hirochi_raceway": {"9"}},
+        schema=tool.SCHEMA_V2)
+    assert out6["status"] == "validation_failed"
+    assert any("no same-map exclusion positions" in x
+               for x in out6["validation"]["failures"])
 
 
 def test_write_registry_refuses_overwrite_and_writes_sidecar(tool, tmp_path):

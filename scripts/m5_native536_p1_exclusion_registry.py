@@ -936,6 +936,8 @@ def enrich_reserved_targets(root: Path, spec: dict | None,
             min_dist = math.sqrt(float(d2.min()))
         else:
             min_dist = None
+        same_map_exclusion_metadata = bool(
+            map_name in road_index or map_name in pos_index)
         overlap = rid in road_index.get(map_name, set())
         overlaps = find_overlapping_roads(
             points, net_cache[map_name], exclude_rid=rid)
@@ -991,6 +993,7 @@ def enrich_reserved_targets(root: Path, spec: dict | None,
             "node_count": len(points),
             "min_distance_to_exclusions_m": (
                 round(min_dist, 3) if min_dist is not None else None),
+            "no_same_map_exclusions": not same_map_exclusion_metadata,
             "road_id_overlap": overlap,
             "overlapping_decalroads": overlaps,
             "notes": str(item.get("notes") or ""),
@@ -1019,7 +1022,10 @@ def enrich_reserved_targets(root: Path, spec: dict | None,
                 f"{ROAD_OVERLAP_FRACTION:.0%} nodes <{ROAD_OVERLAP_DIST_M:g}m: "
                 f"{desc}")
         if t["min_distance_to_exclusions_m"] is None:
-            failures.append(f"{t['id']}: no same-map exclusion positions to check")
+            if not t["no_same_map_exclusions"]:
+                failures.append(
+                    f"{t['id']}: map has exclusion road IDs but no "
+                    f"same-map exclusion positions to check")
         elif t["min_distance_to_exclusions_m"] < MIN_DIST_M:
             failures.append(
                 f"{t['id']}: min_dist={t['min_distance_to_exclusions_m']} < {MIN_DIST_M}")
@@ -1049,6 +1055,7 @@ def enrich_reserved_targets(root: Path, spec: dict | None,
             },
             "locked_start_pose_required": schema == SCHEMA_V2,
             "prescreen_evidence_sha_required": schema == SCHEMA_V2,
+            "new_map_zero_exclusions_vacuous": True,
             "target_schema": schema,
         },
         "targets": targets,
