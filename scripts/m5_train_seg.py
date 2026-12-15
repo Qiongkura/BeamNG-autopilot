@@ -2673,6 +2673,7 @@ def main() -> None:
                 "white_line_aug": args.white_line_aug,
                 # 斑驳树影增强的开关必须落盘，否则事后分不清哪个检查点开过它
                 "aug_dappled_shadow": bool(args.aug_dappled_shadow),
+                "aug_lowlight": bool(args.aug_lowlight),
                 "line_tversky_alpha": args.line_tversky_alpha,
                 "line_tversky_beta": args.line_tversky_beta,
                 "line_morph": args.line_morph,

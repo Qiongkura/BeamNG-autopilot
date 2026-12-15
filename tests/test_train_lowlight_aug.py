@@ -202,3 +202,37 @@ def test_augment_lowlight_on_changes_colour_not_label():
     b = _augment(frame, np.random.default_rng(3), lowlight=True)
     assert np.array_equal(a[1], b[1]), "标签被低光增强改动了"
     assert not np.array_equal(a[0], b[0]), "低光增强没有改变颜色"
+
+
+def test_lowlight_switch_is_recorded_in_both_checkpoints(tmp_path) -> None:
+    """Round-3 provenance: checkpoint_last and best must show the flag."""
+    import os
+    import subprocess
+    import sys
+    import torch
+    d = tmp_path / "runs" / "front_main"
+    d.mkdir(parents=True, exist_ok=True)
+    for i in range(4):
+        colour = np.full((16, 20, 3), 40 + i * 5, np.uint8)
+        label = np.zeros((16, 20), np.uint8)
+        label[4:12, :] = 1
+        np.savez(d / f"frame_{i:05d}.npz", colour=colour, label=label)
+    env = dict(os.environ)
+    env["BEAMNG_LOGS_DIR"] = str(tmp_path / "logs")
+    common = [sys.executable, str(ROOT / "scripts" / "m5_train_seg.py"),
+              "--runs", str(d), "--split", "tail", "--val-frac", "0.5",
+              "--epochs", "1", "--batch", "2", "--device", "cpu",
+              "--ignore-line-class", "--line-tversky-weight", "0",
+              "--line-cldice-weight", "0"]
+    for name, extra, expected in (("out_off", [], False),
+                                  ("out_on", ["--aug-lowlight"], True)):
+        out = tmp_path / name
+        r = subprocess.run(
+            common + ["--out", str(out), "--metrics-run", name] + extra,
+            capture_output=True, text=True, env=env, timeout=900)
+        assert r.returncode == 0, r.stdout[-800:] + r.stderr[-400:]
+        for ckpt in ("checkpoint_last.pt", "best.pt"):
+            blob = torch.load(out / ckpt, map_location="cpu",
+                              weights_only=True)
+            assert blob["train_args"]["aug_lowlight"] is expected, (
+                name, ckpt)
