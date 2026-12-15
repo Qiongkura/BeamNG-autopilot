@@ -374,6 +374,19 @@ def main(argv: list[str] | None = None) -> int:
                     raise PilotError(
                         f"cell map {cell['map']!r} != session map {map_name!r}")
                 target = targets[cell["registry_target_id"]]
+                # Always stop AI and clear the lane flag before changing
+                # environment / teleporting for this cell.
+                with conn.io_lock:
+                    try:
+                        conn.vehicle.ai.set_mode("disabled")
+                    except Exception:             # noqa: BLE001
+                        pass
+                    try:
+                        lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
+                        if callable(lane):
+                            lane(False)
+                    except Exception:             # noqa: BLE001
+                        pass
                 env = apply_environment(conn, cell["tod"],
                                         cell["weather_preset"])
                 cell_rec["environment"] = env
@@ -421,6 +434,11 @@ def main(argv: list[str] | None = None) -> int:
                             conn, cam, palette)
                         conn.vehicle.set_lights(
                             headlights=int(cell["headlights"]))
+                        # set_lights sends a control packet that clears the
+                        # brake inputs; re-assert both brakes so the car
+                        # cannot roll on a slope during the static captures.
+                        conn.control(throttle=0.0, steering=0.0, brake=1.0,
+                                     parkingbrake=1.0)
                         time.sleep(0.5)
                         on_sample, on_metrics = _capture_metrics(
                             conn, cam, palette)
@@ -453,10 +471,41 @@ def main(argv: list[str] | None = None) -> int:
                     except Exception as exc:      # noqa: BLE001
                         cell_rec["lights_error"] = (
                             f"{type(exc).__name__}: {exc}")
+                    try:
+                        conn.control(throttle=0.0, steering=0.0, brake=1.0,
+                                     parkingbrake=1.0)
+                    except Exception:             # noqa: BLE001
+                        pass
                 time.sleep(0.3)
                 lights_initial = read_electrics(conn, elec)
                 cell_rec["lights_readback"] = lights_initial
-                # explicit parking-brake release before AI start
+                # Configure the AI while the brakes still hold, then release
+                # the brakes immediately before warmup so the vehicle cannot
+                # roll backward on a slope during the AI setup round trip.
+                ai_error = None
+                try:
+                    with conn.io_lock:
+                        # Keep drive_in_lane OFF before entering span mode.
+                        # The AI builds edgeDict on the first span update
+                        # frame; enabling lane mode on maps without directed
+                        # legal-lane data yields an empty edgeDict and the AI
+                        # disables itself ("No available target"), leaving
+                        # gear N.  With lane mode off, edgeDict is
+                        # bidirectional and spanMap follows the forward road
+                        # graph from the vehicle heading (penalizing the node
+                        # behind it).
+                        lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
+                        if callable(lane):
+                            lane(False)
+                        conn.vehicle.ai.set_speed(args.speed, mode="limit")
+                        conn.vehicle.ai.set_mode("span")
+                        cell_rec["drive_in_lane"] = False
+                except Exception as exc:          # noqa: BLE001
+                    ai_error = f"{type(exc).__name__}: {exc}"
+                    cell_rec["ai_error"] = ai_error
+                if ai_error is not None:
+                    cell_rec["status"] = "ai_setup_failed"
+                    continue
                 pb_error = None
                 try:
                     conn.control(throttle=0.0, steering=0.0, brake=0.0,
@@ -465,19 +514,7 @@ def main(argv: list[str] | None = None) -> int:
                     pb_error = f"{type(exc).__name__}: {exc}"
                 cell_rec["parkingbrake_release"] = {
                     "sent": pb_error is None, "error": pb_error}
-                ai_error = None
-                try:
-                    with conn.io_lock:
-                        conn.vehicle.ai.set_mode("span")
-                        conn.vehicle.ai.set_speed(args.speed, mode="limit")
-                        lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
-                        if callable(lane):
-                            lane(True)
-                        cell_rec["drive_in_lane"] = callable(lane)
-                except Exception as exc:          # noqa: BLE001
-                    ai_error = f"{type(exc).__name__}: {exc}"
-                    cell_rec["ai_error"] = ai_error
-                if ai_error is not None or pb_error is not None:
+                if pb_error is not None:
                     cell_rec["status"] = "ai_setup_failed"
                     continue
                 st_before = conn.get_state()
@@ -588,6 +625,12 @@ def main(argv: list[str] | None = None) -> int:
                 with conn.io_lock:
                     try:
                         conn.vehicle.ai.set_mode("disabled")
+                    except Exception:             # noqa: BLE001
+                        pass
+                    try:
+                        lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
+                        if callable(lane):
+                            lane(False)
                     except Exception:             # noqa: BLE001
                         pass
                 if elec is not None:
