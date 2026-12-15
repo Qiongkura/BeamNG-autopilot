@@ -221,3 +221,51 @@ def test_validate_probe_spec_and_mosaic(tool, tmp_path):
                            tmp_path / "mosaic.png", cols=2)
     assert len(sha) == 64
     assert (tmp_path / "mosaic.png").is_file()
+
+
+def test_merge_probe_reports_recomputes_cross_target(tool, tmp_path):
+    specs = [{
+        "probe_id": "p1", "target_id": "T1", "asset": "A",
+        "stratum": "s1", "map": "utah", "road_id": "1", "tod": "12:00",
+        "weather_preset": "sunny", "headlights": 0, "quality_mode": "day",
+        "drive_check": True, "headlight_effect": False, "selected": True,
+    }, {
+        "probe_id": "p2", "target_id": "T2", "asset": "A",
+        "stratum": "s2", "map": "italy", "road_id": "2", "tod": "12:00",
+        "weather_preset": "sunny", "headlights": 0, "quality_mode": "day",
+        "drive_check": True, "headlight_effect": False, "selected": True,
+    }]
+    spec_path = tmp_path / "spec.json"
+    spec_path.write_text(json.dumps({
+        "schema": tool.PROBE_SPEC_SCHEMA, "probes": specs}), encoding="utf-8")
+    reports = []
+    for i, (mkey, rid, tid) in enumerate(
+            [("utah", "1", "T1"), ("italy", "2", "T2")]):
+        snap = tmp_path / f"snap_{mkey}.json"
+        snap.write_text(json.dumps({
+            "nodes": [[i * 1000.0, 0.0], [i * 1000.0 + 10.0, 0.0]],
+            "node_roads": [rid, rid],
+        }), encoding="utf-8")
+        rp = tmp_path / f"report_{mkey}.json"
+        rp.write_text(json.dumps({
+            "schema": tool.SCHEMA, "mode": "probe_spec",
+            "registry": {"path": "r.json", "sha256": "abc"},
+            "maps": [{
+                "map": mkey, "status": "completed",
+                "roadnet_snapshot": {"path": str(snap)},
+                "probes": [{
+                    "probe_id": f"p{i + 1}", "target_id": tid,
+                    "asset": "A", "stratum": f"s{i + 1}",
+                    "map": mkey, "road_id": rid,
+                    "preview": {"path": "x.png", "sha256": "deadbeef"},
+                }],
+            }],
+        }), encoding="utf-8")
+        reports.append(rp)
+    out = tmp_path / "merged"
+    report = tool.merge_probe_reports(reports, spec_path, out)
+    assert [m["map"] for m in report["maps"]] == ["utah", "italy"]
+    assert report["cross_target_validation"]["passed"] is True
+    assert len(report["merged_from"]) == 2
+    assert [t["id"] for t in report["targets"]] == ["T1", "T2"]
+    assert (out / "probes_report.json").is_file()

@@ -727,6 +727,13 @@ def map_session(map_name: str, args):
                             conn.vehicle.ai.set_mode("disabled")
                         except Exception:             # noqa: BLE001
                             pass
+                        try:
+                            lane = getattr(conn.vehicle.ai, "drive_in_lane",
+                                           None)
+                            if callable(lane):
+                                lane(False)
+                        except Exception:             # noqa: BLE001
+                            pass
                     if ctx.get("elec") is not None:
                         try:
                             conn.vehicle.detach_sensor(
@@ -781,22 +788,25 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
             road, {}, probe["quality_mode"], False)
         return rec
     try:
-        env_key = (probe["tod"], probe["weather_preset"])
-        if env_key not in env_cache:
-            env_cache[env_key] = v1.apply_environment(
-                conn, probe["tod"], probe["weather_preset"])
-        env = env_cache[env_key]
+        with conn.io_lock:
+            try:
+                conn.vehicle.ai.set_mode("disabled")
+            except Exception:                     # noqa: BLE001
+                pass
+            try:
+                lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
+                if callable(lane):
+                    lane(False)
+            except Exception:                     # noqa: BLE001
+                pass
+        env = v1.apply_environment(conn, probe["tod"], probe["weather_preset"])
+        env_cache[(probe["tod"], probe["weather_preset"])] = env
         rec["environment"] = env
         if not env.get("valid"):
             rec["status"] = "env_invalid"
             rec["gates"] = evaluate_probe_gates(
                 road, {}, probe["quality_mode"], False)
             return rec
-        with conn.io_lock:
-            try:
-                conn.vehicle.ai.set_mode("disabled")
-            except Exception:                     # noqa: BLE001
-                pass
         # Hold the vehicle with both brake and parking brake while teleporting
         # and capturing static headlight evidence, otherwise slope rollback
         # can start the AI drive in reverse.
@@ -830,6 +840,10 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                     "sha256": _save_preview(off_colour, off_path),
                 }
             conn.vehicle.set_lights(headlights=hl)
+            # set_lights sends a control packet that clears brake inputs;
+            # re-assert both brakes so the car cannot roll while waiting.
+            conn.control(throttle=0.0, steering=0.0, brake=1.0,
+                         parkingbrake=1.0)
             time.sleep(0.5)
             on_colour, _onl, on_metrics, on_extra = _capture(ctx)
             static_colour = on_colour
@@ -839,6 +853,8 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
             rec["headlight_effect"] = effect
         else:
             conn.vehicle.set_lights(headlights=hl)
+            conn.control(throttle=0.0, steering=0.0, brake=1.0,
+                         parkingbrake=1.0)
             time.sleep(0.3)
         time.sleep(0.2)
         rec["lights_initial"] = v1.read_electrics(conn, ctx["elec"])
@@ -848,6 +864,30 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
         extra = None
         capture_after = None
         if probe.get("drive_check", True):
+            # Configure the AI while the brakes still hold, then release the
+            # brakes immediately before warmup so the car cannot roll on the
+            # slope during the AI setup round trip.
+            setup_error = None
+            drive_in_lane = False
+            try:
+                with conn.io_lock:
+                    # Keep drive_in_lane OFF before entering span mode.
+                    # The AI builds edgeDict on the first span update frame;
+                    # enabling lane mode on maps without directed legal-lane
+                    # data yields an empty edgeDict and the AI disables
+                    # itself ("No available target"), leaving gear N.
+                    # With lane mode off, edgeDict is bidirectional and
+                    # spanMap follows the forward road graph from the
+                    # vehicle heading (penalizing the node behind it).
+                    lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
+                    if callable(lane):
+                        lane(False)
+                    conn.vehicle.ai.set_speed(args.speed, mode="limit")
+                    conn.vehicle.ai.set_mode("span")
+                    drive_in_lane = False
+            except Exception as exc:              # noqa: BLE001
+                setup_error = f"{type(exc).__name__}: {exc}"
+            rec["drive_in_lane"] = drive_in_lane
             pb_error = None
             try:
                 conn.control(throttle=0.0, steering=0.0, brake=0.0,
@@ -856,19 +896,6 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                 pb_error = f"{type(exc).__name__}: {exc}"
             rec["parkingbrake_release"] = {
                 "sent": pb_error is None, "error": pb_error}
-            setup_error = None
-            drive_in_lane = False
-            try:
-                with conn.io_lock:
-                    conn.vehicle.ai.set_mode("span")
-                    conn.vehicle.ai.set_speed(args.speed, mode="limit")
-                    lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
-                    if callable(lane):
-                        lane(True)
-                    drive_in_lane = callable(lane)
-            except Exception as exc:              # noqa: BLE001
-                setup_error = f"{type(exc).__name__}: {exc}"
-            rec["drive_in_lane"] = drive_in_lane
             if setup_error is not None or pb_error is not None:
                 drive_result = {
                     "ok": False, "setup_error": setup_error or pb_error,
@@ -964,6 +991,9 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
             if getattr(conn, "vehicle", None) is not None:
                 with conn.io_lock:
                     conn.vehicle.ai.set_mode("disabled")
+                    lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
+                    if callable(lane):
+                        lane(False)
                 conn.control(throttle=0.0, steering=0.0, brake=1.0,
                              parkingbrake=1.0)
         except Exception:                         # noqa: BLE001
@@ -1456,6 +1486,109 @@ def finalize_selection(args) -> dict:
     return report
 
 
+def merge_probe_reports(report_paths: list[Path], probe_spec_path: Path,
+                        out_dir: Path) -> dict:
+    """Merge per-map probe-spec reports into one verified report.
+
+    Each report is produced by a fresh game session (one map per process),
+    which avoids stale-handshake hangs when walking several maps.  The
+    merged report preserves every per-map entry byte-for-byte (including
+    preview paths) and recomputes cross-target validation from the saved
+    roadnet snapshots.
+    """
+    report_paths = [Path(p).resolve() for p in report_paths]
+    probe_spec_path = Path(probe_spec_path).resolve()
+    out_dir = Path(out_dir).resolve()
+    if out_dir.exists() and any(out_dir.iterdir()):
+        raise SystemExit(f"[prescreen] refusing to overwrite non-empty: {out_dir}")
+    spec = json.loads(probe_spec_path.read_text(encoding="utf-8"))
+    probes_in = validate_probe_spec(spec)
+    reports = []
+    for rp in report_paths:
+        blob = json.loads(rp.read_text(encoding="utf-8"))
+        if blob.get("schema") != SCHEMA or blob.get("mode") != "probe_spec":
+            raise PrescreenError(f"not a probe-spec report: {rp}")
+        reports.append(blob)
+    reg_ref = (reports[0].get("registry") or {}).get("sha256")
+    maps_out = []
+    seen_maps = set()
+    target_points: dict[str, dict] = {}
+    target_meta: dict[str, dict] = {}
+    for rp, report in zip(report_paths, reports):
+        if (report.get("registry") or {}).get("sha256") != reg_ref:
+            raise PrescreenError("per-map reports used different registries")
+        for entry in report.get("maps") or []:
+            mkey = map_key(entry.get("map"))
+            if mkey in seen_maps:
+                raise PrescreenError(f"duplicate map in merge: {mkey}")
+            if entry.get("status") != "completed":
+                raise PrescreenError(
+                    f"map {mkey} did not complete: {entry.get('status')}")
+            seen_maps.add(mkey)
+            maps_out.append(entry)
+            snap = entry.get("roadnet_snapshot") or {}
+            snap_rel = snap.get("path")
+            if not snap_rel:
+                raise PrescreenError(f"{mkey}: roadnet snapshot missing")
+            snap_path = Path(snap_rel)
+            if not snap_path.is_absolute():
+                snap_path = ROOT / snap_path
+            blob = json.loads(snap_path.read_text(encoding="utf-8"))
+            groups = road_groups_from_node_roads(blob.get("node_roads") or [])
+            nodes = np.asarray(blob.get("nodes") or [], dtype=float)
+            for probe in entry.get("probes") or []:
+                tid = probe.get("target_id") or probe.get("probe_id")
+                rid = rid_norm(probe.get("road_id"))
+                target_meta.setdefault(tid, {
+                    "id": tid, "asset": probe.get("asset", ""),
+                    "stratum": probe.get("stratum", ""),
+                    "map": mkey, "road_id": rid,
+                })
+                if tid not in target_points:
+                    indices = groups.get(rid) or []
+                    pts = (nodes[np.asarray(indices, dtype=int)]
+                           if len(indices) and len(nodes) else [])
+                    target_points[tid] = {
+                        "id": tid, "map": mkey, "road_id": rid,
+                        "points": pts.tolist() if len(pts) else [],
+                    }
+    # Every spec probe target must appear and be represented by a snapshot.
+    spec_targets = sorted({p.get("target_id") or p["probe_id"]
+                           for p in probes_in})
+    if sorted(target_meta) != spec_targets:
+        raise PrescreenError(
+            f"merged targets {sorted(target_meta)} != spec {spec_targets}")
+    failures = cross_target_failures(list(target_points.values()))
+    cross = {
+        "passed": not failures,
+        "failures": failures,
+        "min_distance_m": MIN_EXCLUSION_DIST_M,
+        "targets": sorted(target_meta),
+    }
+    out_dir.mkdir(parents=True, exist_ok=False)
+    report = {
+        "schema": SCHEMA,
+        "mode": "probe_spec",
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "script": {"path": rel_posix(Path(__file__)),
+                   "sha256": v1.sha256_file(Path(__file__))},
+        "registry": reports[0].get("registry"),
+        "probe_spec": {"path": rel_posix(probe_spec_path),
+                       "sha256": v1.sha256_file(probe_spec_path)},
+        "note": _random_map_note(),
+        "merged_from": [
+            {"path": rel_posix(rp), "sha256": v1.sha256_file(rp)}
+            for rp in report_paths],
+        "maps": maps_out,
+        "targets": [target_meta[k] for k in sorted(target_meta)],
+        "cross_target_validation": cross,
+    }
+    write_json(out_dir / "probes_report.json", report)
+    print(f"[prescreen] merged {len(report_paths)} reports -> "
+          f"{out_dir / 'probes_report.json'}", flush=True)
+    return report
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--registry", type=Path,
@@ -1463,6 +1596,7 @@ def main(argv: list[str] | None = None) -> int:
                                 "exclusion_registry.json")
     ap.add_argument("--out-dir", type=Path, default=None)
     ap.add_argument("--probe-spec", type=Path, default=None)
+    ap.add_argument("--merge-reports", nargs="+", type=Path, default=None)
     ap.add_argument("--maps", nargs="+", default=list(DEFAULT_MAPS))
     ap.add_argument("--max-candidates-per-map", type=int, default=10)
     ap.add_argument("--min-center-separation-m", type=float, default=150.0)
@@ -1494,6 +1628,12 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.out_dir is None:
             ap.error("--out-dir is required for live prescreen modes")
+        if args.merge_reports:
+            if args.probe_spec is None:
+                ap.error("--merge-reports requires --probe-spec")
+            merge_probe_reports(args.merge_reports, args.probe_spec,
+                                args.out_dir)
+            return 0
         if args.probe_spec is not None:
             if args.visual_review or args.reserved_spec_out or args.final_out:
                 ap.error("finalize args cannot be combined with live mode")
