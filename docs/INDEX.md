@@ -3,7 +3,7 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **570** 篇：交接 5 / 其它 140 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 173 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 171；预注册↔结果已配对 **240** 篇；**51** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **570** 篇：交接 5 / 其它 140 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 173 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 171；预注册↔结果已配对 **240** 篇；**50** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
@@ -13,7 +13,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 7 |
 | 2026-12-15 | 预注册 | [T16_NATIVE536_C2_TRUTH_AUDIT_PREREG_20261215.md](T16_NATIVE536_C2_TRUTH_AUDIT_PREREG_20261215.md) | 原生 536×403 C2 独立真值审计预注册（2026-12-15） | ↔ T16_NATIVE536_C2_TRUTH_AUDIT_RESULT_20261215 | 2 |
-| 2026-12-15 | 结果 | [T16_NATIVE536_C2_TRUTH_AUDIT_RESULT_20261215.md](T16_NATIVE536_C2_TRUTH_AUDIT_RESULT_20261215.md) | 原生 536×403 C2 独立真值审计结果（2026-12-15） | ↔ T16_NATIVE536_C2_TRUTH_AUDIT_PREREG_20261215 | 0 |
+| 2026-12-15 | 结果 | [T16_NATIVE536_C2_TRUTH_AUDIT_RESULT_20261215.md](T16_NATIVE536_C2_TRUTH_AUDIT_RESULT_20261215.md) | 原生 536×403 C2 独立真值审计结果（2026-12-15） | ↔ T16_NATIVE536_C2_TRUTH_AUDIT_PREREG_20261215 | 1 |
 | 2026-12-15 | 其它 | [T16_NATIVE536_C2_TRUTH_REFERENCE_PROPOSAL_20261215.md](T16_NATIVE536_C2_TRUTH_REFERENCE_PROPOSAL_20261215.md) | T16 原生 536×403 C2 口径修订提案：用独立真值路面边界替代“相对部署纯沥青”参考（2026-12-15） |  | 2 |
 | 2026-12-15 | 其它 | [T16_NATIVE536_P1_HOLDOUT_PROPOSAL_20261215.md](T16_NATIVE536_P1_HOLDOUT_PROPOSAL_20261215.md) | T16 原生 536×403 P1 独立道路留出集与低光/土肩负例扩池提案（2026-12-15） |  | 2 |
 | 2026-12-15 | 预注册 | [T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215.md](T16_NATIVE536_ROUND3_LOWLIGHT_PREREG_20261215.md) | 原生 536×403 Round-3 单种子低光探索预注册（2026-12-15） | ↔ T16_NATIVE536_ROUND3_LOWLIGHT_RESULT_20261215 | 3 |
@@ -797,7 +797,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 2 |
 
-## 无正文入口（51）
+## 无正文入口（50）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -813,7 +813,6 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
-| 2026-12-15 | 结果 | [T16_NATIVE536_C2_TRUTH_AUDIT_RESULT_20261215.md](T16_NATIVE536_C2_TRUTH_AUDIT_RESULT_20261215.md) | 原生 536×403 C2 独立真值审计结果（2026-12-15） |
 | 2026-12-15 | 结果 | [T16_NATIVE536_ROUND3_LOWLIGHT_RESULT_20261215.md](T16_NATIVE536_ROUND3_LOWLIGHT_RESULT_20261215.md) | 原生 536×403 Round-3 单种子低光探索结果（2026-12-15） |
 | 2026-12-01 | 其它 | [T16_PROCESS_LEAK_FIX_20261201.md](T16_PROCESS_LEAK_FIX_20261201.md) | m5_fsd_drive 收尾残留 9 个进程：根因与修复 |
 | 2026-12-01 | 审计 | [T16_STAGE34_STEER_AUDIT_20261201.md](T16_STAGE34_STEER_AUDIT_20261201.md) | 阶段 34 遗留项 A 复核：横向控制「请求恒定 −0.42」不成立 |
