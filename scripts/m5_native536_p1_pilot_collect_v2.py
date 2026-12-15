@@ -184,7 +184,7 @@ def driving_state_issues(lights: dict | None, warmup_moved_m: float | None,
     gear = lights.get("gear")
     if gear is not None:
         g = str(gear).strip().upper()
-        if g in ("", "N", "P"):
+        if g in ("", "N", "P", "R"):
             issues.append(f"gear_not_in_drive:{g or 'empty'}")
     return issues
 
@@ -392,6 +392,20 @@ def main(argv: list[str] | None = None) -> int:
                     lights_sent = False
                     cell_rec["lights_error"] = f"{type(exc).__name__}: {exc}"
                 cell_rec["lights_sent"] = lights_sent
+                # Hold the car on both brakes while teleporting and capturing
+                # stationary headlight evidence; release explicitly only
+                # right before the AI drive.
+                try:
+                    conn.control(throttle=0.0, steering=0.0, brake=1.0,
+                                 parkingbrake=1.0)
+                    cell_rec["stationary_brake"] = {"sent": True, "error": None}
+                except Exception as exc:          # noqa: BLE001
+                    cell_rec["stationary_brake"] = {
+                        "sent": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                    cell_rec["status"] = "brake_setup_failed"
+                    continue
                 native._teleport_to(
                     conn, (start["x"], start["y"], start["z"]),
                     start["heading"], no_step=False)

@@ -126,6 +126,8 @@ def test_driving_state_issues_fail_closed(tool):
     issues = tool.driving_state_issues(stalled, 10.0, 1)
     assert "parkingbrake_still_on" in issues
     assert any(i.startswith("gear_not_in_drive") for i in issues)
+    assert "gear_not_in_drive:R" in tool.driving_state_issues(
+        dict(good, gear="R"), 10.0, 1)
 
 
 def test_evaluate_headlight_effect_delta_gate(tool):
