@@ -169,6 +169,11 @@ def test_drive_gate_and_probe_gates(tool):
         road, metrics, "day", True,
         headlight_effect={"ok": False})
     assert eff["ok"] is False
+    off_route = dict(drive, route_road_id_ok=False)
+    gr = tool.evaluate_probe_gates(
+        road, metrics, "day", True, drive_result=off_route)
+    assert gr["ok"] is False
+    assert "drive:route_road_id_mismatch" in gr["reasons"]
 
 
 def test_cross_target_validation(tool):

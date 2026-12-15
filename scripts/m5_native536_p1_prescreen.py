@@ -409,6 +409,8 @@ def evaluate_probe_gates(road: dict, metrics: dict, quality_mode: str,
             drive_result.get("displacements_m"))
         if not drive_gate["ok"]:
             reasons.extend(f"drive:{r}" for r in drive_gate["reasons"])
+        if drive_result.get("route_road_id_ok") is False:
+            reasons.append("drive:route_road_id_mismatch")
         for issue in drive_result.get("driving_state_issues") or []:
             reasons.append(f"driving_state:{issue}")
     effect_ok = None
@@ -906,10 +908,25 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                 colour, _lab, metrics, extra = _capture(ctx)
                 capture_after = "static_after_setup_error"
             else:
+                route_checks = []
+
+                def _record_road(stage, pos_xyz):
+                    live = rid_norm(native._road_id_at(
+                        ctx["roadnet"], pos_xyz[:2]))
+                    route_checks.append({
+                        "stage": stage,
+                        "road_id_live": live,
+                        "ok": live == rid_norm(probe["road_id"]),
+                    })
+                    return live == rid_norm(probe["road_id"])
+
                 st0 = conn.get_state()
+                route_ok = _record_road("start", st0.pos)
                 warm_sh, warm_moved = native._warmup(
                     conn, args.warmup_s, False)
                 st1 = conn.get_state()
+                route_ok = (
+                    _record_road("after_warmup", st1.pos) and route_ok)
                 lights_driving = v1.read_electrics(conn, ctx["elec"])
                 rec["lights_driving"] = lights_driving
                 issues = v2.driving_state_issues(
@@ -927,13 +944,21 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                     conn.step(int(args.step_ticks))
                     st2 = conn.get_state()
                     xy = np.asarray(st2.pos[:2], dtype=float)
+                    route_ok = (
+                        _record_road(f"step_{attempts}", st2.pos)
+                        and route_ok)
                     d = float(np.hypot(*(xy - last_xy)))
                     if d >= MIN_STEP_DISP_M:
                         disps.append(round(d, 2))
                         last_xy = xy
+                st_final = conn.get_state()
+                route_ok = (
+                    _record_road("final", st_final.pos) and route_ok)
                 gate = evaluate_drive_gate(warm_moved, disps)
                 drive_result = {
-                    "ok": bool(gate["ok"] and not issues),
+                    "ok": bool(gate["ok"] and not issues and route_ok),
+                    "route_road_id_ok": bool(route_ok),
+                    "route_road_checks": route_checks,
                     "warmup_s": round(float(warm_sh), 3),
                     "warmup_moved_m": round(float(warm_moved), 2),
                     "displacements_m": disps,
@@ -948,7 +973,7 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                     "pos_start": [round(float(v), 2) for v in st0.pos],
                     "pos_after_warmup": [round(float(v), 2) for v in st1.pos],
                     "pos_final": [round(float(v), 2)
-                                  for v in conn.get_state().pos],
+                                  for v in st_final.pos],
                 }
         else:
             conn.control(throttle=0.0, steering=0.0, brake=0.0,
