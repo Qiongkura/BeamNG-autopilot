@@ -151,6 +151,19 @@ def _overlay(colour: np.ndarray, label: np.ndarray) -> np.ndarray:
     return np.clip(arr, 0, 255).astype(np.uint8)
 
 
+HIST_PLOT_LEFT = 10
+HIST_PLOT_RIGHT_PAD = 10
+HIST_PLOT_TOP = 34
+HIST_PLOT_BOTTOM_PAD = 24
+
+
+def _hist_x(value: float, width: int) -> float:
+    """Map luma 0..255 to the shared histogram plot x coordinate."""
+    left = float(HIST_PLOT_LEFT)
+    right = float(width - HIST_PLOT_RIGHT_PAD)
+    return left + (float(value) / 255.0) * (right - left)
+
+
 def _hist_image(colour: np.ndarray, label: np.ndarray, collector,
                 width: int = 300, height: int = 225):
     from PIL import Image, ImageDraw
@@ -159,7 +172,10 @@ def _hist_image(colour: np.ndarray, label: np.ndarray, collector,
     luma = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
     img = Image.new("RGB", (width, height), (250, 250, 250))
     draw = ImageDraw.Draw(img)
-    hist_top, hist_bottom = 20, height - 20
+    hist_top = HIST_PLOT_TOP
+    hist_bottom = height - HIST_PLOT_BOTTOM_PAD
+    x_left = HIST_PLOT_LEFT
+    x_right = width - HIST_PLOT_RIGHT_PAD
     bins = 64
     series = []
     for name, mask, color in (
@@ -168,39 +184,54 @@ def _hist_image(colour: np.ndarray, label: np.ndarray, collector,
             ("line", label == 2, (220, 40, 40))):
         vals = luma[mask]
         if vals.size:
-            hist, _edges = np.histogram(np.clip(vals, 0, 255), bins=bins,
-                                        range=(0, 255))
-            series.append((name, hist.astype(float), color, vals.size))
-    max_frac = 0.0
-    normed = []
-    for name, hist, color, count in series:
-        frac = hist / max(1.0, float(count))
-        normed.append((name, frac, color, count))
-        max_frac = max(max_frac, float(frac.max()))
-    max_frac = max(max_frac, 1e-9)
-    for ci in range(len(normed)):
-        name, frac, color, count = normed[ci]
-        x0 = 2 + ci * (width - 4) // max(1, len(normed))
-        x1 = 2 + (ci + 1) * (width - 4) // max(1, len(normed))
-        for b in range(bins):
-            bx0 = x0 + b * (x1 - x0) / bins
-            bx1 = x0 + (b + 1) * (x1 - x0) / bins
-            value = frac[b] / max_frac
-            y0 = hist_bottom - value * (hist_bottom - hist_top)
-            draw.rectangle([bx0, y0, max(bx0, bx1 - 0.5), hist_bottom],
-                           fill=color)
-    # threshold reference line at luma 20 and 120 (scaled to width)
-    for value, color in ((20, (0, 0, 0)), (120, (150, 150, 255))):
-        x = 2 + value / 255.0 * (width - 4)
-        draw.line([x, hist_top, x, hist_bottom], fill=color)
+            hist, edges = np.histogram(np.clip(vals, 0, 255), bins=bins,
+                                       range=(0, 255))
+            frac = hist.astype(float) / max(1.0, float(vals.size))
+            centers = 0.5 * (edges[:-1] + edges[1:])
+            series.append((name, centers, frac, color))
+    max_frac = max([float(s[2].max()) for s in series] + [1e-9])
+    # plot frame and shared 0..255 axis
+    draw.rectangle([x_left, hist_top, x_right, hist_bottom],
+                   outline=(190, 190, 190))
+    for name, centers, frac, color in series:
+        pts = []
+        prev_y = float(hist_bottom)
+        for c, f in zip(centers, frac):
+            x = _hist_x(c, width)
+            y = hist_bottom - float(f) / max_frac * (hist_bottom - hist_top)
+            pts.append((x, y))
+            # thin step-like fill under the curve for readability
+            draw.line([(x, hist_bottom), (x, y)], fill=color, width=1)
+            if prev_y >= y:
+                pass
+            prev_y = y
+        if len(pts) >= 2:
+            draw.line(pts, fill=color, width=2)
+    # reference lines must use the same shared x mapping as the curves
+    for value, color in ((20, (0, 0, 0)), (120, (120, 120, 255))):
+        x = int(round(_hist_x(value, width)))
+        draw.line([(x, hist_top), (x, hist_bottom)], fill=color, width=1)
     road50 = metrics.get("road_luma_p50")
     bg50 = metrics.get("bg_luma_p50")
     line50 = metrics.get("line_luma_p50")
     text = (f"road p50={road50} bg p50={bg50} line p50={line50}\n"
             f"road_px={metrics.get('road_px')} line_px={metrics.get('line_px')}")
-    draw.text((4, 3), text, fill=(0, 0, 0))
-    draw.text((4, height - 14), "luma 0..255 (black=20, blue=120)",
-              fill=(60, 60, 60))
+    draw.text((4, 2), text, fill=(0, 0, 0))
+    legend = (("road", (0, 140, 80)), ("bg", (110, 110, 110)),
+              ("line", (220, 40, 40)))
+    lx = 4
+    for name, color in legend:
+        draw.line([(lx, 29), (lx + 10, 29)], fill=color, width=2)
+        draw.text((lx + 13, 23), name, fill=(0, 0, 0))
+        lx += 48
+    draw.text((x_left, hist_bottom + 4), "0", fill=(60, 60, 60))
+    draw.text((int(round(_hist_x(20, width))) - 5, hist_bottom + 4), "20",
+              fill=(0, 0, 0))
+    draw.text((int(round(_hist_x(120, width))) - 7, hist_bottom + 4), "120",
+              fill=(0, 0, 190))
+    draw.text((x_right - 18, hist_bottom + 4), "255", fill=(60, 60, 60))
+    draw.text((x_left, hist_bottom + 14),
+              "shared luma 0..255 (black=20, blue=120)", fill=(60, 60, 60))
     return img
 
 

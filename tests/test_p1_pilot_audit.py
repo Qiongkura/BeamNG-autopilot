@@ -229,3 +229,34 @@ def test_build_audit_end_to_end_flags_incomplete_blocking_cell(tool,
     audit2 = tool.build_audit(pilot, reg_path, plan_path, tmp_path / "a2")
     assert audit2["checks"]["truth_recompute_ok"] is False
     assert audit2["checks"]["pilot_integrity_pass"] is False
+
+
+def test_hist_image_uses_shared_luma_axis(tool, tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "_p1_collect_hist_test",
+        ROOT / "scripts" / "m5_native536_p1_pilot_collect.py")
+    collector = importlib.util.module_from_spec(spec)
+    sys.modules["_p1_collect_hist_test"] = collector
+    spec.loader.exec_module(collector)
+    colour = np.full((60, 80, 3), 60, dtype=np.uint8)
+    label = np.zeros((60, 80), dtype=np.uint8)
+    label[20:, :] = 1
+    img = tool._hist_image(colour, label, collector, width=300, height=225)
+    assert img.size == (300, 225)
+    px = img.load()
+    x20 = int(round(tool._hist_x(20, 300)))
+    x120 = int(round(tool._hist_x(120, 300)))
+    assert x20 < x120
+    y_mid = tool.HIST_PLOT_TOP + 5
+    assert px[x20, y_mid] == (0, 0, 0)
+    assert px[x120, y_mid] == (120, 120, 255)
+    # reference lines live inside the shared plot area, not per-class panes
+    assert tool.HIST_PLOT_LEFT < x20 < x120 < 300 - tool.HIST_PLOT_RIGHT_PAD
+    # rendered background curve must be distinguishable from blank canvas
+    changed = sum(1 for y in range(tool.HIST_PLOT_TOP,
+                                   225 - tool.HIST_PLOT_BOTTOM_PAD)
+                  for x in range(tool.HIST_PLOT_LEFT,
+                                 300 - tool.HIST_PLOT_RIGHT_PAD)
+                  if px[x, y] != (250, 250, 250))
+    assert changed > 20
