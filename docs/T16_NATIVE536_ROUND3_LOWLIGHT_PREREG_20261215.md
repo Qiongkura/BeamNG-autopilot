@@ -104,7 +104,7 @@ runner 训练后自动运行只读诊断并写 `summary.json` / `summary.md` /
 
 - 固定 seed=2026；
 - 其余训练参数与 Round-2 控制臂一致：
-  - `--arch strip --width 1.0`；init `logs/m5_seg/ssl_strip_W_43.4`；
+  - `--arch strip --width 1.0`；init `logs/m5_seg/ssl_strip_W_43.pt`；
   - `--epochs 40 --batch 8 --lr 0.001 --line-weight 2.0`；
   - `--aug-dappled-shadow --aug-scale 0.15`；
   - `--white-line-aug 0.0`（显式传入）；
