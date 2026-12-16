@@ -174,6 +174,17 @@ def test_drive_gate_and_probe_gates(tool):
         road, metrics, "day", True, drive_result=off_route)
     assert gr["ok"] is False
     assert "drive:route_road_id_mismatch" in gr["reasons"]
+    lane_bad = [{
+        "road_frac": 0.35, "line_px_left": 1000, "line_px_lower": 2000,
+        "line_left_x_median": 0.30, "line_lower_x_median": 0.55,
+        "center_straddle_frac": 0.8, "line_lower_x_hist10": [0.0] * 10,
+    }]
+    gl = tool.evaluate_probe_gates(
+        road, metrics, "day", True, drive_result=drive,
+        lane_samples=lane_bad, drive_in_lane=True)
+    assert gl["ok"] is False
+    assert any("lane:sample_0:centerline_straddle" in r
+               for r in gl["reasons"])
 
 
 def test_cross_target_validation(tool):
@@ -200,6 +211,7 @@ def test_validate_probe_spec_and_mosaic(tool, tmp_path):
             "stratum": "day", "map": "utah", "road_id": "road30193",
             "tod": "12:00", "weather_preset": "sunny",
             "headlights": 0, "quality_mode": "day",
+            "drive_in_lane": True,
             "drive_check": True, "headlight_effect": False,
             "selected": True,
         }],
@@ -215,6 +227,11 @@ def test_validate_probe_spec_and_mosaic(tool, tmp_path):
     bad2["probes"][0]["tod"] = "25:00"
     with pytest.raises(tool.PrescreenError):
         tool.validate_probe_spec(bad2)
+    bad3 = json.loads(json.dumps(good))
+    bad3["probes"][0].pop("drive_in_lane")
+    with pytest.raises(tool.PrescreenError):
+        tool.validate_probe_spec(bad3)
+    assert probes[0]["drive_in_lane"] is True
     from PIL import Image
     img_paths = []
     for i in range(2):
@@ -233,11 +250,13 @@ def test_merge_probe_reports_recomputes_cross_target(tool, tmp_path):
         "probe_id": "p1", "target_id": "T1", "asset": "A",
         "stratum": "s1", "map": "utah", "road_id": "1", "tod": "12:00",
         "weather_preset": "sunny", "headlights": 0, "quality_mode": "day",
+        "drive_in_lane": True,
         "drive_check": True, "headlight_effect": False, "selected": True,
     }, {
         "probe_id": "p2", "target_id": "T2", "asset": "A",
         "stratum": "s2", "map": "italy", "road_id": "2", "tod": "12:00",
         "weather_preset": "sunny", "headlights": 0, "quality_mode": "day",
+        "drive_in_lane": False,
         "drive_check": True, "headlight_effect": False, "selected": True,
     }]
     spec_path = tmp_path / "spec.json"

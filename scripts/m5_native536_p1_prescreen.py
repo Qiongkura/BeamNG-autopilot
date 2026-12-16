@@ -386,15 +386,16 @@ def evaluate_drive_gate(warmup_moved_m, displacements_m) -> dict:
 def evaluate_probe_gates(road: dict, metrics: dict, quality_mode: str,
                          headlights_verified: bool, *,
                          drive_result: dict | None = None,
-                         headlight_effect: dict | None = None
-                         ) -> dict:
+                         headlight_effect: dict | None = None,
+                         lane_samples: list[dict] | None = None,
+                         drive_in_lane: bool | None = None) -> dict:
     reasons = []
     if not road.get("geometry_ok"):
         reasons.append("geometry_gate_failed")
     road_frac = _float_or_none(metrics.get("road_frac"))
     if road_frac is None or road_frac < MIN_ROAD_FRAC:
         reasons.append(f"annotation_road_frac_below_{MIN_ROAD_FRAC:g}")
-    quality = v1.evaluate_truth_quality(
+    quality = v2.evaluate_truth_quality(
         metrics, quality_mode, bool(headlights_verified))
     if not quality.get("ok"):
         reasons.extend(f"truth_quality:{r}" for r in quality.get("reasons") or [])
@@ -413,6 +414,12 @@ def evaluate_probe_gates(road: dict, metrics: dict, quality_mode: str,
             reasons.append("drive:route_road_id_mismatch")
         for issue in drive_result.get("driving_state_issues") or []:
             reasons.append(f"driving_state:{issue}")
+    lane_gate = None
+    if lane_samples is not None:
+        lane_gate = v2.evaluate_lane_pose_sequence(
+            lane_samples, bool(drive_in_lane))
+        if not lane_gate["ok"]:
+            reasons.extend(f"lane:{r}" for r in lane_gate["reasons"])
     effect_ok = None
     if headlight_effect is not None:
         effect_ok = bool(headlight_effect.get("ok"))
@@ -431,6 +438,7 @@ def evaluate_probe_gates(road: dict, metrics: dict, quality_mode: str,
             road_frac is not None and road_frac >= MIN_ROAD_FRAC),
         "truth_quality": quality,
         "drive_gate": drive_gate,
+        "lane_gate": lane_gate,
         "headlight_effect_ok": effect_ok,
     }
 
@@ -497,6 +505,9 @@ def validate_probe_spec(spec: dict) -> list[dict]:
         qmode = str(raw.get("quality_mode") or "day")
         if qmode not in QUALITY_MODES:
             raise PrescreenError(f"{pid}: invalid quality_mode {qmode!r}")
+        if not isinstance(raw.get("drive_in_lane"), bool):
+            raise PrescreenError(
+                f"{pid}: explicit boolean drive_in_lane is required")
         item = dict(raw)
         item.update({
             "probe_id": pid,
@@ -509,6 +520,7 @@ def validate_probe_spec(spec: dict) -> list[dict]:
             "weather_preset": weather,
             "headlights": headlights,
             "quality_mode": qmode,
+            "drive_in_lane": bool(raw["drive_in_lane"]),
             "drive_check": bool(raw.get("drive_check", True)),
             "headlight_effect": bool(raw.get("headlight_effect", False)),
             "save_preview": bool(raw.get("save_preview", True)),
@@ -571,7 +583,7 @@ def _capture(ctx):
         width=W, height=H, palette=ctx["palette"])
     colour = np.asarray(sample["colour"], dtype=np.uint8)
     label = np.asarray(sample["label"], dtype=np.uint8)
-    metrics = v1.brightness_metrics(colour, label)
+    metrics = v2.brightness_metrics(colour, label)
     extra = visual_extra_metrics(colour, label)
     return colour, label, metrics, extra
 
@@ -779,6 +791,7 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
             "weather_preset": probe["weather_preset"],
             "headlights": int(probe["headlights"]),
             "quality_mode": probe["quality_mode"],
+            "drive_in_lane": bool(probe["drive_in_lane"]),
             "drive_check": bool(probe.get("drive_check", True)),
             "headlight_effect": bool(probe.get("headlight_effect", False)),
         },
@@ -865,28 +878,26 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
         metrics = None
         extra = None
         capture_after = None
+        desired_lane = bool(probe["drive_in_lane"])
+        rec["drive_in_lane"] = desired_lane
+        lane_samples = None
         if probe.get("drive_check", True):
             # Configure the AI while the brakes still hold, then release the
             # brakes immediately before warmup so the car cannot roll on the
             # slope during the AI setup round trip.
             setup_error = None
-            drive_in_lane = False
+            drive_in_lane = desired_lane
             try:
                 with conn.io_lock:
-                    # Keep drive_in_lane OFF before entering span mode.
-                    # The AI builds edgeDict on the first span update frame;
-                    # enabling lane mode on maps without directed legal-lane
-                    # data yields an empty edgeDict and the AI disables
-                    # itself ("No available target"), leaving gear N.
-                    # With lane mode off, edgeDict is bidirectional and
-                    # spanMap follows the forward road graph from the
-                    # vehicle heading (penalizing the node behind it).
                     lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
-                    if callable(lane):
-                        lane(False)
+                    if not callable(lane):
+                        raise RuntimeError(
+                            "vehicle AI has no drive_in_lane control")
+                    # Set per-cell lane mode before entering span mode so the
+                    # AI builds the legal-lane edge graph for marked roads.
+                    lane(desired_lane)
                     conn.vehicle.ai.set_speed(args.speed, mode="limit")
                     conn.vehicle.ai.set_mode("span")
-                    drive_in_lane = False
             except Exception as exc:              # noqa: BLE001
                 setup_error = f"{type(exc).__name__}: {exc}"
             rec["drive_in_lane"] = drive_in_lane
@@ -935,11 +946,14 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                 rec["driving_state_issues"] = issues
                 colour, _lab, metrics, extra = _capture(ctx)
                 capture_after = "after_warmup"
+                lane_samples = [dict(
+                    metrics, stage="after_warmup", displacement_m=0.0)]
                 last_xy = np.asarray(st1.pos[:2], dtype=float)
                 disps = []
                 attempts = 0
+                target_samples = max(MIN_STEP_COUNT, int(args.drive_samples))
                 while attempts < int(args.max_step_attempts) \
-                        and len(disps) < MIN_STEP_COUNT:
+                        and len(disps) < target_samples:
                     attempts += 1
                     conn.step(int(args.step_ticks))
                     st2 = conn.get_state()
@@ -951,6 +965,10 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
                     if d >= MIN_STEP_DISP_M:
                         disps.append(round(d, 2))
                         last_xy = xy
+                        _s_colour, _s_label, s_metrics, _s_extra = _capture(ctx)
+                        lane_samples.append(dict(
+                            s_metrics, stage=f"step_{len(disps)}",
+                            displacement_m=round(d, 2)))
                 st_final = conn.get_state()
                 route_ok = (
                     _record_road("final", st_final.pos) and route_ok)
@@ -1002,7 +1020,17 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
             road, metrics, probe["quality_mode"], hl_ok,
             drive_result=drive_result if probe.get("drive_check", True)
             else None,
-            headlight_effect=effect)
+            headlight_effect=effect,
+            lane_samples=lane_samples,
+            drive_in_lane=desired_lane)
+        lane_gate = rec["gates"].get("lane_gate")
+        if lane_gate is not None and lane_samples:
+            rec["drive_lane_samples"] = [
+                dict(sample.get("stage"),
+                     displacement_m=sample.get("displacement_m"),
+                     **gate_sample)
+                for sample, gate_sample in zip(
+                    lane_samples, lane_gate.get("samples") or [])]
         rec["drive_result"] = drive_result
         rec["status"] = "probed"
         if probe.get("save_preview"):
@@ -1152,6 +1180,7 @@ def run_discovery(args) -> dict:
                         "asset": "", "stratum": "discovery",
                         "tod": "12:00", "weather_preset": "sunny",
                         "headlights": 0, "quality_mode": "day",
+                        "drive_in_lane": False,
                         "drive_check": True, "headlight_effect": False,
                         "save_preview": True, "probe_index": ci,
                     }
@@ -1481,12 +1510,16 @@ def finalize_selection(args) -> dict:
                 "headlights": (rec.get("requested") or {}).get("headlights"),
                 "quality_mode": (rec.get("requested") or {}).get(
                     "quality_mode"),
+                "drive_in_lane": (rec.get("requested") or {}).get(
+                    "drive_in_lane"),
                 "start_heading": start.get("start_heading"),
                 "road_frac": metrics.get("road_frac"),
                 "road_luma_p50": metrics.get("road_luma_p50"),
                 "bg_luma_p50": metrics.get("bg_luma_p50"),
                 "bg_luma_p90": metrics.get("bg_luma_p90"),
                 "line_px": metrics.get("line_px"),
+                "center_straddle_frac": metrics.get("center_straddle_frac"),
+                "drive_lane_samples": rec.get("drive_lane_samples"),
                 "drive_result": rec.get("drive_result"),
                 "headlight_effect": rec.get("headlight_effect"),
                 "gates": rec.get("gates"),
@@ -1497,9 +1530,9 @@ def finalize_selection(args) -> dict:
     spec_blob = {
         "schema": "native536-p1-reserved-targets-v2",
         "locked_before_pilot": True,
-        "note": ("Pilot-2 replacement targets selected by read-only multi-map "
-                 "prescreen; all five hard gates and visual review are "
-                 "pinned in prescreen_report SHA."),
+        "note": ("P1 pilot replacement targets selected by read-only multi-map "
+                 "prescreen; all five hard gates, lane-pose samples and visual "
+                 "review are pinned in prescreen_report SHA."),
         "targets": spec_targets,
     }
     spec_path = args.reserved_spec_out.resolve()
@@ -1633,12 +1666,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--speed", type=float, default=8.0)
     ap.add_argument("--step-ticks", type=int, default=10)
     ap.add_argument("--max-step-attempts", type=int, default=30)
+    ap.add_argument("--drive-samples", type=int, default=4,
+                    help="minimum per-step lane-pose samples after warmup "
+                         "(>=2; default 4)")
     ap.add_argument("--report-name", default=None)
     ap.add_argument("--finalize-verify", type=Path, default=None)
     ap.add_argument("--visual-review", type=Path, default=None)
     ap.add_argument("--reserved-spec-out", type=Path, default=None)
     ap.add_argument("--final-out", type=Path, default=None)
     args = ap.parse_args(argv)
+    if args.drive_samples < MIN_STEP_COUNT:
+        ap.error(f"--drive-samples must be >= {MIN_STEP_COUNT}")
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:                             # noqa: BLE001
