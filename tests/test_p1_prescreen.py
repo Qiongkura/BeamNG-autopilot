@@ -293,3 +293,18 @@ def test_merge_probe_reports_recomputes_cross_target(tool, tmp_path):
     assert len(report["merged_from"]) == 2
     assert [t["id"] for t in report["targets"]] == ["T1", "T2"]
     assert (out / "probes_report.json").is_file()
+
+
+def test_compact_lane_samples_preserves_stage_and_gate_fields(tool):
+    samples = [{"stage": "after_warmup", "displacement_m": 0.0},
+               {"stage": "step_1", "displacement_m": 8.5}]
+    gate = {"samples": [
+        {"ok": True, "center_straddle_frac": 0.0},
+        {"ok": False, "center_straddle_frac": 0.8},
+    ]}
+    out = tool.compact_lane_samples(samples, gate)
+    assert [r["stage"] for r in out] == ["after_warmup", "step_1"]
+    assert out[1]["displacement_m"] == 8.5
+    assert out[1]["ok"] is False
+    assert out[1]["center_straddle_frac"] == 0.8
+    assert tool.compact_lane_samples(samples, None) == []

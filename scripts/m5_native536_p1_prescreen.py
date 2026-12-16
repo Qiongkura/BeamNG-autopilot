@@ -365,6 +365,19 @@ def visual_extra_metrics(colour, label) -> dict:
     }
 
 
+def compact_lane_samples(lane_samples: list[dict],
+                         lane_gate: dict | None) -> list[dict]:
+    """Merge per-sample stage metadata with evaluated lane-pose gates."""
+    if not lane_gate or not lane_samples:
+        return []
+    return [
+        dict(stage=sample.get("stage"),
+             displacement_m=sample.get("displacement_m"),
+             **gate_sample)
+        for sample, gate_sample in zip(
+            lane_samples, lane_gate.get("samples") or [])]
+
+
 def evaluate_drive_gate(warmup_moved_m, displacements_m) -> dict:
     moved = _float_or_none(warmup_moved_m)
     disps = [float(d) for d in (displacements_m or [])
@@ -1025,12 +1038,8 @@ def _probe_map_group(ctx, road: dict, probe: dict, out_dir: Path,
             drive_in_lane=desired_lane)
         lane_gate = rec["gates"].get("lane_gate")
         if lane_gate is not None and lane_samples:
-            rec["drive_lane_samples"] = [
-                dict(sample.get("stage"),
-                     displacement_m=sample.get("displacement_m"),
-                     **gate_sample)
-                for sample, gate_sample in zip(
-                    lane_samples, lane_gate.get("samples") or [])]
+            rec["drive_lane_samples"] = compact_lane_samples(
+                lane_samples, lane_gate)
         rec["drive_result"] = drive_result
         rec["status"] = "probed"
         if probe.get("save_preview"):
