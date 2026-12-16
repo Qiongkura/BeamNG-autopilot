@@ -34,10 +34,10 @@ class AuditError(RuntimeError):
 
 
 def _load_collector():
-    path = ROOT / "scripts" / "m5_native536_p1_pilot_collect.py"
-    spec = importlib.util.spec_from_file_location("_p1_pilot_collect_a", path)
+    path = ROOT / "scripts" / "m5_native536_p1_pilot_collect_v2.py"
+    spec = importlib.util.spec_from_file_location("_p1_pilot_collect_v2_a", path)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["_p1_pilot_collect_a"] = mod
+    sys.modules["_p1_pilot_collect_v2_a"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -379,6 +379,8 @@ def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
         "route_road_id_ok": True,
         "isolation_ok": True,
         "truth_recompute_ok": True,
+        "centerline_straddle_ok": True,
+        "drive_in_lane_ok": True,
         "blocking_cells_complete": True,
         "blocking_cells_eligible_complete": True,
     }
@@ -398,6 +400,20 @@ def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
     meta_cells = {c["cell"]: c for c in meta.get("cells") or []}
     if set(plan_by) != set(meta_cells):
         checks["plan_cells_match"] = False
+    def _headlight_contract(plan_cell: dict, mrec: dict) -> dict:
+        hl_req = int(plan_cell.get("headlights") or 0)
+        readback = mrec.get("lights_readback_driving")
+        recomputed = bool(collector.headlights_verified(readback, hl_req))
+        meta_val = mrec.get("headlights_verified")
+        contract_ok = (
+            isinstance(meta_val, bool) and bool(meta_val) == recomputed)
+        return {
+            "requested": hl_req,
+            "meta": meta_val,
+            "recomputed": recomputed,
+            "contract_ok": bool(contract_ok),
+        }
+
     frames_out = []
     frame_by_cell: dict[str, list] = defaultdict(list)
     for frame_rec in meta.get("frames") or []:
@@ -406,6 +422,11 @@ def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
         if not cid or not rel:
             checks["truth_recompute_ok"] = False
             continue
+        pcell = plan_by.get(cid) or {}
+        mrec = meta_cells.get(cid) or {}
+        hl_contract = _headlight_contract(pcell, mrec)
+        if not hl_contract["contract_ok"]:
+            checks["headlights_verified_ok"] = False
         fpath = pilot_dir / rel
         if not fpath.is_file():
             checks["truth_recompute_ok"] = False
@@ -414,30 +435,41 @@ def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
         colour = insp.pop("colour")
         label = insp.pop("label")
         metrics = collector.brightness_metrics(colour, label)
-        pid = (plan_by.get(cid) or {}).get("registry_target_id")
+        pid = pcell.get("registry_target_id")
         target = next((t for t in (registry.get("reserved_targets") or {}).get(
             "targets") or [] if t.get("id") == pid), {})
         cell_lookup = dict(frame_rec)
         cell_lookup["map"] = target.get("map") or meta.get("map")
-        cell_lookup["road_id"] = (meta_cells.get(cid) or {}).get("road_id")
+        cell_lookup["road_id"] = mrec.get("road_id")
         iso = check_frame_isolation(cell_lookup, insp, registry, index)
         if not iso["ok"]:
             checks["isolation_ok"] = False
         quality_re = collector.evaluate_truth_quality(
-            metrics, (plan_by.get(cid) or {}).get("quality_mode", "day"),
-            bool((meta_cells.get(cid) or {}).get("headlights_verified")))
+            metrics, pcell.get("quality_mode", "day"),
+            hl_contract["recomputed"])
         meta_q = frame_rec.get("truth_quality") or {}
         match_quality = (
             bool(meta_q.get("ok")) == bool(quality_re.get("ok"))
             and list(meta_q.get("reasons") or []) == quality_re["reasons"])
         if not match_quality:
             checks["truth_recompute_ok"] = False
+        straddle_raw = metrics.get("center_straddle_frac")
+        straddle_frac = (float(straddle_raw)
+                         if straddle_raw is not None else None)
+        straddle_ok = not (
+            int(metrics.get("line_px") or 0) >= collector.LINE_CHECK_MIN_PX
+            and (straddle_frac is None
+                 or straddle_frac > collector.LINE_CENTER_MAX_FRAC))
+        if "centerline_straddle" in (quality_re.get("reasons") or []):
+            straddle_ok = False
+        if not straddle_ok:
+            checks["centerline_straddle_ok"] = False
         route_ok = bool(frame_rec.get("route_road_id_ok"))
         if not route_ok:
             checks["route_road_id_ok"] = False
         if insp.get("label_source") not in (None, "beamng_tech_annotation"):
             checks["label_source_ok"] = False
-        eligible = bool(meta_q.get("ok") and route_ok and iso["ok"])
+        eligible = bool(quality_re.get("ok") and route_ok and iso["ok"])
         out = dict(frame_rec)
         out.update({
             "cell": cid,
@@ -447,6 +479,10 @@ def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
             "brightness_recomputed": metrics,
             "truth_quality_recomputed": quality_re,
             "quality_recompute_matches_meta": match_quality,
+            "centerline_straddle_ok": bool(straddle_ok),
+            "headlights_verified_meta": hl_contract["meta"],
+            "headlights_verified_recomputed": hl_contract["recomputed"],
+            "headlights_verified_contract_ok": hl_contract["contract_ok"],
             "isolation": iso,
             "eligible_audited": eligible,
         })
@@ -459,23 +495,78 @@ def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
     for cell in plan.get("cells") or []:
         cid = cell["cell"]
         mrec = meta_cells.get(cid) or {}
-        saved = sum(1 for f in frames_out if f["cell"] == cid)
+        cell_frames = [f for f in frames_out if f["cell"] == cid]
+        saved = len(cell_frames)
         if not cell.get("non_blocking") and saved != int(cell.get("frames") or 0):
             checks["blocking_cells_complete"] = False
-        eligible = sum(1 for f in frames_out
-                       if f["cell"] == cid and f["eligible_audited"])
-        failed = sum(1 for f in frames_out if f["cell"] == cid
-                     and not (f.get("truth_quality_recomputed") or {}).get("ok"))
+        eligible = sum(1 for f in cell_frames if f["eligible_audited"])
+        failed = sum(1 for f in cell_frames
+                     if not (f.get("truth_quality_recomputed") or {}).get("ok"))
         env = mrec.get("environment") or {}
         hl_req = int(cell.get("headlights") or 0)
-        hl_ok = bool(mrec.get("headlights_verified"))
+        hl_contract = _headlight_contract(cell, mrec)
+        hl_ok = bool(hl_contract["recomputed"])
         if saved > 0 and not env.get("valid"):
             checks["env_readback_ok"] = False
+        if saved > 0 and not hl_contract["contract_ok"]:
+            checks["headlights_verified_ok"] = False
         if saved > 0 and hl_req >= 1 and not hl_ok:
             checks["headlights_verified_ok"] = False
         target = next((t for t in (registry.get("reserved_targets") or {}).get(
             "targets") or [] if t.get("id") == cell.get("registry_target_id")),
             {})
+        plan_lane = cell.get("drive_in_lane")
+        meta_lane = mrec.get("drive_in_lane")
+        probe = mrec.get("pose_probe") or {}
+        drive_lane_ok = True
+        straddle_vals = [
+            float((f.get("brightness_recomputed") or {}).get(
+                "center_straddle_frac") or 0.0)
+            for f in cell_frames
+        ]
+        straddle_max = max(straddle_vals) if straddle_vals else None
+        centerline_cell_ok = all(
+            bool(f.get("centerline_straddle_ok")) for f in cell_frames)
+        if saved > 0:
+            if not isinstance(plan_lane, bool) or not isinstance(meta_lane, bool):
+                drive_lane_ok = False
+            elif bool(plan_lane) != bool(meta_lane):
+                drive_lane_ok = False
+            if probe.get("ok") is not True:
+                drive_lane_ok = False
+            probe_mode = probe.get("drive_in_lane")
+            if isinstance(probe_mode, bool) and isinstance(plan_lane, bool) \
+                    and probe_mode != plan_lane:
+                drive_lane_ok = False
+            if plan_lane is True:
+                left_px = int(probe.get("line_px_left") or 0)
+                left_x = probe.get("line_left_x_median")
+                p_straddle = probe.get("center_straddle_frac")
+                if left_px < collector.POSE_MIN_LINE_PX:
+                    drive_lane_ok = False
+                if not isinstance(left_x, (int, float)) or not (
+                        collector.POSE_LINE_MIN_X <= float(left_x)
+                        < collector.POSE_LINE_MAX_X):
+                    drive_lane_ok = False
+                if not isinstance(p_straddle, (int, float)) or \
+                        float(p_straddle) > collector.LINE_CENTER_MAX_FRAC:
+                    drive_lane_ok = False
+            elif plan_lane is False:
+                probe_lower = probe.get("line_px_lower")
+                if probe_lower is None:
+                    probe_lower = probe.get("line_px_all")
+                if not isinstance(probe_lower, (int, float)) \
+                        or int(probe_lower) != 0:
+                    drive_lane_ok = False
+                for f in cell_frames:
+                    b = f.get("brightness_recomputed") or {}
+                    if int(b.get("line_px") or 0) != 0 \
+                            or int(b.get("line_px_lower") or 0) != 0:
+                        drive_lane_ok = False
+        if not drive_lane_ok:
+            checks["drive_in_lane_ok"] = False
+        if not centerline_cell_ok:
+            checks["centerline_straddle_ok"] = False
         if is_v2 and saved > 0:
             if (mrec.get("start_node_index") != target.get("start_node_index")
                     or int(mrec.get("start_direction") or 0)
@@ -536,6 +627,7 @@ def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
                 "headlights": hl_req,
                 "frames": cell.get("frames"),
                 "quality_mode": cell.get("quality_mode"),
+                "drive_in_lane": plan_lane,
                 "non_blocking": bool(cell.get("non_blocking")),
             },
             "status": mrec.get("status"),
@@ -545,14 +637,21 @@ def build_audit(pilot_dir: Path, registry_path: Path, plan_path: Path,
             "environment": env,
             "lights_readback": mrec.get("lights_readback"),
             "lights_sent": mrec.get("lights_sent"),
-            "headlights_verified": hl_ok,
-            "pose_probe": mrec.get("pose_probe"),
+            "headlights_verified": hl_contract["meta"],
+            "headlights_verified_meta": hl_contract["meta"],
+            "headlights_verified_recomputed": hl_contract["recomputed"],
+            "headlights_verified_contract_ok": hl_contract["contract_ok"],
+            "pose_probe": probe,
             "attempts": mrec.get("attempts"),
             "start_node_index": mrec.get("start_node_index"),
             "start_direction": mrec.get("start_direction"),
             "warmup_s": mrec.get("warmup_s"),
             "warmup_moved_m": mrec.get("warmup_moved_m"),
-            "drive_in_lane": mrec.get("drive_in_lane"),
+            "drive_in_lane": meta_lane,
+            "drive_in_lane_requested": plan_lane,
+            "drive_in_lane_ok": bool(drive_lane_ok),
+            "centerline_straddle_ok": bool(centerline_cell_ok),
+            "centerline_straddle_max": straddle_max,
             "driving_state_issues": mrec.get("driving_state_issues"),
             "driving_state": mrec.get("driving_state"),
             "lights_readback_driving": mrec.get("lights_readback_driving"),
@@ -764,17 +863,23 @@ def build_multi_audit(runs: list[tuple[Path, Path]], registry_path: Path,
 def render_summary_md(audit: dict) -> str:
     inputs = audit.get("inputs") or {}
     plan_rec = inputs.get("plan") or {}
-    lines = [
-        "# T16 原生 536×403 P1 Pilot 审计结果（2026-12-15）",
-        "",
+    generated = str(audit.get("generated_at_utc") or "")
+    day = generated[:10] if len(generated) >= 10 else ""
+    multi = bool(audit.get("multi_run"))
+    title = ("# T16 原生 536×403 P1 "
+             + ("多 run " if multi else "")
+             + "Pilot 审计结果")
+    lines = [title, ""]
+    if day:
+        lines.append(f"> 生成时间（UTC）：{day}")
+    lines += [
         "> 状态：只读 pilot 审计；不构成晋级、训练、放量采集或实车/部署依据。",
-        "> 依据预注册 `docs/T16_NATIVE536_P1_PILOT_PREREG_20261215.md`。",
+        "> 预注册依据：具体 run 的预注册文档与冻结 inputs SHA 见审计调用记录。",
         "",
         "## 1. 输入与整体状态",
         "",
-        f"- Pilot meta SHA256: `{inputs.get('pilot_meta_sha256')}`",
-        f"- Registry SHA256: `{inputs.get('registry', {}).get('sha256')}`",
-        f"- Plan SHA256: `{plan_rec.get('sha256')}`",
+        f"- Registry: `{(inputs.get('registry') or {}).get('path')}` "
+        f"SHA256 `{(inputs.get('registry') or {}).get('sha256')}`",
         f"- Collector script: "
         f"`{(inputs.get('collector_script') or {}).get('path')}` "
         f"SHA256 `{(inputs.get('collector_script') or {}).get('sha256')}`",
@@ -785,46 +890,57 @@ def render_summary_md(audit: dict) -> str:
         f"quality_fail={audit['totals']['frames_quality_fail']}",
         f"- Integrity checks: `{audit['checks']}`",
     ]
-    if audit.get("multi_run"):
-        lines.append(f"- Runs: `{len(inputs.get('runs') or [])}`")
-        for run in inputs.get("runs") or []:
+    if multi:
+        runs = inputs.get("runs") or []
+        lines.append(f"- Runs: `{len(runs)}`")
+        for run in runs:
             lines.append(
-                f"  - `{run.get('run_id')}` plan=`{run.get('plan_path')}` "
-                f"sha256=`{run.get('plan_sha256')}` meta=`"
-                f"{run.get('pilot_meta_sha256')}`")
+                f"  - `{run.get('run_id')}` pilot=`{run.get('pilot_dir')}` "
+                f"meta=`{run.get('pilot_meta_sha256')}` "
+                f"plan=`{run.get('plan_path')}` "
+                f"sha256=`{run.get('plan_sha256')}` "
+                f"audit_dir=`{run.get('audit_dir')}`")
+    else:
+        lines.append(f"- Pilot meta SHA256: `{inputs.get('pilot_meta_sha256')}`")
+        lines.append(f"- Plan: `{plan_rec.get('path')}` "
+                     f"SHA256 `{plan_rec.get('sha256')}`")
     lines += [
         "",
         "## 2. 逐格状态与可得性",
         "",
-        "| cell | asset | target | status | saved | eligible | fail | env | lights |",
-        "| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- |",
+        "| cell | asset | target | status | saved | eligible | fail | env | "
+        "lights meta/recomp/contract | drive_lane req/act/ok | straddle_max |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- | ---: |",
     ]
     for c in audit["cells"]:
         env = c.get("environment") or {}
+        lights = (f"{c.get('headlights_verified_meta')}/"
+                  f"{c.get('headlights_verified_recomputed')}/"
+                  f"{c.get('headlights_verified_contract_ok')}")
+        lane = (f"{c.get('drive_in_lane_requested')}/"
+                f"{c.get('drive_in_lane')}/{c.get('drive_in_lane_ok')}")
         lines.append(
             f"| `{c['cell']}` | {c['asset']} | {c['registry_target_id']} | "
             f"{c['status']} | {c['frames_saved']} | {c['eligible']} | "
             f"{c['quality_fail']} | "
             f"valid={env.get('valid')} wx={env.get('weather_after')} "
-            f"tod={env.get('tod_after')} | "
-            f"hl={c['requested']['headlights']} verified={c['headlights_verified']} |")
-    lines += ["", "## 3. 逐帧亮度与真值质量（重点低光/诊断）", "",
+            f"tod={env.get('tod_after')} | {lights} | {lane} | "
+            f"{c.get('centerline_straddle_max')} |")
+    lines += ["", "## 3. 逐帧亮度/骑线与真值质量重算", "",
               "| cell | frame | mode | road_p50 | bg_p50 | road_near_black | "
-              "line_p50 | road_px | eligible | quality reasons |",
-              "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |"]
-    plan_modes = {c["cell"]: c["requested"]["quality_mode"]
-                  for c in audit["cells"]}
+              "line_p50 | local_road_p50 | straddle | road_px | eligible | "
+              "quality reasons |",
+              "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | "
+              "---: | --- | --- |"]
     for f in audit["frames"]:
         b = f.get("brightness_recomputed") or {}
         q = f.get("truth_quality_recomputed") or {}
-        if plan_modes.get(f["cell"]) not in ("lowlight", "diagnostic") \
-                and not f["cell"].startswith("L2_"):
-            continue
         lines.append(
-            f"| `{f['cell']}` | {f.get('i')} | "
-            f"{q.get('mode')} | {b.get('road_luma_p50')} | "
-            f"{b.get('bg_luma_p50')} | {b.get('road_near_black_frac')} | "
-            f"{b.get('line_luma_p50')} | {b.get('road_px')} | "
+            f"| `{f['cell']}` | {f.get('i')} | {q.get('mode')} | "
+            f"{b.get('road_luma_p50')} | {b.get('bg_luma_p50')} | "
+            f"{b.get('road_near_black_frac')} | {b.get('line_luma_p50')} | "
+            f"{b.get('line_local_road_luma_p50')} | "
+            f"{b.get('center_straddle_frac')} | {b.get('road_px')} | "
             f"{f.get('eligible_audited')} | {q.get('reasons')} |")
     lines += ["", "## 4. 逐格失败/部分原因（原样留档）", "",
               "| cell | status | saved/req | probe | warmup m | attempts | error |",
@@ -837,8 +953,10 @@ def render_summary_md(audit: dict) -> str:
         lines.append(
             f"| `{c['cell']}` | {c['status']} | {c['frames_saved']}/{req} | "
             f"ok={probe.get('ok')} road_frac={probe.get('road_frac')} "
-            f"line_px={probe.get('line_px')} | {c.get('warmup_moved_m')} | "
-            f"{c.get('attempts')} | {c.get('error')} |")
+            f"line_px={probe.get('line_px')} "
+            f"straddle={probe.get('center_straddle_frac')} | "
+            f"{c.get('warmup_moved_m')} | {c.get('attempts')} | "
+            f"{c.get('error')} |")
     lines += [
         "", "## 5. 隔离与目检产物", "",
         f"- 逐帧 registry 泄漏复核（content/file hash 零碰撞、road_id 零重叠、"
@@ -850,10 +968,13 @@ def render_summary_md(audit: dict) -> str:
         "",
         "## 6. 解释与边界",
         "",
-        "- 本审计只回答 pilot 路线/环境/灯光控制/亮度与真值质量可得性；"
-        "`eligible=false` 帧不计入任何资产 A/B 冻结帧数，不补采、不放宽阈值。",
-        "- 环境/车灯读回、路线 road_id、隔离或重算一致性任一失败即完整性失败；"
-        "L2 雨/雾为诊断层，非阻塞。",
+        "- 本审计只回答 pilot 路线/环境/灯光控制/车道位姿/亮度与真值质量"
+        "可得性；`eligible=false` 帧不计入任何资产 A/B 冻结帧数，不补采、"
+        "不放宽阈值。",
+        "- 环境/车灯读回、车灯契约交叉核对、路线 road_id、隔离、防骑线硬门"
+        "或重算一致性任一失败即完整性失败；L2 雨/雾为诊断层，非阻塞。",
+        "- 低光帧的线-路对比度按线周局部铺装邻域重算（白天仍用全局阈值）；"
+        "有标线路段 `drive_in_lane=true`、无标线铺装允许 `false`。",
         "- 本结果不改变任何旧冻结预注册/结论，不授权放量采集、训练、Round-4、"
         "部署或实车/在线驾驶；代理目检不构成人工 LINE 签认。",
         "",

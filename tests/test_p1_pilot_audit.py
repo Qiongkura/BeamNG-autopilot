@@ -328,7 +328,8 @@ def _write_v2_audit_inputs(tool, base: Path, run_name: str = "pilot"):
             "registry_target_id": "T1", "map": "small_island",
             "road_id": "27782", "tod": "19:30",
             "weather_preset": "sunny_evening", "headlights": 2,
-            "frames": 1, "quality_mode": "lowlight", "non_blocking": False,
+            "frames": 1, "quality_mode": "lowlight", "drive_in_lane": True,
+            "non_blocking": False,
         }],
     }
     plan_path = base / "plan_v2.json"
@@ -400,7 +401,16 @@ def _write_v2_audit_inputs(tool, base: Path, run_name: str = "pilot"):
             "headlights": 2.0, "lowbeam": 1.0, "highbeam": 0.0,
             "gear": "R", "parkingbrake": 1.0,
         },
-        "headlights_verified": True, "pose_probe": {"ok": True},
+        "headlights_verified": True,
+        "pose_probe": {
+            "ok": True, "drive_in_lane": True, "road_frac": 0.36,
+            "line_px": 900, "line_px_all": 1200, "line_x": 0.30,
+            "line_px_left": 900, "line_px_lower": 1200,
+            "line_left_x_median": 0.30, "line_lower_x_median": 0.33,
+            "center_straddle_frac": 0.0,
+            "line_lower_x_hist10": [0.0, 0.0, 0.0, 1.0, 0.0,
+                                    0.0, 0.0, 0.0, 0.0, 0.0],
+        },
         "start_node_index": 353, "start_direction": 1,
         "warmup_s": 8.0, "warmup_moved_m": 30.0, "drive_in_lane": True,
         "driving_state_issues": [],
@@ -443,6 +453,7 @@ def test_build_audit_v2_lowlight_valid_and_tamper(tool, tmp_path):
             "env_readback_ok", "headlights_verified_ok",
             "driving_state_ok", "start_pose_ok", "headlight_effect_ok",
             "route_road_id_ok", "isolation_ok", "truth_recompute_ok",
+            "centerline_straddle_ok", "drive_in_lane_ok",
             "blocking_cells_complete", "blocking_cells_eligible_complete",
             "pilot_integrity_pass"):
         assert checks[key] is True, key
@@ -517,3 +528,101 @@ def test_build_multi_audit_combines_runs(tool, tmp_path):
     assert audit["mosaics"]["lowlight_mosaic"]["sha256"]
     md = tool.render_summary_md(audit)
     assert "Runs:" in md and "runA" in md
+
+
+def test_audit_headlight_contract_fails_closed_on_missing_or_mismatch(tool,
+                                                                     tmp_path):
+    pilot, reg_path, plan_path = _write_v2_audit_inputs(
+        tool, tmp_path / "missing_hl")
+    meta_path = pilot / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["cells"][0].pop("headlights_verified")
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    audit = tool.build_audit(pilot, reg_path, plan_path,
+                             tmp_path / "missing_hl_out")
+    assert audit["checks"]["headlights_verified_ok"] is False
+    assert audit["checks"]["pilot_integrity_pass"] is False
+    assert audit["cells"][0]["headlights_verified_contract_ok"] is False
+    assert audit["cells"][0]["headlights_verified_recomputed"] is True
+
+    pilot2, reg2, plan2 = _write_v2_audit_inputs(
+        tool, tmp_path / "mismatch_hl")
+    meta_path2 = pilot2 / "meta.json"
+    meta2 = json.loads(meta_path2.read_text(encoding="utf-8"))
+    meta2["cells"][0]["headlights_verified"] = False
+    meta_path2.write_text(json.dumps(meta2), encoding="utf-8")
+    audit2 = tool.build_audit(pilot2, reg2, plan2,
+                              tmp_path / "mismatch_hl_out")
+    assert audit2["checks"]["headlights_verified_ok"] is False
+    assert audit2["checks"]["pilot_integrity_pass"] is False
+    assert audit2["cells"][0]["headlights_verified_contract_ok"] is False
+
+
+def test_audit_eligible_uses_recomputed_quality_and_straddle_gate(
+        tool, tmp_path):
+    pilot, reg_path, plan_path = _write_v2_audit_inputs(
+        tool, tmp_path / "straddle")
+    frame_path = pilot / "L1" / "frame_00000.npz"
+    with np.load(frame_path) as data:
+        colour = data["colour"].copy()
+        label = data["label"].copy()
+    label[150:, 190:210] = 2
+    colour[150:, 190:210] = 160
+    np.savez_compressed(frame_path, colour=colour, label=label,
+                        label_source=np.asarray("beamng_tech_annotation"))
+    audit = tool.build_audit(pilot, reg_path, plan_path,
+                             tmp_path / "straddle_out")
+    assert audit["checks"]["centerline_straddle_ok"] is False
+    assert audit["checks"]["truth_recompute_ok"] is False
+    assert audit["checks"]["blocking_cells_eligible_complete"] is False
+    assert audit["checks"]["pilot_integrity_pass"] is False
+    assert audit["cells"][0]["eligible"] == 0
+    assert audit["cells"][0]["quality_fail"] == 1
+    assert audit["frames"][0]["eligible_audited"] is False
+    assert audit["frames"][0]["centerline_straddle_ok"] is False
+    assert "centerline_straddle" in (
+        audit["frames"][0]["truth_quality_recomputed"]["reasons"])
+
+
+def test_audit_drive_in_lane_contract_fails_closed(tool, tmp_path):
+    pilot, reg_path, plan_path = _write_v2_audit_inputs(
+        tool, tmp_path / "lane_meta")
+    meta_path = pilot / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["cells"][0]["drive_in_lane"] = False
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    audit = tool.build_audit(pilot, reg_path, plan_path,
+                             tmp_path / "lane_meta_out")
+    assert audit["checks"]["drive_in_lane_ok"] is False
+    assert audit["checks"]["pilot_integrity_pass"] is False
+    assert audit["cells"][0]["drive_in_lane_ok"] is False
+
+    pilot2, reg2, plan2 = _write_v2_audit_inputs(
+        tool, tmp_path / "lane_probe")
+    meta_path2 = pilot2 / "meta.json"
+    meta2 = json.loads(meta_path2.read_text(encoding="utf-8"))
+    meta2["cells"][0]["pose_probe"].pop("line_left_x_median")
+    meta_path2.write_text(json.dumps(meta2), encoding="utf-8")
+    audit2 = tool.build_audit(pilot2, reg2, plan2,
+                              tmp_path / "lane_probe_out")
+    assert audit2["checks"]["drive_in_lane_ok"] is False
+    assert audit2["checks"]["pilot_integrity_pass"] is False
+
+
+def test_render_summary_md_multi_run_is_generic(tool, tmp_path):
+    pilot_a, reg_a, plan_a = _write_v2_audit_inputs(
+        tool, tmp_path / "a", run_name="runA")
+    pilot_b, _reg_b, plan_b = _write_v2_audit_inputs(
+        tool, tmp_path / "b", run_name="runB")
+    audit = tool.build_multi_audit(
+        [(pilot_a, plan_a), (pilot_b, plan_b)], reg_a,
+        tmp_path / "multi_md")
+    md = tool.render_summary_md(audit)
+    assert "多 run" in md
+    assert "T16_NATIVE536_P1_PILOT_PREREG" not in md
+    assert "2026-12-15" not in md
+    input_lines = [ln for ln in md.splitlines() if ln.startswith("- ")]
+    assert input_lines
+    assert all("None" not in ln for ln in input_lines)
+    assert "centerline_straddle_ok" in md
+    assert "drive_in_lane_ok" in md
