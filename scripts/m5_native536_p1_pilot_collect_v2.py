@@ -34,9 +34,24 @@ MAX_FRAMES_PER_CELL = v1.MAX_FRAMES_PER_CELL
 MAX_TOTAL_FRAMES = v1.MAX_TOTAL_FRAMES
 MIN_WARMUP_MOVED_M = 5.0
 HEADLIGHT_MIN_ROAD_LUMA_DELTA = 2.0
+LINE_LOCAL_ROAD_RADIUS_PX = 20
+LINE_LOWER_Y_FRAC = 0.55
+LINE_LEFT_CUTOFF_X = 0.48
+LINE_CENTER_BAND = (0.42, 0.58)
+LINE_CENTER_MAX_FRAC = 0.25
+POSE_MIN_ROAD_FRAC = 0.06
+POSE_NO_LINE_MIN_ROAD_FRAC = 0.25
+POSE_MIN_LINE_PX = 30
+POSE_LINE_MIN_X = 0.06
+POSE_LINE_MAX_X = 0.44
+ROAD_MIN_PX = v1.ROAD_MIN_PX
+ROAD_MIN_LUMA_P50 = v1.ROAD_MIN_LUMA_P50
+ROAD_MAX_NEAR_BLACK_FRAC = v1.ROAD_MAX_NEAR_BLACK_FRAC
+LOWLIGHT_MAX_BG_LUMA_P50 = v1.LOWLIGHT_MAX_BG_LUMA_P50
+LINE_CHECK_MIN_PX = v1.LINE_CHECK_MIN_PX
+LINE_MIN_LUMA_P50 = v1.LINE_MIN_LUMA_P50
+LINE_MIN_CONTRAST = v1.LINE_MIN_CONTRAST
 PilotError = v1.PilotError
-brightness_metrics = v1.brightness_metrics
-evaluate_truth_quality = v1.evaluate_truth_quality
 apply_environment = v1.apply_environment
 read_electrics = v1.read_electrics
 headlights_verified = v1.headlights_verified
@@ -45,6 +60,215 @@ sha256_bytes = v1.sha256_bytes
 rid_norm = v1.rid_norm
 tod_seconds = v1.tod_seconds
 tod_matches = v1.tod_matches
+
+
+def _line_geometry_metrics(label) -> dict:
+    """Lower-half line position, centre-straddle ratio and full histogram."""
+    lab = np.asarray(label)
+    if lab.ndim != 2:
+        raise PilotError(f"label must be 2-D, got shape {lab.shape}")
+    h, w = lab.shape
+    line = lab == 2
+    lower = line[int(h * LINE_LOWER_Y_FRAC):, :]
+    lower_px = int(lower.sum())
+    left = lower.copy()
+    left[:, int(w * LINE_LEFT_CUTOFF_X):] = False
+    left_px = int(left.sum())
+    left_x = None
+    if left_px:
+        _ys, xs = np.where(left)
+        left_x = round(float(np.median(xs)) / float(w), 6)
+    lower_x_median = None
+    center_px = 0
+    hist10 = [0.0] * 10
+    if lower_px:
+        _ys, xs = np.where(lower)
+        xn = xs.astype(np.float64) / float(w)
+        lower_x_median = round(float(np.median(xn)), 6)
+        band = ((xn >= LINE_CENTER_BAND[0])
+                & (xn <= LINE_CENTER_BAND[1]))
+        center_px = int(band.sum())
+        counts, _edges = np.histogram(
+            np.clip(xn, 0.0, 1.0), bins=10, range=(0.0, 1.0))
+        hist10 = [round(float(c) / float(lower_px), 6) for c in counts]
+    straddle = (round(float(center_px) / float(lower_px), 6)
+                if lower_px else 0.0)
+    return {
+        "line_px_full": int(line.sum()),
+        "line_px_lower": lower_px,
+        "line_px_left": left_px,
+        "line_left_x_median": left_x,
+        "line_lower_x_median": lower_x_median,
+        "line_center_straddle_px": center_px,
+        "center_straddle_frac": straddle,
+        "line_lower_x_hist10": hist10,
+    }
+
+
+def brightness_metrics(colour, label) -> dict:
+    """Frozen brightness metrics plus lane-pose and lowlight-local contrast."""
+    metrics = dict(v1.brightness_metrics(colour, label))
+    metrics.update(_line_geometry_metrics(label))
+    rgb = np.asarray(colour)[..., :3].astype(np.float32)
+    lab = np.asarray(label)
+    luma = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    line = lab == 2
+    road = lab == 1
+    local_px = 0
+    local_p50 = None
+    local_contrast = None
+    if line.any() and road.any():
+        from scipy.ndimage import distance_transform_edt
+        # Euclidean distance to the nearest line pixel is equivalent to a
+        # disk dilation of the line mask by LINE_LOCAL_ROAD_RADIUS_PX,
+        # minus the line pixels themselves and intersected with road.
+        dist = distance_transform_edt(~line)
+        local = (~line) & road & (dist <= LINE_LOCAL_ROAD_RADIUS_PX)
+        vals = luma[local]
+        local_px = int(vals.size)
+        if local_px:
+            local_p50 = round(float(np.percentile(vals, 50)), 3)
+            lp50 = metrics.get("line_luma_p50")
+            if lp50 is not None:
+                local_contrast = round(float(lp50) - local_p50, 3)
+    metrics.update({
+        "line_local_road_radius_px": LINE_LOCAL_ROAD_RADIUS_PX,
+        "line_local_road_px": local_px,
+        "line_local_road_luma_p50": local_p50,
+        "line_local_contrast": local_contrast,
+    })
+    return metrics
+
+
+def evaluate_truth_quality(metrics: dict, mode: str,
+                           headlights_verified: bool) -> dict:
+    """Frozen truth-quality thresholds with anti-straddle and local lowlight."""
+    reasons = []
+    if mode not in ("day", "lowlight", "diagnostic"):
+        raise PilotError(f"unknown quality mode: {mode!r}")
+    if int(metrics.get("road_px") or 0) < ROAD_MIN_PX:
+        reasons.append(f"road_px_below_{ROAD_MIN_PX}")
+    rp50 = metrics.get("road_luma_p50")
+    if rp50 is None or rp50 < ROAD_MIN_LUMA_P50:
+        reasons.append(f"road_luma_p50_below_{ROAD_MIN_LUMA_P50:g}")
+    black = metrics.get("road_near_black_frac")
+    if black is None or black > ROAD_MAX_NEAR_BLACK_FRAC:
+        reasons.append(f"road_near_black_frac_above_{ROAD_MAX_NEAR_BLACK_FRAC:g}")
+    line_px = int(metrics.get("line_px") or 0)
+    contrast_basis = None
+    local_p50 = None
+    straddle = None
+    if line_px >= LINE_CHECK_MIN_PX:
+        lp50 = metrics.get("line_luma_p50")
+        if lp50 is None or lp50 < LINE_MIN_LUMA_P50:
+            reasons.append(f"line_luma_p50_below_{LINE_MIN_LUMA_P50:g}")
+        if mode == "lowlight":
+            contrast_basis = f"local_road_{LINE_LOCAL_ROAD_RADIUS_PX}px"
+            local_p50 = metrics.get("line_local_road_luma_p50")
+            local_px = int(metrics.get("line_local_road_px") or 0)
+            if local_p50 is None or local_px <= 0:
+                reasons.append("line_local_road_missing")
+            elif lp50 is not None and lp50 < float(local_p50) + LINE_MIN_CONTRAST:
+                reasons.append(f"line_contrast_below_{LINE_MIN_CONTRAST:g}")
+        else:
+            contrast_basis = "global_road"
+            if rp50 is not None and lp50 is not None \
+                    and lp50 < float(rp50) + LINE_MIN_CONTRAST:
+                reasons.append(f"line_contrast_below_{LINE_MIN_CONTRAST:g}")
+        straddle_raw = metrics.get("center_straddle_frac")
+        straddle = (float(straddle_raw) if straddle_raw is not None
+                    else 1.0)
+        if straddle > LINE_CENTER_MAX_FRAC:
+            reasons.append("centerline_straddle")
+    if mode == "lowlight":
+        bp50 = metrics.get("bg_luma_p50")
+        if bp50 is None or bp50 > LOWLIGHT_MAX_BG_LUMA_P50:
+            reasons.append(f"bg_luma_p50_above_{LOWLIGHT_MAX_BG_LUMA_P50:g}")
+        if not headlights_verified:
+            reasons.append("headlights_unverified")
+    return {
+        "ok": not reasons,
+        "reasons": reasons,
+        "mode": mode,
+        "headlights_verified": bool(headlights_verified),
+        "contrast_basis": contrast_basis,
+        "line_local_road_luma_p50": local_p50,
+        "center_straddle_frac": straddle,
+    }
+
+
+def evaluate_line_pose(metrics: dict, drive_in_lane: bool,
+                       allow_no_line: bool = False) -> dict:
+    """Judge whether a frame's line geometry matches the planned lane mode.
+
+    ``drive_in_lane=True`` expects a marked two-way road with lines kept in
+    the right lane (left-half median in the legal band) and no centre-band
+    straddle.  ``drive_in_lane=False`` is only legal on unmarked paved roads.
+    """
+    reasons = []
+    road_frac = float(metrics.get("road_frac") or 0.0)
+    if road_frac < POSE_MIN_ROAD_FRAC:
+        reasons.append(f"road_frac_below_{POSE_MIN_ROAD_FRAC:g}")
+    left_px = int(metrics.get("line_px_left") or 0)
+    lower_px = int(metrics.get("line_px_lower") or 0)
+    left_x = metrics.get("line_left_x_median")
+    straddle_raw = metrics.get("center_straddle_frac")
+    straddle = float(straddle_raw) if straddle_raw is not None else 1.0
+    if drive_in_lane:
+        if left_px < POSE_MIN_LINE_PX:
+            reasons.append(f"left_line_px_below_{POSE_MIN_LINE_PX}")
+        if left_x is None or not (
+                POSE_LINE_MIN_X <= float(left_x) < POSE_LINE_MAX_X):
+            reasons.append("left_line_not_in_right_lane_band")
+        if straddle > LINE_CENTER_MAX_FRAC:
+            reasons.append("centerline_straddle")
+    else:
+        if not allow_no_line:
+            reasons.append("lane_off_requires_allow_no_line")
+        if lower_px != 0:
+            reasons.append("lines_present_on_lane_off_route")
+        if road_frac < POSE_NO_LINE_MIN_ROAD_FRAC:
+            reasons.append(
+                f"no_line_road_frac_below_{POSE_NO_LINE_MIN_ROAD_FRAC:g}")
+    return {
+        "ok": not reasons,
+        "reasons": reasons,
+        "drive_in_lane": bool(drive_in_lane),
+        "road_frac": round(road_frac, 6),
+        "line_px_left": left_px,
+        "line_px_lower": lower_px,
+        "line_left_x_median": left_x,
+        "line_lower_x_median": metrics.get("line_lower_x_median"),
+        "center_straddle_frac": straddle,
+        "line_lower_x_hist10": metrics.get("line_lower_x_hist10"),
+    }
+
+
+def evaluate_lane_pose_sequence(samples: list[dict],
+                                drive_in_lane: bool) -> dict:
+    """Evaluate every drive sample against the lane-pose contract."""
+    results = []
+    reasons = []
+    for i, metrics in enumerate(samples or []):
+        gate = evaluate_line_pose(
+            metrics, bool(drive_in_lane),
+            allow_no_line=not bool(drive_in_lane))
+        if gate["reasons"]:
+            reasons.extend(f"sample_{i}:{r}" for r in gate["reasons"])
+        results.append(gate)
+    if not results:
+        reasons.append("no_lane_samples")
+    return {"ok": not reasons, "reasons": reasons,
+            "drive_in_lane": bool(drive_in_lane),
+            "samples": results, "count": len(results)}
+
+
+def record_headlights_verified(cell_rec: dict, lights: dict | None,
+                               requested: int) -> bool:
+    """Persist the deterministic headlights_verified cell-meta contract."""
+    hl_ok = bool(headlights_verified(lights, int(requested)))
+    cell_rec["headlights_verified"] = hl_ok
+    return hl_ok
 
 
 def validate_registry_v2(registry_path: Path,
@@ -105,9 +329,13 @@ def validate_plan_v2(plan: dict, registry: dict) -> list[dict]:
             raise PilotError(f"{cid}: weather_preset is required")
         if cell.get("quality_mode") not in ("day", "lowlight", "diagnostic"):
             raise PilotError(f"{cid}: bad quality_mode")
+        if not isinstance(cell.get("drive_in_lane"), bool):
+            raise PilotError(
+                f"{cid}: explicit boolean drive_in_lane is required")
         item = dict(cell)
         item["frames"] = n
         item["headlights"] = hl
+        item["drive_in_lane"] = bool(cell["drive_in_lane"])
         item["non_blocking"] = bool(cell.get("non_blocking", False))
         out.append(item)
     if total > MAX_TOTAL_FRAMES:
@@ -238,6 +466,39 @@ def _capture_metrics(conn, cam, palette):
     return sample, brightness_metrics(sample["colour"], sample["label"])
 
 
+def _pose_probe(conn, cam, palette, allow_no_line: bool,
+                drive_in_lane: bool) -> dict:
+    """Capture one post-warmup frame and enforce the strengthened pose gate."""
+    from beamng_autopilot.labeling.tech_annotation import (
+        prepare_annotation_sample)
+    conn.step(10)
+    try:
+        with conn.io_lock:
+            data = cam.poll()
+        sample, _audit = prepare_annotation_sample(
+            data.get("colour"), data.get("annotation"),
+            width=W, height=H, palette=palette)
+        metrics = brightness_metrics(sample["colour"], sample["label"])
+    except Exception as exc:                         # noqa: BLE001
+        return {
+            "ok": False, "reasons": [f"probe_poll_failed:{type(exc).__name__}"],
+            "drive_in_lane": bool(drive_in_lane), "road_frac": 0.0,
+            "line_px": 0, "line_px_all": 0, "line_x": None,
+            "line_px_left": 0, "line_px_lower": 0,
+            "line_left_x_median": None, "line_lower_x_median": None,
+            "center_straddle_frac": 0.0, "line_lower_x_hist10": [0.0] * 10,
+        }
+    gate = evaluate_line_pose(metrics, bool(drive_in_lane),
+                              allow_no_line=bool(allow_no_line))
+    # Keep legacy field names for readers while exposing full geometry.
+    gate.update({
+        "line_px": gate["line_px_left"],
+        "line_px_all": gate["line_px_lower"],
+        "line_x": gate["line_left_x_median"],
+    })
+    return gate
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--registry", type=Path,
@@ -364,8 +625,10 @@ def main(argv: list[str] | None = None) -> int:
                     "headlights": cell["headlights"],
                     "quality_mode": cell["quality_mode"],
                     "frames": cell["frames"],
+                    "drive_in_lane": bool(cell["drive_in_lane"]),
                     "non_blocking": cell["non_blocking"],
                 },
+                "headlights_verified": None,
                 "status": "started", "frames_saved": 0,
             }
             meta["cells"].append(cell_rec)
@@ -483,23 +746,22 @@ def main(argv: list[str] | None = None) -> int:
                 # the brakes immediately before warmup so the vehicle cannot
                 # roll backward on a slope during the AI setup round trip.
                 ai_error = None
+                desired_lane = bool(cell["drive_in_lane"])
                 try:
                     with conn.io_lock:
-                        # Keep drive_in_lane OFF before entering span mode.
-                        # The AI builds edgeDict on the first span update
-                        # frame; enabling lane mode on maps without directed
-                        # legal-lane data yields an empty edgeDict and the AI
-                        # disables itself ("No available target"), leaving
-                        # gear N.  With lane mode off, edgeDict is
-                        # bidirectional and spanMap follows the forward road
-                        # graph from the vehicle heading (penalizing the node
-                        # behind it).
+                        # drive_in_lane is a per-cell plan contract: marked
+                        # two-way roads require True; only unmarked paved
+                        # roads may use False.  Set the flag while the AI is
+                        # disabled and before entering span mode so the first
+                        # span update builds the correct lane edge graph.
                         lane = getattr(conn.vehicle.ai, "drive_in_lane", None)
-                        if callable(lane):
-                            lane(False)
+                        if not callable(lane):
+                            raise PilotError(
+                                "vehicle AI has no drive_in_lane control")
+                        lane(desired_lane)
                         conn.vehicle.ai.set_speed(args.speed, mode="limit")
                         conn.vehicle.ai.set_mode("span")
-                        cell_rec["drive_in_lane"] = False
+                        cell_rec["drive_in_lane"] = desired_lane
                 except Exception as exc:          # noqa: BLE001
                     ai_error = f"{type(exc).__name__}: {exc}"
                     cell_rec["ai_error"] = ai_error
@@ -525,6 +787,8 @@ def main(argv: list[str] | None = None) -> int:
                 st_after = conn.get_state()
                 lights_driving = read_electrics(conn, elec)
                 cell_rec["lights_readback_driving"] = lights_driving
+                hl_ok = record_headlights_verified(
+                    cell_rec, lights_driving, int(cell["headlights"]))
                 issues = driving_state_issues(
                     lights_driving, warm_moved, int(cell["headlights"]))
                 cell_rec["driving_state_issues"] = issues
@@ -544,12 +808,13 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         cell_rec["status"] = "driving_state_invalid"
                     continue
-                if int(cell["headlights"]) >= 1 and not headlights_verified(
-                        lights_driving, int(cell["headlights"])):
+                if int(cell["headlights"]) >= 1 and not hl_ok:
                     cell_rec["status"] = "headlights_unverified"
                     continue
-                probe = native._pose_probe(conn, cam, palette, False,
-                                           allow_no_line=True)
+                probe = _pose_probe(
+                    conn, cam, palette,
+                    allow_no_line=not desired_lane,
+                    drive_in_lane=desired_lane)
                 cell_rec["pose_probe"] = probe
                 if not probe.get("ok"):
                     cell_rec["status"] = "pose_probe_failed"
@@ -558,8 +823,6 @@ def main(argv: list[str] | None = None) -> int:
                 attempts = 0
                 last_xy = np.asarray(st_after.pos[:2], dtype=float)
                 max_attempts = max(4, cell["frames"] * 6)
-                hl_ok = headlights_verified(lights_driving,
-                                            int(cell["headlights"]))
                 while saved < cell["frames"] and attempts < max_attempts:
                     attempts += 1
                     conn.step(10)

@@ -51,7 +51,7 @@ def _cell(**kw):
             "registry_target_id": "T1", "tod": "12:00",
             "weather_preset": "sunny", "headlights": 1,
             "quality_mode": "lowlight", "frames": 4,
-            "non_blocking": False}
+            "drive_in_lane": True, "non_blocking": False}
     base.update(kw)
     return base
 
@@ -67,6 +67,18 @@ def test_validate_plan_v2_and_registry_schema(tool, tmp_path):
     with pytest.raises(tool.PilotError):
         tool.validate_plan_v2({"schema": "native536-p1-pilot-plan-v2",
                                "cells": [bad]}, _registry())
+    missing_lane = _cell()
+    missing_lane.pop("drive_in_lane")
+    with pytest.raises(tool.PilotError):
+        tool.validate_plan_v2({"schema": "native536-p1-pilot-plan-v2",
+                               "cells": [missing_lane]}, _registry())
+    bad_lane = _cell(drive_in_lane="yes")
+    with pytest.raises(tool.PilotError):
+        tool.validate_plan_v2({"schema": "native536-p1-pilot-plan-v2",
+                               "cells": [bad_lane]}, _registry())
+    assert tool.validate_plan_v2(
+        {"schema": "native536-p1-pilot-plan-v2", "cells": [_cell(drive_in_lane=False)]},
+        _registry())[0]["drive_in_lane"] is False
     reg_path = tmp_path / "reg.json"
     reg_path.write_text(json.dumps({
         "schema": "native536-p1-exclusion-registry-v2",
@@ -143,3 +155,85 @@ def test_evaluate_headlight_effect_delta_gate(tool):
     missing = tool.evaluate_headlight_effect(
         {"road_px": 0}, {"road_luma_p50": 50.0, "road_px": 0})
     assert missing["ok"] is False
+
+
+def _lane_scene(line_x: int | None = None):
+    h, w = 403, 536
+    label = np.zeros((h, w), dtype=np.uint8)
+    label[40:, :] = 1
+    colour = np.zeros((h, w, 3), dtype=np.uint8)
+    colour[40:, :] = 100
+    if line_x is None:
+        return colour, label
+    # dark local road patch around the painted line
+    colour[:, max(0, line_x - 25):line_x + 28] = 50
+    label[80:, line_x:line_x + 3] = 2
+    colour[80:, line_x:line_x + 3] = 55
+    return colour, label
+
+
+def test_lowlight_quality_uses_local_road_contrast_not_global(tool):
+    colour, label = _lane_scene(150)
+    metrics = tool.brightness_metrics(colour, label)
+    assert metrics["line_px_lower"] >= 500
+    assert metrics["line_local_road_px"] > 0
+    assert metrics["line_local_road_luma_p50"] == pytest.approx(50.0, abs=0.5)
+    assert metrics["line_local_contrast"] == pytest.approx(5.0, abs=0.5)
+    assert metrics["center_straddle_frac"] == 0.0
+    low = tool.evaluate_truth_quality(metrics, "lowlight", True)
+    assert low["ok"] is True, low
+    assert low["contrast_basis"] == "local_road_20px"
+    # Day mode keeps the frozen global road/line comparison unchanged.
+    day = tool.evaluate_truth_quality(metrics, "day", True)
+    assert day["ok"] is False
+    assert "line_contrast_below_2" in day["reasons"]
+    assert day["contrast_basis"] == "global_road"
+    # Even in lowlight, a line darker than its local road still fails.
+    lowered = dict(metrics)
+    lowered["line_luma_p50"] = 51.0
+    bad = tool.evaluate_truth_quality(lowered, "lowlight", True)
+    assert "line_contrast_below_2" in bad["reasons"]
+    assert tool.evaluate_truth_quality(lowered, "day", True)["ok"] is False
+
+
+def test_centerline_straddle_hard_gate_and_line_pose_contract(tool):
+    right_colour, right_label = _lane_scene(150)
+    right = tool.brightness_metrics(right_colour, right_label)
+    assert tool.evaluate_line_pose(right, True)["ok"] is True
+    assert "lines_present_on_lane_off_route" in tool.evaluate_line_pose(
+        right, False, allow_no_line=True)["reasons"]
+    assert tool.evaluate_line_pose(right, False, allow_no_line=False)["ok"] is False
+
+    centre_colour, centre_label = _lane_scene(266)
+    centre = tool.brightness_metrics(centre_colour, centre_label)
+    assert centre["center_straddle_frac"] > 0.25
+    pose = tool.evaluate_line_pose(centre, True)
+    assert pose["ok"] is False
+    assert "centerline_straddle" in pose["reasons"]
+    q_low = tool.evaluate_truth_quality(centre, "lowlight", True)
+    assert "centerline_straddle" in q_low["reasons"]
+    q_day = tool.evaluate_truth_quality(centre, "day", True)
+    assert "centerline_straddle" in q_day["reasons"]
+    seq = tool.evaluate_lane_pose_sequence([right, centre], True)
+    assert seq["ok"] is False
+    assert any("sample_1:centerline_straddle" in r for r in seq["reasons"])
+
+    unmarked_colour, unmarked_label = _lane_scene(None)
+    unmarked = tool.brightness_metrics(unmarked_colour, unmarked_label)
+    assert unmarked["line_px_lower"] == 0
+    assert tool.evaluate_line_pose(unmarked, False, allow_no_line=True)["ok"] is True
+    assert "left_line_px_below_30" in tool.evaluate_line_pose(
+        unmarked, True)["reasons"]
+
+
+def test_record_headlights_verified_persists_cell_meta(tool):
+    rec = {}
+    assert tool.record_headlights_verified(
+        rec, {"lowbeam": 1.0, "headlights": 1.0}, 1) is True
+    assert rec["headlights_verified"] is True
+    rec2 = {}
+    assert tool.record_headlights_verified(rec2, {"lowbeam": 0.0}, 1) is False
+    assert rec2["headlights_verified"] is False
+    rec3 = {"headlights_verified": False}
+    assert tool.record_headlights_verified(rec3, None, 0) is True
+    assert rec3["headlights_verified"] is True
