@@ -5,10 +5,14 @@ directories, verifies every guard/provenance record and recomputes the frozen
 brightness/truth-quality gate from each saved npz, then writes independent
 curated run directories with only eligible frames plus per-directory
 ``annotation.json`` (truth_contract v1, label_source engine_verified) and
-``meta.json`` (map identity + group source_id).  Ineligible frames are dropped
-and counted by reason; contradictions, registry-hash mismatches, incomplete
-cells, leakage against the exclusion registry, or a credential failure are
-fail-closed errors and no partial curated directory is written.
+``meta.json`` (map identity + group source_id).  Collector-ineligible frames
+are dropped and counted by reason.  The aligned ``road_truth_quality`` check is
+an explicit per-frame filter: an eligible frame with ``rtq.bad`` is dropped with
+``road_truth_quality:<reason>`` recorded, subject to a per-cell <=5% hard cap on
+the eligible drop rate; an unverifiable palette/annotation
+(``sky_checked=False``), a contradiction, registry-hash mismatch, incomplete
+cell, leakage against the exclusion registry, quota failure, or credential
+failure are fail-closed errors and no partial curated directory is written.
 
 The export also records each route's LINE annotation behaviour from the
 aligned engine annotation/label arrays: lower-half line pixel bands, right
@@ -58,6 +62,17 @@ META_SCHEMA = "native536-p1-scaleup-curated-meta-v1"
 REPORT_SCHEMA = "native536-p1-scaleup-export-v1"
 EXPORT_VERSION = "native536_p1_scaleup_export_v1"
 MIN_DIST_M = 500.0
+MAX_ELIGIBLE_RTQ_DROP_FRAC = 0.05
+PREREG_BLOCKING_STRATA_FLOORS_A = {
+    "lowlight_dawn_night": 60,
+    "day_clear_bright_concrete": 60,
+    "right_dirt_shoulder_negative": 60,
+    "dappled_tree_shadow": 60,
+}
+PREREG_DARK_LOWLIGHT_FLOOR_B = 180
+PREREG_SHOULDER_FLOOR_B = 100
+PREREG_TOTAL_FLOOR_B = 280
+PREREG_DARK_MAPS_B = ("italy", "jungle_rock_island")
 GAME_VERSION = "BeamNG.tech 0.38.5.0"
 RENDERER_VERSION = "beamngpy 1.35.1"
 CAMERA_NAME = "p1_scaleup_cam"
@@ -623,10 +638,11 @@ def _inspect_frame(collection_dir: Path, meta: dict, frame_rec: dict,
                            "classes": classes}
     rtq = road_truth_quality(label, annotation,
                              palette=palette_for_quality)
-    if rtq.get("bad") or not rtq.get("sky_checked"):
+    if not rtq.get("sky_checked"):
         raise ExportError(
             f"cell {cell['cell']}: frame {src.name} road truth quality "
-            f"failed: {rtq}")
+            f"sky check failed: {rtq}")
+    rtq_bad = [str(reason) for reason in (rtq.get("bad") or [])]
 
     behavior = line_annotation_behavior(label, annotation, ann_meta)
     pos = frame_rec.get("pos")
@@ -645,6 +661,10 @@ def _inspect_frame(collection_dir: Path, meta: dict, frame_rec: dict,
         drop_reasons = list(expected_q["reasons"])
         if not route_ok and "route_road_id_mismatch" not in drop_reasons:
             drop_reasons.append("route_road_id_mismatch")
+    for reason in rtq_bad:
+        tag = f"road_truth_quality:{reason}"
+        if tag not in drop_reasons:
+            drop_reasons.append(tag)
     return {
         "cell": cell["cell"],
         "source_frame_index": int(frame_rec["i"]),
@@ -660,6 +680,7 @@ def _inspect_frame(collection_dir: Path, meta: dict, frame_rec: dict,
         "brightness": metrics,
         "truth_quality": expected_q,
         "eligible": expected_eligible,
+        "rtq_bad": rtq_bad,
         "drop_reasons": drop_reasons,
         "line_behavior": behavior,
         "road_truth_quality": rtq,
@@ -752,12 +773,42 @@ def inspect_collection(collection_dir: Path, asset: str, registry: dict,
         for fr in frame_recs:
             inspected.append(_inspect_frame(
                 collection_dir, meta, fr, cell, meta["annotation"]))
-        eligible = [f for f in inspected if f["eligible"]]
-        dropped = [f for f in inspected if not f["eligible"]]
-        if not eligible:
+        eligible_before_rtq = [f for f in inspected if f["eligible"]]
+        if not eligible_before_rtq:
             raise ExportError(
                 f"cell {cell['cell']}: zero eligible frames after "
                 f"recomputation")
+        rtq_dropped = [f for f in eligible_before_rtq if f["rtq_bad"]]
+        eligible = [f for f in eligible_before_rtq if not f["rtq_bad"]]
+        ineligible = [f for f in inspected if not f["eligible"]]
+        dropped = [f for f in inspected
+                   if not (f["eligible"] and not f["rtq_bad"])]
+        rtq_drop_frac = len(rtq_dropped) / float(len(eligible_before_rtq))
+        if rtq_drop_frac > MAX_ELIGIBLE_RTQ_DROP_FRAC:
+            raise ExportError(
+                f"cell {cell['cell']}: eligible road_truth_quality drop rate "
+                f"{len(rtq_dropped)}/{len(eligible_before_rtq)} = "
+                f"{rtq_drop_frac:.4f} exceeds "
+                f"{MAX_ELIGIBLE_RTQ_DROP_FRAC:.2f}")
+        if not eligible:
+            raise ExportError(
+                f"cell {cell['cell']}: zero eligible frames after "
+                f"road_truth_quality filter")
+
+        def _rtq_detail(fr: dict) -> dict:
+            return {
+                "source_frame_index": fr["source_frame_index"],
+                "source_rel_path": fr["source_rel_path"],
+                "source_file_sha256": fr["source_file_sha256"],
+                "collector_eligible": bool(fr["eligible"]),
+                "road_truth_quality": fr["road_truth_quality"],
+                "drop_reasons": list(fr["drop_reasons"]),
+            }
+
+        eligible_rtq_details = [_rtq_detail(f) for f in rtq_dropped]
+        ineligible_rtq_bad = [f for f in ineligible if f["rtq_bad"]]
+        ineligible_rtq_bad_details = [
+            _rtq_detail(f) for f in ineligible_rtq_bad]
         drop_count: dict[str, int] = {}
         for d in dropped:
             for reason in (d["drop_reasons"] or ["unknown"]):
@@ -771,9 +822,14 @@ def inspect_collection(collection_dir: Path, asset: str, registry: dict,
             "plan_sha": plan_sha,
             "collector_script": script_ref,
             "source_frames": inspected,
+            "eligible_before_rtq_frames": eligible_before_rtq,
             "eligible_frames": eligible,
+            "rtq_dropped_frames": rtq_dropped,
             "dropped_frames": dropped,
             "drop_reason_counts": drop_count,
+            "rtq_drop_frac": rtq_drop_frac,
+            "eligible_rtq_details": eligible_rtq_details,
+            "ineligible_rtq_bad_details": ineligible_rtq_bad_details,
         })
     return {
         "collection_dir": collection_dir,
@@ -925,6 +981,7 @@ def _build_annotation(cell_bundle: dict, route_behavior: dict,
             "center_straddle_frac": f["brightness"].get(
                 "center_straddle_frac"),
             "truth_quality": f["truth_quality"],
+            "road_truth_quality": f["road_truth_quality"],
             "class": str(cell_bundle["requested"].get("weather_preset") or ""),
         })
     channels = {
@@ -1101,11 +1158,125 @@ def _build_meta(cell_bundle: dict, asset: str, policy: dict,
     }
 
 
+def _range_check(name: str, actual: int, low: int,
+                 high: int | None = None) -> dict:
+    if high is None:
+        ok = int(actual) >= int(low)
+        expected = f">={int(low)}"
+        bounds = {"min": int(low)}
+    else:
+        ok = int(low) <= int(actual) <= int(high)
+        expected = f"{int(low)}..{int(high)}"
+        bounds = {"min": int(low), "max": int(high)}
+    return {"name": name, "actual": int(actual), "expected": expected,
+            "bounds": bounds, "ok": bool(ok)}
+
+
+def check_prereg_quotas(asset: str, cells: list[dict]) -> dict:
+    """Enforce the frozen P1 scaleup Asset A/B quota and coverage floors."""
+    if asset not in ("A", "B"):
+        raise ExportError(f"unknown asset {asset!r} for quota check")
+    rows = [{
+        "cell": cell["cell"],
+        "stratum": str(cell["stratum"]),
+        "map": str(cell["map"]),
+        "target_id": str(cell["target_id"]),
+        "non_blocking": bool(cell["requested"].get("non_blocking")),
+        "exported": len(cell["eligible_frames"]),
+    } for cell in cells]
+    total = sum(r["exported"] for r in rows)
+    checks = []
+    if asset == "A":
+        blocking_rows = [r for r in rows if not r["non_blocking"]]
+        strata = {name: 0 for name in PREREG_BLOCKING_STRATA_FLOORS_A}
+        for row in blocking_rows:
+            if row["stratum"] in strata:
+                strata[row["stratum"]] += row["exported"]
+        for name, floor in PREREG_BLOCKING_STRATA_FLOORS_A.items():
+            checks.append(_range_check(f"stratum:{name}", strata[name], floor))
+        blocking_total = sum(r["exported"] for r in blocking_rows)
+        checks.append(_range_check("blocking_total", blocking_total, 240, 320))
+        routes = sorted({r["target_id"] for r in blocking_rows
+                         if r["exported"] > 0})
+        maps = sorted({r["map"] for r in blocking_rows if r["exported"] > 0})
+        checks.append(_range_check("blocking_routes", len(routes), 6))
+        checks.append(_range_check("blocking_maps", len(maps), 4))
+        diagnostics = {}
+        for row in rows:
+            if row["non_blocking"]:
+                diagnostics[row["stratum"]] = (
+                    diagnostics.get(row["stratum"], 0) + row["exported"])
+        detail = {
+            "blocking_strata_frames": strata,
+            "blocking_total_frames": blocking_total,
+            "blocking_routes": routes,
+            "blocking_maps": maps,
+            "non_blocking_diagnostics_frames": diagnostics,
+        }
+    else:
+        dark = 0
+        shoulder = 0
+        dark_maps = set()
+        for row in rows:
+            if row["stratum"] == "dark_background_lowlight_training":
+                dark += row["exported"]
+                if row["exported"] > 0:
+                    dark_maps.add(row["map"])
+            elif row["stratum"] == "right_dirt_shoulder_negative":
+                shoulder += row["exported"]
+        dark_maps_sorted = sorted(dark_maps)
+        checks.append(_range_check(
+            "stratum:dark_background_lowlight_training", dark,
+            PREREG_DARK_LOWLIGHT_FLOOR_B, 220))
+        checks.append(_range_check(
+            "stratum:right_dirt_shoulder_negative", shoulder,
+            PREREG_SHOULDER_FLOOR_B, 140))
+        checks.append(_range_check(
+            "total", total, PREREG_TOTAL_FLOOR_B, 360))
+        for mp in PREREG_DARK_MAPS_B:
+            checks.append({
+                "name": f"dark_map:{mp}",
+                "actual": dark_maps_sorted,
+                "expected": f"contains {mp}",
+                "bounds": {"contains": mp},
+                "ok": bool(mp in dark_maps),
+            })
+        routes = sorted({r["target_id"] for r in rows if r["exported"] > 0})
+        maps = sorted({r["map"] for r in rows if r["exported"] > 0})
+        checks.append(_range_check("routes", len(routes), 3))
+        checks.append(_range_check("maps", len(maps), 2))
+        detail = {
+            "strata_frames": {
+                "dark_background_lowlight_training": dark,
+                "right_dirt_shoulder_negative": shoulder,
+            },
+            "dark_maps": dark_maps_sorted,
+            "routes": routes,
+            "maps": maps,
+        }
+    failed = [c for c in checks if not c["ok"]]
+    if failed:
+        msg = "; ".join(
+            f"{c['name']} actual={c['actual']} expected={c['expected']}"
+            for c in failed)
+        raise ExportError(f"Asset {asset} prereg quota check failed: {msg}")
+    return {
+        "enforced": True,
+        "asset": asset,
+        "ok": True,
+        "total_exported_frames": total,
+        "checks": checks,
+        **detail,
+    }
+
+
 def export_asset(asset: str, collection_dirs: list[Path], out_dir: Path,
                  registry_path: Path, expected_registry_sha: str, *,
                  report_out: Path | None = None,
                  mark_read_only: bool = False,
-                 require_extra: dict | None = None) -> dict:
+                 require_extra: dict | None = None,
+                 enforce_prereg_quotas: bool = False,
+                 min_cell_export_frames: dict[str, int] | None = None) -> dict:
     if asset not in ASSET_POLICY:
         raise ExportError(f"unknown asset {asset!r}")
     policy = ASSET_POLICY[asset]
@@ -1166,16 +1337,46 @@ def export_asset(asset: str, collection_dirs: list[Path], out_dir: Path,
             "line_annotation_behavior": behavior,
         }
 
+    if min_cell_export_frames:
+        known_cells = {cell["cell"] for cell in cells}
+        unknown = sorted(set(min_cell_export_frames) - known_cells)
+        if unknown:
+            raise ExportError(
+                f"min_cell_export_frames references unknown cells {unknown}")
+        for cell in cells:
+            if cell["cell"] not in min_cell_export_frames:
+                continue
+            try:
+                need = int(min_cell_export_frames[cell["cell"]])
+            except (TypeError, ValueError) as exc:
+                raise ExportError(
+                    f"cell {cell['cell']}: invalid min export frames value"
+                ) from exc
+            if need < 1:
+                raise ExportError(
+                    f"cell {cell['cell']}: min export frames must be >=1")
+            got = len(cell["eligible_frames"])
+            if got < need:
+                raise ExportError(
+                    f"cell {cell['cell']}: {got} exported frames < required "
+                    f"cell minimum {need}")
+
     leakage_rows = []
     for cell in cells:
         cell["leakage"] = check_leakage(
             cell, index, targets, cell["target_id"])
         leakage_rows.append(cell["leakage"])
 
+    prereg_quota_report = None
+    if enforce_prereg_quotas:
+        prereg_quota_report = check_prereg_quotas(asset, cells)
+
     # All validation and leakage checks passed; now write the new directory.
     out_dir.mkdir(parents=True, exist_ok=False)
     run_rows = []
     totals_source = totals_exported = totals_dropped = 0
+    totals_eligible_before_rtq = totals_eligible_rtq_dropped = 0
+    totals_ineligible_rtq_bad = 0
     dropped_by_reason: dict[str, int] = {}
     for cell in cells:
         rn = cell["run_name"]
@@ -1214,6 +1415,11 @@ def export_asset(asset: str, collection_dirs: list[Path], out_dir: Path,
         totals_source += len(cell["source_frames"])
         totals_exported += len(exported_services)
         totals_dropped += len(cell["dropped_frames"])
+        totals_eligible_before_rtq += len(
+            cell["eligible_before_rtq_frames"])
+        totals_eligible_rtq_dropped += len(cell["rtq_dropped_frames"])
+        totals_ineligible_rtq_bad += len(
+            cell["ineligible_rtq_bad_details"])
         for reason, count in (cell["drop_reason_counts"] or {}).items():
             dropped_by_reason[reason] = (
                 dropped_by_reason.get(reason, 0) + int(count))
@@ -1233,9 +1439,35 @@ def export_asset(asset: str, collection_dirs: list[Path], out_dir: Path,
             "road_id": cell["road_id"],
             "requested_frames": int(cell["requested"]["frames"]),
             "source_frames_saved": len(cell["source_frames"]),
+            "eligible_frames_before_rtq_filter": len(
+                cell["eligible_before_rtq_frames"]),
+            "eligible_rtq_dropped": len(cell["rtq_dropped_frames"]),
+            "eligible_rtq_drop_frac": round(
+                float(cell["rtq_drop_frac"]), 6),
             "eligible_frames_exported": len(exported_services),
             "dropped_frames": len(cell["dropped_frames"]),
             "dropped_by_reason": cell["drop_reason_counts"],
+            "rtq_filter": {
+                "rule": (
+                    "aligned road_truth_quality: sky_checked must be true "
+                    "else ExportError; rtq.bad is a per-frame drop with "
+                    "drop_reasons road_truth_quality:<bad>; eligible drop "
+                    "rate must be <= max_allowed_eligible_drop_frac"),
+                "max_allowed_eligible_drop_frac": (
+                    MAX_ELIGIBLE_RTQ_DROP_FRAC),
+                "guard_ok": True,
+                "eligible_frames_before_rtq": len(
+                    cell["eligible_before_rtq_frames"]),
+                "eligible_rtq_dropped": len(cell["rtq_dropped_frames"]),
+                "eligible_rtq_drop_frac": round(
+                    float(cell["rtq_drop_frac"]), 6),
+                "ineligible_frames_with_rtq_bad": len(
+                    cell["ineligible_rtq_bad_details"]),
+                "eligible_rtq_dropped_details": (
+                    cell["eligible_rtq_details"]),
+                "ineligible_rtq_bad_details": (
+                    cell["ineligible_rtq_bad_details"]),
+            },
             "source_frame_indices_exported": [
                 f["source_frame_index"] for f in exported_services],
             "source_frame_indices_dropped": [
@@ -1316,15 +1548,20 @@ def export_asset(asset: str, collection_dirs: list[Path], out_dir: Path,
             "cells": len(run_rows),
             "routes": len(route_stats),
             "source_frames_saved": totals_source,
+            "eligible_frames_before_rtq_filter": totals_eligible_before_rtq,
+            "eligible_rtq_dropped_frames": totals_eligible_rtq_dropped,
+            "ineligible_frames_with_rtq_bad": totals_ineligible_rtq_bad,
             "eligible_frames_exported": totals_exported,
             "dropped_frames": totals_dropped,
             "dropped_by_reason": dropped_by_reason,
         },
+        "prereg_quotas": prereg_quota_report,
         "all_checks_passed": True,
         "human_line_signoff": False,
         "notes": [
-            "Eligible frames only; dropped frames and their reasons are "
-            "recorded per cell.",
+            "Exported frames are collector-eligible and road_truth_quality "
+            "clean (sky_checked=true, bad=[]); all dropped frames and their "
+            "reasons are recorded per cell.",
             "Line behaviour is computed from the aligned engine label and "
             "palette classes; visible right white edge LINE=2 confirmation "
             "is a separate agent visual review with human_line_signoff=false.",
@@ -1360,7 +1597,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--registry-sha256", required=True)
     ap.add_argument("--report-out", type=Path, default=None)
     ap.add_argument("--mark-read-only", action="store_true")
+    ap.add_argument("--enforce-prereg-quotas", action="store_true",
+                    help="enforce frozen Asset A/B prereg quota floors")
+    ap.add_argument("--min-cell-frames", action="append", default=[],
+                    metavar="CELL=MIN",
+                    help="optional explicit per-cell minimum exported frames")
     args = ap.parse_args(argv)
+    min_cell_frames: dict[str, int] = {}
+    for item in args.min_cell_frames:
+        if "=" not in item:
+            ap.error(f"--min-cell-frames expects CELL=MIN, got {item!r}")
+        cell_name, raw_min = item.rsplit("=", 1)
+        try:
+            min_cell_frames[cell_name] = int(raw_min)
+        except ValueError:
+            ap.error(f"--min-cell-frames invalid integer in {item!r}")
     try:
         report = export_asset(
             args.asset,
@@ -1370,6 +1621,8 @@ def main(argv: list[str] | None = None) -> int:
             args.registry_sha256,
             report_out=args.report_out,
             mark_read_only=args.mark_read_only,
+            enforce_prereg_quotas=args.enforce_prereg_quotas,
+            min_cell_export_frames=min_cell_frames or None,
         )
     except ExportError as exc:
         print(f"[scaleup-export] REFUSED: {exc}", file=sys.stderr)
@@ -1381,7 +1634,10 @@ def main(argv: list[str] | None = None) -> int:
     t = report["totals"]
     print(f"[scaleup-export] asset={args.asset} cells={t['cells']} "
           f"routes={t['routes']} exported={t['eligible_frames_exported']} "
-          f"dropped={t['dropped_frames']}")
+          f"dropped={t['dropped_frames']} "
+          f"eligible_rtq_dropped={t['eligible_rtq_dropped_frames']} "
+          f"prereg_quotas="
+          f"{'ok' if (report.get('prereg_quotas') or {}).get('ok') else 'not_enforced'}")
     for row in report["cells"]:
         beh = row["line_annotation_behavior"]
         print(f"[scaleup-export] {row['curated_run']}: "

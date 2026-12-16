@@ -1,6 +1,7 @@
 """Unit tests for the guarded P1 scaleup clean exporter."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import importlib.util
 import json
@@ -94,6 +95,19 @@ def _frame_arrays(kind: str):
         # Valid labels/annotation alignment, but road pixels are near black
         # so the frozen truth-quality gate must reject this frame.
         colour[:] = (4, 4, 4)
+    if kind == "checker_rtq":
+        # Bright, abundant road pixels that pass the collector brightness /
+        # truth-quality gate but form an isolated 1-px checkerboard, so the
+        # exporter's aligned road_truth_quality check flags ``checker``.
+        annotation[:] = BG_C
+        road_mask = np.zeros((H, W), dtype=bool)
+        y0 = int(H * 0.20)
+        ys = np.arange(y0, H)[:, None]
+        xs = np.arange(W)[None, :]
+        road_mask[y0:, :] = ((ys + xs) % 2 == 0)
+        annotation[road_mask] = ROAD_C
+        colour[:] = (40, 40, 40)
+        colour[road_mask] = (180, 180, 180)
     label = to_label(annotation,
                      road_colors=[ROAD_C],
                      line_colors=[(255, 196, 128), (196, 196, 255),
@@ -110,6 +124,8 @@ def _write_collection(tmp_path: Path, tool, collect_v2, *,
                       registry_extra_records=None,
                       registry_sha_override=None,
                       tamper_frame=None,
+                      route_bad_indices=(),
+                      omit_sky_class=False,
                       target_road="12345"):
     reg_dir = tmp_path / "registry"
     reg_dir.mkdir(parents=True, exist_ok=True)
@@ -148,6 +164,7 @@ def _write_collection(tmp_path: Path, tool, collect_v2, *,
     cell_dir = coll_dir / cell_name
     cell_dir.mkdir(parents=True, exist_ok=False)
     frames = []
+    route_bad = set(route_bad_indices or ())
     for i, kind in enumerate(kinds):
         colour, label, annotation = _frame_arrays(kind)
         frame_path = cell_dir / f"frame_{i:05d}.npz"
@@ -166,17 +183,23 @@ def _write_collection(tmp_path: Path, tool, collect_v2, *,
         # contradicts recomputation in the exporter.
         metrics = collect_v2.brightness_metrics(colour, label)
         quality = collect_v2.evaluate_truth_quality(metrics, "day", True)
+        route_ok = i not in route_bad
+        if not route_ok:
+            quality = dict(quality)
+            quality["ok"] = False
+            quality["reasons"] = list(quality["reasons"]) + [
+                "route_road_id_mismatch"]
         frames.append({
             "cell": cell_name, "i": i,
             "path": f"{cell_name}/frame_{i:05d}.npz",
             "pos": [0.0, 0.0, 3.0], "heading": 0.0,
             "t_wall": 1797421050.0 + i,
-            "road_id_live": target_road,
+            "road_id_live": target_road if route_ok else "99998",
             "road_id_target": target_road,
-            "route_road_id_ok": True,
+            "route_road_id_ok": route_ok,
             "brightness": metrics,
             "truth_quality": quality,
-            "eligible": bool(quality["ok"]),
+            "eligible": bool(quality["ok"] and route_ok),
             "pose_dedup": {"delta_pos_m": None, "delta_heading_deg": None,
                            "min_dist_m": 0.5, "min_heading_deg": 2.0},
             "road_pixels": int(np.count_nonzero(label == 1)),
@@ -207,6 +230,9 @@ def _write_collection(tmp_path: Path, tool, collect_v2, *,
         "start_heading": 0.0,
         "start_source": "locked_target",
     }
+    annotation_meta = copy.deepcopy(ANNOTATION)
+    if omit_sky_class:
+        annotation_meta["annotation_classes"].pop("SKY", None)
     meta = {
         "schema": "native536-p1-scaleup-collect-v1",
         "created_at_utc": "2026-12-16T00:00:00+00:00",
@@ -219,7 +245,7 @@ def _write_collection(tmp_path: Path, tool, collect_v2, *,
         "map": "italy",
         "cells": [cell_rec],
         "frames": frames,
-        "annotation": ANNOTATION,
+        "annotation": annotation_meta,
         "palette_version": "beamng_get_annotations_v1",
         "map_name_source": "session.get_current().level",
         "collection_args": {"warmup_s": 8.0, "speed": 8.0, "rate": 4.0,
@@ -432,3 +458,180 @@ def test_asset_b_policy_and_dropped_reasons(tmp_path, tool, collect_v2):
     assert ann["label_usage"] == "training_expansion_only"
     assert ann["line_annotation_behavior"]["right_lower_line2_detected"] is False
     assert ann["forbidden_uses"]
+
+
+def test_ineligible_rtq_bad_frame_does_not_block_export(tmp_path, tool,
+                                                        collect_v2):
+    fx = _write_collection(
+        tmp_path, tool, collect_v2, kinds=("clean", "checker_rtq"),
+        route_bad_indices=(1,))
+    out_dir = tmp_path / "curated_ineligible_rtq"
+    report = tool.export_asset(
+        "A", [fx["collection_dir"]], out_dir, fx["registry_path"],
+        fx["registry_sha"])
+    assert report["all_checks_passed"] is True
+    assert report["totals"]["source_frames_saved"] == 2
+    assert report["totals"]["eligible_frames_before_rtq_filter"] == 1
+    assert report["totals"]["eligible_rtq_dropped_frames"] == 0
+    assert report["totals"]["ineligible_frames_with_rtq_bad"] == 1
+    assert report["totals"]["eligible_frames_exported"] == 1
+    cell = report["cells"][0]
+    assert cell["eligible_frames_exported"] == 1
+    assert cell["eligible_rtq_dropped"] == 0
+    assert cell["source_frame_indices_dropped"] == [1]
+    assert cell["dropped_by_reason"].get("road_truth_quality:checker") == 1
+    assert cell["dropped_by_reason"].get("route_road_id_mismatch") == 1
+    assert cell["rtq_filter"]["ineligible_frames_with_rtq_bad"] == 1
+    detail = cell["rtq_filter"]["ineligible_rtq_bad_details"][0]
+    assert detail["collector_eligible"] is False
+    assert detail["road_truth_quality"]["bad"] == ["checker"]
+    run_dir = out_dir / tool.run_dir_name(fx["cell_name"])
+    assert len(list(run_dir.glob("frame_*.npz"))) == 1
+
+
+def test_eligible_rtq_bad_frame_is_dropped_and_recorded(tmp_path, tool,
+                                                       collect_v2):
+    fx = _write_collection(
+        tmp_path, tool, collect_v2,
+        kinds=("clean",) * 20 + ("checker_rtq",))
+    out_dir = tmp_path / "curated_single_rtq_drop"
+    report = tool.export_asset(
+        "A", [fx["collection_dir"]], out_dir, fx["registry_path"],
+        fx["registry_sha"])
+    assert report["all_checks_passed"] is True
+    assert report["totals"]["eligible_frames_before_rtq_filter"] == 21
+    assert report["totals"]["eligible_rtq_dropped_frames"] == 1
+    assert report["totals"]["ineligible_frames_with_rtq_bad"] == 0
+    assert report["totals"]["eligible_frames_exported"] == 20
+    assert report["totals"]["dropped_frames"] == 1
+    cell = report["cells"][0]
+    assert cell["eligible_rtq_dropped"] == 1
+    assert cell["eligible_rtq_drop_frac"] == round(1 / 21, 6)
+    assert cell["source_frame_indices_dropped"] == [20]
+    assert cell["dropped_by_reason"] == {"road_truth_quality:checker": 1}
+    rtq = cell["rtq_filter"]
+    assert rtq["guard_ok"] is True
+    assert rtq["eligible_rtq_dropped"] == 1
+    assert rtq["ineligible_frames_with_rtq_bad"] == 0
+    detail = rtq["eligible_rtq_dropped_details"][0]
+    assert detail["source_frame_index"] == 20
+    assert detail["collector_eligible"] is True
+    assert detail["road_truth_quality"]["bad"] == ["checker"]
+    assert detail["drop_reasons"] == ["road_truth_quality:checker"]
+    run_dir = out_dir / tool.run_dir_name(fx["cell_name"])
+    assert len(list(run_dir.glob("frame_*.npz"))) == 20
+    ann = json.loads((run_dir / "annotation.json").read_text(encoding="utf-8"))
+    assert len(ann["frames"]) == 20
+    assert all(
+        f["road_truth_quality"]["bad"] == [] and
+        f["road_truth_quality"]["sky_checked"] is True
+        for f in ann["frames"])
+
+
+def test_eligible_rtq_drop_rate_over_five_percent_is_blocked(
+        tmp_path, tool, collect_v2):
+    fx = _write_collection(
+        tmp_path, tool, collect_v2,
+        kinds=("clean",) * 9 + ("checker_rtq",))
+    out_dir = tmp_path / "curated_rtq_rate"
+    with pytest.raises(tool.ExportError,
+                       match="road_truth_quality drop rate"):
+        tool.export_asset(
+            "A", [fx["collection_dir"]], out_dir, fx["registry_path"],
+            fx["registry_sha"])
+    assert not out_dir.exists()
+
+
+def test_rtq_sky_unchecked_is_hard_blocked(tmp_path, tool, collect_v2):
+    fx = _write_collection(
+        tmp_path, tool, collect_v2, kinds=("clean",),
+        omit_sky_class=True)
+    out_dir = tmp_path / "curated_rtq_sky"
+    with pytest.raises(tool.ExportError, match="sky check failed"):
+        tool.export_asset(
+            "A", [fx["collection_dir"]], out_dir, fx["registry_path"],
+            fx["registry_sha"])
+    assert not out_dir.exists()
+
+
+def test_min_cell_export_frames_guard(tmp_path, tool, collect_v2):
+    fx = _write_collection(
+        tmp_path, tool, collect_v2, kinds=("clean", "line"))
+    out_dir = tmp_path / "curated_cell_min"
+    with pytest.raises(tool.ExportError, match="cell minimum 3"):
+        tool.export_asset(
+            "A", [fx["collection_dir"]], out_dir, fx["registry_path"],
+            fx["registry_sha"],
+            min_cell_export_frames={fx["cell_name"]: 3})
+    assert not out_dir.exists()
+
+
+def _quota_cell(cell, stratum, mp, target, n, non_blocking=False):
+    return {
+        "cell": cell,
+        "stratum": stratum,
+        "map": mp,
+        "target_id": target,
+        "requested": {"non_blocking": non_blocking},
+        "eligible_frames": [None] * n,
+    }
+
+
+def test_prereg_quota_checks(tool):
+    a_cells = [
+        _quota_cell("a_industry", "lowlight_dawn_night", "industrial",
+                    "A_lowlight", 38),
+        _quota_cell("a_hirochi_day", "day_clear_bright_concrete",
+                    "hirochi_raceway", "A_day", 67),
+        _quota_cell("a_rain", "diagnostic_rain", "hirochi_raceway",
+                    "L2_rain", 20, True),
+        _quota_cell("a_fog", "diagnostic_fog", "hirochi_raceway",
+                    "L2_fog", 20, True),
+        _quota_cell("a_small", "right_dirt_shoulder_negative",
+                    "small_island", "A_small", 30),
+        _quota_cell("a_it44989", "lowlight_dawn_night", "italy",
+                    "A_it44989", 30),
+        _quota_cell("a_it45079", "right_dirt_shoulder_negative", "italy",
+                    "A_it45079", 40),
+        _quota_cell("a_jungle", "dappled_tree_shadow", "jungle_rock_island",
+                    "A_jungle", 65),
+    ]
+    res_a = tool.check_prereg_quotas("A", a_cells)
+    assert res_a["ok"] is True
+    assert res_a["total_exported_frames"] == 310
+    assert res_a["blocking_total_frames"] == 270
+    assert res_a["blocking_strata_frames"] == {
+        "lowlight_dawn_night": 68,
+        "day_clear_bright_concrete": 67,
+        "right_dirt_shoulder_negative": 70,
+        "dappled_tree_shadow": 65,
+    }
+    assert res_a["non_blocking_diagnostics_frames"] == {
+        "diagnostic_rain": 20, "diagnostic_fog": 20}
+    a_bad = copy.deepcopy(a_cells)
+    a_bad[0]["eligible_frames"] = [None] * 29
+    with pytest.raises(tool.ExportError, match="prereg quota check failed"):
+        tool.check_prereg_quotas("A", a_bad)
+
+    b_cells = [
+        _quota_cell("b_italy", "dark_background_lowlight_training", "italy",
+                    "B_italy", 101),
+        _quota_cell("b_jungle", "dark_background_lowlight_training",
+                    "jungle_rock_island", "B_jungle", 81),
+        _quota_cell("b_fwd", "right_dirt_shoulder_negative", "italy",
+                    "B_shoulder", 55),
+        _quota_cell("b_rev", "right_dirt_shoulder_negative", "italy",
+                    "B_shoulder", 52),
+    ]
+    res_b = tool.check_prereg_quotas("B", b_cells)
+    assert res_b["ok"] is True
+    assert res_b["total_exported_frames"] == 289
+    assert res_b["strata_frames"] == {
+        "dark_background_lowlight_training": 182,
+        "right_dirt_shoulder_negative": 107,
+    }
+    assert res_b["dark_maps"] == ["italy", "jungle_rock_island"]
+    b_bad = copy.deepcopy(b_cells)
+    b_bad[1]["eligible_frames"] = [None] * 78
+    with pytest.raises(tool.ExportError, match="prereg quota check failed"):
+        tool.check_prereg_quotas("B", b_bad)
