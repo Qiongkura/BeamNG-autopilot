@@ -167,6 +167,7 @@ def test_drive_gate_and_probe_gates(tool):
     assert ok["ok"] is True
     assert ok["min_step_count"] == 8
     assert ok["min_total_step_dist_m"] == 64.0
+    assert tool.MIN_STEP_COUNT * tool.MIN_STEP_DISP_M == 64.0
     assert tool.evaluate_drive_gate(9.9, [8.0] * 8)["ok"] is False
     assert tool.evaluate_drive_gate(10.0, [8.0] * 7)["ok"] is False
     assert tool.evaluate_drive_gate(

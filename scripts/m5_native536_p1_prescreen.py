@@ -1703,7 +1703,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--warmup-s", type=float, default=5.0)
     ap.add_argument("--speed", type=float, default=8.0)
     ap.add_argument("--step-ticks", type=int, default=10)
-    ap.add_argument("--max-step-attempts", type=int, default=30)
+    ap.add_argument("--max-step-attempts", type=int, default=120,
+                    help="max step attempts to collect full-route samples "
+                         "(default 120; enough for >=8 steps of >=8 m)")
     ap.add_argument("--drive-samples", type=int, default=8,
                     help="minimum per-step lane-pose samples after warmup "
                          "(>=8; default 8, each >=8 m)")
