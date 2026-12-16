@@ -5,6 +5,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -134,11 +135,42 @@ def test_start_pose_and_material_checks(tool):
     assert tool.material_is_suspect("AsphaltRoad_variation_01") is False
 
 
+def _lane_sample(stage, **overrides):
+    sample = {
+        "stage": stage, "road_frac": 0.35,
+        "line_px_left": 0, "line_px_lower": 0,
+        "line_left_x_median": None, "line_lower_x_median": None,
+        "center_straddle_frac": 0.0, "line_lower_x_hist10": [0.0] * 10,
+    }
+    sample.update(overrides)
+    return sample
+
+
+def _unmarked_samples(n_steps=8):
+    return ([_lane_sample("after_warmup")]
+            + [_lane_sample(f"step_{i}", road_frac=0.34 + 0.001 * i)
+               for i in range(1, n_steps + 1)])
+
+
+def _marked_samples(n_steps=8):
+    return ([_lane_sample("after_warmup", line_px_left=1000,
+                          line_left_x_median=0.20,
+                          center_straddle_frac=0.01)]
+            + [_lane_sample(f"step_{i}", line_px_left=990 + i,
+                            line_left_x_median=0.19 + 0.001 * i,
+                            center_straddle_frac=0.01)
+               for i in range(1, n_steps + 1)])
+
+
 def test_drive_gate_and_probe_gates(tool):
-    ok = tool.evaluate_drive_gate(10.0, [8.0, 8.1])
+    ok = tool.evaluate_drive_gate(10.0, [8.0] * 8)
     assert ok["ok"] is True
-    assert tool.evaluate_drive_gate(9.9, [8.0, 8.1])["ok"] is False
-    assert tool.evaluate_drive_gate(10.0, [8.0, 7.9])["ok"] is False
+    assert ok["min_step_count"] == 8
+    assert ok["min_total_step_dist_m"] == 64.0
+    assert tool.evaluate_drive_gate(9.9, [8.0] * 8)["ok"] is False
+    assert tool.evaluate_drive_gate(10.0, [8.0] * 7)["ok"] is False
+    assert tool.evaluate_drive_gate(
+        10.0, [8.0] * 7 + [7.9])["ok"] is False
     metrics = {
         "road_px": 60000, "line_px": 0, "bg_px": 156008,
         "road_frac": 0.30, "road_luma_p10": 80.0,
@@ -149,11 +181,15 @@ def test_drive_gate_and_probe_gates(tool):
         "line_luma_p90": None,
     }
     road = {"geometry_ok": True}
-    drive = {"warmup_moved_m": 12.0, "displacements_m": [9.0, 9.0],
+    drive = {"warmup_moved_m": 12.0, "displacements_m": [9.0] * 8,
              "driving_state_issues": []}
     gates = tool.evaluate_probe_gates(road, metrics, "day", True,
                                       drive_result=drive)
     assert gates["ok"] is True
+    short_drive = dict(drive, displacements_m=[9.0] * 4)
+    assert tool.evaluate_probe_gates(
+        road, metrics, "day", True,
+        drive_result=short_drive)["ok"] is False
     low = dict(metrics, road_frac=0.10)
     assert any("annotation_road_frac" in r
                for r in tool.evaluate_probe_gates(
@@ -174,7 +210,33 @@ def test_drive_gate_and_probe_gates(tool):
         road, metrics, "day", True, drive_result=off_route)
     assert gr["ok"] is False
     assert "drive:route_road_id_mismatch" in gr["reasons"]
+    # Full-route lane-pose coverage: unmarked route must keep lower-half
+    # line_px==0 across all 8 steps; marked route must stay in right lane.
+    unmarked_ok = tool.evaluate_probe_gates(
+        road, metrics, "day", True, drive_result=drive,
+        lane_samples=_unmarked_samples(), drive_in_lane=False)
+    assert unmarked_ok["ok"] is True
+    late_line = _unmarked_samples()
+    late_line[-1]["line_px_lower"] = 12
+    unmarked_bad = tool.evaluate_probe_gates(
+        road, metrics, "day", True, drive_result=drive,
+        lane_samples=late_line, drive_in_lane=False)
+    assert unmarked_bad["ok"] is False
+    assert any("lines_present_on_lane_off_route" in r
+               for r in unmarked_bad["reasons"])
+    marked_ok = tool.evaluate_probe_gates(
+        road, metrics, "day", True, drive_result=drive,
+        lane_samples=_marked_samples(), drive_in_lane=True)
+    assert marked_ok["ok"] is True
+    short_lane = _marked_samples(n_steps=4)
+    marked_short = tool.evaluate_probe_gates(
+        road, metrics, "day", True, drive_result=drive,
+        lane_samples=short_lane, drive_in_lane=True)
+    assert marked_short["ok"] is False
+    assert any("full_route_samples_below_8" in r
+               for r in marked_short["reasons"])
     lane_bad = [{
+        "stage": "step_1",
         "road_frac": 0.35, "line_px_left": 1000, "line_px_lower": 2000,
         "line_left_x_median": 0.30, "line_lower_x_median": 0.55,
         "center_straddle_frac": 0.8, "line_lower_x_hist10": [0.0] * 10,
@@ -308,3 +370,63 @@ def test_compact_lane_samples_preserves_stage_and_gate_fields(tool):
     assert out[1]["ok"] is False
     assert out[1]["center_straddle_frac"] == 0.8
     assert tool.compact_lane_samples(samples, None) == []
+
+
+def test_finalize_requires_full_route_coverage(tool, tmp_path):
+    def _rec(n_steps):
+        return {
+            "probe_id": "p1", "target_id": "T1", "asset": "A",
+            "stratum": "day", "map": "utah", "road_id": "1",
+            "probe_index": 0, "selected": True, "status": "probed",
+            "start": {"start_node_index": 1, "start_direction": 1,
+                      "start_heading": 0.0},
+            "preview": {"path": "x.png", "sha256": "a" * 64},
+            "requested": {"tod": "12:00", "weather_preset": "sunny",
+                          "headlights": 0, "quality_mode": "day",
+                          "drive_in_lane": False},
+            "metrics": {"road_frac": 0.35, "road_luma_p50": 120.0,
+                        "bg_luma_p50": 100.0, "bg_luma_p90": 140.0,
+                        "line_px": 0, "center_straddle_frac": 0.0},
+            "drive_result": {"warmup_moved_m": 12.0,
+                             "displacements_m": [9.0] * n_steps,
+                             "driving_state_issues": [],
+                             "route_road_id_ok": True},
+            "drive_lane_samples": [
+                {"stage": "after_warmup", "ok": True}]
+            + [{"stage": f"step_{i}", "ok": True}
+               for i in range(1, n_steps + 1)],
+            "gates": {"ok": True, "reasons": []},
+        }
+
+    def _case(name, n_steps):
+        verify = {
+            "schema": tool.SCHEMA, "mode": "probe_spec",
+            "cross_target_validation": {"passed": True},
+            "maps": [{
+                "map": "utah", "status": "completed",
+                "roads": {"1": {"start": {
+                    "start_node_index": 1, "start_direction": 1,
+                    "start_heading": 0.0}}},
+                "probes": [_rec(n_steps)],
+            }],
+        }
+        vp = tmp_path / f"{name}_verify.json"
+        vp.write_text(json.dumps(verify), encoding="utf-8")
+        rv = tmp_path / f"{name}_review.json"
+        rv.write_text(json.dumps({
+            "schema": tool.VISUAL_REVIEW_SCHEMA,
+            "reviews": [{"target_id": "T1", "visual_ok": True,
+                         "stratum_match": True, "stratum": "day"}],
+        }), encoding="utf-8")
+        return SimpleNamespace(
+            finalize_verify=vp, visual_review=rv,
+            reserved_spec_out=tmp_path / f"{name}_spec.json",
+            final_out=tmp_path / f"{name}_final.json")
+
+    with pytest.raises(SystemExit, match="full-route"):
+        tool.finalize_selection(_case("short", 4))
+    args = _case("full", 8)
+    report = tool.finalize_selection(args)
+    assert report["mode"] == "final_selection"
+    assert args.final_out.is_file()
+    assert args.reserved_spec_out.is_file()

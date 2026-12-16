@@ -55,7 +55,10 @@ MIN_ROAD_FRAC = 0.15
 MIN_DRIVABILITY = 0.5
 MIN_WARMUP_MOVED_M = 10.0
 MIN_STEP_DISP_M = 8.0
-MIN_STEP_COUNT = 2
+# Cover the full Pilot route after warmup: at least 8 consecutive steps of
+# >=8 m each (>=64 m), checking every step against the lane-pose contract.
+MIN_STEP_COUNT = 8
+MIN_TOTAL_STEP_DIST_M = MIN_STEP_COUNT * MIN_STEP_DISP_M
 ROAD_OVERLAP_DIST_M = 5.0
 ROAD_OVERLAP_FRACTION = 0.10
 GLARE_BG_P90_ADVISORY = 200.0
@@ -388,12 +391,15 @@ def evaluate_drive_gate(warmup_moved_m, displacements_m) -> dict:
     good = [d for d in disps if d >= MIN_STEP_DISP_M]
     if len(good) < MIN_STEP_COUNT:
         reasons.append(f"displacements_below_{MIN_STEP_DISP_M:g}m_count_below_{MIN_STEP_COUNT}")
+    elif len(good) != len(disps):
+        reasons.append(f"displacement_below_{MIN_STEP_DISP_M:g}m")
     return {"ok": not reasons, "reasons": reasons,
             "warmup_moved_m": moved,
             "displacements_ge_min_m": [round(d, 3) for d in good],
             "min_warmup_moved_m": MIN_WARMUP_MOVED_M,
             "min_step_disp_m": MIN_STEP_DISP_M,
-            "min_step_count": MIN_STEP_COUNT}
+            "min_step_count": MIN_STEP_COUNT,
+            "min_total_step_dist_m": MIN_TOTAL_STEP_DIST_M}
 
 
 def evaluate_probe_gates(road: dict, metrics: dict, quality_mode: str,
@@ -429,8 +435,16 @@ def evaluate_probe_gates(road: dict, metrics: dict, quality_mode: str,
             reasons.append(f"driving_state:{issue}")
     lane_gate = None
     if lane_samples is not None:
+        step_samples = [
+            s for s in lane_samples
+            if str(s.get("stage") or "").startswith("step_")]
         lane_gate = v2.evaluate_lane_pose_sequence(
             lane_samples, bool(drive_in_lane))
+        if len(step_samples) < MIN_STEP_COUNT:
+            lane_gate["ok"] = False
+            lane_gate["reasons"] = list(
+                lane_gate.get("reasons") or []) + [
+                    f"full_route_samples_below_{MIN_STEP_COUNT}"]
         if not lane_gate["ok"]:
             reasons.extend(f"lane:{r}" for r in lane_gate["reasons"])
     effect_ok = None
@@ -1449,6 +1463,21 @@ def finalize_selection(args) -> dict:
         if not gates.get("ok"):
             failures.append(
                 f"{tid}: selected probe gates failed: {gates.get('reasons')}")
+        drive = rec.get("drive_result") or {}
+        disps = [d for d in (drive.get("displacements_m") or [])
+                 if _float_or_none(d) is not None]
+        sample_steps = [
+            s for s in (rec.get("drive_lane_samples") or [])
+            if str(s.get("stage") or "").startswith("step_")]
+        if len(disps) < MIN_STEP_COUNT or any(
+                float(d) < MIN_STEP_DISP_M for d in disps):
+            failures.append(
+                f"{tid}: full-route drive coverage requires >="
+                f"{MIN_STEP_COUNT} steps each >={MIN_STEP_DISP_M:g}m")
+        if len(sample_steps) < MIN_STEP_COUNT or not all(
+                bool(s.get("ok")) for s in rec.get("drive_lane_samples") or []):
+            failures.append(
+                f"{tid}: full-route lane-pose samples incomplete or failed")
         if rec.get("stratum") != (reviews[tid].get("stratum") or rec.get("stratum")):
             # reviews may repeat stratum; mismatch is recorded only if provided
             if reviews[tid].get("stratum") and \
@@ -1675,9 +1704,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--speed", type=float, default=8.0)
     ap.add_argument("--step-ticks", type=int, default=10)
     ap.add_argument("--max-step-attempts", type=int, default=30)
-    ap.add_argument("--drive-samples", type=int, default=4,
+    ap.add_argument("--drive-samples", type=int, default=8,
                     help="minimum per-step lane-pose samples after warmup "
-                         "(>=2; default 4)")
+                         "(>=8; default 8, each >=8 m)")
     ap.add_argument("--report-name", default=None)
     ap.add_argument("--finalize-verify", type=Path, default=None)
     ap.add_argument("--visual-review", type=Path, default=None)
