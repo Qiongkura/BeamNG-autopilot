@@ -203,10 +203,10 @@ ok=true`）：
   并通过 credential。
 - 只读目检记录：
   `logs/experiments/native536_p1/scaleup_20261216/review/visual_review.json`
-  SHA256 `1f7af35ea2a71c2a0288db0699c7fb18f970490c53c5a190e12041653d24d324`；
+  SHA256 `5dd021e8b758f8bbefc5f67d19cfd3806e96a64db691ff3463fbe6840de3c162`；
   `schema=native536-p1-scaleup-visual-review-v1`、
   `reviewer=project_agent_read_only`、
-  `reviewed_at=2026-12-17T03:05:25+00:00`、`human_line_signoff=false`。
+  `reviewed_at=2026-12-17T03:36:23+00:00`、`human_line_signoff=false`。
   拼图清单 `.../review/mosaics_manifest.json` SHA256
   `a18afd5e694ab36941611f8eed4672892bf0c60571c9cc47c9bdd3d2341c8e0b`。
 - Asset A 8 层全部按 RGB + 标签 overlay 生成并目检（每层最多 12 帧等距）：
@@ -215,8 +215,8 @@ ok=true`）：
 | --- | --- | --- |
 | `asset_a_lowlight_industrial` | 不可见=false；报告 0/40 line | 无中线；暗铺装工业路边；无标线/无 bright 标记；无异常 |
 | `asset_a_day_hirochi` | 可见=true；报告 67/67 right_lower | 左侧双黄实线标 LINE=2；右白实边线标 LINE=2；右侧路缘/干植被；无异常 |
-| `asset_a_l2_rain_hirochi` | 可见=true；报告 20/20 | 双黄中线 + 右白边线可见；湿面 LINE=2 稀疏（line_px 4-10）；无异常 |
-| `asset_a_l2_fog_hirochi` | 可见=true（雾中淡）；报告 20/20 | 双黄中线可见；右白边线淡但存在；LINE=2 稀疏（4-9 px）；无异常 |
+| `asset_a_l2_rain_hirochi` | 可见=true；报告 20/20 | 双黄中线 + 右白边线可见；LINE=2 致密完整（line_px 3639..4951，total 87244；SOLID_LINE 20/20）；无异常 |
+| `asset_a_l2_fog_hirochi` | 可见=true（雾中淡）；报告 20/20 | 双黄中线 + 右白边线可见（雾中淡）；LINE=2 致密完整（line_px 3612..4954，total 86571；SOLID_LINE 20/20）；无异常 |
 | `asset_a_shoulder_small_island` | 不可见=false；报告 0/30 | 无中线；两侧土/砾石肩 + 干灌木；无异常 |
 | `asset_a_lowlight_italy_44989` | 不可见=false；报告 0/30 | 无中线；金属护栏 + 岩壁/夜海；无异常 |
 | `asset_a_shoulder_italy_45079` | 不可见=false；报告 0/40 | 无中线；右侧窄土砾肩 + 护栏/海岸；无异常 |
@@ -310,11 +310,13 @@ wrong-way 或骑线；8 层名实相符，保持**锁定 eval-only holdout 候�
 | `asset_b_shoulder_italy_45057_rev` | 0,5,9,14,19,23,28,32,37,42,46,51 | `646da5f3e736e82d0f266c91d5840be090016b69e620ba726c69d62d279a8dbb` | `7e76c99db941888ffb9eae16f1a51727555bb225179a9b03411caff07222b6dc` |
 | `asset_b_stop_loss_jungle_49495` | 10,20,30,31,57,60,65,69,72,88,96（源帧证据） | `be31ae75965ec1f8759e25d0439578c6eee844b1851200bccdf3c144284cb020` | `7dfc0b801869075bd9d7f3cbbff4985dfd44dd2910009045cf76bff4c51cb1ef` |
 
-Asset B 目检补充：`asset_b_dark_italy_45157` 单条白色实线（位于车辆左侧，
-标 LINE=2）可见，采样的 12 帧右侧为混凝土护墙/路缘，无独立可辨右白边
-线（报告 right_lower 18/101 为曲线处右下线段像素）；`45057` fwd/rev
-无标线、无红色 LINE 叠加，右侧草/土肩、石墙/海景背景与分层一致；均
-无异常。Asset A 目检全 8 层无异常（见 §4）。
+Asset B 目检补充：`asset_b_dark_italy_45157` 单条白色实中线（位于车辆
+左侧）可见并在 101/101 帧标 LINE=2；右侧混凝土护墙内侧连续右白边线在
+采样的 12 帧及全部路线中清晰可见，但落在 `ROAD=1`/`BG=0` 内未被标成
+`LINE=2`（与 Pilot-1 Italy 海岸路 LINE 标注勘误一致），仅局部岔口/曲线
+18/101 帧出现 `right_lower` LINE=2（SOLID_LINE right_lower 5790 px）。
+`45057` fwd/rev 无标线、无红色 LINE 叠加，右侧草/土肩、石墙/海景背景
+与分层一致；均无异常。Asset A 目检全 8 层无异常（见 §4）。
 
 ## 7. 验证与收手
 
@@ -325,9 +327,16 @@ Asset B 目检补充：`asset_b_dark_italy_45157` 单条白色实线（位于车
   docs index OK（584 docs/unreferenced 52/paired 250）、
   `RESULT: pytest=PASS offline_validate=PASS debt=PASS docs_index=PASS`。
 - 本结果文档与 `docs/INDEX.md`（仅由 `scripts/m5_docs_index.py --write`
-  生成）单独 docs 提交并运行 `check_commit_scope.py --last 1`；提交后
-  按预注册执行最终全量 `dev_validate.ps1`（验证期间不改仓库文件），
-  最终结果随统一总结送审 Antigravity。
+  生成）单独 docs 提交（`8f7531c`）并运行
+  `check_commit_scope.py --last 1`；提交后按预注册执行最终全量
+  `dev_validate.ps1` green：`5357 passed, 1 skipped, 21 warnings in
+  1354.23s`（pytest 日志 `logs/experiments/gate_20261217_110856.log`），
+  offline_validate ALL PASS、债务棘轮 OK（173 files，无新增债务）、
+  docs index OK（585 篇/无引用 52/配对 252）、
+  `RESULT: pytest=PASS offline_validate=PASS debt=PASS docs_index=PASS`。
+  目检记录 2 处数值/描述笔误订正后再次提交仅涉及本结果文档与
+  `visual_review.json`（忽略目录），并按预注册再次运行最终全量验证
+  （结果随本轮统一送审总结报告）。
 - **统一收手点**：不启动训练（含 Asset B）、不进入 Round-4、不部署、
   不实车/在线驾驶；不放宽 C1–C4/安全/真值/驾驶阈值；不改旧冻结结果/
   模型/预注册/registry/plan；不把评估帧/邻居加入训练；不复用
