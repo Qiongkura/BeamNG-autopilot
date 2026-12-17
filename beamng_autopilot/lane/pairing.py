@@ -648,11 +648,11 @@ def _monotone_match(pts: np.ndarray, pos_along: np.ndarray) -> np.ndarray:
     return out
 
 
-def _pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
-                         pos: np.ndarray, fwd: np.ndarray,
-                         station_step: float,
-                         max_stations: int):
-    """Match two painted boundaries by ROAD STATION in world space.
+def _pair_world_geometry_legacy(l: _LineCandidate, r: _LineCandidate,
+                                pos: np.ndarray, fwd: np.ndarray,
+                                station_step: float,
+                                max_stations: int):
+    """Legacy station grid over the full reference arc (exact fallback).
 
     On a bend the car-frame forward axis is not the road axis: the two
     lines sampled at the same car-frame ``s`` sit at DIFFERENT road
@@ -770,6 +770,350 @@ def _pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
     order = np.argsort(s)
     return (s[order], center_w[order], left_w[order], right_w[order],
             keep[order])
+
+
+# Overlap-uniform station placement (T16 pairing geometry proposal,
+# 2026-12-17).  All existing gates, thresholds and the 0.5 m keep margin
+# remain untouched; only stations in the reference/other overlap are
+# re-spaced.  Every guard below fails closed to ``_pair_world_geometry_legacy``.
+_PAIR_OVERLAP_DENSE_STEP_MIN_M = 0.10
+_PAIR_OVERLAP_DENSE_STEP_MAX_M = 0.25
+_PAIR_OVERLAP_DENSE_STEP_DIVISOR = 6.0
+_PAIR_OVERLAP_RUN_EPS_M = 1e-6
+_PAIR_OVERLAP_STATION_INSET_M = 1e-4
+_PAIR_OVERLAP_SPATIAL_EPS = 1e-9
+_PAIR_OVERLAP_WINDING_MAX_RATIO = 2.0
+
+
+def _overlap_spatial_extent(points: np.ndarray) -> float:
+    """Rotation-invariant span along the point set's principal axis."""
+    p = np.asarray(points, dtype=float)
+    if len(p) < 2:
+        return 0.0
+    if len(p) < 3:
+        return float(np.linalg.norm(p[-1] - p[0]))
+    centred = p - p.mean(axis=0)
+    evals, evecs = np.linalg.eigh(centred.T @ centred)
+    axis = evecs[:, int(np.argmax(evals))]
+    proj = centred @ axis
+    return float(proj.max() - proj.min())
+
+
+def _overlap_other_geometry(polyline: np.ndarray):
+    """Precompute segment vectors and arc coordinates for one boundary."""
+    o = np.asarray(polyline, dtype=float)
+    dseg = o[1:] - o[:-1]
+    seg = np.linalg.norm(dseg, axis=1)
+    arc = np.concatenate([[0.0], np.cumsum(seg)])
+    seg2 = np.maximum(seg * seg, 1e-12)
+    return o, dseg, seg, arc, seg2
+
+
+def _overlap_nearest_arc_positions(points: np.ndarray,
+                                   polyline: np.ndarray,
+                                   prepared=None):
+    """Nearest-segment arc positions without a (N, K, 2) broadcast tensor.
+
+    Dense overlap detection only needs each dense station's position on
+    the original other polyline; chunked 2-D arithmetic keeps the temporary
+    arrays cache-sized for 15 Hz pairing.
+    """
+    p = np.asarray(points, dtype=float)
+    if prepared is None:
+        o, dseg, seg, arc, seg2 = _overlap_other_geometry(polyline)
+    else:
+        o, dseg, seg, arc, seg2 = prepared
+    pos = np.empty(len(p), dtype=float)
+    if len(p) == 0:
+        return pos, arc
+    k = max(len(dseg), 1)
+    chunk = max(16, min(128, 19200 // k))
+    xs = o[:-1, 0]
+    ys = o[:-1, 1]
+    sx = dseg[:, 0]
+    sy = dseg[:, 1]
+    for start in range(0, len(p), chunk):
+        end = min(start + chunk, len(p))
+        q = p[start:end]
+        dx = q[:, 0:1] - xs[None, :]
+        dy = q[:, 1:2] - ys[None, :]
+        dot = dx * sx[None, :] + dy * sy[None, :]
+        t = np.clip(dot / seg2[None, :], 0.0, 1.0)
+        ex = dx - t * sx[None, :]
+        ey = dy - t * sy[None, :]
+        d2 = ex * ex + ey * ey
+        bi = np.argmin(d2, axis=1)
+        rows = np.arange(end - start)
+        pos[start:end] = arc[bi] + t[rows, bi] * seg[bi]
+    return pos, arc
+
+
+def _overlap_contiguous_runs(mask: np.ndarray):
+    """Inclusive (first, last) indices of contiguous True runs."""
+    out = []
+    i = 0
+    n = len(mask)
+    while i < n:
+        if not bool(mask[i]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and bool(mask[j + 1]):
+            j += 1
+        if j > i:
+            out.append((i, j))
+        i = j + 1
+    return out
+
+
+def _overlap_allocate_run_counts(lengths, station_step: float,
+                                 max_stations: int):
+    """Deterministically distribute stations over valid overlap runs."""
+    if not lengths:
+        return None
+    cap = max(3, int(max_stations))
+    if len(lengths) * 2 > cap:
+        return None
+    if len(lengths) == 1:
+        return [max(3, min(
+            cap, int(round(float(lengths[0]) / float(station_step))) + 1))]
+    targets = [max(2, int(round(float(L) / float(station_step))) + 1)
+               for L in lengths]
+    if sum(targets) <= cap:
+        return targets
+    counts = [2] * len(lengths)
+    remaining = cap - 2 * len(lengths)
+    order = sorted(range(len(lengths)),
+                   key=lambda k: (-float(lengths[k]), k))
+    for k in order:
+        if remaining <= 0:
+            break
+        extra = min(remaining, max(0, targets[k] - 2))
+        if extra <= 0:
+            continue
+        counts[k] += extra
+        remaining -= extra
+    if remaining > 0:
+        for k in order:
+            if remaining <= 0:
+                break
+            counts[k] += 1
+            remaining -= 1
+    return counts
+
+
+def _sample_polyline_at_arc(polyline: np.ndarray, arc: np.ndarray,
+                            ticks: np.ndarray) -> np.ndarray:
+    idx = np.searchsorted(arc, ticks)
+    idx = np.clip(idx, 1, len(polyline) - 1)
+    w = (ticks - arc[idx - 1]) / np.maximum(
+        arc[idx] - arc[idx - 1], 1e-12)
+    return polyline[idx - 1] + w[:, None] * (
+        polyline[idx] - polyline[idx - 1])
+
+
+def _match_stations_to_other(ref_pts: np.ndarray, other: np.ndarray,
+                             prepared=None):
+    """Nearest-segment match for the final (<= max_stations) stations."""
+    p = np.asarray(ref_pts, dtype=float)
+    if prepared is None:
+        other, dseg, oseg, oarc, seg2 = _overlap_other_geometry(other)
+    else:
+        other, dseg, oseg, oarc, seg2 = prepared
+    n = len(p)
+    matched = np.empty((n, 2), dtype=float)
+    other_pos = np.empty(n, dtype=float)
+    if n == 0:
+        return matched, other_pos, oarc
+    k = max(len(dseg), 1)
+    chunk = max(16, min(128, 19200 // k))
+    xs = other[:-1, 0]
+    ys = other[:-1, 1]
+    sx = dseg[:, 0]
+    sy = dseg[:, 1]
+    for start in range(0, n, chunk):
+        end = min(start + chunk, n)
+        q = p[start:end]
+        dx = q[:, 0:1] - xs[None, :]
+        dy = q[:, 1:2] - ys[None, :]
+        dot = dx * sx[None, :] + dy * sy[None, :]
+        t = np.clip(dot / seg2[None, :], 0.0, 1.0)
+        ex = dx - t * sx[None, :]
+        ey = dy - t * sy[None, :]
+        d2 = ex * ex + ey * ey
+        bi = np.argmin(d2, axis=1)
+        rows = np.arange(end - start)
+        tb = t[rows, bi]
+        matched[start:end] = other[bi] + tb[:, None] * dseg[bi]
+        other_pos[start:end] = oarc[bi] + tb * oseg[bi]
+    return matched, other_pos, oarc
+
+
+def _assemble_pair_geometry(ref_pts, other_pts, keep, ref_is_left,
+                            pos, fwd):
+    if ref_is_left:
+        left_w, right_w = ref_pts, other_pts
+    else:
+        left_w, right_w = other_pts, ref_pts
+    center_w = 0.5 * (left_w + right_w)
+    s = (center_w - pos) @ fwd
+    order = np.argsort(s)
+    return (s[order], center_w[order], left_w[order], right_w[order],
+            keep[order])
+
+
+def _pair_geometry_center_arc(geom) -> float:
+    """Kept, ahead-of-ego centre arc length (monotonicity guard)."""
+    s, center_w, _left_w, _right_w, valid = geom
+    keep = valid & (np.asarray(s, dtype=float) >= 0.0)
+    pts = np.asarray(center_w, dtype=float)[keep][:, :2]
+    if len(pts) < 2:
+        return 0.0
+    return float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+
+
+def _pair_world_geometry(l: _LineCandidate, r: _LineCandidate,
+                         pos: np.ndarray, fwd: np.ndarray,
+                         station_step: float,
+                         max_stations: int):
+    """World-space pair geometry with overlap-uniform station placement.
+
+    The production pre-processing, reference selection, nearest-point
+    matching, monotone match and 0.5 m keep margin are unchanged.  The
+    station budget is concentrated over the arc interval(s) where the
+    reference genuinely overlaps the other boundary instead of being
+    spread over the whole reference.  All guards fall back to the exact
+    legacy geometry so no pair frame changes mode/span/width branch and
+    no centre polyline is shortened.
+
+    The legacy pre-processing and match are built once from the same
+    ordered boundaries and prepared other-segment arrays that the
+    overlap-uniform path reuses; a fallback never recomputes geometry.
+    """
+    lw = np.asarray(l.world, dtype=float)[:, :2]
+    rw = np.asarray(r.world, dtype=float)[:, :2]
+    if len(lw) < 2 or len(rw) < 2:
+        return None
+    lw, rw = _order_as_chains(lw, rw)
+    la = _polyline_arc_length(lw)
+    ra = _polyline_arc_length(rw)
+    if la <= 0.0 or ra <= 0.0:
+        return None
+    if la >= ra:
+        ref, other, ref_is_left = lw, rw, True
+        raw_ref_arc = la
+    else:
+        ref, other, ref_is_left = rw, lw, False
+        raw_ref_arc = ra
+    # Legacy station grid over the full reference arc.  This exact result
+    # is still needed for the branch-preservation guard, the monotonicity
+    # guard and every fail-closed fallback.
+    ref_resampled = _resample_polyline(ref, station_step)
+    if len(ref_resampled) < 2:
+        return None
+    seg = np.linalg.norm(np.diff(ref_resampled, axis=0), axis=1)
+    total = float(np.sum(seg))
+    if total <= 0.0:
+        return None
+    n = max(3, min(max_stations, int(round(total / station_step)) + 1))
+    ticks = np.linspace(0.0, total, n)
+    ref_arc = np.concatenate([[0.0], np.cumsum(seg)])
+    idx = np.searchsorted(ref_arc, ticks)
+    idx = np.clip(idx, 1, len(ref_resampled) - 1)
+    w = (ticks - ref_arc[idx - 1]) / np.maximum(
+        ref_arc[idx] - ref_arc[idx - 1], 1e-12)
+    ref_pts_legacy = (ref_resampled[idx - 1]
+                      + w[:, None] * (ref_resampled[idx]
+                                      - ref_resampled[idx - 1]))
+    other, dseg, oseg, oarc, olen2 = _overlap_other_geometry(other)
+    rel = ref_pts_legacy[:, None, :] - other[None, :-1, :]
+    t = np.einsum("nki,ki->nk", rel, dseg) / olen2[None, :]
+    t = np.clip(t, 0.0, 1.0)
+    proj = other[None, :-1, :] + t[..., None] * dseg[None, :, :]
+    d2 = np.sum((proj - ref_pts_legacy[:, None, :]) ** 2, axis=2)
+    bi = np.argmin(d2, axis=1)
+    rows = np.arange(n)
+    legacy_other_pts = proj[rows, bi]
+    legacy_other_pos = oarc[bi] + t[rows, bi] * oseg[bi]
+    # ``_monotone_match`` updates ``legacy_other_pos`` in place as well.
+    legacy_other_pts = _monotone_match(
+        legacy_other_pts, legacy_other_pos)
+    legacy_keep = ((legacy_other_pos >= 0.5)
+                   & (legacy_other_pos <= float(oarc[-1]) - 0.5))
+    if ref_is_left:
+        legacy_left, legacy_right = ref_pts_legacy, legacy_other_pts
+    else:
+        legacy_left, legacy_right = legacy_other_pts, ref_pts_legacy
+    legacy_center = 0.5 * (legacy_left + legacy_right)
+    legacy_s = (legacy_center - pos) @ fwd
+    legacy_order = np.argsort(legacy_s)
+    legacy_out = (legacy_s[legacy_order], legacy_center[legacy_order],
+                  legacy_left[legacy_order], legacy_right[legacy_order],
+                  legacy_keep[legacy_order])
+    # Branch-preservation guard: production uses the car-frame branch
+    # when legacy world geometry has fewer than three valid stations.
+    if int(legacy_out[4].sum()) < 3:
+        return legacy_out
+    if (not math.isfinite(float(station_step))
+            or float(station_step) <= 0.0 or int(max_stations) < 3):
+        return legacy_out
+    ref_extent = _overlap_spatial_extent(ref)
+    other_extent = _overlap_spatial_extent(other)
+    winding = raw_ref_arc / max(ref_extent, 1e-6)
+    # Spatial-extent and winding guards: a dense sawtooth/skeleton must
+    # never be re-gridded into a high-frequency centre.
+    if (ref_extent + _PAIR_OVERLAP_SPATIAL_EPS < other_extent
+            or winding > _PAIR_OVERLAP_WINDING_MAX_RATIO):
+        return legacy_out
+    dense_step = max(
+        _PAIR_OVERLAP_DENSE_STEP_MIN_M,
+        min(_PAIR_OVERLAP_DENSE_STEP_MAX_M,
+            float(station_step) / _PAIR_OVERLAP_DENSE_STEP_DIVISOR))
+    dense = _resample_polyline(ref_resampled, dense_step)
+    if len(dense) < 2:
+        return legacy_out
+    dseg_dense = np.linalg.norm(np.diff(dense, axis=0), axis=1)
+    darc = np.concatenate([[0.0], np.cumsum(dseg_dense)])
+    if float(darc[-1]) <= 0.0:
+        return legacy_out
+    prepared_other = (other, dseg, oseg, oarc, olen2)
+    dense_pos, other_arc = _overlap_nearest_arc_positions(
+        dense, other, prepared_other)
+    olen = float(other_arc[-1])
+    if olen <= 1.0:
+        return legacy_out
+    valid = ((dense_pos >= 0.5 - _PAIR_OVERLAP_RUN_EPS_M)
+             & (dense_pos <= olen - 0.5 + _PAIR_OVERLAP_RUN_EPS_M))
+    runs = _overlap_contiguous_runs(valid)
+    if not runs:
+        return legacy_out
+    lengths = [float(darc[j] - darc[i]) for i, j in runs]
+    counts = _overlap_allocate_run_counts(
+        lengths, float(station_step), int(max_stations))
+    if counts is None:
+        return legacy_out
+    ref_parts = []
+    for (i, j), count in zip(runs, counts):
+        lo = float(darc[i]) + _PAIR_OVERLAP_STATION_INSET_M
+        hi = float(darc[j]) - _PAIR_OVERLAP_STATION_INSET_M
+        if hi <= lo:
+            return legacy_out
+        ticks = np.linspace(lo, hi, int(count))
+        ref_parts.append(_sample_polyline_at_arc(dense, darc, ticks))
+    ref_pts = np.vstack(ref_parts)
+    other_pts, other_pos, _other_arc = _match_stations_to_other(
+        ref_pts, other, prepared_other)
+    other_pts = _monotone_match(other_pts, other_pos)
+    keep = ((other_pos >= 0.5)
+            & (other_pos <= float(oarc[-1]) - 0.5))
+    if int(keep.sum()) < 3:
+        return legacy_out
+    uniform_out = _assemble_pair_geometry(
+        ref_pts, other_pts, keep, ref_is_left, pos, fwd)
+    if (_pair_geometry_center_arc(uniform_out) + _PAIR_OVERLAP_SPATIAL_EPS
+            < _pair_geometry_center_arc(legacy_out)):
+        return legacy_out
+    return uniform_out
 
 
 def _pair_carframe_geometry(l: _LineCandidate, r: _LineCandidate,

@@ -59,7 +59,7 @@ def _row(frame, *, mode="pair", span=10.0, width=4.5, arc=7.0,
 
 
 def test_overlap_uniform_recovers_short_edge_center_arc(probe):
-    from beamng_autopilot.lane.pairing import _pair_world_geometry
+    from beamng_autopilot.lane.pairing import _pair_world_geometry_legacy
 
     xl = np.arange(0.0, 40.01, 0.5)
     left = np.column_stack([xl, np.full(len(xl), 2.0)])
@@ -67,7 +67,8 @@ def test_overlap_uniform_recovers_short_edge_center_arc(probe):
     right = np.column_stack([xr, np.full(len(xr), -2.0)])
     pos = np.zeros(2)
     fwd = np.array([1.0, 0.0])
-    base = _pair_world_geometry(_cand(left), _cand(right), pos, fwd, 1.5, 18)
+    base = _pair_world_geometry_legacy(
+        _cand(left), _cand(right), pos, fwd, 1.5, 18)
     variant = probe.overlap_uniform_geometry(
         _cand(left), _cand(right), pos, fwd, 1.5, 18)
     assert base is not None and variant is not None

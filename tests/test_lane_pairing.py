@@ -194,10 +194,11 @@ def _world_pair_geometry(left, right, pos=None, heading=0.0):
     return geometry
 
 
-def _nearest_segment_oracle(points, polyline):
+def _nearest_segment_oracle_details(points, polyline):
     """Scalar Euclidean projection, independent of the batched matcher."""
     projected = []
     covered = []
+    stations = []
     lengths = np.linalg.norm(np.diff(polyline, axis=0), axis=1)
     for point in points:
         best_dist = float("inf")
@@ -219,7 +220,15 @@ def _nearest_segment_oracle(points, polyline):
             station += length
         projected.append(best_point)
         covered.append(0.5 <= best_station <= float(lengths.sum()) - 0.5)
-    return np.asarray(projected), np.asarray(covered)
+        stations.append(best_station)
+    return (np.asarray(projected), np.asarray(covered),
+            np.asarray(stations))
+
+
+def _nearest_segment_oracle(points, polyline):
+    projected, covered, _stations = _nearest_segment_oracle_details(
+        points, polyline)
+    return projected, covered
 
 
 @pytest.mark.parametrize("right_x", [
@@ -240,13 +249,45 @@ def test_world_pair_projection_matches_scalar_oracle(right_x, heading_deg):
     right = right @ rotation.T + origin
     _, center, matched_left, matched_right, valid = _world_pair_geometry(
         left, right, origin, heading)
-    expected, covered = _nearest_segment_oracle(matched_left, right)
+    expected, covered, stations = _nearest_segment_oracle_details(
+        matched_left, right)
     np.testing.assert_allclose(matched_right, expected, atol=1e-10)
     np.testing.assert_array_equal(valid, covered)
     np.testing.assert_allclose(center, 0.5 * (matched_left + expected),
                                atol=1e-10)
     assert valid.any()
-    assert not valid.all(), "clamped endpoints are not a two-sided read"
+    # Overlap-uniform emits only interior stations for this fixture, so a
+    # valid station must sit strictly inside the 0.5 m clamp margin.  (The
+    # old ``assert not valid.all()`` described the legacy grid emitting
+    # clamped endpoints; see the legacy fallback test below for that case.)
+    right_len = float(
+        np.linalg.norm(np.diff(right, axis=0), axis=1).sum())
+    assert np.all(stations[valid] >= 0.5), "clamped endpoint marked valid"
+    assert np.all(stations[valid] <= right_len - 0.5), (
+        "clamped end endpoint marked valid")
+
+
+def test_overlap_uniform_gains_center_arc_on_short_inner_right_edge():
+    """The short-edge fixture recovers centre arc without extra stations."""
+    from beamng_autopilot.lane.pairing import _pair_world_geometry_legacy
+
+    x = np.linspace(2.0, 18.0, 17)
+    left = np.column_stack([x, np.full_like(x, 1.75)])
+    right = np.column_stack([[4.0, 15.0], [-1.75, -1.75]])
+    lc, rc, pos, fwd = _straight_pair_inputs(left, right)
+    legacy = _pair_world_geometry_legacy(lc, rc, pos, fwd, 1.5, 18)
+    geom = _pair_world_geometry(lc, rc, pos, fwd, 1.5, 18)
+    assert legacy is not None and geom is not None
+
+    def kept_arc(g):
+        pts = g[1][g[4]]
+        return float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+
+    assert int(geom[4].sum()) >= int(legacy[4].sum())
+    assert kept_arc(geom) > kept_arc(legacy) + 1.0
+    assert geom[4].all()
+    np.testing.assert_allclose(geom[1], 0.5 * (geom[2] + geom[3]),
+                               atol=1e-10)
 
 
 @pytest.mark.parametrize("heading_deg", [12.0, 45.0, 90.0, 180.0])
@@ -271,6 +312,126 @@ def test_world_pair_is_rotation_and_translation_equivariant(heading_deg):
     np.testing.assert_allclose(
         np.linalg.norm(moved[2][valid] - moved[3][valid], axis=1), 3.5,
         atol=1e-10)
+
+
+@pytest.mark.parametrize("heading_deg", [0.0, 12.0, 45.0, 90.0, 180.0])
+def test_overlap_uniform_curved_arc_is_rotation_equivariant(heading_deg):
+    """The dense-run margin handling must not jump a station on a bend."""
+    theta = np.linspace(0.05, 0.55, 40)
+    radius = 24.0
+    left = np.column_stack([
+        (radius + 1.75) * np.sin(theta),
+        radius - (radius + 1.75) * np.cos(theta)])
+    right = np.column_stack([
+        (radius - 1.75) * np.sin(theta[:25]),
+        radius - (radius - 1.75) * np.cos(theta[:25])])
+    base = _world_pair_geometry(left, right)
+    heading = np.radians(heading_deg)
+    rotation = np.array([[np.cos(heading), -np.sin(heading)],
+                         [np.sin(heading), np.cos(heading)]])
+    origin = np.array([31.0, -7.0])
+    moved = _world_pair_geometry(
+        left @ rotation.T + origin, right @ rotation.T + origin,
+        origin, heading)
+    np.testing.assert_allclose(moved[0], base[0], atol=1e-9)
+    np.testing.assert_array_equal(moved[4], base[4])
+    for before, after in zip(base[1:4], moved[1:4]):
+        np.testing.assert_allclose(
+            after, before @ rotation.T + origin, atol=1e-9)
+
+
+def test_overlap_uniform_preserves_legacy_world_branch():
+    """Legacy valid < 3 frames stay bit-identical (car-frame branch)."""
+    from beamng_autopilot.lane.pairing import _pair_world_geometry_legacy
+
+    xl = np.arange(0.0, 40.01, 0.5)
+    left = np.column_stack([xl, np.full(len(xl), 2.0)])
+    xr = np.arange(10.0, 11.201, 0.05)
+    right = np.column_stack([xr, np.full(len(xr), -2.0)])
+    lc, rc, pos, fwd = _straight_pair_inputs(left, right)
+    legacy = _pair_world_geometry_legacy(lc, rc, pos, fwd, 1.5, 18)
+    geom = _pair_world_geometry(lc, rc, pos, fwd, 1.5, 18)
+    assert legacy is not None and geom is not None
+    assert int(legacy[4].sum()) < 3
+    for before, after in zip(geom, legacy):
+        np.testing.assert_allclose(after, before, atol=1e-12)
+
+
+def test_overlap_uniform_fallback_keeps_clamped_endpoints_invalid():
+    """A legacy fallback still reports clamped endpoint stations invalid."""
+    from beamng_autopilot.lane.pairing import _pair_world_geometry_legacy
+
+    xl = np.arange(0.0, 40.01, 0.5)
+    left = np.column_stack([xl, np.full(len(xl), 2.0)])
+    xr = np.arange(3.0, 7.001, 0.05)
+    right = np.column_stack([xr, np.full(len(xr), -2.0)])
+    lc, rc, pos, fwd = _straight_pair_inputs(left, right)
+    legacy = _pair_world_geometry_legacy(lc, rc, pos, fwd, 1.5, 18)
+    geom = _pair_world_geometry(lc, rc, pos, fwd, 1.5, 18)
+    assert legacy is not None and geom is not None
+    assert int(legacy[4].sum()) < 3
+    assert geom[4].any() and not geom[4].all()
+    for before, after in zip(geom, legacy):
+        np.testing.assert_allclose(after, before, atol=1e-12)
+    _s, _cw, matched_left, matched_right, valid = geom
+    expected, covered = _nearest_segment_oracle(matched_left, right)
+    np.testing.assert_allclose(matched_right, expected, atol=1e-10)
+    np.testing.assert_array_equal(valid, covered)
+
+
+def test_overlap_uniform_dense_sawtooth_matches_legacy_exactly():
+    """The spatial-extent/winding guard restores the exact legacy grid."""
+    from beamng_autopilot.lane.pairing import _pair_world_geometry_legacy
+
+    long_left = np.column_stack([np.arange(0.0, 40.01, 1.5),
+                                 2.0 + np.zeros(27)])
+    sd = np.arange(4.0, 16.001, 0.036)
+    lat = -2.8 + 0.8 * np.where(np.arange(len(sd)) % 2 == 0, 1.0, -1.0)
+    dense_saw = np.column_stack([sd, lat])
+    lc, rc, pos, fwd = _straight_pair_inputs(long_left, dense_saw)
+    legacy = _pair_world_geometry_legacy(lc, rc, pos, fwd, 1.5, 18)
+    geom = _pair_world_geometry(lc, rc, pos, fwd, 1.5, 18)
+    assert legacy is not None and geom is not None
+    for before, after in zip(geom, legacy):
+        np.testing.assert_allclose(after, before, atol=1e-12)
+
+
+def test_overlap_uniform_winding_guard_falls_back_to_legacy():
+    """A heavily winding reference whose extent exceeds the other boundary
+    must still fall back to the exact legacy station grid."""
+    from beamng_autopilot.lane.pairing import (
+        _overlap_spatial_extent, _pair_world_geometry_legacy,
+        _polyline_arc_length)
+
+    long_left = np.column_stack([np.arange(0.0, 40.01, 0.5),
+                                 2.0 + np.zeros(81)])
+    sd = np.arange(0.0, 41.001, 0.08)
+    lat = 0.6 * np.where(np.arange(len(sd)) % 2 == 0, 1.0, -1.0)
+    winding = np.column_stack([sd, lat])
+    ratio = (_polyline_arc_length(winding)
+             / max(_overlap_spatial_extent(winding), 1e-6))
+    assert ratio > 2.0
+    assert (_overlap_spatial_extent(winding)
+            > _overlap_spatial_extent(long_left))
+    lc, rc, pos, fwd = _straight_pair_inputs(long_left, winding)
+    legacy = _pair_world_geometry_legacy(lc, rc, pos, fwd, 1.5, 18)
+    geom = _pair_world_geometry(lc, rc, pos, fwd, 1.5, 18)
+    assert legacy is not None and geom is not None
+    for before, after in zip(geom, legacy):
+        np.testing.assert_allclose(after, before, atol=1e-12)
+
+
+def test_overlap_allocate_run_counts_respects_cap_and_floor():
+    from beamng_autopilot.lane.pairing import _overlap_allocate_run_counts
+
+    assert _overlap_allocate_run_counts([8.0], 1.5, 18) == [6]
+    assert _overlap_allocate_run_counts([0.2], 1.5, 18) == [3]
+    assert _overlap_allocate_run_counts([8.0, 2.0], 1.5, 18) == [6, 2]
+    capped = _overlap_allocate_run_counts([100.0, 100.0], 1.5, 6)
+    assert capped is not None and sum(capped) == 6
+    assert len(capped) == 2 and min(capped) >= 2
+    assert _overlap_allocate_run_counts([1.0, 2.0], 1.5, 3) is None
+    assert _overlap_allocate_run_counts([], 1.5, 18) is None
 
 
 def test_world_pair_uses_true_curved_boundary_nearest_points():
