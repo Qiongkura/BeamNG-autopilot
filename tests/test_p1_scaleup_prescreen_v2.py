@@ -44,6 +44,7 @@ def _metrics(**overrides):
 
 
 def test_schemas_probe_spec_v2_fail_closed(tool):
+    assert hasattr(tool, "time")
     assert tool.SCHEMA == "native536-p1-prescreen-v2"
     assert tool.PROBE_SPEC_SCHEMA == "native536-p1-prescreen-probes-v2"
     assert tool.VISUAL_REVIEW_SCHEMA == (
