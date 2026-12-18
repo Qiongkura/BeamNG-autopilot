@@ -33,6 +33,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from beamng_autopilot import config
+
 logger = logging.getLogger(__name__)
 
 _LUA_CHUNK = r"""
@@ -113,8 +115,42 @@ scan_engine(1.0, radius, n, "mid")
 -- Low fan just above the grass over the near field: rocks, stumps,
 -- bushes and curbs that the mid fan passes right over.
 scan_engine(low_h, low_r, low_n, "low")
+%(bumper)s
 return jsonEncode(out)
 """
+
+# Tech only. A separate short, grade-aligned strip avoids lowering either
+# long horizontal fan into the road on hills. A hit in this strip is
+# independent of a higher ray which may hit a different, more distant wall.
+_BUMPER_LUA = r"""
+local fx,fy,front,halfwidth,grade,rise,nose_n = %(args)s
+local function nose_point(x,side)
+  return vec3(ox+fx*x-fy*side, oy+fy*x+fx*side, oz+rise+grade*x)
+end
+local done = 0
+for i=0,nose_n-1 do
+  local side = halfwidth*(2*i/(nose_n-1)-1)
+  local r = Engine.castRay(nose_point(front-0.15,side),
+                           nose_point(front+1.25,side), true, false)
+  if r and r.pt then
+    out[#out+1] = {x=r.pt.x,y=r.pt.y,z=r.pt.z,fan="bumper"}
+  end
+  done = done + 1
+end
+out[#out+1] = {fan="bumper_receipt",count=done}
+"""
+
+
+def _bumper_chunk(probe):
+    if probe is None:
+        return "", 0
+    heading, front, half_width, grade = map(float, probe)
+    if not np.isfinite([heading, front, half_width, grade]).all() or min(front, half_width) <= .15:
+        raise ValueError("invalid bumper geometry")
+    count = 21
+    args = (math.cos(heading), math.sin(heading), front, half_width, grade,
+            .26 - config.EGO_ORIGIN_GROUND_GAP_M, count)
+    return _BUMPER_LUA % {"args": ",".join(map(str, args))}, count
 
 _VEHICLES_LUA = r"""
 local ego = %(ego)s
@@ -841,6 +877,41 @@ def _request_raycast(bng, chunk, raycast_status) -> list | None:
     return data or []
 
 
+def _receive_bumper(data, probe, expected, pos, status):
+    """Split the optional, acknowledged Tech scan from the stock fan."""
+    if status is not None:
+        status.pop("bumper_m", None)
+        status.pop("bumper_rays", None)
+    if not expected:
+        return []
+    if not data or data.pop() != {"fan": "bumper_receipt", "count": expected}:
+        return None
+    heading, front, half_width, grade = probe
+    hits = []
+    clearance = math.inf
+    while data and isinstance(data[-1], dict) and data[-1].get("fan") == "bumper":
+        entry = data.pop()
+        try:
+            x, y, z = (float(entry[k]) for k in ("x", "y", "z"))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        dx, dy = x - pos[0], y - pos[1]
+        along = dx * math.cos(heading) + dy * math.sin(heading)
+        across = dy * math.cos(heading) - dx * math.sin(heading)
+        height = z - (pos[2] - config.EGO_ORIGIN_GROUND_GAP_M + grade * along)
+        if (not np.isfinite([along, across, height]).all() or len(hits) >= expected
+                or not front - .16 <= along <= front + 1.26
+                or abs(across) > half_width + .01 or abs(height - .26) > .02):
+            return None
+        hits.append((x, y))
+        clearance = min(clearance, max(0., along - front))
+    if status is not None:
+        status["bumper_rays"] = expected
+        if hits:
+            status["bumper_m"] = float(clearance)
+    return hits[::-1]
+
+
 def scan_obstacles_raycast(
     bng,
     pos,
@@ -860,6 +931,7 @@ def scan_obstacles_raycast(
     low_near_keep: float = 20.0,
     return_hits: bool = False,
     raycast_status: dict | None = None,
+    bumper_probe: tuple[float, float, float, float] | None = None,
 ) -> list[Obstacle]:
     """Synthetic 2D lidar: horizontal castRayStatic fans around the ego.
 
@@ -883,7 +955,9 @@ def scan_obstacles_raycast(
     if raycast_status is not None:
         raycast_status.update(ok=False, error="incomplete raycast")
     p = np.asarray(pos, dtype=float)
+    bumper_chunk, expected = _bumper_chunk(bumper_probe)
     chunk = _RAYCAST_LUA % {
+        "bumper": bumper_chunk,
         "ox": float(p[0]),
         "oy": float(p[1]),
         "oz": float(p[2]),
@@ -905,7 +979,11 @@ def scan_obstacles_raycast(
     # but a wall 1-2 m in front of the bonnet must stay visible to the
     # emergency-stop layer - otherwise the car floors the throttle into
     # it (observed: throttle=94.7% at v=0 until the STUCK watchdog).
-    near_pts: list[tuple[float, float]] = []
+    near_pts = _receive_bumper(data, bumper_probe, expected, p, raycast_status)
+    if near_pts is None:
+        if raycast_status is not None:
+            raycast_status.update(ok=False, error="incomplete bumper sweep")
+        return [] if not return_hits else ([], [])
     valid_entries = 0
     for entry in data or []:
         try:
@@ -916,6 +994,8 @@ def scan_obstacles_raycast(
             continue
         if not all(np.isfinite([x, y, z])):
             continue
+        if entry.get("fan") in ("bumper", "bumper_receipt"):
+            continue  # misplaced or unsolicited hit invalidates the response
         valid_entries += 1
         hdist = math.hypot(x - p[0], y - p[1])
         if hdist < min_dist:
@@ -967,22 +1047,10 @@ def scan_obstacles_raycast(
         error = ("missing fan coverage" if not covered else
                  "malformed ray hit" if valid_entries != len(data) else None)
         raycast_status.update(ok=error is None, rays_returned=len(data), error=error)
-    if return_hits:
-        hits = pts + near_pts
-        if not hits and not pts:
-            return [], []
-        out: list[Obstacle] = []
-        for sector in _split_raycast_sectors(pts, p[:2]):
-            out.extend(_cluster_points(sector, cell=cluster_cell,
-                                       split_walls=True))
-        return out, hits
-    if not pts:
-        return []
-    out = []
+    out: list[Obstacle] = []
     for sector in _split_raycast_sectors(pts, p[:2]):
-        out.extend(_cluster_points(sector, cell=cluster_cell,
-                                   split_walls=True))
-    return out
+        out.extend(_cluster_points(sector, cell=cluster_cell, split_walls=True))
+    return (out, pts + near_pts) if return_hits else out
 
 
 def scan_obstacles_all(
@@ -995,6 +1063,7 @@ def scan_obstacles_all(
     use_vehicles: bool = True,
     return_hits: bool = False,
     raycast_status: dict | None = None,
+    bumper_probe: tuple[float, float, float, float] | None = None,
 ) -> list[Obstacle]:
     """Merge scenario-object boxes, live vehicles and raycast hits.
 
@@ -1011,6 +1080,7 @@ def scan_obstacles_all(
         if return_hits:
             ray_obs, ray_hits = scan_obstacles_raycast(
                 bng, pos, radius=radius, return_hits=True,
+                **({"bumper_probe": bumper_probe} if bumper_probe is not None else {}),
                 **({"raycast_status": raycast_status}
                    if raycast_status is not None else {}))
             out.extend(ray_obs)

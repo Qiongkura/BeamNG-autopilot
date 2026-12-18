@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 
 import numpy as np
+import pytest
 
 from beamng_autopilot.perception import scan_obstacles_raycast
 
@@ -33,6 +34,41 @@ class FakeBng:
 
     def queue_lua_command(self, _chunk, response=True):
         return self.payload
+
+
+def test_bumper_strip_has_its_own_receipt_and_cannot_be_cleared_by_a_distant_wall():
+    bng = FakeBng(None, None)
+    # A separate fan runs in the same Lua chunk. The upper ray sees a
+    # distant wall. A hit just beyond the nose still requires braking.
+    rows = [{"x": 0., "y": 5.73, "z": 1.17, "fan": "mid"},
+            {"x": .3, "y": 2.45, "z": .26 + .05 * 2.45, "fan": "bumper", "up": 5.73},
+            {"fan": "bumper_receipt", "count": 21}]
+    bng.payload = json.dumps(rows)
+    status = {}
+    _, hits = scan_obstacles_raycast(
+        bng, (0., 0., .17), return_hits=True, raycast_status=status,
+        bumper_probe=(np.pi / 2, 2.06, .95, .05))
+    assert hits == [(0., 5.73), (.3, 2.45)]
+    assert status["ok"] and status["bumper_rays"] == 21
+    assert status["bumper_m"] == pytest.approx(.39)
+
+
+@pytest.mark.parametrize("data, ok", [
+    ([], False),
+    ([{"fan": "bumper_receipt", "count": 20}], False),
+    ([{"fan": "bumper_receipt", "count": 21}], True),
+    ([{"fan": "bumper", "x": 2.3, "y": 0., "z": 4.},
+      {"fan": "bumper_receipt", "count": 21}], False),
+])
+def test_missing_or_malformed_bumper_sweep_is_not_a_clear_road(data, ok):
+    bng = FakeBng(None, None)
+    bng.payload = json.dumps(data)
+    status = {}
+    _, hits = scan_obstacles_raycast(
+        bng, (0., 0., .17), return_hits=True, raycast_status=status,
+        bumper_probe=(0., 2.06, .95, 0.))
+    assert status["ok"] is ok and hits == []
+    assert "bumper_m" not in status
 
 
 def _hits_with(near, far, return_hits):
