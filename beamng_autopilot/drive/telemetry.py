@@ -10,6 +10,16 @@ from __future__ import annotations
 import math
 
 
+def _checked_age(value) -> float:
+    """Reject an invalid modality before max() can hide it behind another one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return math.inf
+    try:
+        return float(value) if value >= 0 and math.isfinite(value) else math.inf
+    except OverflowError:
+        return math.inf
+
+
 def _perception_age_s(out, keys) -> float | None:
     """Oldest age (s) among the named freshness keys, or None if unknown.
 
@@ -24,10 +34,10 @@ def _perception_age_s(out, keys) -> float | None:
     fresh = fresh.get("freshness") or {}
     ages = []
     for k in keys:
-        v = fresh.get(k)
-        if v is None:
+        v = _checked_age(fresh.get(k))
+        if not math.isfinite(v):
             return None
-        ages.append(float(v))
+        ages.append(v)
     return max(ages) if ages else None
 
 
@@ -53,15 +63,15 @@ def _sensor_snapshot_age(out) -> float:
             semantic_age = heads.get("semantic")
             if semantic_age is None:
                 return float("inf")
-            ages.append(float(semantic_age))
+            ages.append(_checked_age(semantic_age))
         if getattr(snapshot, "bev_age_s", None) is not None:
-            ages.append(float(snapshot.bev_age_s))
+            ages.append(_checked_age(snapshot.bev_age_s))
         envelope = getattr(snapshot, "lane_envelope", None)
         if envelope is not None:
             lane_age = getattr(envelope, "age_s", None)
             if lane_age is None:
                 return float("inf")
-            ages.append(float(lane_age))
+            ages.append(_checked_age(lane_age))
         if not ages:
             return 0.0
         age = max(ages)
@@ -73,15 +83,15 @@ def _sensor_snapshot_age(out) -> float:
         semantic_age = raw_heads.get("semantic")
         if semantic_age is None:
             return float("inf")
-        ages.append(float(semantic_age))
+        ages.append(_checked_age(semantic_age))
     if meta.get("bev_age_s") is not None:
-        ages.append(float(meta["bev_age_s"]))
+        ages.append(_checked_age(meta["bev_age_s"]))
     envelope = getattr(out, "lane_envelope", None)
     if envelope is not None:
         lane_age = getattr(envelope, "age_s", None)
         if lane_age is None:
             return float("inf")
-        ages.append(float(lane_age))
+        ages.append(_checked_age(lane_age))
     # A tick with no frame and no head outputs has no fresh camera evidence.
     if getattr(out, "frame", None) is None\
             and not getattr(out, "head_outputs", None):
