@@ -808,6 +808,39 @@ class LidarClusterTracker:
                         if tr["matched"] and t - tr["t"] <= self.ttl_s]
 
 
+def _request_raycast(bng, chunk, raycast_status) -> list | None:
+    """Use None for a failed request and [] for a successfully empty fan."""
+    try:
+        resp = bng.queue_lua_command(chunk, response=True)
+    except Exception as exc:
+        # NOTE: bare except kept — Lua command can fail with any
+        # transport error; we return empty results and record the error.
+        last_error["raycast"] = str(exc)
+        if raycast_status is not None:
+            raycast_status["error"] = str(exc) or type(exc).__name__
+        logger.warning("[perception] raycast scan failed: %s", exc)
+        return None
+    if not resp:
+        last_error["raycast"] = "empty response"
+        if raycast_status is not None:
+            raycast_status["error"] = "empty response"
+        return None
+    try:
+        data = json.loads(str(resp))
+        # Lua encodes an empty table as [] or {}. A failed request
+        # returning null/garbage is not a successfully swept empty fan.
+        if not isinstance(data, list) and data != {}:
+            raise ValueError("invalid raycast response")
+    except (ValueError, TypeError):
+        last_error["raycast"] = "bad response"
+        if raycast_status is not None:
+            raycast_status["error"] = "bad response"
+        logger.warning("[perception] raycast scan: bad response")
+        return None
+    last_error["raycast"] = None
+    return data or []
+
+
 def scan_obstacles_raycast(
     bng,
     pos,
@@ -826,6 +859,7 @@ def scan_obstacles_raycast(
     low_rays: int = 90,
     low_near_keep: float = 20.0,
     return_hits: bool = False,
+    raycast_status: dict | None = None,
 ) -> list[Obstacle]:
     """Synthetic 2D lidar: horizontal castRayStatic fans around the ego.
 
@@ -846,6 +880,8 @@ def scan_obstacles_raycast(
     corridor from the same raycast fan without issuing a second scan.
     """
     global last_error
+    if raycast_status is not None:
+        raycast_status.update(ok=False, error="incomplete raycast")
     p = np.asarray(pos, dtype=float)
     chunk = _RAYCAST_LUA % {
         "ox": float(p[0]),
@@ -859,24 +895,9 @@ def scan_obstacles_raycast(
         "low_r": float(low_radius),
         "low_n": int(low_rays),
     }
-    try:
-        resp = bng.queue_lua_command(chunk, response=True)
-    except Exception as exc:
-        # NOTE: bare except kept — Lua command can fail with any
-        # transport error; we return empty results and record the error.
-        last_error["raycast"] = str(exc)
-        logger.warning("[perception] raycast scan failed: %s", exc)
+    data = _request_raycast(bng, chunk, raycast_status)
+    if data is None:
         return [] if not return_hits else ([], [])
-    if not resp:
-        last_error["raycast"] = "empty response"
-        return [] if not return_hits else ([], [])
-    try:
-        data = json.loads(str(resp))
-    except (ValueError, TypeError):
-        last_error["raycast"] = "bad response"
-        logger.warning("[perception] raycast scan: bad response")
-        return [] if not return_hits else ([], [])
-    last_error["raycast"] = None
     pts: list[tuple[float, float]] = []
     # Near-field hits strictly for the standalone raw-sensor safety layer
     # (forward_clearance_m).  ``min_dist`` still guards the *clustering*
@@ -885,6 +906,7 @@ def scan_obstacles_raycast(
     # emergency-stop layer - otherwise the car floors the throttle into
     # it (observed: throttle=94.7% at v=0 until the STUCK watchdog).
     near_pts: list[tuple[float, float]] = []
+    valid_entries = 0
     for entry in data or []:
         try:
             x = float(entry["x"])
@@ -894,6 +916,7 @@ def scan_obstacles_raycast(
             continue
         if not all(np.isfinite([x, y, z])):
             continue
+        valid_entries += 1
         hdist = math.hypot(x - p[0], y - p[1])
         if hdist < min_dist:
             # Keep points just outside the body (>= 1.0 m) for the
@@ -939,6 +962,11 @@ def scan_obstacles_raycast(
         elif up > hdist + float(rise_tol):
             continue
         pts.append((x, y))
+    if raycast_status is not None:
+        covered = rays > 0 and 0 < radius < math.inf and np.isfinite(p[:3]).all()
+        error = ("missing fan coverage" if not covered else
+                 "malformed ray hit" if valid_entries != len(data) else None)
+        raycast_status.update(ok=error is None, rays_returned=len(data), error=error)
     if return_hits:
         hits = pts + near_pts
         if not hits and not pts:
@@ -966,6 +994,7 @@ def scan_obstacles_all(
     use_scenario: bool = True,
     use_vehicles: bool = True,
     return_hits: bool = False,
+    raycast_status: dict | None = None,
 ) -> list[Obstacle]:
     """Merge scenario-object boxes, live vehicles and raycast hits.
 
@@ -981,7 +1010,9 @@ def scan_obstacles_all(
     if use_raycast:
         if return_hits:
             ray_obs, ray_hits = scan_obstacles_raycast(
-                bng, pos, radius=radius, return_hits=True)
+                bng, pos, radius=radius, return_hits=True,
+                **({"raycast_status": raycast_status}
+                   if raycast_status is not None else {}))
             out.extend(ray_obs)
             hits.extend(ray_hits)
         else:
