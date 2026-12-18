@@ -510,6 +510,27 @@ def _run_head_job(head, ctx, trace):
         trace["finish_t"] = time.time()
 
 
+def _fuse_lidar_corridor(grid, hits, timing):
+    """Stamp just the elevated LiDAR subset. Lua foliage stays out of BEV."""
+    count = timing.get("lidar_corridor_points", 0)
+    if not count:
+        return 0
+    start = timing.get("lidar_corridor_start")
+    if (type(start) is not int or type(count) is not int or min(start, count) < 0
+            or start + count > len(hits)):
+        raise ValueError("invalid LiDAR corridor bounds")
+    points = np.asarray(hits[start:start + count], dtype=float)
+    if points.shape != (count, 2) or not np.isfinite(points).all():
+        raise ValueError("invalid LiDAR corridor coordinates")
+    rows, cols, inside = grid.world_to_cells(points[:, 0], points[:, 1])
+    rows, cols = rows[inside], cols[inside]
+    # Match the occupied-cell evidence of a clustered obstacle. Leave
+    # perceived pavement untouched and never infer free space between hits.
+    grid.obstacle[rows, cols] = 1
+    grid.occupancy[rows, cols] = np.maximum(grid.occupancy[rows, cols], .9)
+    return int(inside.sum())
+
+
 def compensate_range_motion(sample: RangeSample | None,
                             dt_s: float) -> RangeSample | None:
     """Predict where dynamic boxes are now, after ``dt_s`` of reuse.
@@ -1800,7 +1821,9 @@ class FSDStack:
                                          CORRIDOR_HALF_WIDTH_M)))
             out.meta["fwd_clearance"] = round(
                 float(out.forward_clearance), 3)
-            # Fuse only the CLUSTERED obstacle boxes (walls, vehicles,
+            out.meta["lidar_corridor_in_grid"] = _fuse_lidar_corridor(
+                grid, out.ray_hits, out.meta["range_timing"])
+            # For the unfiltered fan use only CLUSTERED boxes (walls, vehicles,
             # poles) into the BEV.  The raw ray hits are ignored for
             # the obstacle layer: in a tree-lined town road dozens of
             # ground/foliage reflections land inside the drivable lane,
