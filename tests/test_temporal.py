@@ -155,3 +155,56 @@ def test_a_real_crossing_vehicle_keeps_its_velocity() -> None:
     assert t.matches == 7
     assert t.vx > 0.8 * v, f"real crossing slowed to {t.vx:.2f}"
     assert abs(t.vy) < 0.5 * v
+
+
+@pytest.mark.parametrize("origin,yaw", [
+    ((2., 0.), 0.), ((0., 0.), np.deg2rad(20.)),
+    ((-.5, 1.), np.deg2rad(-35.)), ((0., 0.), np.pi),
+])
+def test_occluded_obstacle_remains_at_world_location_after_ego_motion(origin, yaw):
+    from beamng_autopilot.occupancy import OccupancyGrid
+
+    f = TemporalOccupancyFilter(n=60, res=.5)
+    old = OccupancyGrid(60, 60, .5)
+    new = OccupancyGrid(60, 60, .5, origin=origin, heading=yaw)
+    point = (8.25, .25)
+    first, last = old.world_to_cell(*point), new.world_to_cell(*point)
+    assert first != last
+    raw = np.zeros_like(f.occ)
+    raw[first] = 1.
+    f.align_pose(old.origin, old.heading)
+    f.update(raw, 0.)
+    f.update(raw, .25)
+    f.align_pose(new.origin, new.heading)
+    f.update(np.zeros_like(raw), .25)
+    assert f.occupied_mask()[last]
+    assert not f.occupied_mask()[first]
+    assert f.occupied_mask().sum() == 1
+
+
+def test_small_motion_accumulates_without_smearing_history():
+    f = TemporalOccupancyFilter(n=60, res=.5)
+    f.align_pose((0., 0.), 0.)
+    raw = np.zeros_like(f.occ)
+    raw[13, 29] = 1.
+    f.update(raw, 0.)
+    for i in range(1, 21):
+        f.align_pose((.1 * i, 0.), 0.)
+        f.update(np.zeros_like(raw), .005)
+    assert f.occupied_mask().sum() == 1
+    assert f.occupied_mask()[17, 29]
+
+
+def test_out_of_view_invalid_and_reset_evidence_never_wraps_around():
+    f = TemporalOccupancyFilter(n=20, res=.5)
+    raw = np.ones_like(f.occ)
+    for pose in [(100., 0.), (float("nan"), 0.), None]:
+        f.align_pose((0., 0.), 0.)
+        f.update(raw, 0.)
+        if pose is None:
+            f.clear()
+        else:
+            f.align_pose(pose, 0.)
+        assert np.all(f.raster() == .5)
+        f.align_pose((0., 0.), 0.)
+        assert not np.any(f.occupied_mask())

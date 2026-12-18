@@ -33,7 +33,7 @@ import numpy as np
 class TemporalOccupancyFilter:
     """EMA occupancy grid across time.
 
-    ``tau_s`` is the EMA half-life in seconds: older evidence decays with
+    ``tau_s`` is the EMA time constant in seconds: older evidence decays with
     ``exp(-dt/tau_s)``.  ``conf_bias`` is how strongly new observations
     pull the running probability toward 1 (observation confidence).
     """
@@ -47,6 +47,50 @@ class TemporalOccupancyFilter:
         self.extent = 0.5 * n * res
         self.occ = np.full((n, n), 0.5, dtype=np.float32)
         self._last_t = -1e9
+        self._pose: tuple[float, float, float] | None = None
+        # Last measured cell centre in world coordinates. Repeated 0.1 m
+        # movements must accumulate even on a 0.5 m grid.
+        self._world = np.full((n, n, 2), np.nan)
+
+    def align_pose(self, origin, heading: float) -> None:
+        """Move retained positive evidence into the current ego raster.
+
+        Forward project the original measurement, never a prior quantised
+        cell. If several cells coincide, retain the strongest one. Do not
+        duplicate probability, wrap the edges, or infer new free space.
+        """
+        pose = float(origin[0]), float(origin[1]), float(heading)
+        if not all(map(math.isfinite, pose)):
+            self.clear()
+            return
+        if pose == self._pose:
+            return
+        if self._pose is None:
+            self.clear()
+            self._pose = pose
+            return
+        self._pose = pose
+        x, y, yaw = pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        active = self.occ > .5
+        points, weights = self._world[active], self.occ[active]
+        self.occ.fill(.5)
+        self._world.fill(np.nan)
+        if not len(points):
+            return
+        dx, dy = points[:, 0] - x, points[:, 1] - y
+        ex, ey = c * dx + s * dy, -s * dx + c * dy
+        keep = (np.abs(ex) < self.extent) & (np.abs(ey) < self.extent)
+        rows = ((self.extent - ex[keep]) / self.res).astype(int)
+        cols = ((self.extent - ey[keep]) / self.res).astype(int)
+        # Stable strongest-first selection makes a many-to-one projection
+        # deterministic, independent of advanced indexing write order.
+        order = np.argsort(-weights[keep], kind="stable")
+        _, first = np.unique((rows * self.n + cols)[order], return_index=True)
+        idx = order[first]
+        at = rows[idx], cols[idx]
+        self.occ[at] = weights[keep][idx]
+        self._world[at] = points[keep][idx]
 
     # ------------------------------------------------------------------
     def update(self, frame_raster: np.ndarray, dt: float) -> None:
@@ -68,6 +112,14 @@ class TemporalOccupancyFilter:
         if np.any(pos):
             self.occ[pos] = self.occ[pos] + (
                 1.0 - self.occ[pos]) * self.conf_bias
+            if self._pose is not None:
+                x, y, yaw = self._pose
+                c, s = math.cos(yaw), math.sin(yaw)
+                rows, cols = np.nonzero(pos)
+                ex = self.extent - (rows + .5) * self.res
+                ey = self.extent - (cols + .5) * self.res
+                self._world[rows, cols, 0] = x + c * ex - s * ey
+                self._world[rows, cols, 1] = y + s * ex + c * ey
         self.occ = np.clip(self.occ, 0.0, 1.0)
         self._last_t += dt if dt > 0 else 0.0
 
@@ -79,6 +131,8 @@ class TemporalOccupancyFilter:
 
     def clear(self) -> None:
         self.occ.fill(0.5)
+        self._world.fill(np.nan)
+        self._pose = None
 
 
 @dataclass
