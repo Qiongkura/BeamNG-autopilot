@@ -224,8 +224,8 @@ def test_sample_timing_separates_io_cpu_and_retains_each_source_error(monkeypatc
 
 
 @pytest.mark.parametrize("has_hits", [False, True])
-def test_existing_corridor_hits_skip_far_downsample_but_keep_near_obstacles(monkeypatch, has_hits):
-    cloud = np.asarray([(1.2, 0, 0), (1.3, 0, .7), (1.4, 0, .8), (1.5, 0, .9),
+def test_off_axis_returns_skip_full_cloud_downsample_with_lua(monkeypatch, has_hits):
+    cloud = np.asarray([(1.2, .6, 0), (1.3, .6, .7), (1.4, .6, .8), (1.5, .6, .9),
                         (10, 2, 0), (11, 2, 0), (12, 2, 0), (13, 2, 0)], float)
     p = _provider(cloud)
     p._ego_half_len = p._ego_half_w = .2
@@ -242,9 +242,92 @@ def test_existing_corridor_hits_skip_far_downsample_but_keep_near_obstacles(monk
     assert len(seen) == (1 if has_hits else 2)
     np.testing.assert_array_equal(seen[-1], cloud[:4])
     expected_far = [(9., .4)] if has_hits else [(float(x), float(y)) for x, y, _ in cloud[4:]]
-    assert sample.ray_hits == expected_far + [(1.3, 0.), (1.4, 0.), (1.5, 0.)]
+    assert sample.ray_hits == expected_far + [(1.3, .6), (1.4, .6), (1.5, .6)]
     assert sample.obstacles[0].x == 10 and sample.obstacles[0].y == 2
     assert sample.meta["corridor_downsampled"] is (not has_hits)
+
+
+@pytest.mark.parametrize("angle", [0., 1.2, -2.5])
+def test_measured_extents_preserve_the_asymmetric_bumpers(angle):
+    pos = np.asarray([781., 735., 179.])
+    f = np.asarray([np.cos(angle), np.sin(angle), 0.])
+    right = np.array([f[1], -f[0], 0.])
+    box = {end + "_bottom_" + side: pos + f * x + right * y
+           for end, x in [("front", 2.059), ("rear", -2.607)]
+           for side, y in [("left", -1.), ("right", 1.)]}
+    p = _provider()
+    p.conn.vehicle.state.update(pos=pos, dir=f)
+    p.conn.vehicle.get_bbox = lambda: box
+    extents = p._ego_extents()
+    assert extents == pytest.approx((2.059, 2.607, 1.))
+    p._ego_front_m, p._ego_rear_m, p._ego_half_w = extents
+    p._ego_half_len = sum(extents[:2]) / 2
+    p.lidar = _FakeLidar(np.array([pos + f * x + [0., 0., .7]
+                                  for x in [2.01, 2.15, -2.65, -2.89]]))
+    raw = p.fetch(pos)
+    assert raw.meta["ego_front_m"] == pytest.approx(2.059)
+    assert raw.meta["ego_rear_m"] == pytest.approx(2.607)
+    result = p.process(raw, pos)
+    assert result.meta["lidar_bumper_m"] == pytest.approx(.091)
+    assert result.ray_hits[:-1] == raw.ray_hits
+    assert result.ray_hits[-1] == pytest.approx((pos + 2.15 * f)[:2])
+
+
+@pytest.mark.parametrize("z, expected", [(0., None), (.4, .384)])
+def test_replay_uses_measured_nose_even_beyond_padding_before_radial_cut(z, expected):
+    p = _provider(np.array([[2.443, 0., z]]))
+    raw = p.fetch([0., 0., .17])
+    raw.meta.update(ego_front_m=2.059, ego_rear_m=2.607)
+    sample = p.process(raw, [0., 0., .17])
+    if expected is None:
+        assert sample.ray_hits == raw.ray_hits
+    else:
+        assert sample.meta["lidar_bumper_m"] == pytest.approx(expected)
+
+
+def test_unmeasured_or_off_vehicle_bbox_is_not_a_valid_calibration():
+    p = _provider()
+    p.conn.vehicle.state.update(pos=[1., 2., 3.])
+    p.conn.vehicle.get_bbox = lambda: {f"{end}_bottom_{side}": [x, y, 0.]
+        for end, x in (("front", 12.), ("rear", 8.))
+        for side, y in (("left", 3.), ("right", 1.))}
+    with pytest.raises(ValueError):
+        p._ego_extents()
+
+
+@pytest.mark.parametrize("grade", [-.12, 0., .12])
+@pytest.mark.parametrize("lua", [[], [(15.5, 0.), (6., 5.)]])
+def test_unrelated_lua_return_cannot_erase_a_raised_wall_or_promote_road(grade, lua):
+    from beamng_autopilot.planner.obstacles import forward_clearance_m
+
+    pos = (0., 0., .17)
+    x = np.linspace(2.5, 22., 12000)
+    road = np.column_stack((x, np.zeros_like(x), grade * x))
+    # A single return behind thousands of road points survives even when
+    # the road point in that same XY cell came first.
+    for z in [None, .39]:
+        cloud = road if z is None else np.vstack([road, (5.706, 0., grade * 5.706 + z)])
+        p = _provider(cloud)
+        p.conn.vehicle.state["dir"][2] = grade
+        raw = p.fetch(pos)
+        raw.ray_hits = list(lua)
+        result = p.process(raw, pos)
+        value = forward_clearance_m(result.ray_hits, pos, (1., 0.))
+        assert value == pytest.approx((15.5 if lua else np.inf) if z is None else 5.706)
+        assert result.ray_hits[:len(lua)] == lua
+        assert raw.ray_hits == lua
+        assert result.meta["lidar_corridor_points"] == int(z is not None)
+
+
+def test_lidar_only_wall_face_without_ground_and_no_lua_replacement():
+    pos = (0., 0., .17)
+    cloud = np.asarray([(5.706, y, z) for y in np.linspace(-1., 1., 201)
+                        for z in np.linspace(.75, 1.8, 53)])
+    p = _provider(cloud)
+    sample = p.scan(pos)
+    assert 1 < sample.meta["lidar_corridor_points"] < 40
+    assert sample.ray_hits[:2] == [(9., .4), (9., -.4)]
+    assert min(x for x, _ in sample.ray_hits) == pytest.approx(5.706)
 
 
 @pytest.mark.parametrize("source,expected", [(100., 100.), (None, 103.),

@@ -12,6 +12,7 @@ from pathlib import Path
 import numpy as np
 
 from beamng_autopilot.config import EGO_ORIGIN_GROUND_GAP_M
+from beamng_autopilot.vehicle_body import CORRIDOR_HALF_WIDTH_M
 from beamng_autopilot.perception import (
     LIDAR_GROUND_CLEARANCE_M,
     LIDAR_MAX_HEIGHT_M,
@@ -259,14 +260,54 @@ def _near_returns(points, ox, oy):
     return [(float(x), float(y)) for x, y, _ in near]
 
 
-def _front_margin_return(cloud, along, across, on_car, half_len, half_w, ground_z, grade):
+def _corridor_returns(cloud, along, across, mask, ground_z, grade):
+    """Keep the nearest elevated return per forward XY cell, before voxel thinning.
+
+    Work in grade-corrected height. A wall can be the only thing seen in a
+    range slice, so its own lowest point cannot prove a raised road surface.
+    Use neighbouring sampled ground where available. Do not extrapolate a
+    distant hillside down to the height of the road under the car.
+    """
+    ix = np.flatnonzero(mask)
+    if not len(ix):
+        return []
+    x, y = along[ix], across[ix]
+    z = cloud[ix, 2] - (ground_z + grade * x)
+    station = np.floor(x * 2).astype(np.intp)
+    low = np.full(station.max() + 1, np.inf)
+    np.minimum.at(low, station, z)
+    # Carry a lower neighbouring road return into a vertical face, but
+    # never use an unseen slice as evidence of clear road.
+    prev = np.r_[np.inf, low[:-1]]
+    base = np.minimum(low, prev)[station]
+    # In the brake band and in isolated slices without road returns,
+    # preserve a sparse obstacle above the local vehicle tangent.
+    base = np.where((x <= 8.) | ~np.isfinite(prev[station]), np.minimum(base, 0.), base)
+    height = z - base
+    valid = (height >= LIDAR_GROUND_CLEARANCE_M) & (height <= LIDAR_MAX_HEIGHT_M)
+    if not valid.any():
+        return []
+    x, y, ix = x[valid], y[valid], ix[valid]
+    # At 0.20 x 0.10 m the number of representatives is bounded independently of
+    # cloud density. Preserve actual points (not cell centres or means).
+    col = np.floor((y + CORRIDOR_HALF_WIDTH_M) * 10).astype(np.intp)
+    key = np.floor(x * 5).astype(np.intp) * (int(col.max()) + 1) + col
+    closest = np.full(key.max() + 1, np.inf)
+    np.minimum.at(closest, key, x)
+    first = np.full(len(closest), len(ix), dtype=np.intp)
+    hit = x == closest[key]
+    np.minimum.at(first, key[hit], np.flatnonzero(hit))
+    return [(float(a), float(b)) for a, b in cloud[ix[first[first < len(ix)]], :2]]
+
+
+def _front_margin_return(cloud, along, across, band, front_m, half_w, ground_z, grade):
     """Retain a raised return just outside the measured nose.
 
     The padded rectangle protects the clustering layer from wheel and body
     echoes. Its front margin is outside the vehicle. Check the original
     points there before any XY voxel can merge a post into the ground.
     """
-    ix = np.flatnonzero(on_car & (along > half_len + 1e-6)
+    ix = np.flatnonzero(band & (along > front_m + 1e-6)
                         & (np.abs(across) <= half_w))
     if not len(ix):
         return None
@@ -275,7 +316,7 @@ def _front_margin_return(cloud, along, across, on_car, half_len, half_w, ground_
     if not len(ix):
         return None
     i = ix[np.argmin(along[ix])]
-    return (float(cloud[i, 0]), float(cloud[i, 1])), float(along[i] - half_len)
+    return (float(cloud[i, 0]), float(cloud[i, 1])), float(along[i] - front_m)
 
 
 class TechRangeProvider(RangeProvider):
@@ -297,7 +338,11 @@ class TechRangeProvider(RangeProvider):
         self.name = f"autopilot_lidar_{_PID}"
         self.damage_name = "damage"
         with conn.io_lock:
-            self._ego_half_len, self._ego_half_w = self._ego_extents()
+            conn.vehicle.sensors.poll()
+            self._ego_front_m, self._ego_rear_m, self._ego_half_w = self._ego_extents()
+            # Legacy replay headers contain the half-length. New samples
+            # also freeze both measured offsets in the acquisition metadata.
+            self._ego_half_len = (self._ego_front_m + self._ego_rear_m) / 2
             self.lidar = Lidar(
                 self.name,
                 conn.bng,
@@ -335,19 +380,25 @@ class TechRangeProvider(RangeProvider):
         self._tracker_epoch = getattr(self, "_tracker_epoch", 0) + 1
         self._lidar_tracker = LidarClusterTracker()
 
-    def _ego_extents(self) -> tuple[float, float]:
-        """Approximate ego footprint from the current BeamNG bbox."""
-        try:
-            bbox = self.conn.vehicle.get_bbox()
-            fl = np.asarray(bbox["front_bottom_left"], dtype=float)[:2]
-            fr = np.asarray(bbox["front_bottom_right"], dtype=float)[:2]
-            rl = np.asarray(bbox["rear_bottom_left"], dtype=float)[:2]
-            rr = np.asarray(bbox["rear_bottom_right"], dtype=float)[:2]
-            length = float(np.linalg.norm((fl + fr) / 2.0 - (rl + rr) / 2.0))
-            width = float(np.linalg.norm((fr + rr) / 2.0 - (fl + rl) / 2.0))
-            return max(0.5, length / 2.0), max(0.5, width / 2.0)
-        except Exception:
-            return 2.4, 1.0
+    def _ego_extents(self) -> tuple[float, float, float]:
+        """Horizontal nose, tail and lateral reach from the *state* origin."""
+        st = self.conn.vehicle.state
+        origin = np.asarray(st["pos"][:2], dtype=float)
+        fwd = np.asarray(st["dir"][:2], dtype=float)
+        norm = np.linalg.norm(fwd)
+        if not np.isfinite(norm) or norm < 1e-6:
+            raise ValueError("invalid vehicle axis for LiDAR calibration")
+        fwd = fwd / norm
+        bbox = self.conn.vehicle.get_bbox()
+        corners = np.array([bbox[f"{end}_bottom_{side}"][:2]
+                            for end in ("front", "rear") for side in ("left", "right")],
+                           dtype=float) - origin
+        along = corners @ fwd
+        across = corners @ np.array([-fwd[1], fwd[0]])
+        if (not np.isfinite(corners).all() or not (along.min() < 0 < along.max())
+                or not (across.min() < 0 < across.max())):
+            raise ValueError("vehicle origin outside measured LiDAR footprint")
+        return float(along.max()), float(-along.min()), float(np.abs(across).max())
 
     def _ego_heading(self) -> float | None:
         """Heading of the last polled vehicle state, if available."""
@@ -441,6 +492,10 @@ class TechRangeProvider(RangeProvider):
                     if not len(cloud):
                         raise ValueError("no finite LiDAR points")
                 heading = self._ego_heading()
+                if heading is None or not np.isfinite(heading):
+                    raise ValueError("missing LiDAR heading")
+                meta["ego_front_m"] = getattr(self, "_ego_front_m", self._ego_half_len)
+                meta["ego_rear_m"] = getattr(self, "_ego_rear_m", self._ego_half_len)
                 meta["ego_grade"] = self._ego_grade()
                 meta["lidar_unpack_ms"] = 1000.0 * (time.perf_counter() - unpack_t0)
             except Exception as exc:
@@ -457,9 +512,14 @@ class TechRangeProvider(RangeProvider):
                 # channel on top of this (lidar_obstacles in process())
                 # instead of a fallback, so vehicles / pedestrians /
                 # unexpected objects stay covered even without the camera.
+                probe = None
+                if hasattr(self, "_ego_front_m") and heading is not None:
+                    probe = (heading, self._ego_front_m, self._ego_half_w, meta["ego_grade"])
                 lua_obstacles, ray_hits = scan_obstacles_all(
                     self.conn.bng, ego_vid, pos, radius=radius,
-                    return_hits=True, raycast_status=fan)
+                    return_hits=True, raycast_status=fan, bumper_probe=probe)
+                if fan.get("bumper_m") is not None:
+                    meta["lua_bumper_m"] = fan["bumper_m"]
                 # A transport error is swallowed by the legacy scanner.
                 # Use this request's receipt, never a shared last_error.
                 if fan.get("ok") is not True:
@@ -488,6 +548,71 @@ class TechRangeProvider(RangeProvider):
             self._capture_replay(payload, pos)
         return payload
 
+    def _corridor(self, payload, pos, meta, radius):
+        """Return raw hits and the shared self mask in acquisition coordinates."""
+        cloud, heading = payload.cloud, payload.heading
+        ox, oy = float(pos[0]), float(pos[1])
+        oz = float(pos[2])
+        dist = np.hypot(cloud[:, 0] - ox, cloud[:, 1] - oy)
+        keep = ((dist >= 2.5) & (dist <= radius)
+                & (np.abs(cloud[:, 2] - oz) <= 4.0))
+        # Near-field 360-LiDAR points (1-2.5 m) are kept ONLY for the
+        # raw-sensor emergency-stop / approach-speed layer
+        # (forward_clearance_m).  The cluster/corridor pool still starts
+        # at 2.5 m so the own car's tail / wheel guards do not become
+        # road obstacles, but a wall 1-2 m off the bonnet must remain
+        # visible or the car floors the throttle into it while standing
+        # still (throttle=94.7% at v=0).
+        near_keep = ((dist >= 1.0) & (dist < 2.5)
+                     & (np.abs(cloud[:, 2] - oz) <= 4.0))
+        front = None
+        front_m = float(meta.get("ego_front_m", self._ego_half_len))
+        rear_m = float(meta.get("ego_rear_m", self._ego_half_len))
+        if not (0 < front_m < np.inf and 0 < rear_m < np.inf):
+            raise ValueError("invalid LiDAR footprint")
+        corridor = []
+        on_car = np.zeros(len(cloud), dtype=bool)
+        if heading is not None:
+            uf = np.array([np.cos(heading), np.sin(heading)])
+            ur = np.array([-uf[1], uf[0]])
+            local = cloud[:, :2] - np.asarray(pos[:2], dtype=float)
+            along, across = local @ uf, local @ ur
+            on_car = ((along <= front_m + LIDAR_SELF_MARGIN)
+                      & (along >= -rear_m - LIDAR_SELF_MARGIN)
+                      & (np.abs(across) <= self._ego_half_w + LIDAR_SELF_MARGIN))
+            # A short nose may end before the 2.5 m radial cut. Cover
+            # both exclusions and avoid re-adding their ground as raw hits.
+            band = on_car | (near_keep & (along > front_m)
+                             & (np.abs(across) <= self._ego_half_w))
+            front = _front_margin_return(
+                cloud, along, across, band, front_m, self._ego_half_w,
+                oz - EGO_ORIGIN_GROUND_GAP_M, meta.get("ego_grade", 0.))
+            keep = keep & ~on_car
+            near_keep = near_keep & ~band
+            strip = ((along > front_m) & (along <= LIDAR_OBSTACLE_RADIUS)
+                     & (np.abs(across) <= CORRIDOR_HALF_WIDTH_M))
+            corridor = _corridor_returns(
+                cloud, along, across, keep & strip,
+                oz - EGO_ORIGIN_GROUND_GAP_M, meta.get("ego_grade", 0.))
+            keep &= ~strip
+        if payload.ray_hits:
+            # Avoid downsampling the entire 360 cloud when Lua supplies the
+            # sides. Its hits cannot establish that the road ahead is empty.
+            pts = list(payload.ray_hits)
+            meta["corridor_source"] = "lua+lidar" if corridor else "existing_ray_hits"
+            meta["corridor_downsampled"] = False
+        else:
+            kept = downsample_cloud(cloud[keep])
+            pts = [(float(x), float(y)) for x, y, _ in kept]
+            meta["corridor_source"] = "lidar"
+            meta["corridor_downsampled"] = True
+        meta["lidar_corridor_start"] = len(pts)
+        meta["lidar_corridor_points"] = len(corridor)
+        pts.extend(corridor)
+        # Keep close raised returns even when Lua already supplied the far fan.
+        pts.extend(_near_returns(cloud[near_keep], ox, oy))
+        return pts, front, on_car
+
     def process(self, payload, pos, ego_vid=None,
                 radius: float = 55.0) -> RangeSample:
         """CPU-only phase: masks, downsampling, clustering, fusion.
@@ -507,52 +632,10 @@ class TechRangeProvider(RangeProvider):
         process_t0 = time.perf_counter()
         meta = _process_meta(payload)
         cloud = payload.cloud
-        heading = payload.heading
         radius = float(payload.radius or radius)
         obstacles: list[Obstacle] = list(payload.lua_obstacles)
-        pts: list[tuple[float, float]] = []
+        pts, front, on_car = self._corridor(payload, pos, meta, radius)
         ox, oy = float(pos[0]), float(pos[1])
-        oz = float(pos[2])
-        # Lane-corridor hits (unchanged semantics): world z window around
-        # the ego, self footprint removed, voxel-capped.
-        dist = np.hypot(cloud[:, 0] - ox, cloud[:, 1] - oy)
-        keep = ((dist >= 2.5) & (dist <= radius)
-                & (np.abs(cloud[:, 2] - oz) <= 4.0))
-        # Near-field 360-LiDAR points (1-2.5 m) are kept ONLY for the
-        # raw-sensor emergency-stop / approach-speed layer
-        # (forward_clearance_m).  The cluster/corridor pool still starts
-        # at 2.5 m so the own car's tail / wheel guards do not become
-        # road obstacles, but a wall 1-2 m off the bonnet must remain
-        # visible or the car floors the throttle into it while standing
-        # still (throttle=94.7% at v=0).
-        near_keep = ((dist >= 1.0) & (dist < 2.5)
-                     & (np.abs(cloud[:, 2] - oz) <= 4.0))
-        front = None
-        if heading is not None:
-            uf = np.array([np.cos(heading), np.sin(heading)])
-            ur = np.array([-uf[1], uf[0]])
-            local = cloud[:, :2] - np.asarray(pos[:2], dtype=float)
-            along, across = local @ uf, local @ ur
-            on_car = ((np.abs(along) <= self._ego_half_len + LIDAR_SELF_MARGIN)
-                      & (np.abs(across) <= self._ego_half_w + LIDAR_SELF_MARGIN))
-            front = _front_margin_return(
-                cloud, along, across, on_car, self._ego_half_len, self._ego_half_w,
-                oz - EGO_ORIGIN_GROUND_GAP_M, meta.get("ego_grade", 0.))
-            keep = keep & ~on_car
-            near_keep = near_keep & ~on_car
-        if payload.ray_hits:
-            # This was already the published corridor source. Do not voxelise
-            # hundreds of thousands of far points only to replace that list.
-            pts = list(payload.ray_hits)
-            meta["corridor_source"] = "existing_ray_hits"
-            meta["corridor_downsampled"] = False
-        else:
-            kept = downsample_cloud(cloud[keep])
-            pts = [(float(x), float(y)) for x, y, _ in kept]
-            meta["corridor_source"] = "lidar"
-            meta["corridor_downsampled"] = True
-        # Keep close raised returns even when Lua already supplied the far fan.
-        pts.extend(_near_returns(cloud[near_keep], ox, oy))
         meta["prepare_ms"] = 1000.0 * (time.perf_counter() - process_t0)
         fusion_t0 = time.perf_counter()
         # Tech-native LiDAR obstacles: cluster the dense 360 cloud (with
@@ -561,13 +644,10 @@ class TechRangeProvider(RangeProvider):
         # lidar-only clusters carry a tracker velocity estimate instead.
         if len(cloud) >= 4:
             try:
-                boxes = lidar_obstacles(
-                    cloud, pos,
-                    radius=min(radius, LIDAR_OBSTACLE_RADIUS),
-                    self_rect=(self._ego_half_len + LIDAR_SELF_MARGIN,
-                               self._ego_half_w + LIDAR_SELF_MARGIN,
-                               float(heading if heading is not None
-                                     else 0.0)))
+                # Reuse the identical asymmetric mask for clustering. A
+                # symmetric second filter would censor the real nose again.
+                boxes = lidar_obstacles(cloud[~on_car], pos,
+                                        radius=min(radius, LIDAR_OBSTACLE_RADIUS))
                 processed_t = time.time()
                 source_t = meta.get("source_poll_started_t")
                 if (isinstance(source_t, (int, float)) and not isinstance(source_t, bool)
