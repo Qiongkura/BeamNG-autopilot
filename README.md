@@ -389,13 +389,16 @@ BEV/向量空间 → 占用 → 规划 → 安全 → 影子数据闭环**。现
 #    2026-10-20 起 --lane-mode 默认 sensor、--strict 默认开（铁律）：
 #    感知拿不到车道就降级停车，不再回退地图车道。要诊断旧行为必须显式
 #    加 --allow-legacy-map-lane，那一轮的结果不得用于验收。
+#    先按本次路线设置目标坐标 $goalX、$goalY 和新的遥测文件路径 $run。
 .venv\Scripts\python.exe scripts\m5_fsd_drive.py --runtime tech --attach `
-    --seconds 30 --speed 6 --teleport 729.6 763.9 45
+    --seconds 30 --speed 6 --teleport 729.6 763.9 45 --goal $goalX $goalY --out $run
 
 # 5) 影子录制一集（规则开 + FSD 栈影子预测）
 .venv\Scripts\python.exe scripts\m5_shadow_drive.py --runtime tech `
     --attach --seconds 15 --drive
 ```
+
+严格控制要求可核验的 Tech 测距与感知结果。默认验收使用 `strict-v2`，分别报告记录完整性、行为和路线完成度。故障停车不能算作到达。详见[控制安全与回归](docs/CONTROL_SAFETY_20261218.md)。
 
 ## 架构设计
 
