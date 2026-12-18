@@ -21,6 +21,7 @@ never latch.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 import logging
 
@@ -99,13 +100,12 @@ _MODULE_REF = "rawget(_G, 'autopilot_watchdog')"
 def _cmd(conn, chunk: str, response: bool = True):
     """Run a Lua chunk on the attached vehicle; parse JSON when present."""
     try:
-        resp = conn.vehicle.queue_lua_command(chunk, response=response)
+        with getattr(conn, "io_lock", None) or nullcontext():
+            resp = conn.vehicle.queue_lua_command(chunk, response=response)
     except Exception as exc:
         # NOTE: bare except kept — Lua command can fail with any
         # transport error; we return None for graceful degradation.
         logger.warning("[watchdog] lua failed: %s", exc)
-        return None
-    if resp is None:
         return None
     if isinstance(resp, str):
         try:
@@ -157,21 +157,33 @@ def arm(conn) -> bool:
     """Arm the watchdog (install first if needed) and beat once."""
     if not install(conn):
         return False
-    return _cmd(conn, f"autopilot_watchdog.arm(); return 1") is not None
+    return _cmd(conn, "local w=autopilot_watchdog; w.arm(); "
+                      "return w.armed == true and w.engaged == false") is True
+
+
+def heartbeat_receipt(conn) -> dict | None:
+    """Capture any intervention before refreshing the armed VM in one RPC."""
+    reply = _cmd(conn, f"local w={_MODULE_REF}; "
+                       "if not w or w.armed ~= true then return false end; "
+                       "local was_engaged = w.engaged; "
+                       "if type(was_engaged) ~= 'boolean' then return false end; "
+                       "w.heartbeat(); "
+                       "if w.armed ~= true or w.engaged ~= false then return false end; "
+                       "return was_engaged and 'watchdog_intervened' or 'watchdog_idle'")
+    if not isinstance(reply, str) or reply not in ("watchdog_idle", "watchdog_intervened"):
+        return None
+    return {"was_engaged": reply == "watchdog_intervened"}
 
 
 def heartbeat(conn) -> bool:
-    """Refresh the watchdog timestamp; True when the module is live."""
-    if not is_installed(conn):
-        return False
-    return _cmd(conn, f"autopilot_watchdog.heartbeat(); return 1") is not None
+    """Compatibility API for clients that only need liveness."""
+    return heartbeat_receipt(conn) is not None
 
 
-def disarm(conn) -> None:
-    """Disarm the watchdog (safe to call when never armed)."""
-    try:
-        _cmd(conn, f"autopilot_watchdog.disarm(); return 1")
-    except Exception as exc:                       # noqa: BLE001
-        # 收尾阶段不能因为 disarm 失败而崩，但**必须留痕**：watchdog 还挂着
-        # 意味着后续那条连接可能被它按自己的规则刹车，事后要能查到这里。
-        logger.warning("[watchdog] disarm failed: %s", exc)
+def disarm(conn) -> bool:
+    """Return the vehicle VM's confirmation, not just RPC completion."""
+    ok = _cmd(conn, f"local w={_MODULE_REF}; if not w then return false end; "
+                    "w.disarm(); return w.armed == false and w.engaged == false") is True
+    if not ok:
+        logger.warning("[watchdog] disarm was not confirmed")
+    return ok
