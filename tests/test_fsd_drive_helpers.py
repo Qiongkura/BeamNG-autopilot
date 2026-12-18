@@ -1492,6 +1492,38 @@ def test_measured_edges_use_real_asymmetric_sides_and_finite_segment_coverage():
     assert partial["known_over_m"] == pytest.approx(.9)
 
 
+@pytest.mark.parametrize("flip", [False, True])
+def test_measured_approach_covers_real_rear_corners_without_mutating_navigation(flip):
+    pts = np.array([[-8., 0.], [0., 0.], [8., 0.]])
+    route = pts[1:].copy()
+    left, right = route + [0., 3.], route - [0., 3.]
+    rows = pts[::-1] if flip else pts
+    roads = SimpleNamespace(nodes=rows, lefts=rows + [0., 3.], rights=rows - [0., 3.],
+                            node_roads=["a"] * 3)
+    assert fsd_drive._map_measurements(route, left, right, [0., 0.], 0.)["corners"] == 2
+    audit = fsd_drive._measured_approach(roads, route, left, right)
+    assert fsd_drive._map_measurements(*audit, [0., 0.], 0.)["corners"] == 4
+    assert fsd_drive._map_measurements(*audit, [-9., 0.], 0.)["corners"] < 4
+    np.testing.assert_array_equal(route, pts[1:])
+    roads.node_roads[2 if flip else 0] = "other"
+    assert fsd_drive._measured_approach(roads, route, left, right) is None
+    roads.node_roads = ["a"] * 3
+    roads.rights[2 if flip else 0] = np.nan
+    assert fsd_drive._measured_approach(roads, route, left, right) is None
+
+
+def test_measured_bend_joint_requires_a_real_containing_surface():
+    route = np.array([[-8., .4], [0., 0.], [8., .4]])
+    left = route + [0., 2.]
+    right = route - [0., 2.]
+    left[1], right[1] = right[1].copy(), left[1].copy()
+    for pos in ([0., -1.], [4., -1.]):
+        assert fsd_drive._map_measurements(route, left, right, pos, 0.)["edge_over"] == 0.
+    assert fsd_drive._map_measurements(route, left, right, [0., -3.], 0.)["edge_over"] is None
+    left[1] = np.nan
+    assert fsd_drive._map_measurements(route, left, right, [0., -1.], 0.)["edge_over"] is None
+
+
 def test_sparse_segment_interpolation_and_branch_ambiguity():
     route = np.array([[0., 0.], [20., 0.]])
     left = np.array([[0., 3.], [20., 5.]])

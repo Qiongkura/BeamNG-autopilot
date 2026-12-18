@@ -648,12 +648,14 @@ def _project_body_cross(marks, pos, heading):
 
 
 def _bumper_clearance(out, pos, heading):
-    raw = near_bumper_clearance_m(getattr(out, "ray_hits", None), pos, heading)
+    timing = out.meta.get("range_timing") or {}
+    raw = near_bumper_clearance_m(getattr(out, "ray_hits", None), pos, heading,
+                                  front_m=timing.get("ego_front_m", HALF_LENGTH_M))
     # A front corner may lie beyond the 2.5 m radial raw-hit band, but
     # still inside the LiDAR clustering exclusion rectangle. A measured
     # contact there remains a stop until this range sample is replaced.
-    timing = out.meta.get("range_timing") or {}
-    return min(raw, timing.get("lidar_bumper_m", math.inf))
+    return min(raw, timing.get("lidar_bumper_m", math.inf),
+               timing.get("lua_bumper_m", math.inf))
 
 
 def _execution_clearance(out, path, grid, pos, strict, speed=0.):
@@ -768,6 +770,81 @@ def _observed_body_edges(out, pos, heading) -> dict:
     return report
 
 
+def _measured_approach(network, route, left, right):
+    """Prepend real DecalRoad rows for auditing a car straddling route[0].
+
+    Only follow consecutive source rows on the same road, opposite the
+    first navigation segment. Never extrapolate, stitch at a junction,
+    or feed the resulting arrays back into navigation or placement.
+    """
+    nodes = getattr(network, "nodes", None)
+    roads = getattr(network, "node_roads", ())
+    if (nodes is None or len(roads) != len(nodes) or len(route) < 2
+            or left is None or right is None or network.lefts is None or network.rights is None):
+        return None
+    start = np.flatnonzero(np.linalg.norm(nodes - route[0], axis=1) < 1e-5)
+    if len(start) != 1:
+        return None
+    i = int(start[0])
+    travel = route[1] - route[0]
+    norm = np.linalg.norm(travel)
+    if not np.isfinite(norm) or norm <= 1e-6:
+        return None
+    direction = travel / norm
+    choices = []
+    for step in (-1, 1):
+        j = i + step
+        if 0 <= j < len(nodes) and roads[j] == roads[i]:
+            delta = nodes[j] - nodes[i]
+            if delta @ direction > .99 * np.linalg.norm(delta):
+                choices.append(step)
+    if len(choices) != 1:
+        return None
+    prefix, length = [], 0.
+    while length < 5.:
+        j = i - choices[0]
+        if not (0 <= j < len(nodes) and roads[j] == roads[i]):
+            break
+        delta = nodes[i] - nodes[j]
+        dist = np.linalg.norm(delta)
+        if (not np.isfinite(dist) or dist <= 1e-6 or delta @ direction < .9 * dist
+                or not np.isfinite([network.lefts[j], network.rights[j]]).all()):
+            break
+        prefix.append(j)
+        length += dist
+        direction, i = delta / dist, j
+    if not prefix:
+        return None
+    return tuple(np.vstack((source[prefix[::-1]], original))
+                 for source, original in ((nodes, route), (network.lefts, left),
+                                          (network.rights, right)))
+
+
+def _inside_measured_joint(point, route, edges, indices):
+    """A bend can leave a point between both orthogonal projections.
+
+    Require a convex patch bounded by two measured cross-sections. Do
+    not extend the first or last segment, bridge gaps or claim outside
+    distances from a vertex alone.
+    """
+    for k in indices:
+        d = route[k + 1] - route[k]
+        normal = np.array([-d[1], d[0]])
+        pair = edges[:, k:k + 2]
+        lat = (pair - route[k:k + 2]) @ normal
+        if not np.isfinite(lat).all() or not np.all(lat[0] * lat[1] < 0):
+            continue
+        start = pair[np.argsort(lat[:, 0]), 0]
+        end = pair[np.argsort(lat[:, 1]), 1]
+        polygon = np.array([start[0], end[0], end[1], start[1]])
+        vec = np.roll(polygon, -1, axis=0) - polygon
+        inward = np.column_stack((-vec[:, 1], vec[:, 0]))
+        if (np.all(np.sum(inward * np.roll(vec, -1, axis=0), axis=1) > 1e-9)
+                and np.all(np.sum(inward * (point - polygon), axis=1) >= -1e-9)):
+            return True
+    return False
+
+
 def _map_measurements(nav_route, road_left, road_right, pos, heading):
     """Independent pavement measurements, never input to steering.
 
@@ -806,19 +883,25 @@ def _map_measurements(nav_route, road_left, road_right, pos, heading):
                 continue
             inside = tied[(t[j, tied] >= -1e-9) & (t[j, tied] <= 1. + 1e-9)]
             if not len(inside):
-                continue
-            k = int(inside[0])
-            f = float(np.clip(t[j, k], 0., 1.))
-            sides = (1. - f) * edges[:, k] + f * edges[:, k + 1]
-            if not np.isfinite(sides).all():
-                continue
-            axis = segments[k] / math.sqrt(length2[k])
-            normal = np.array([-axis[1], axis[0]])
-            lo, hi = sorted((sides - route[k]) @ normal)
-            if hi - lo <= 1e-6 or lo > 0 or hi < 0:
-                continue
-            lat = (point - route[k]) @ normal
-            over = float(max(lo - lat, lat - hi, 0.))
+                if (len(tied) != 2 or not (t[j, tied[0]] > 1. and t[j, tied[1]] < 0.)
+                        or not _inside_measured_joint(point, route, edges, tied)):
+                    continue
+                over = 0.
+            else:
+                k = int(inside[0])
+                f = float(np.clip(t[j, k], 0., 1.))
+                axis = segments[k] / math.sqrt(length2[k])
+                normal = np.array([-axis[1], axis[0]])
+                # Road rows may be stored in opposite travel directions.
+                # Sort the two physical sides before interpolating them.
+                ends = np.sort((edges[:, k:k + 2] - route[k]) @ normal, axis=0)
+                if not np.isfinite(ends).all():
+                    continue
+                lo, hi = ends @ np.array([1. - f, f])
+                if hi - lo <= 1e-6 or lo > 0 or hi < 0:
+                    continue
+                lat = (point - route[k]) @ normal
+                over = float(max(lo - lat, lat - hi, 0.))
             if j == 0:
                 result["edge_over"] = over
             else:
@@ -2173,6 +2256,7 @@ class FSDriveSession:
         nav_route_ref = None
         road_left = None
         road_right = None
+        self._audit_route = None
         st0 = conn.get_state()
         p0 = np.asarray(st0.pos[:2], dtype=float)
         if args.goal is not None:
@@ -2203,6 +2287,7 @@ class FSDriveSession:
                     nav_route_ref = _trim_backtrack(nav_route)
                     road_left = _rwe[1]
                     road_right = _rwe[2]
+                    self._audit_route = _measured_approach(rn, nav_route, road_left, road_right)
                     dseg = np.linalg.norm(np.diff(nav_route, axis=0), axis=1)
                     print(f"[fsd-drive] road-graph route: "
                           f"{len(nav_route)} pts, "
@@ -5649,9 +5734,9 @@ class FSDriveSession:
                 body_cross_r = _coverage["right"]["cross"]
                 body_lat_left = _coverage["left"]["lat"]
                 body_lat_right = _coverage["right"]["lat"]
-                # Independent statistics only. Never feed map edges into
-                # lateral positioning, path acceptance or steering.
-                _truth = _map_measurements(nav_route, road_left, road_right, pos, heading)
+                # Audit only. The measured approach never feeds steering or path acceptance.
+                _audit = getattr(self, "_audit_route", None) or (nav_route, road_left, road_right)
+                _truth = _map_measurements(*_audit, pos, heading)
                 _route_dist = _truth["route_dist"]
                 _edge_over = _truth["edge_over"]
                 _body_edge_over = _truth["body_edge_over"]

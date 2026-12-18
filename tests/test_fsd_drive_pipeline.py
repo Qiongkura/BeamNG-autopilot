@@ -1026,6 +1026,50 @@ def test_a_close_post_cannot_authorize_creep_from_rest(monkeypatch, tmp_path):
     assert all(cmd["throttle"] == 0. for _, cmd in conn.commands)
 
 
+@pytest.mark.parametrize("mode", ["bumper", "lidar", "side"])
+def test_measured_corridor_to_final_command_even_without_cluster_boxes(monkeypatch, tmp_path, mode):
+    from beamng_autopilot.fsd_stack import _fuse_lidar_corridor
+    from beamng_autopilot_tech import providers as tech
+
+    p = tech.TechRangeProvider.__new__(tech.TechRangeProvider)
+    p._ego_half_len, p._ego_half_w = 2.333, 1.
+    original = Stack.tick
+
+    def inject(self, **kwargs):
+        out = original(self, **kwargs)
+        y = 3. if mode == "side" else 0.
+        # Exercise dense processing, not the <4-point fallback which
+        # synthesizes boxes from the raw Lua fan. Self returns are masked.
+        cloud = np.zeros((4, 3))
+        p._lidar_tracker = tech.LidarClusterTracker()
+        if mode != "bumper":
+            cloud = np.vstack((cloud, [3.25, y, .7]))
+        meta = dict(ego_front_m=2.059, ego_rear_m=2.607)
+        fan = [(15., 0.)]
+        if mode == "bumper":
+            # Beyond the radial raw-return cut, still in the short sweep.
+            fan.append((2.70, .5))
+            meta["lua_bumper_m"] = .641
+        sample = p.process(tech._RawRange(cloud=cloud, heading=0., ray_hits=fan, meta=meta),
+                           self.state.pos)
+        assert not sample.obstacles
+        out.snapshot.ray_hits = sample.ray_hits
+        out.meta["range_timing"] = sample.meta
+        _fuse_lidar_corridor(out.scene.grid, sample.ray_hits, sample.meta)
+        return out
+
+    monkeypatch.setattr(Stack, "tick", inject)
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,))
+    cmd = frames[0]["command"]
+    if mode == "side":
+        assert cmd["throttle"] > 0 and cmd["brake"] == 0
+    else:
+        assert cmd["brake"] == 1 and cmd["throttle"] == 0
+        assert all(c["throttle"] == 0. for _, c in conn.commands)
+        if mode == "bumper":
+            assert frames[0]["fwd_clear_guarded"] == pytest.approx(.641)
+
+
 def test_a_new_substep_pose_can_revoke_an_earlier_clearance(monkeypatch, tmp_path):
     monkeypatch.setattr(fd, "REALTIME_CTRL_HZ", 2.)
     monkeypatch.setattr(fd, "SUBSTEP_HZ", 15.)
