@@ -10,7 +10,7 @@ route result) is never touched.
 
 Usage::
     .venv\\Scripts\\python.exe scripts\\m5_fsd_drive.py --runtime tech \\
-        --attach --seconds 30 --speed 8
+        --attach --seconds 30 --speed 8 --goal X Y --out RUN.json
 """
 
 
