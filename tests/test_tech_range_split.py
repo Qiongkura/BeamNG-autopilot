@@ -69,6 +69,7 @@ def _stub_lua(monkeypatch):
 
     def _stub(bng, ego_vid, pos, radius=55.0, **kwargs):
         seen["locked_during_lua"] = p_lock.locked()
+        kwargs["raycast_status"].update(ok=True, rays_returned=2)
         return [], [(9.0, 0.4), (9.0, -0.4)]
 
     p_lock = threading.Lock()
@@ -81,6 +82,7 @@ def test_fetch_reads_under_the_lock_and_lua_sees_it(monkeypatch) -> None:
 
     def _stub(bng, ego_vid, pos, radius=55.0, **kwargs):
         seen["locked"] = prov_lock.locked()
+        kwargs["raycast_status"].update(ok=True, rays_returned=1)
         return [], [(9.0, 0.4)]
 
     prov_lock = threading.Lock()
@@ -187,6 +189,7 @@ def test_sample_timing_separates_io_cpu_and_retains_each_source_error(monkeypatc
 
     def lua(*args, **kwargs):
         clock.value += 0.3
+        kwargs["raycast_status"].update(ok=True, rays_returned=1)
         return [], [(9.0, 0.4)]
 
     def cluster(*args, **kwargs):
@@ -354,3 +357,144 @@ def test_capture_stays_pending_for_empty_cloud_or_source_error(monkeypatch, tmp_
     p.arm_replay_capture(tmp_path / "capture")
     p.fetch((0, 0, 0))
     assert p.disarm_replay_capture() == {"status": "pending"}
+
+
+@pytest.mark.parametrize("reply,ok", [
+    ("[]", True), ("{}", True), ("", False), ("null", False),
+    ("broken", False), ('[{"x": 0}]', False), (OSError("lost link"), False),
+])
+def test_tech_distinguishes_empty_fan_and_swallowed_lua_failure(monkeypatch, reply, ok):
+    from beamng_autopilot import perception
+    from beamng_autopilot.runtime import range_quality
+
+    def request(*a, **kw):
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    def fan(bng, ego_vid, pos, **kw):
+        return perception.scan_obstacles_raycast(bng, pos, **kw)
+
+    monkeypatch.setattr(prov, "scan_obstacles_all", fan)
+    p = _provider()
+    p.conn.bng = SimpleNamespace(queue_lua_command=request)
+    sample = p.scan((0., 0., 0.))
+    assert sample.meta["source_valid"] == {"lua": ok, "lidar": True}
+    assert set(sample.meta["source_started_t"]) == {"lidar", "lua"}
+    assert sample.meta["lua_fan"]["ok"] is ok
+    assert ("lua" in sample.meta["source_errors"]) is (not ok)
+    assert range_quality(sample).state == ("valid" if ok else "single")
+
+
+@pytest.mark.parametrize("points", [None, [], [1, 2, 3], [[1., 2.]], [[1., 2., np.nan]]])
+def test_tech_no_usable_cloud_plus_bad_fan_cannot_clear_road(monkeypatch, points):
+    from beamng_autopilot.runtime import range_quality
+
+    p = _provider()
+    p.lidar.poll = lambda: {"pointCloud": points}
+
+    def failed(*a, **kw):
+        raise OSError("fan lost")
+
+    monkeypatch.setattr(prov, "scan_obstacles_all", failed)
+    sample = p.scan((0., 0., 0.))
+    assert sample.meta["finite_cloud_points"] == 0
+    assert not range_quality(sample).usable
+    assert sample.meta["source_errors"]["lua"] == "fan lost"
+
+
+def test_fusion_error_retires_only_the_cloud_receipt(monkeypatch):
+    from beamng_autopilot.runtime import range_quality
+
+    p = _provider()
+    payload = p.fetch((0., 0., 0.))
+
+    def fail(*a, **kw):
+        raise RuntimeError("bad clusters")
+
+    monkeypatch.setattr(prov, "lidar_obstacles", fail)
+    sample = p.process(payload, (0., 0., 0.))
+    assert sample.meta["source_errors"]["lidar_fusion"] == "bad clusters"
+    assert range_quality(sample).reason == "lua"
+    assert payload.meta["source_valid"] == {"lidar": True, "lua": True}
+
+
+def test_hits_without_a_successful_fan_receipt_cannot_clear_a_wall(monkeypatch):
+    from beamng_autopilot.runtime import range_quality
+
+    monkeypatch.setattr(prov, "scan_obstacles_all", lambda *a, **kw: ([], [(10., 3.)]))
+    sample = _provider().scan((0., 0., 0.))
+    assert sample.meta["source_errors"]["lua"] == "missing raycast receipt"
+    assert range_quality(sample).state == "single"
+
+
+def test_teleport_fences_delayed_and_inflight_lidar_tracker_updates(monkeypatch):
+    p = _provider()
+    payload = p.fetch((0., 0., 0.))
+    old = p._lidar_tracker
+
+    def finish_old(*args, **kwargs):
+        p.reset_tracking()  # reset between accepting a job and its final write
+        return [Obstacle(6., 0., .4, .4)]
+
+    monkeypatch.setattr(prov, "lidar_obstacles", finish_old)
+    assert p.process(payload, (0., 0., 0.)).obstacles
+    assert len(old._tracks) == 1 and p._lidar_tracker._tracks == []
+    with pytest.raises(ValueError, match="predates pose reset"):
+        p.process(payload, (0., 0., 0.))
+    monkeypatch.setattr(prov, "lidar_obstacles", lambda *a, **k: [Obstacle(6.5, 0., .4, .4)])
+    current = p.scan((0., 0., 0.))
+    assert len(p._lidar_tracker._tracks) == 1
+    assert current.obstacles[0].velocity is None
+
+
+@pytest.mark.parametrize("heading", [0., .72, -1.55])
+@pytest.mark.parametrize("along, across, height, clearance", [
+    (2.3, .65, .7, .1), (2.3, -.65, .7, .1), (2.4, .8, .7, .2),
+    (2.3, 0., .0, None), (2.1, 0., .8, None), (2.2, 0., .7, None),
+    (2.3, 1., .8, None), (-2.3, 0., .8, None)])
+def test_front_padding_keeps_above_ground_contacts_only(heading, along, across, height, clearance):
+    pos = np.asarray([37., -5., 9.])
+    cs, sn = np.cos(heading), np.sin(heading)
+    # An uphill road rises by more than the ground filter's threshold at
+    # the nose. Test against the direction of the vehicle, not a level road.
+    point = pos + [along * cs - across * sn, along * sn + across * cs, .2 * along + height]
+    p = _provider(np.asarray([point]))
+    p.conn.vehicle.state["dir"] = [cs, sn, .2]
+    raw = p.fetch(pos)
+    sample = p.process(raw, pos)
+    assert "lidar_bumper_m" not in raw.meta
+    if clearance is None:
+        assert "lidar_bumper_m" not in sample.meta
+        assert sample.ray_hits == [(9., .4), (9., -.4)]
+    else:
+        assert sample.meta["lidar_bumper_m"] == pytest.approx(clearance)
+        assert sample.ray_hits[-1] == pytest.approx(point[:2])
+        assert all(abs(ob.x - point[0]) > 1. for ob in sample.obstacles)
+
+
+def test_ground_return_at_same_xy_cannot_hide_a_post_in_the_front_margin():
+    p = _provider(np.asarray([(2.31, .7, z) for z in (0., .05, .7, 1.)] + [(2.25, -.6, .8)]))
+    sample = p.scan((0., 0., 0.))
+    assert sample.meta["lidar_bumper_m"] == pytest.approx(.05)
+    assert sample.ray_hits[-1] == pytest.approx((2.25, -.6))
+
+
+@pytest.mark.parametrize("grade", [-.2, 0., .2])
+@pytest.mark.parametrize("height, detected", [
+    (0., False), (.34, False), (.351, True), (.4, True), (.51, True),
+    (.53, True), (prov.LIDAR_MAX_HEIGHT_M + .05, False),
+])
+def test_front_margin_height_is_relative_to_road_not_vehicle_origin(grade, height, detected):
+    # etk800 origin is 17 cm above pavement. Pick a non-zero world Z.
+    pos = (0., 0., 9.17)
+    road = 9. + grade * 2.3
+    p = _provider(np.asarray([(2.3, .5, road), (2.3, .5, road + height)]))
+    p.conn.vehicle.state["dir"] = [1., 0., grade]
+    sample = p.scan(pos)
+    if detected:
+        assert sample.meta["lidar_bumper_m"] == pytest.approx(.1)
+        assert sample.ray_hits[-1] == pytest.approx((2.3, .5))
+    else:
+        assert "lidar_bumper_m" not in sample.meta
+        assert sample.ray_hits == [(9., .4), (9., -.4)]

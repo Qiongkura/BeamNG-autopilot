@@ -11,6 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
+from beamng_autopilot.config import EGO_ORIGIN_GROUND_GAP_M
 from beamng_autopilot.perception import (
     LIDAR_GROUND_CLEARANCE_M,
     LIDAR_MAX_HEIGHT_M,
@@ -235,6 +236,46 @@ class _RawRange:
     heading: float | None = None
     radius: float = 55.0
     meta: dict = field(default_factory=dict)
+    tracker_epoch: int | None = None  # live payload only, not replay data
+
+
+def _process_meta(payload):
+    """Worker diagnostics must never mutate the acquisition receipt."""
+    meta = dict(payload.meta)
+    meta["source_errors"] = dict(meta.get("source_errors", {}))
+    for field in ("source_started_t", "lua_fan", "source_valid"):
+        if field in meta:
+            meta[field] = dict(meta[field])
+    meta["process_started_t"] = time.time()
+    return meta
+
+
+def _near_returns(points, ox, oy):
+    """Filter the local ground plane before merging close hits with Lua."""
+    near = downsample_cloud(points)
+    if len(near) >= 4:
+        height = near[:, 2] - _local_ground_z(near, ox, oy)
+        near = near[(height >= LIDAR_GROUND_CLEARANCE_M) & (height <= LIDAR_MAX_HEIGHT_M)]
+    return [(float(x), float(y)) for x, y, _ in near]
+
+
+def _front_margin_return(cloud, along, across, on_car, half_len, half_w, ground_z, grade):
+    """Retain a raised return just outside the measured nose.
+
+    The padded rectangle protects the clustering layer from wheel and body
+    echoes. Its front margin is outside the vehicle. Check the original
+    points there before any XY voxel can merge a post into the ground.
+    """
+    ix = np.flatnonzero(on_car & (along > half_len + 1e-6)
+                        & (np.abs(across) <= half_w))
+    if not len(ix):
+        return None
+    height = cloud[ix, 2] - (ground_z + grade * along[ix])
+    ix = ix[(height >= LIDAR_GROUND_CLEARANCE_M) & (height <= LIDAR_MAX_HEIGHT_M)]
+    if not len(ix):
+        return None
+    i = ix[np.argmin(along[ix])]
+    return (float(cloud[i, 0]), float(cloud[i, 1])), float(along[i] - half_len)
 
 
 class TechRangeProvider(RangeProvider):
@@ -246,6 +287,7 @@ class TechRangeProvider(RangeProvider):
     """
 
     range_split = True
+    range_source_receipts = True
 
     def __init__(self, conn) -> None:
         check_graphics_quality(conn.user_dir)
@@ -288,6 +330,11 @@ class TechRangeProvider(RangeProvider):
         except Exception as exc:  # never block driving on a metric sensor
             print(f"[tech] damage sensor unavailable: {exc}")
 
+    def reset_tracking(self) -> None:
+        """Fence delayed pre-teleport clustering without joining a worker."""
+        self._tracker_epoch = getattr(self, "_tracker_epoch", 0) + 1
+        self._lidar_tracker = LidarClusterTracker()
+
     def _ego_extents(self) -> tuple[float, float]:
         """Approximate ego footprint from the current BeamNG bbox."""
         try:
@@ -312,6 +359,17 @@ class TechRangeProvider(RangeProvider):
             return float(np.arctan2(float(d[1]), float(d[0])))
         except Exception:
             return None
+
+    def _ego_grade(self) -> float:
+        """Slope of the vehicle axis, from the same polled state as yaw."""
+        try:
+            x, y, z = self.conn.vehicle.state["dir"][:3]
+            length = np.hypot(float(x), float(y))
+            if length > 1e-6 and np.isfinite(length) and np.isfinite(float(z)):
+                return float(z) / float(length)
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError):
+            return 0.
+        return 0.
 
     def arm_replay_capture(self, directory) -> None:
         """Opt-in first valid warmup payload; never enabled by normal driving."""
@@ -358,31 +416,41 @@ class TechRangeProvider(RangeProvider):
         fetch_t0 = time.perf_counter()
         meta = {"schema": "range-timing-v1", "source_poll_started_t": time.time(),
                 "age_basis": "poll_start_proxy",
-                "sensor_capture_t": None, "lidar_unpack_ms": None, "source_errors": {}}
+                "sensor_capture_t": None, "lidar_unpack_ms": None, "source_errors": {},
+                "source_started_t": {}, "scan_radius_m": float(radius)}
         lua_obstacles: list[Obstacle] = []
         ray_hits: list[tuple[float, float]] = []
+        fan: dict = {}
         heading: float | None = None
         with self.conn.io_lock:
             meta["lock_wait_ms"] = 1000.0 * (time.perf_counter() - fetch_t0)
             lidar_t0 = time.perf_counter()
+            meta["source_started_t"]["lidar"] = time.time()
             try:
                 data = self.lidar.poll()
                 meta["lidar_poll_ms"] = 1000.0 * (time.perf_counter() - lidar_t0)
                 unpack_t0 = time.perf_counter()
                 cloud = np.asarray(data.get("pointCloud"), dtype=float)
-                if cloud.ndim != 2 or cloud.shape[1] < 3:
+                if cloud.size == 0:
                     cloud = np.empty((0, 3), dtype=float)
-                cloud = cloud[np.isfinite(cloud).all(axis=1)]
+                elif cloud.ndim != 2 or cloud.shape[1] < 3:
+                    raise ValueError("malformed LiDAR point cloud")
+                else:
+                    cloud = cloud[:, :3]
+                    cloud = cloud[np.isfinite(cloud).all(axis=1)]
+                    if not len(cloud):
+                        raise ValueError("no finite LiDAR points")
                 heading = self._ego_heading()
+                meta["ego_grade"] = self._ego_grade()
                 meta["lidar_unpack_ms"] = 1000.0 * (time.perf_counter() - unpack_t0)
-                last_error["raycast"] = None
             except Exception as exc:
+                cloud = np.empty((0, 3), dtype=float)
                 meta["source_errors"]["lidar"] = str(exc)
-                last_error["raycast"] = str(exc)
                 print(f"[tech] lidar scan failed: {exc}")
             finally:
                 meta.setdefault("lidar_poll_ms", 1000.0 * (time.perf_counter() - lidar_t0))
             lua_t0 = time.perf_counter()
+            meta["source_started_t"]["lua"] = time.time()
             try:
                 # Scenario / vehicle registry / raycast fan (shared with
                 # Steam).  The dense 360 LiDAR is a first-class obstacle
@@ -391,8 +459,11 @@ class TechRangeProvider(RangeProvider):
                 # unexpected objects stay covered even without the camera.
                 lua_obstacles, ray_hits = scan_obstacles_all(
                     self.conn.bng, ego_vid, pos, radius=radius,
-                    return_hits=True)
-                last_error["raycast"] = None
+                    return_hits=True, raycast_status=fan)
+                # A transport error is swallowed by the legacy scanner.
+                # Use this request's receipt, never a shared last_error.
+                if fan.get("ok") is not True:
+                    meta["source_errors"]["lua"] = fan.get("error") or "missing raycast receipt"
             except Exception as exc:
                 meta["source_errors"]["lua"] = str(exc)
                 last_error["raycast"] = str(exc)
@@ -402,9 +473,16 @@ class TechRangeProvider(RangeProvider):
         meta["fetch_ms"] = 1000.0 * (time.perf_counter() - fetch_t0)
         meta["fetch_finished_t"] = time.time()
         meta["finite_cloud_points"] = len(cloud)
+        meta["source_valid"] = {
+            "lidar": len(cloud) > 0 and "lidar" not in meta["source_errors"],
+            "lua": fan.get("ok") is True and "lua" not in meta["source_errors"],
+        }
+        meta["lua_hits"] = len(ray_hits)
+        meta["lua_fan"] = dict(fan)
         payload = _RawRange(cloud=cloud, lua_obstacles=list(lua_obstacles),
                             ray_hits=list(ray_hits), heading=heading,
-                            radius=float(radius), meta=meta)
+                            radius=float(radius), meta=meta,
+                            tracker_epoch=getattr(self, "_tracker_epoch", 0))
         capture_dir = getattr(self, "_replay_capture_dir", None)
         if capture_dir is not None and len(cloud) >= 4 and not meta["source_errors"]:
             self._capture_replay(payload, pos)
@@ -420,10 +498,14 @@ class TechRangeProvider(RangeProvider):
         """
         if payload is None:
             payload = _RawRange()
+        # Bind to the old tracker before checking the epoch. If the pose
+        # resets mid-call, late writes cannot affect the replacement.
+        tracker = getattr(self, "_lidar_tracker", None)
+        epoch = getattr(payload, "tracker_epoch", None)
+        if epoch is not None and epoch != getattr(self, "_tracker_epoch", 0):
+            raise ValueError("range payload predates pose reset")
         process_t0 = time.perf_counter()
-        meta = dict(payload.meta)
-        meta["source_errors"] = dict(meta.get("source_errors", {}))
-        meta["process_started_t"] = time.time()
+        meta = _process_meta(payload)
         cloud = payload.cloud
         heading = payload.heading
         radius = float(payload.radius or radius)
@@ -445,14 +527,17 @@ class TechRangeProvider(RangeProvider):
         # still (throttle=94.7% at v=0).
         near_keep = ((dist >= 1.0) & (dist < 2.5)
                      & (np.abs(cloud[:, 2] - oz) <= 4.0))
+        front = None
         if heading is not None:
             uf = np.array([np.cos(heading), np.sin(heading)])
             ur = np.array([-uf[1], uf[0]])
             local = cloud[:, :2] - np.asarray(pos[:2], dtype=float)
-            on_car = ((np.abs(local @ uf)
-                       <= self._ego_half_len + LIDAR_SELF_MARGIN)
-                      & (np.abs(local @ ur)
-                         <= self._ego_half_w + LIDAR_SELF_MARGIN))
+            along, across = local @ uf, local @ ur
+            on_car = ((np.abs(along) <= self._ego_half_len + LIDAR_SELF_MARGIN)
+                      & (np.abs(across) <= self._ego_half_w + LIDAR_SELF_MARGIN))
+            front = _front_margin_return(
+                cloud, along, across, on_car, self._ego_half_len, self._ego_half_w,
+                oz - EGO_ORIGIN_GROUND_GAP_M, meta.get("ego_grade", 0.))
             keep = keep & ~on_car
             near_keep = near_keep & ~on_car
         if payload.ray_hits:
@@ -466,26 +551,8 @@ class TechRangeProvider(RangeProvider):
             pts = [(float(x), float(y)) for x, y, _ in kept]
             meta["corridor_source"] = "lidar"
             meta["corridor_downsampled"] = True
-        # Drop the local ground plane from the near field the same way
-        # lidar_obstacles does: on flat ground the 1-2.5 m band is full of
-        # ground returns that project onto the emergency corridor and pin
-        # the car forever (EMERGENCY STOP raw clear=0.7m everywhere, v
-        # never leaves 0).  A wall / tree / vehicle right off the bonnet
-        # still has points above the ground clearance and stays visible.
-        near_cloud = downsample_cloud(cloud[near_keep])
-        if len(near_cloud) >= 4:
-            gnd = _local_ground_z(near_cloud, ox, oy)
-            above = ((near_cloud[:, 2] - gnd >= LIDAR_GROUND_CLEARANCE_M)
-                     & (near_cloud[:, 2] - gnd <= LIDAR_MAX_HEIGHT_M))
-            if np.any(above):
-                near_cloud = near_cloud[above]
-            else:
-                near_cloud = near_cloud[:0]
-        near_pts = [(float(x), float(y)) for x, y, _ in near_cloud]
-        # Merge the 360-LiDAR near field on top of the Lua fan so a wall
-        # right in front of the bonnet is never invisible, whichever
-        # sensor channel happened to fire this frame.
-        pts = pts + near_pts
+        # Keep close raised returns even when Lua already supplied the far fan.
+        pts.extend(_near_returns(cloud[near_keep], ox, oy))
         meta["prepare_ms"] = 1000.0 * (time.perf_counter() - process_t0)
         fusion_t0 = time.perf_counter()
         # Tech-native LiDAR obstacles: cluster the dense 360 cloud (with
@@ -512,11 +579,12 @@ class TechRangeProvider(RangeProvider):
                     tracker_t = processed_t
                     meta["tracker_time_basis"] = "processing_time_fallback"
                 meta["tracker_timestamp_t"] = tracker_t
-                self._lidar_tracker.update(boxes, tracker_t)
+                tracker.update(boxes, tracker_t)
                 obstacles = merge_obstacles(obstacles + boxes)
             except Exception as exc:
                 meta["source_errors"]["lidar_fusion"] = str(exc)
-                last_error["raycast"] = str(exc)
+                if "source_valid" in meta:
+                    meta["source_valid"]["lidar"] = False
                 print(f"[tech] lidar obstacle fusion failed: {exc}")
         elif not obstacles and pts:
             # Last-resort fallback when both the Lua scan and the fused
@@ -524,6 +592,9 @@ class TechRangeProvider(RangeProvider):
             for sector in _split_raycast_sectors(pts, (ox, oy)):
                 obstacles.extend(_cluster_points(sector, split_walls=True))
         meta["fusion_ms"] = 1000.0 * (time.perf_counter() - fusion_t0)
+        if front is not None:
+            point, meta["lidar_bumper_m"] = front
+            pts.append(point)
         meta["process_ms"] = 1000.0 * (time.perf_counter() - process_t0)
         meta["process_finished_t"] = time.time()
         return RangeSample(obstacles=obstacles, ray_hits=pts, meta=meta)
