@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from beamng_autopilot.occupancy import OccupancyGrid
 from beamng_autopilot.planner import (
@@ -60,8 +61,7 @@ class TestPathGridClearance:
             g.occupancy[cell] = 1.0
         path = np.array([[30, 30], [40, 30]], dtype=float)
         c = path_grid_clearance_m(path, g)
-        # corridor (half_width 1.6) only samples the path centreline, so
-        # side cells 2.2 m away do not block
+        # Both occupied cells are wholly outside this 1.6 m half-corridor.
         assert np.isinf(c)
 
 
@@ -83,3 +83,87 @@ class TestPathRawClearance:
         path = np.array([[0, 0], [10, 0]], dtype=float)
         assert np.isinf(path_forward_clearance_m(path, [(-3.0, 0.0)],
                                                  half_width=1.5))
+
+
+@pytest.mark.parametrize("offset", [-.65, .65])
+@pytest.mark.parametrize("points", [2, 7, 101])
+def test_offset_post_contact_uses_width_and_subtracts_overhang_once(offset, points):
+    from beamng_autopilot.vehicle_body import HALF_LENGTH_M
+
+    g = _grid_with_obstacle(33., 30. + offset)
+    path = np.column_stack([np.linspace(30., 40., points), np.full(points, 30.)])
+    assert np.isinf(path_grid_clearance_m(path, g, half_width=.1))
+    # x=3 lies on the closed edge of the cell [2.5, 3.0].
+    assert path_grid_clearance_m(path, g, half_width=.9) == pytest.approx(2.5)
+    assert path_grid_clearance_m(path, g, half_width=.9,
+                                 from_bumper=True) == pytest.approx(2.5 - HALF_LENGTH_M)
+
+
+def test_collision_between_corner_samples_and_existing_footprint():
+    path = np.array([[30., 30.], [44., 30.]])
+    for x in (31., 32.25, 32.45):
+        g = _grid_with_obstacle(x, 30.55)
+        assert path_grid_clearance_m(path, g, half_width=.9, from_bumper=True) == 0.
+
+
+def test_true_cell_faces_and_rotated_vehicle_frame():
+    g = OccupancyGrid(60, 60, .5, origin=(30., 30.), heading=np.pi / 2)
+    g.obstacle[g.world_to_cell(29.35, 34.)] = 1
+    path = np.array([[30., 30.], [30., 43.]])
+    assert path_grid_clearance_m(path, g, half_width=.9, from_bumper=True) == pytest.approx(1.3)
+
+
+def test_turns_sweep_the_front_corner_between_perpendicular_segments():
+    g = OccupancyGrid(140, 140, .1)
+    # At a 45-degree yaw the front left corner is on this cell. Neither
+    # the incoming nor the outgoing straight strip covers the entire cell.
+    g.obstacle[g.world_to_cell(5.3, 1.65)] = 1
+    path = np.array([[0., 0.], [4., 0.], [4., 4.]])
+    assert np.isinf(path_grid_clearance_m(path[:2], g, half_width=.9))
+    assert path_grid_clearance_m(path, g, half_width=.9, from_bumper=True) == pytest.approx(4.)
+
+
+def test_real_gap_is_passable_and_no_width_check_reads_past_horizon():
+    g = OccupancyGrid(60, 60, .5)
+    g.obstacle[:, :27] = g.obstacle[:, 33:] = 1
+    path = np.array([[0., 0.], [13., 0.]])
+    assert np.isinf(path_grid_clearance_m(path, g, half_width=.9))
+    g.obstacle[g.world_to_cell(10., 0.)] = 1
+    assert np.isinf(path_grid_clearance_m(path, g, half_width=.9, max_dist=4.))
+    assert np.isfinite(path_grid_clearance_m(path, g, half_width=.9))
+
+
+def test_sweep_starts_at_the_ego_even_when_the_sensor_path_starts_ahead():
+    from beamng_autopilot.vehicle_body import forward_sweep_path
+
+    ahead = np.asarray([[6., 0.], [12., 0.]])
+    grid = OccupancyGrid(60, 60, .5)
+    grid.obstacle[grid.world_to_cell(3., .65)] = 1.
+    sweep = forward_sweep_path(ahead, (0., 0.))
+    assert path_grid_clearance_m(sweep, grid, half_width=.9,
+                                 from_bumper=True) == pytest.approx(.30)
+
+
+def test_sparse_path_straddling_ego_does_not_sweep_backwards():
+    from beamng_autopilot.vehicle_body import forward_sweep_path
+
+    grid = OccupancyGrid(60, 60, .5)
+    grid.obstacle[grid.world_to_cell(-3.5, 0.)] = 1.
+    for xs in ([-4., 12.], [-4., -2., 0., 3., 12.], [-4., -4., 8., 12.]):
+        sweep = forward_sweep_path(np.column_stack((xs, np.zeros(len(xs)))), (0., 0.))
+        assert np.all(sweep[:, 0] >= 0.)
+        assert np.isinf(path_grid_clearance_m(sweep, grid, half_width=.9))
+
+
+@pytest.mark.parametrize("yaw", [0., np.pi / 2, -.6])
+def test_only_returns_beyond_the_body_inside_the_unclustered_band_count(yaw):
+    from beamng_autopilot.planner.obstacles import near_bumper_clearance_m
+
+    p = np.array([10., 23.])
+    axes = np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]])
+    cloud = lambda points: np.asarray(points) @ axes + p
+    outside = cloud([[2.1, 0.], [-2.3, 0.], [2.25, 1.], [2.4, .8], [3.1, 0.]])
+    assert np.isinf(near_bumper_clearance_m(outside, p, yaw))
+    for side in (-1., 1.):
+        hit = cloud([[2.3, .65 * side]])
+        assert near_bumper_clearance_m(hit, p, yaw) == pytest.approx(.1)

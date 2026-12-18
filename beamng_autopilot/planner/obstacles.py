@@ -8,6 +8,9 @@ import numpy as np
 
 from .geometry import _seg_hits_box, _box_seg_dist, _seg_seg_dist
 from .constants import SPECK_RAYCAST_MAX_M, LIDAR_PATH_CLEAR_M
+from ..vehicle_body import (
+    CORRIDOR_HALF_WIDTH_M, HALF_LENGTH_M, HALF_WIDTH_M, swept_grid_clearance_m,
+)
 
 
 def _inflated_boxes(obstacles, margin: float):
@@ -125,60 +128,39 @@ def forward_clearance_m(hits, pos, fwd, half_width: float = 1.6,
     return float(np.min(lon[mask]))
 
 
-def path_grid_clearance_m(path, grid, half_width: float = 1.6,
-                                max_dist: float = 30.0) -> float:
-    """Distance along path (m) to the first occupied cell in the grid.
+def near_bumper_clearance_m(hits, pos, heading: float) -> float:
+    """Raw returns in the unclustered band just beyond the front bumper.
 
-    The grid obstacle layer (BEV occupancy >= 0.6) is the same vector
-    space the planner uses for collision checking.  The raw-sensor hit
-    layer (``path_forward_clearance_m`` / ``forward_clearance_m``) is
-    independent but noisy - LiDAR foliage reflections that the clustering
-    pipeline correctly filtered out as noise still trip the raw layer
-    and force-stop a feasible arc (town corner runs 2026-08-21: the
-    planner picked a feasible arc, the raw clearance read 0.5 m due to
-    roadside bushes, and the emergency layer parked the car).  The grid
-    layer is the authority: a path that ``select_trajectory`` already
-    found feasible is not blocked by sensor noise.
-
-    Returns ``float("inf")`` when the path is clear, or the arc length
-    to the first path point whose cell is occupied (the car's own
-    footprint is skipped).
+    Both providers exclude a 2.5 m radius from clustering to avoid self
+    returns. Keep the blind strip outside the body independent of a clear
+    grid. Far LiDAR points can include ground and do not vote here.
     """
-    if path is None or grid is None:
-        return float("inf")
-    path = np.asarray(path, dtype=float)[:, :2]
-    if len(path) < 2:
-        return float("inf")
-    cum = 0.0
-    for i in range(len(path) - 1):
-        ax, ay = path[i]
-        bx, by = path[i + 1]
-        dx, dy = bx - ax, by - ay
-        seg = math.hypot(dx, dy)
-        if seg < 1e-9:
-            continue
-        n_steps = max(2, int(seg / 0.4) + 1)
-        for k in range(n_steps):
-            t = k / (n_steps - 1) if n_steps > 1 else 0.0
-            px = ax + t * dx
-            py = ay + t * dy
-            cell = grid.world_to_cell(px, py)
-            if cell is not None:
-                r, c = cell
-                if 0 <= r < grid.obstacle.shape[0] and 0 <= c < grid.obstacle.shape[1]:
-                    if grid.obstacle[r, c] > 0:
-                        d = cum + t * seg
-                        if 0.0 <= d <= max_dist:
-                            # skip the car's own footprint (first 2.5 m)
-                            if d < 2.5:
-                                continue
-                            return d
-        cum += seg
-        if cum > max_dist:
-            break
-    return float("inf")
+    if hits is None or not len(hits):
+        return math.inf
+    rel = np.asarray(hits, dtype=float)[:, :2] - np.asarray(pos, dtype=float)[:2]
+    ux, uy = math.cos(heading), math.sin(heading)
+    along = rel[:, 0] * ux + rel[:, 1] * uy
+    across = rel[:, 1] * ux - rel[:, 0] * uy
+    near = ((along >= HALF_LENGTH_M - 1e-8) & (np.abs(across) <= HALF_WIDTH_M)
+            & (np.sum(rel ** 2, axis=1) < 2.5 ** 2))
+    return max(0., float(np.min(along[near], initial=math.inf)) - HALF_LENGTH_M)
 
 
+def path_grid_clearance_m(path, grid, half_width: float = CORRIDOR_HALF_WIDTH_M,
+                          max_dist: float = 30.0, *, from_bumper: bool = False) -> float:
+    """First occupied-cell contact of the swept body along the supplied path.
+
+    The legacy reading is an obstacle station measured from the ego centre.
+    For braking use ``from_bumper=True``: this returns remaining travel until
+    contact and has already accounted for the front overhang. Never deduct
+    body length again. An occupied initial footprint has no clearance.
+    """
+    travel = swept_grid_clearance_m(path, grid, half_width=half_width,
+                                    max_dist=max_dist)
+    if from_bumper or travel == 0.:
+        return travel
+    station = travel + HALF_LENGTH_M
+    return station if station <= max_dist else math.inf
 
 
 def path_forward_clearance_m(path, hits, half_width: float = 1.6,
