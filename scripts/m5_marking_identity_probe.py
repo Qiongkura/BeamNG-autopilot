@@ -292,7 +292,8 @@ def candidate_label_breakdown(pixels, label) -> dict:
     return {"n_px": n,
             "on_line_frac": round(float((vals == CLS_LINE).mean()), 4),
             "on_road_frac": round(float((vals == 1).mean()), 4),
-            "off_road_frac": round(float((vals == 0).mean()), 4)}
+            # Preserve exact side of the 0.50 cut, including 5000/10001.
+            "off_road_frac": float((vals == 0).mean())}
 
 
 # --- 候选来源分解（方案 v2 §3.3 末段：来源冻结，不许为提高分数删困难来源）----
@@ -412,8 +413,7 @@ def frame_counts(cands, *, in_p: bool) -> dict:
     传入，分别落在 ``counts`` 与 ``counts_chained_engine_line`` 两个键上。
     """
     sel = list(cands) if in_p else []
-    matched = [c for c in sel
-               if c.get("reference_available") and c.get("matched")]
+    matched = [c for c in sel if cm.eligible_match(c)]
     return {
         "P_frames": 1 if in_p else 0,
         "C": len(sel),
@@ -583,8 +583,13 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
           match_tolerance_m: float | None = None,
           overlay_dir: Path | None = None,
           overlay_limit: int | None = None,
-          crop_limit: int | None = None) -> dict:
+          crop_limit: int | None = None,
+          scope_audit: bool = False,
+          independent_frames: bool = False) -> dict:
     """一帧一测，逐帧整数计数进 summary；失败留痕，来源不删。
+
+    ``independent_frames`` 只用于独立静帧的诊断。禁用跨帧标线证据，避免把
+    不相邻的照片按相同位姿融合。默认不改变既有探针配置。
 
     ``frames``：显式帧清单（方案 v2 §3.1）。标定/评价必须消费**审计后的唯一
     清单**，而不是各自 glob —— 目录复制（reviewed/ 与 reviewed_full/）会带回
@@ -672,13 +677,16 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
                 _seg_kw["line_road_elongated_frac"] = float(
                     line_road_elongated_frac)
             _seg = Segmenter(model_path=model_path, **_seg_kw)
-            net.add(SemanticHead(segmenter=_seg))
+            head = SemanticHead(segmenter=_seg)
             # 实际设备写进 summary（方案要求测量记录真实设备，不是声明值）：
             # 探针不猜，读 Segmenter 自己的 device 属性；读不到写 UNKNOWN。
             _dev = getattr(_seg, "device", None)
             device_used = str(_dev) if _dev is not None else "unknown"
         else:
-            net.add(SemanticHead())
+            head = SemanticHead()
+        if independent_frames:
+            head.enable_evidence = False
+        net.add(head)
     except Exception as exc:                          # noqa: BLE001
         # T11：探针自己装配失败（坏权重/CUDA OOM/依赖缺失）也必须**显式可见**，
         # 不能抛出去被调用方的 except 静默吞掉后当成"这个 run 没东西"。返回
@@ -856,6 +864,12 @@ def probe(run_dir: Path, meta: dict | None = None, *, view: str = "front_main",
                 stats["P_frame"] = _p_frame
                 stats["P_frame_chained"] = _p_chained
                 stats["status"] = "measured"
+                if scope_audit and out.meta.get("road_mask_valid"):
+                    from beamng_autopilot.experiments.labels import frame_recall
+                    stats["paired_recall"] = frame_recall(
+                        str(f.resolve()), colour, label, line_mask)
+                    stats["paired_recall"]["line_pixels_added"] = out.meta.get(
+                        "line_pixels_added")
                 # 逐帧来源分解（方案 v2 §3.3 末段）：本帧**全部**候选按
                 # kind/颜色/来源臂计数，不删任何来源；非 P 帧也记，否则"只在
                 # 非 P 帧出现的困难来源"会在 summary 里消失。summary 再分两份

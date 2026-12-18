@@ -40,8 +40,7 @@ def summarize_rows(rows: list) -> dict:
     另外给一份**表面口径**（§10.3 变更提案的双口径对照）：把"像素主要落在
     **人工标签的背景类**（``off_road_frac >= 0.5``）"的候选从分母里排除，
     即只统计"标签自己说这是路面或漆线"的候选。判据用的是**标签自己的类**，
-    不是阈值旋钮；``matched`` 一条都不应被排除（匹配上的候选必然落在漆线上），
-    这个不变式在返回值里可见（``surface_scope.matched_lost``）。
+    几何匹配也可能落在背景上。排除匹配和未知范围均单列，沿用主口径的 P/R 资格。
     """
     from beamng_autopilot.experiments import candidate_metrics as cm
     acc = cm.empty()
@@ -52,9 +51,7 @@ def summarize_rows(rows: list) -> dict:
     # 角色一致率 A/L 只有 0.70 上下时，必须能回答"谁被叫成了谁"
     conf: dict = {}
     inst_matched: dict = {}
-    # 表面口径（双口径对照）：候选是否"标签说在路面/漆线上"
-    surf = {"C": 0, "R": 0, "M": 0, "L": 0, "A": 0, "excluded_C": 0,
-            "excluded_R": 0, "matched_lost": 0}
+    surf = cm.surface_scope(rows)
     merges = merged = 0
     for r in rows or []:
         c = r.get("counts") or {}
@@ -65,7 +62,7 @@ def summarize_rows(rows: list) -> dict:
                 mask[k].append(float(r[k]))
         off_road += int(r.get("candidates_off_road") or 0)
         n_cand += int(r.get("n_candidates") or 0)
-        for c in (r.get("candidates") or []):
+        for c in (r.get("candidates") or []) if cm.positive_frame(r) else ():
             # 逐角色/逐参考实例的滚存：身份率 ~0.5 时最需要回答"是弥散噪声还是
             # 某个具体实例（某条线/某个角色）系统性不匹配"（R3 归因要用的分解）
             rk = str(c.get("role") or "unknown")
@@ -73,34 +70,13 @@ def summarize_rows(rows: list) -> dict:
             b["C"] += 1
             if c.get("reference_available"):
                 b["R"] += 1
-            if c.get("matched"):
+            if cm.eligible_match(c):
                 b["M"] += 1
             er = c.get("engine_role")
-            if er and c.get("matched"):
+            if er and cm.eligible_match(c):
                 conf.setdefault(rk, {})
                 conf[rk][str(er)] = conf[rk].get(str(er), 0) + 1
                 inst_matched[str(er)] = inst_matched.get(str(er), 0) + 1
-            on_surface = float(c.get("off_road_frac") or 0.0) < 0.5
-            matched = bool(c.get("matched"))
-            if on_surface:
-                surf["C"] += 1
-                if c.get("reference_available"):
-                    surf["R"] += 1
-                if matched:
-                    surf["M"] += 1
-                    if c.get("role_agrees") is not None:
-                        surf["L"] += 1
-                        if c.get("role_agrees"):
-                            surf["A"] += 1
-            else:
-                surf["excluded_C"] += 1
-                if c.get("reference_available"):
-                    surf["excluded_R"] += 1
-                # **表面口径的召回代价**：现口径按"横向 ≤0.8 m"判匹配（不看像素），
-                # 所以会有"横向近、像素却在背景上"的匹配；表面口径把它们排除，
-                # 这个数就是代价（提案里必须与收益一起报，不能只报收益）。
-                if matched:
-                    surf["matched_lost"] += 1
         g = r.get("line_candidate_gate") or {}
         mg = (g.get("line_candidate_merge") or {}) if isinstance(g, dict) else {}
         merges += int(mg.get("groups") or 0)
@@ -115,14 +91,7 @@ def summarize_rows(rows: list) -> dict:
            "candidates_off_road": off_road, "n_candidates": n_cand,
            "off_road_frac": (round(off_road / n_cand, 4) if n_cand else None),
            "merge_groups": merges, "merge_merged": merged,
-           "surface_scope": {
-               **surf,
-               "candidate_reference_coverage": (
-                   round(surf["R"] / surf["C"], 4) if surf["C"] else None),
-               "candidate_identity_rate": (
-                   round(surf["M"] / surf["R"], 4) if surf["R"] else None),
-               "left_right_role_agreement": (
-                   round(surf["A"] / surf["L"], 4) if surf["L"] else None)}}
+           "surface_scope": {**surf, **surf["counts"]}}
     for k, v in mask.items():
         out[f"mask_{k}_mean"] = (round(sum(v) / len(v), 4) if v else None)
         out[f"mask_{k}_n"] = len(v)

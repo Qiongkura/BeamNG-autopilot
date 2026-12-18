@@ -245,7 +245,8 @@ def load_frames(dirs: list, *, with_rank: bool = True) -> list:
     return frames
 
 
-def _eval_frames(seg, frames: list, acc: dict, ms: list) -> list:
+def _eval_frames(seg, frames: list, acc: dict, ms: list, *,
+                 paired_rows: list | None = None) -> list:
     """把一批帧喂给同一个 ``Segmenter``，累加进 ``acc``/``ms``，返回逐帧明细。
 
     抽出来是为了**只加载一次模型**就能分别评估多个场景（方案 §10.2：
@@ -256,6 +257,10 @@ def _eval_frames(seg, frames: list, acc: dict, ms: list) -> list:
         _name, colour, label, _rank = _unpack(_frame)
         road, line, _probs = seg.predict_with_probs(colour)
         ms.append(float((seg.last_timing_ms or {}).get("total") or 0.0))
+        if paired_rows is not None:
+            from beamng_autopilot.experiments.labels import frame_recall
+            paired_rows.append(frame_recall(str((ROOT / _name).resolve()), colour,
+                                            label, np.asarray(line) > 0))
         accumulate(acc, line_pixel_metrics(np.asarray(line) > 0, label,
                                           label_rank=_rank))
         rm = road_pixel_metrics(np.asarray(road) > 0, label)
@@ -299,7 +304,8 @@ def evaluate_model(model_path: Path, frames: list, *, device: str = "cuda",
 
 def evaluate_model_per_group(model_path: Path, by_group: dict, *,
                              device: str = "cuda",
-                             seg_kwargs: dict | None = None) -> dict:
+                             seg_kwargs: dict | None = None,
+                             paired_rows: list | None = None) -> dict:
     """按**场景/组**分别评估，再给总体（方案 §10.2/A7）。
 
     ``by_group``：``{组键: [(路径, colour, label), ...]}``。返回值与
@@ -316,7 +322,7 @@ def evaluate_model_per_group(model_path: Path, by_group: dict, *,
     for gname, frames in (by_group or {}).items():
         gacc: dict = {}
         gms: list = []
-        gframes = _eval_frames(seg, frames, gacc, gms)
+        gframes = _eval_frames(seg, frames, gacc, gms, paired_rows=paired_rows)
         per_group[str(gname)] = totals_to_metrics(gacc, n_frames=len(frames),
                                                   ms=gms)
         accumulate(acc, gacc)

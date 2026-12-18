@@ -27,6 +27,7 @@ eval-matrix 的运行里，靠人手汇总——本脚本把"集合清单 + 逐 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import sys
@@ -152,6 +153,8 @@ def main() -> int:
                     default="strict",
                     help="判定语义：strict=全 seed 必须过（默认）；"
                          "mean=按池化均值判门（逐 seed 分布仍完整报出）")
+    ap.add_argument("--independent-frames", action="store_true",
+                    help="独立诊断图像禁用跨帧标线证据，输出仅供机制审计")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -178,18 +181,33 @@ def main() -> int:
                 meta = (json.loads(mp.read_text(encoding="utf-8"))
                         if mp.is_file() else None)
                 res = ip.probe(d, meta, view=d.name,
-                               model_path=str(ROOT / ck), device=args.device)
-                rows.extend(res.get("rows") or [])
+                               model_path=str(ROOT / ck), device=args.device,
+                               scope_audit=True,
+                               independent_frames=args.independent_frames)
+                for row in res.get("rows") or []:
+                    row["scene"] = str(d.resolve())
+                    row["view"] = d.name
+                    row["camera"] = (meta or {}).get("cameras", {}).get(d.name)
+                    rows.append(row)
             cand[name] = gate_mod.summarize_rows(rows)
             # 分组装载复用评估矩阵自己的实现（map/source_id 分组，同组多目录合并）
             by = em.frames_by_group([str(d) for d in dirs])
+            raw_rows = []
             m = em.evaluate_model_per_group(Path(ROOT / ck), by,
-                                            device=args.device)
+                                            device=args.device, paired_rows=raw_rows)
             pixel[name] = {k: m.get(k) for k in
                            ("line_precision", "line_recall", "line_iou",
                             "n_frames")}
             pixel[name]["per_group"] = m.get("per_group")
-            pr[name] = paint_scope_recall(Path(ROOT / ck), dirs, ip, args.device)
+            pr[name] = paint_scope_recall(rows, raw_rows)
+            counts = pr[name]["matrix"]["counts"]["label"]
+            if (counts["tp"], counts["fn"]) != (m["tp_px"], m["fn_px"]):
+                raise ValueError(f"matrix pixel counts disagree for {name}")
+            with (ROOT / ck).open("rb") as stream:
+                digest = hashlib.sha256()
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            pr[name]["checkpoint_sha256"] = digest.hexdigest()
         return cand, pixel, pr
 
     dev_cand, dev_pixel, dev_pr = run_set(dev_dirs)
@@ -204,6 +222,8 @@ def main() -> int:
     elif args.r3_runs:
         raise SystemExit(f"--r3-runs 给了但没有有效目录：{args.r3_runs}")
     out = {"protocol": active_protocol_version(),
+           "independent_frames": args.independent_frames,
+           "diagnostic_only": args.independent_frames,
            "definition": ("v8: line = paint on pavement within lat scope"
                           if line_scope.protocol() == "v8"
                           else "v7: line = human label"),
@@ -279,51 +299,49 @@ def main() -> int:
     return 0
 
 
-def paint_scope_recall(ckpt: Path, dirs: list, ip, device: str) -> dict:
-    """漆范围召回 + 分歧率（v8 定义用；真值 = 标签 ∩ 像漆）。
+def paint_scope_recall(rows: list, raw_rows: list) -> dict:
+    """Audit semantic and matrix predictions separately, matching exact inputs.
 
-    返回 ``{recall_label, recall_paint, nonpaint_frac, truth_px, truth_paint_px}``；
-    与像素门同一预测掩码（Segmenter 的 line mask），只换真值范围。
+    The frozen label gate still uses the matrix. Only compare recall_label with
+    recall_paint within one source. Never score a partial run as a complete pair.
     """
-    from beamng_autopilot.vision.hydra import FrameContext, HydraNet
-    from beamng_autopilot.vision.heads.semantic import SemanticHead
-    from beamng_autopilot.vision.paint_appearance import paint_like_mask
-    from beamng_autopilot.vision.segmentation import Segmenter
+    from beamng_autopilot.experiments import candidate_metrics as cm
+    from beamng_autopilot.experiments.labels import recall_summary
 
-    net = HydraNet()
-    net.add(SemanticHead(segmenter=Segmenter(model_path=str(ckpt),
-                                            device=device)))
-    tp = fn = tp_p = fn_p = truth_px = truth_paint_px = 0
-    for d in dirs:
-        mp = d / "meta.json"
-        if not mp.is_file() and (d.parent / "meta.json").is_file():
-            mp = d.parent / "meta.json"
-        meta = json.loads(mp.read_text(encoding="utf-8"))
-        cam = ip.camera_from_meta(meta, view="front_main")
-        for fp in sorted(d.glob("*.npz")):
-            z = np.load(fp, allow_pickle=True)
-            colour = np.asarray(z["colour"])
-            label = np.asarray(z["label"])
-            truth = label == 2
-            if not truth.any():
-                continue
-            ctx = FrameContext(frame_rgb=colour, cam=cam, pos=np.zeros(3),
-                               heading=0.0, ground_z=0.0, role="front_main")
-            out = net.run(ctx).get("semantic")
-            line = np.asarray(out.masks["line"], dtype=bool)
-            paint = paint_like_mask(colour)
-            truth_p = truth & paint
-            tp += int((line & truth).sum())
-            fn += int((~line & truth).sum())
-            tp_p += int((line & truth_p).sum())
-            fn_p += int((~line & truth_p).sum())
-            truth_px += int(truth.sum())
-            truth_paint_px += int(truth_p.sum())
-    return {"recall_label": round(tp / max(tp + fn, 1), 4),
-            "recall_paint": round(tp_p / max(tp_p + fn_p, 1), 4),
-            "nonpaint_frac": (round(1.0 - truth_paint_px / truth_px, 4)
-                              if truth_px else None),
-            "truth_px": truth_px, "truth_paint_px": truth_paint_px}
+    matrix = recall_summary(raw_rows, source="segmenter")
+    raw = {r["frame"]: r for r in raw_rows}
+    records = []
+    for row in rows:
+        item = row.get("paired_recall")
+        if item is None:
+            continue
+        frame = item["frame"]
+        other = raw.get(frame)
+        if other is None or any(item[k] != other[k] for k in
+                                ("colour_sha256", "label_sha256", "paint_sha256")):
+            raise ValueError(f"pixel audit input mismatch: {frame}")
+        in_p = cm.positive_frame(row)
+        if in_p is None or in_p != (item["label"]["truth_px"] > 0):
+            raise ValueError(f"ambiguous positive frame: {frame}")
+        candidates = []
+        for i, c in enumerate(row.get("candidates") or []):
+            candidates.append({"id": i, "reference_available": c.get("reference_available"),
+                               "matched": c.get("matched"), "role_agrees": c.get("role_agrees"),
+                               "off_road_frac": c.get("off_road_frac"),
+                               "bucket": cm.surface_bucket(c) if in_p else "outside_P"})
+        records.append({**item, "matrix": other, "scene": row["scene"],
+                        "view": row["view"], "camera": row["camera"],
+                        "P_frame": in_p, "counts": row["counts"], "candidates": candidates})
+    result = recall_summary(records, source="semantic")
+    missing = sorted(raw.keys() - {r["frame"] for r in records})
+    complete = bool(records) and not missing and len(records) == len(rows)
+    if not complete:
+        for k in ("recall_label", "recall_paint", "recall_excluded", "nonpaint_frac"):
+            result[k] = None
+    return {**result, "complete": complete, "missing_frames": missing,
+            "matrix": matrix, "records": records,
+            "different_masks": sum(r["line_sha256"] != r["matrix"]["line_sha256"]
+                                   for r in records)}
 
 
 if __name__ == "__main__":

@@ -1311,7 +1311,8 @@ def apply_identity_scope(ident: dict, scope: str) -> dict:
         return out
     for k in ("candidate_identity_rate", "candidate_reference_coverage",
               "left_right_role_agreement"):
-        if surf.get(k) is not None:
+        # A measured zero denominator is UNKNOWN. Never substitute a different scope.
+        if k in surf:
             out[k + "_v7"] = out.get(k)
             out[k] = surf.get(k)
     out["identity_scope"] = "surface"
@@ -1465,7 +1466,7 @@ def identity_metrics(model_path: Path, eval_runs: list, *,
     # 从分母里去掉后的身份率/覆盖率/角色率。它**不参与任何硬门**——升为主口径
     # 必须走 §10.3 签核（实测它会把臂排序反转）。
     surf_acc = _cm.empty()
-    surf_extra = {"excluded_C": 0, "excluded_R": 0, "matched_lost": 0}
+    surf_extra = dict.fromkeys(_cm.SURFACE_EXTRAS, 0)
     counts_by_group: dict = {}
     acc: dict = {k: [] for k in IDENTITY_FIELDS}
     gacc: dict = {}          # 逐场景（map/source_id 组）明细
@@ -1585,6 +1586,7 @@ def identity_metrics(model_path: Path, eval_runs: list, *,
         # 表面范围口径（只报不判，§10.3 提案）：定义与代价（matched_lost）都在
         # 这里，判定文件直接可读；硬门判定**不看**这一块。
         "identity_surface_scope": {
+            "schema": _cm.SURFACE_SCHEMA, "counts": surf_acc,
             **_cm.ratios(surf_acc), **surf_extra,
             "scope": "candidates_on_labelled_surface",
             "off_road_max": _cm.SURFACE_OFF_ROAD_MAX,

@@ -356,6 +356,7 @@ def test_arm_gate_measure_surface_scope_dual():
     ss2 = s2["surface_scope"]
     assert ss2["M"] == 1 and ss2["R"] == 1 and ss2["matched_lost"] == 1
     assert ss2["candidate_identity_rate"] == 1.0
+    assert ss2["inconsistent_frames"] == 1
 
 
 def test_surface_scope_counts_and_cost():

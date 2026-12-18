@@ -484,3 +484,7 @@ def test_apply_identity_scope_switches_and_keeps_v7():
         {"candidate_identity_rate": 0.44}, "surface")
     assert fb["candidate_identity_rate"] == 0.44
     assert "no identity_surface_scope block" in fb["scope_fallback"]
+    ident["identity_surface_scope"]["candidate_identity_rate"] = None
+    unknown = loop.apply_identity_scope(ident, "surface")
+    assert unknown["candidate_identity_rate"] is None
+    assert unknown["candidate_identity_rate_v7"] == 0.44
