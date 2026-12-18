@@ -387,3 +387,121 @@ def max_body_cross_depth_m(pos, path, left=None, right=None,
             corners = footprint_corners(p, heading, half_len, half_width)
             worst = max(worst, corner_cross_depth(corners, left, right))
     return worst
+
+
+def forward_sweep_path(path, pos) -> np.ndarray:
+    """Connect this pose to the forward part of an ordered sensor path.
+
+    Project onto *segments*. A nearest vertex can be behind the car on a
+    sparse reference, making a spurious U-turn through its rear footprint.
+    Include the approach to a path that starts ahead of the ego.
+    """
+    empty = np.empty((0, 2))
+    pts, ego = np.asarray(path, dtype=float), np.asarray(pos, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] < 2 or ego.ndim != 1 or ego.size < 2:
+        return empty
+    pts, ego = pts[:, :2], ego[:2]
+    if len(pts) < 2 or not np.isfinite(pts).all() or not np.isfinite(ego).all():
+        return empty
+    pts = pts[np.r_[True, np.linalg.norm(np.diff(pts, axis=0), axis=1) > 1e-8]]
+    if len(pts) < 2:
+        return empty
+    segments = np.diff(pts, axis=0)
+    denom = np.sum(segments ** 2, axis=1)
+    fraction = np.clip(np.sum((ego - pts[:-1]) * segments, axis=1) / denom, 0., 1.)
+    projected = pts[:-1] + fraction[:, None] * segments
+    i = int(np.argmin(np.linalg.norm(projected - ego, axis=1)))
+    result = np.vstack((ego, projected[i], pts[i + 1:]))
+    return result[np.r_[True, np.linalg.norm(np.diff(result, axis=0), axis=1) > 1e-8]]
+
+
+def _grid_contact(dx, dy, ux, uy, length, half_len, half_width, cell_half):
+    """First contact of a translating oriented body and axis-aligned cells.
+
+    On each separating axis the overlap is an interval of travel. Their
+    intersection is exact for a straight segment, including cell faces.
+    """
+    ax, ay = abs(ux), abs(uy)
+    cell_projection = cell_half * (ax + ay)
+    front = dx * ux + dy * uy
+    lateral = np.abs(dy * ux - dx * uy)
+    reach = half_len + cell_projection
+    possible = ((lateral <= half_width + cell_projection)
+                & (front + reach >= 0.) & (front - reach <= length))
+    if not np.any(possible):
+        return math.inf
+    front = front[possible]
+    enter = np.maximum(0., front - reach)
+    leave = np.minimum(length, front + reach)
+    for delta, speed, span in (
+            (dx[possible], ux, half_len * ax + half_width * ay + cell_half),
+            (dy[possible], uy, half_len * ay + half_width * ax + cell_half)):
+        if abs(speed) < 1e-12:
+            leave[np.abs(delta) > span] = -1.
+        else:
+            a, b = (delta - span) / speed, (delta + span) / speed
+            enter = np.maximum(enter, np.minimum(a, b))
+            leave = np.minimum(leave, np.maximum(a, b))
+    return float(np.min(enter[enter <= leave + 1e-9], initial=math.inf))
+
+
+def swept_grid_clearance_m(path, grid, *, half_width=HALF_WIDTH_M,
+                           half_len=HALF_LENGTH_M, max_dist=30., start_heading=None) -> float:
+    """Travel remaining until first body contact, in metres from this pose.
+
+    Work in grid axes, where each occupied pixel is an entire square.
+    Consecutive segments meet at a vertex. Sweep the yaw change there too,
+    with conservative padding for the maximum corner motion between poses.
+    An occupied cell touching the current body is an immediate stop. The
+    sensor pipeline already excludes self returns.
+    """
+    if path is None or grid is None or len(path) < 2:
+        return math.inf
+    points = np.asarray(path, dtype=float)[:, :2]
+    if not np.isfinite(points).all() or not math.isfinite(float(grid.heading)):
+        return 0.
+    rows, cols = np.nonzero(grid.obstacle)
+    if not len(rows):
+        return math.inf
+    ch, sh = math.cos(grid.heading), math.sin(grid.heading)
+    points = (points - np.asarray(grid.origin)[:2]) @ np.array([[ch, -sh], [sh, ch]])
+    x = grid.max_x - (rows + .5) * grid.res
+    y = grid.max_y - (cols + .5) * grid.res
+    h = .5 * grid.res
+    radius = math.hypot(half_len, half_width)
+    far = radius + math.sqrt(2.) * h
+    travel = 0.
+    previous = 0. if np.linalg.norm(points[0]) < 1e-6 else None
+    if start_heading is not None:
+        previous = float(start_heading) - float(grid.heading)
+        if not math.isfinite(previous):
+            return 0.
+    for start, delta in zip(points, np.diff(points, axis=0)):
+        length = math.hypot(*delta)
+        if length <= 1e-9:
+            continue
+        ux, uy = delta / length
+        length = min(length, max_dist - travel)
+        yaw = math.atan2(uy, ux)
+        change = 0. if previous is None else math.remainder(yaw - previous, math.tau)
+        dx, dy = x - start[0], y - start[1]
+        if abs(change) > 1e-8:
+            near = (dx * dx + dy * dy <= far * far)
+            if np.any(near):
+                # Each midpoint covers an interval of yaw. Chord length
+                # bounds how far any corner travels from its midpoint.
+                n = int(math.ceil(abs(change) / math.radians(5.)))
+                pad = 2. * radius * math.sin(abs(change) / (4. * n))
+                for i in range(n):
+                    angle = previous + change * (i + .5) / n
+                    if _grid_contact(dx[near], dy[near], math.cos(angle), math.sin(angle),
+                                     0., half_len + pad, half_width + pad, h) == 0.:
+                        return travel
+        hit = _grid_contact(dx, dy, ux, uy, length, half_len, half_width, h)
+        if math.isfinite(hit):
+            return travel + hit
+        travel += length
+        if travel >= max_dist:
+            break
+        previous = yaw
+    return math.inf
