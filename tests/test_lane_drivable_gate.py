@@ -293,3 +293,20 @@ def test_a_non_vision_inferred_lane_is_still_refused():
     frame = _inferred_frame(sources=("lidar",))
     paired, center, _l, _r, _w = _seed_sensor_lane(frame)
     assert _trusted_single_paint(frame, center, sensor_paired=paired) is False
+
+
+def test_duplicate_lane_vertices_are_one_vote_and_distant_cells_do_not_change_a_rejection():
+    g = _grid(observed=False)
+    g.observed[:] = g.drivable[:] = 0.
+    pts = np.array([[.1, 0.], [.13, 0.], [.16, 0.], [5., 0.], [10., 0.]])
+    cell = g.world_to_cell(.1, 0.)
+    g.observed[cell] = g.drivable[cell] = 1.
+    detail = {}
+    assert _drivable_fraction(pts, g, detail=detail)[1] == 1
+    assert detail["n_drivable"] == 1 and detail["n_unobserved"] == 2
+    g.observed[:] = 1.
+    g.drivable[:] = 0.
+    for remote in (0., 1.):
+        g.drivable[0, 0] = remote
+        assert _drivable_fraction(pts, g, detail=detail) == (0., 3)
+        assert detail["n_off_mask"] == 3

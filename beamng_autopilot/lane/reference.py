@@ -507,14 +507,18 @@ def _drivable_fraction(center, grid, *, pos=None,
     drv = getattr(grid, "drivable", None)
     occ = getattr(grid, "obstacle", None)
     obs = getattr(grid, "observed", None)
-    if drv is None or not getattr(drv, "any", lambda: False)():
+    if drv is None or not getattr(drv, "size", 0):
         return 0.0, 0
     pts = np.asarray(center, dtype=float)[:, :2]
     rows, cols, kept = [], [], []
+    cells = set()
     for x, y in pts:
-        cell = grid.world_to_cell(float(x), float(y))
-        if cell is None:
+        if not math.isfinite(x) or not math.isfinite(y):
             continue
+        cell = grid.world_to_cell(float(x), float(y))
+        if cell is None or cell in cells:
+            continue
+        cells.add(cell)
         rows.append(int(cell[0]))
         cols.append(int(cell[1]))
         kept.append((float(x), float(y)))
@@ -532,12 +536,6 @@ def _drivable_fraction(center, grid, *, pos=None,
     else:
         # No observed layer: the drivable mask itself is the evidence.
         seen = np.ones(len(rr), dtype=bool)
-    if int(seen.sum()) < 3:
-        if detail is not None:
-            detail.update({"n": int(seen.sum()), "n_unobserved": int((~seen).sum()),
-                           "n_obstacle": 0, "n_off_mask": 0, "frac_near": None,
-                           "n_near": 0})
-        return 0.0, int(seen.sum())
     good = drv[rr[seen], cc[seen]] > 0
     blocked = np.zeros(int(seen.sum()), dtype=bool)
     if occ is not None and getattr(occ, "size", 0) and occ.shape == drv.shape:
@@ -546,6 +544,8 @@ def _drivable_fraction(center, grid, *, pos=None,
             good = np.logical_and(good, ~blocked)
     if detail is not None:
         _d = {"n": int(seen.sum()), "n_unobserved": int((~seen).sum()),
+              "n_drivable": int(good.sum()), "n_unique": len(cells),
+              "frac_near": None, "n_near": 0,
               "n_obstacle": int(blocked.sum()),
               "n_off_mask": (int((~good).sum()) if ignore_obstacle
                              else int((~good & ~blocked).sum())),
@@ -559,7 +559,8 @@ def _drivable_fraction(center, grid, *, pos=None,
             _d["frac_near"] = (round(float(np.mean(good[_near])), 3)
                                if int(_near.sum()) >= 3 else None)
         detail.update(_d)
-    return float(np.mean(good)), int(seen.sum())
+    n = int(seen.sum())
+    return (float(np.mean(good)) if n >= 3 else 0.0), n
 
 
 @dataclass
