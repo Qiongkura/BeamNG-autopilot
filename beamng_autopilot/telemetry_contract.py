@@ -148,11 +148,10 @@ LATERAL_FIELD_SPECS: dict[str, dict] = {
         "frame": "car (vehicle centre point)",
         "sign": "+ = the centre is past the boundary towards the oncoming "
                 "lane", "unit": "m",
-        "coverage": "ONLY frames with a paired (two-sided) boundary "
-                    "published - a single-edge mirror publishes none",
+        "coverage": "the published boundary on this side covers the centre",
         "zero": "the centre exactly on the boundary",
         "none": "no boundary published -> UNKNOWN, never 'on road'",
-        "corner_metric": "body_lat_left (worst of the four corners)",
+        "corner_metric": "body_lat_left (worst observed corner)",
     },
     "lat_right": {
         "reference": "the RIGHT lane boundary published this tick",
@@ -161,25 +160,25 @@ LATERAL_FIELD_SPECS: dict[str, dict] = {
         "unit": "m", "coverage": "same rule as lat_left",
         "zero": "the centre exactly on the boundary",
         "none": "no boundary published -> UNKNOWN, never 'on road'",
-        "corner_metric": "body_lat_right (worst of the four corners)",
+        "corner_metric": "body_lat_right (worst observed corner)",
     },
     "body_lat_left": {
-        "reference": "LEFT boundary (worst of the four body corners)",
+        "reference": "LEFT boundary (worst observed body corner)",
         "frame": "car",
         "sign": "+ = the body is past the boundary towards the oncoming "
                 "lane (same convention as lat_left)",
-        "unit": "m", "coverage": "same rule as lat_left",
-        "zero": "a corner exactly on the boundary",
-        "none": "no boundary published -> UNKNOWN, never 'on road'",
+        "unit": "m", "coverage": "1-4 corners, see boundary_coverage.left",
+        "zero": "the worst observed corner exactly on the boundary",
+        "none": "no measured corner -> UNKNOWN, never 'on road'",
     },
     "body_lat_right": {
-        "reference": "RIGHT boundary (worst of the four body corners)",
+        "reference": "RIGHT boundary (worst observed body corner)",
         "frame": "car",
         "sign": "- = the body is past the boundary away from the road "
                 "(same convention as lat_right)",
-        "unit": "m", "coverage": "same rule as lat_right",
-        "zero": "a corner exactly on the boundary",
-        "none": "no boundary published -> UNKNOWN, never 'on road'",
+        "unit": "m", "coverage": "1-4 corners, see boundary_coverage.right",
+        "zero": "the worst observed corner exactly on the boundary",
+        "none": "no measured corner -> UNKNOWN, never 'on road'",
     },
     "road_off": {
         "reference": "detected lane boundary (perception only)",
@@ -189,26 +188,27 @@ LATERAL_FIELD_SPECS: dict[str, dict] = {
         "coverage": "frames where a boundary covered the body position",
         "zero": "EITHER the body is inside the boundary OR no boundary was "
                 "detected - the two are NOT distinguishable from this field "
-                "alone; read lat_left/lat_right first",
-        "none": "never emitted as None; use lat_left/lat_right to tell "
-                "'inside' from 'unmeasured'",
+                "alone. Read boundary_coverage first",
+        "none": "never emitted as None. Check coverage on both sides",
     },
     "edge_over": {
         "reference": "map DecalRoad edge polylines - METRIC ONLY, never a "
                      "lateral control input",
         "frame": "car", "sign": ">= 0 distance beyond the road's own edge",
-        "unit": "m", "coverage": "frames with a route and both map edges",
-        "zero": "the car is between the map road edges",
-        "none": "no route / no map edges",
+        "unit": "m", "coverage": "centre projects unambiguously onto a "
+                                 "finite route segment with both edges",
+        "zero": "the centre is between the map road edges",
+        "none": "missing edges or no unambiguous projection -> UNKNOWN",
     },
     "body_edge_over": {
         "reference": "map DecalRoad edge polylines, worst of the four body "
                      "corners - METRIC ONLY, never a lateral control input",
         "frame": "world body footprint",
         "sign": ">= 0 distance beyond the road's own edge",
-        "unit": "m", "coverage": "frames with a route and both map edges",
+        "unit": "m", "coverage": "all four corners meet the edge_over rule",
         "zero": "every body corner is between the map road edges",
-        "none": "no route / no map edges (UNKNOWN, never 'on road')",
+        "none": "incomplete projection -> UNKNOWN. See map_corner_count "
+                "and map_known_over_m for partial evidence",
     },
 }
 
