@@ -115,6 +115,12 @@ class TestPrimitive:
 
 
 def _scene(grid):
+    # Vary the evidence underneath the car independently of what the
+    # forward camera sees. Leave the shared bonnet cell unobserved.
+    nose, _ = grid.world_to_cell(sm.HALF_LENGTH_M, 0.)
+    grid.observed[nose, :] = 0
+    grid.observed[:nose, :] = 1
+    grid.drivable[:nose, :] = 1
     return Scene(pos=np.zeros(2), heading=0.0, grid=grid,
                  lane_ref=np.column_stack([np.arange(21.0), np.zeros(21)]),
                  strict_perception=True)
@@ -123,6 +129,16 @@ def _scene(grid):
 class TestMonitorGate:
     def _path(self):
         return np.column_stack([np.arange(0.0, 20.0), np.zeros(20)])
+
+    @pytest.mark.parametrize("observed", [False, True])
+    def test_no_forward_pavement_always_stops_even_with_body_gate_off(self, observed):
+        scene = _scene(_road_grid(0))
+        scene.grid.drivable[:] = 0
+        scene.grid.observed[:] = int(observed)
+        v = sm.SafetyMonitor(max_speed=6.).evaluate(scene, self._path(), now_s=0.)
+        assert v.level == "minimal_risk" and v.target_speed == 0.
+        assert v.effective_rule == "road_surface"
+        assert v.reason == ("path surface off_road" if observed else "path surface unknown")
 
     def test_the_gate_is_off_by_default_and_still_measured(self):
         assert sm.BODY_COVERAGE_GATE_ENABLED is False

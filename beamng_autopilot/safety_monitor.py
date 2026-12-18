@@ -41,7 +41,8 @@ from beamng_autopilot.lane.perception_guard import (
 )
 from beamng_autopilot.planning.constraints import (
     body_lane_cross_dist_m, body_lane_cross_detail_m,
-    body_lane_cross_recovery, body_pose_crosses_lane,
+    body_lane_cross_recovery, body_pose_crosses_lane, path_surface_evidence,
+    near_path_obstructed,
 )
 from beamng_autopilot.planning.lateral_ref import (
     REF_NONE, REF_SENSOR, lateral_reference,
@@ -252,6 +253,7 @@ HOLD_OBS_WINDOW = os.environ.get("BEAMNG_HOLD_OBS_WINDOW", "0") != "0"
 # obstacle-risk layer.  A rule's position alone is not coverage evidence.
 ARBITRATION_RULES: tuple[str, ...] = (
     "stale_sensor_planner",          # degraded
+    "range_unavailable",             # minimal_risk
     "path_hold",                     # degraded
     "no_drivable_path",              # minimal_risk
     "perception_lane_unavailable",   # minimal_risk
@@ -274,6 +276,7 @@ ARBITRATION_RULES: tuple[str, ...] = (
 # because the sustained-loss branch is the stop.
 RULE_WORST_LEVEL: dict[str, str] = {
     "stale_sensor_planner": "degraded",
+    "range_unavailable": "minimal_risk",
     "path_hold": "degraded",
     "no_drivable_path": "minimal_risk",
     "perception_lane_unavailable": "minimal_risk",
@@ -298,9 +301,12 @@ RULE_WORST_LEVEL: dict[str, str] = {
 _REASON_TO_RULE: dict[str, str] = {
     "stale sensor": "stale_sensor_planner",
     "stale planner": "stale_sensor_planner",
+    "range unavailable": "range_unavailable",
     "no drivable path": "no_drivable_path",
     "perception lane unavailable": "perception_lane_unavailable",
     "perceived road surface lost": "road_surface",
+    "path surface unknown": "road_surface",
+    "path surface off_road": "road_surface",
     "off perceived road surface": "road_surface",
     "car body observed off the pavement": "body_off_pavement",
     "car body observed off the pavement (creep)": "body_off_pavement",
@@ -1382,6 +1388,38 @@ class SafetyMonitor:
         self._body_cov_last = {"status": status, "low_s": low_s, **rep}
         return (status, low_s, True)
 
+    def _record_body_coverage(self, v, scene, now_s, stale_sensor):
+        body_status, body_low_s, body_checked = self._body_coverage_gate(
+            scene, now_s, fresh=not stale_sensor)
+        _bc = dict(self._body_cov_last)
+        v.body_cov_status = body_status
+        v.body_cov_frac = _bc.get("coverage")
+        v.body_cov_observed = int(_bc.get("observed_cells", 0) or 0)
+        v.body_cov_footprint = int(_bc.get("footprint_cells", 0) or 0)
+        v.body_cov_observed_frac = _bc.get("observed_frac")
+        v.body_cov_low_s = round(float(body_low_s), 2)
+        v.body_cov_checked = bool(body_checked)
+        return body_status, body_low_s
+
+
+    def _capture_assessment(self, v, scene, path, served) -> None:
+        _capture_t0 = time.perf_counter()
+        try:
+            from .geometry_probe import capture_safety_assessment
+            v.assessment_geometry = capture_safety_assessment(
+                scene, path, half_len=HALF_LENGTH_M + BODY_CROSS_MARGIN_M,
+                half_width=HALF_WIDTH_M + BODY_CROSS_MARGIN_M,
+                max_cross_m=0.05, path_source="held" if served is not None else "input",
+                checks={key: getattr(v, key) for key in
+                        ("body_cross_current", "body_cross_planned",
+                         "first_crossing_distance_m", "crossing_path_index",
+                         "crossing_boundary_side")})
+        except Exception as exc:
+            v.assessment_geometry = {"error": str(exc)}
+        finally:
+            v.assessment_geometry_ms = 1000.0 * (time.perf_counter() - _capture_t0)
+
+
     def _evaluate_core(self, scene, path, closed_loop_steer: float = 0.0,
                        snapshot_age_s: float = 0.0,
                        planner_age_s: float = 0.0,
@@ -1399,6 +1437,10 @@ class SafetyMonitor:
         sensor_age = float(freshness["max_s"])
         stale_sensor, stale_planner = _stale_flags(
             freshness, snapshot_age_s, planner_age_s, self.stale_s)
+        snapshot = getattr(scene, "perception_snapshot", None)
+        range_fault = (getattr(scene, "strict_perception", False)
+                       and "range" in (getattr(snapshot, "errors", None) or {}))
+        stale_sensor = bool(stale_sensor or range_fault)
         served = None
         _hold_refuse: list = []
         if (path is None or len(path) < 2) and not stale_sensor and not stale_planner:
@@ -1469,21 +1511,7 @@ class SafetyMonitor:
             v.crossing_path_index = int(cross_idx)
             v.crossing_boundary_side = str(cross_side)
         if self.capture_geometry:
-            _capture_t0 = time.perf_counter()
-            try:
-                from .geometry_probe import capture_safety_assessment
-                v.assessment_geometry = capture_safety_assessment(
-                    scene, path, half_len=HALF_LENGTH_M + BODY_CROSS_MARGIN_M,
-                    half_width=HALF_WIDTH_M + BODY_CROSS_MARGIN_M,
-                    max_cross_m=0.05, path_source="held" if served is not None else "input",
-                    checks={key: getattr(v, key) for key in
-                            ("body_cross_current", "body_cross_planned",
-                             "first_crossing_distance_m", "crossing_path_index",
-                             "crossing_boundary_side")})
-            except Exception as exc:
-                v.assessment_geometry = {"error": str(exc)}
-            finally:
-                v.assessment_geometry_ms = 1000.0 * (time.perf_counter() - _capture_t0)
+            self._capture_assessment(v, scene, path, served)
 
         _stale_v = self._apply_stale_verdict(
             v, stale_sensor, stale_planner, now_s)
@@ -1507,16 +1535,16 @@ class SafetyMonitor:
 
         # Body-on-pavement coverage (P1-3): measured every tick (so the
         # A/B has the number), acted on only under its switch.
-        body_status, body_low_s, body_checked = self._body_coverage_gate(
-            scene, now_s, fresh=not stale_sensor)
-        _bc = dict(self._body_cov_last)
-        v.body_cov_status = body_status
-        v.body_cov_frac = _bc.get("coverage")
-        v.body_cov_observed = int(_bc.get("observed_cells", 0) or 0)
-        v.body_cov_footprint = int(_bc.get("footprint_cells", 0) or 0)
-        v.body_cov_observed_frac = _bc.get("observed_frac")
-        v.body_cov_low_s = round(float(body_low_s), 2)
-        v.body_cov_checked = bool(body_checked)
+        body_status, body_low_s = self._record_body_coverage(v, scene, now_s, stale_sensor)
+        v.rules_evaluated.append("range_unavailable")
+        if range_fault:
+            # One failed request is sufficient. Neither stale debounce nor
+            # a held path can establish that the last obstacle has gone.
+            v.level = "minimal_risk"
+            v.reason = "range unavailable"
+            v.effective_rule = "range_unavailable"
+            v.target_speed = 0.0
+            return self._finish(v)
         if _stale_v is not None:
             return _stale_v
 
@@ -1556,6 +1584,17 @@ class SafetyMonitor:
                     v, self.min_risk_speed,
                     "off perceived road surface" if self._road_off_pending
                     else "perceived road surface lost")
+
+        # Preserve the reason of an already expired road-loss timer.
+        # Neither its grace period nor a held path certifies the road.
+        if getattr(scene, "strict_perception", False):
+            surface = path_surface_evidence(scene.grid, path, scene.pos)
+            if surface["state"] != "on_road":
+                v.level = "minimal_risk"
+                v.reason = "path surface " + surface["state"]
+                v.effective_rule = "road_surface"
+                v.target_speed = 0.0
+                return self._finish(v)
 
         # --- body coverage (P1-3) ---------------------------------------
         v.rules_evaluated.append("body_off_pavement")
@@ -1603,7 +1642,9 @@ class SafetyMonitor:
             v.corridor_state = "unknown"
         v.corridor_open = corridor_open
         v.rules_evaluated.append("path_blocked")
-        if path_occ >= self.occ_stop and not corridor_open:
+        if ((path_occ >= self.occ_stop and not corridor_open)
+                or (getattr(scene, "strict_perception", False)
+                    and near_path_obstructed(scene.grid, path, scene.pos, scene.heading))):
             v.level = "minimal_risk"
             v.reason = "path blocked by obstacle"
             v.effective_rule = "path_blocked"

@@ -33,6 +33,7 @@ class TestRuleForReason:
         reasons = {
             "stale sensor": "stale_sensor_planner",
             "stale planner": "stale_sensor_planner",
+            "range unavailable": "range_unavailable",
             "path hold (grace)": "path_hold",
             "no drivable path": "no_drivable_path",
             "perception lane unavailable": "perception_lane_unavailable",

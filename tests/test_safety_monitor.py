@@ -373,6 +373,7 @@ def test_strict_perception_measures_against_sensor_lane() -> None:
     grid = OccupancyGrid(60, 60, 0.5)
     grid.origin = (0.0, 0.0)
     grid.heading = 0.0
+    grid.drivable[:] = grid.observed[:] = 1.
     scene = Scene(pos=np.array([0.0, 0.0]), heading=0.0, grid=grid,
                   route=route, lane_ref=lane, strict_perception=True)
     path = np.column_stack([np.linspace(0, 15, 20), np.full(20, -1.8)])
@@ -849,6 +850,8 @@ def _sensor_scene(*, left_y: float = 1.5, pos=(0.0, 0.0), heading: float = 0.0):
     grid = OccupancyGrid(60, 60, 0.5)
     grid.origin = (0.0, 0.0)
     grid.heading = 0.0
+    # Isolate boundary recovery on an observed road.
+    grid.drivable[:] = grid.observed[:] = 1.
     xs = np.linspace(0, 30, 31)
     route = np.column_stack([xs, np.zeros_like(xs)])
     left = np.array([[0.0, left_y], [30.0, left_y]])
@@ -1074,3 +1077,35 @@ def test_stationary_recentre_wins_the_arbitration_when_enabled(monkeypatch):
     assert v.effective_rule == "stationary_recentre", v.effective_rule
     assert v.target_speed == pytest.approx(
         mon.min_risk_speed * 0.5, abs=1e-9)
+
+
+def test_failed_range_prevents_a_path_hold_until_a_new_healthy_read():
+    from beamng_autopilot.perception_snapshot import PerceptionSnapshot
+
+    scene = _scene()
+    scene.strict_perception = True
+    scene.grid.drivable[:] = scene.grid.observed[:] = 1
+    scene.perception_snapshot = PerceptionSnapshot(
+        captured_at=100., tick_id=1, pos=scene.pos, heading=0.,
+        head_age_s={"semantic": .1}, bev_age_s=.1, range_age_s=.1,
+        errors={"range": "no valid range source"})
+    mon = SafetyMonitor(max_speed=6.)
+    assert mon.offer_verified_path(_straight(), 0., 2., now_s=100., strict=True)
+    for path in (None, _straight()):
+        v = mon.evaluate(scene, path, now_s=100.1, ego_speed_mps=2.)
+        assert not v.path_hold_active and v.level == "minimal_risk"
+        assert v.target_speed == 0. and v.effective_rule == "range_unavailable"
+    scene.perception_snapshot.errors.clear()
+    v = mon.evaluate(scene, _straight(), now_s=101.5, ego_speed_mps=0.)
+    assert v.target_speed > 0 and v.effective_rule != "range_unavailable"
+
+
+@pytest.mark.parametrize("lateral", [0., -.65, .65])
+def test_open_band_elsewhere_cannot_release_a_blocked_strict_path(lateral):
+    scene = _scene()
+    scene.strict_perception = True
+    scene.grid.drivable[:] = scene.grid.observed[:] = 1
+    scene.grid.obstacle[scene.grid.world_to_cell(4., lateral)] = 1
+    v = SafetyMonitor(max_speed=6.).evaluate(scene, _straight(), ego_speed_mps=0.)
+    assert v.corridor_open and v.level == "minimal_risk"
+    assert v.effective_rule == "path_blocked" and v.target_speed == 0.

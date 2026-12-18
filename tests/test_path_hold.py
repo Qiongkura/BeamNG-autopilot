@@ -27,8 +27,11 @@ _T0 = 1000.0   # explicit test clock (evaluate now_s / offer now_s)
 
 
 def _scene(strict: bool = True, left=None, right=None,
-           pos=(0.0, 0.0), heading: float = 0.0) -> Scene:
+           pos=(0.0, 0.0), heading: float = 0.0, pavement=True) -> Scene:
     grid = OccupancyGrid(60, 60, 0.5)
+    if pavement:
+        grid.observed[:] = 1
+        grid.drivable[:] = 1
     grid.origin = (0.0, 0.0)
     grid.heading = 0.0
     xs = np.linspace(0, 30, 31)
@@ -197,9 +200,18 @@ def test_hold_cannot_reuse_stale_evidence(stale):
     assert not v.path_hold_active
 
 
+def test_a_held_path_is_not_proof_of_current_pavement():
+    mon = SafetyMonitor(max_speed=6., road_surface_gate=False)
+    mon.offer_verified_path(_straight(), 0., 5., now_s=_T0, strict=True)
+    v = mon.evaluate(_scene(pavement=False), None, now_s=_T0 + .1)
+    assert v.path_hold_active and v.effective_rule == "road_surface"
+    assert v.reason == "path surface unknown"
+    assert v.level == "minimal_risk" and v.target_speed == 0.
+
+
 def test_held_path_does_not_bypass_a_sustained_road_loss():
     mon = SafetyMonitor(max_speed=6., road_surface_gate=True)
-    scene = _scene(strict=False)
+    scene = _scene(strict=False, pavement=False)
     mon.evaluate(scene, _straight(), now_s=_T0)
     mon.offer_verified_path(_straight(), 0., 5., now_s=_T0 + 9., strict=True)
     scene.lane_ref = None
