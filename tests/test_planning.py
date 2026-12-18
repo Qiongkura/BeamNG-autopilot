@@ -273,6 +273,7 @@ def test_selector_hold_heading_follows_sensor_lane_before_body_cross():
 
     grid = OccupancyGrid(60, 60, 0.5)
     grid.drivable[:] = 1
+    grid.observed[:] = 1
     lane = np.array([[0.0, 0.0], [3.0, 0.5], [6.0, 2.0],
                      [8.0, 4.0]], dtype=float)
     left = lane + np.array([0.0, 2.0])
@@ -604,7 +605,10 @@ def test_constraints_strict_with_lane_ref_scores_the_same_path() -> None:
     # A real strict tick always has ROAD SURFACE evidence too (the same
     # semantic head produces the lane and the road); an empty drivable
     # layer is the 2026-09-19 14:31 pathology and is infeasible now.
-    sc.grid.drivable[24:36, 28:33] = 1.0
+    # A small patch beside the ego cannot establish pavement along the
+    # lane. Supply actual coverage for the positive lateral-control case.
+    sc.grid.observed[:] = 1.0
+    sc.grid.drivable[:32, 28:37] = 1.0
     cons = Constraints()
     own_lane = np.column_stack([np.linspace(0, 20, 20), np.full(20, -1.8)])
     cost, feasible = cons.score(sc, Candidate(path=own_lane))

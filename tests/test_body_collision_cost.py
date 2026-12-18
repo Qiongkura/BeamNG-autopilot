@@ -75,13 +75,16 @@ def test_strict_with_an_empty_drivable_layer_is_infeasible():
     cand = SimpleNamespace(path=_straight_path(), meta={"kind": "arc"})
     cost, feas = Constraints().score(scene, cand)
     assert not feas and cost >= 1e8
-    # the same scene WITH road evidence stays feasible
+    # A filled mask in a blind region is not a measurement. Keep the
+    # same clear geometry and test the independent observation channel.
     scene2 = _scene_with_wall(gap_clear=True)
     scene2.grid.drivable[20:40, 26:34] = 1.0
     scene2.strict_perception = True
     scene2.lane_ref = _straight_path()    # a perception lane exists
-    cost2, feas2 = Constraints(w_lane_align=0.0, w_curvature=0.0,
-                               w_progress=0.0).score(scene2, cand)
+    scoring = Constraints(w_lane_align=0.0, w_curvature=0.0, w_progress=0.0)
+    assert not scoring.score(scene2, cand)[1]
+    scene2.grid.observed[20:40, 26:34] = 1
+    cost2, feas2 = scoring.score(scene2, cand)
     assert feas2
 
 

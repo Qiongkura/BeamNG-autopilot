@@ -20,6 +20,8 @@ from .lateral_ref import lateral_reference
 from ..vehicle_body import (
     HALF_LENGTH_M,
     HALF_WIDTH_M,
+    forward_sweep_path,
+    swept_grid_clearance_m,
     body_crosses_boundary_now,
     body_pose_cross_depth_m,
     boundary_lateral as _boundary_lateral,
@@ -28,6 +30,21 @@ from ..vehicle_body import (
     footprint_corners,
     max_body_cross_depth_m,
 )
+
+
+# Existing near-field drivable horizon, measured from the ego centre.
+# Clearance already accounts for the front overhang. The same stop region
+# must apply when a held or post-processed path bypasses candidate scoring.
+NEAR_PATH_M = 8.0
+NEAR_BODY_TRAVEL_M = NEAR_PATH_M - HALF_LENGTH_M
+
+
+def near_path_obstructed(grid, path, pos, heading) -> bool:
+    if grid is None or not np.any(grid.obstacle):
+        return False
+    sweep = forward_sweep_path(path, pos)
+    return math.isfinite(swept_grid_clearance_m(
+        sweep, grid, start_heading=heading, max_dist=NEAR_BODY_TRAVEL_M))
 
 
 @dataclass
@@ -107,7 +124,7 @@ class Constraints:
     # side and stalled at the right edge).
     ref_start_yaw_max_deg: float = 120.0
     off_drivable_near_fraction_max: float = 0.25
-    off_drivable_near_m: float = 8.0
+    off_drivable_near_m: float = NEAR_PATH_M
     off_drivable_min_evidence: float = 0.03
     # A candidate that runs mostly through UNOBSERVED cells is not a
     # drivable path: unknown space carries no collision/off-road
@@ -195,6 +212,27 @@ class Constraints:
         self._count_reject(reason)
         return 1e9, False
 
+    def _body_collision_cost(self, scene: Scene, path) -> float:
+        cost = 0.0
+        # Body-swept obstacle cost: a candidate whose full footprint
+        # overlaps roadside boxes (guardrail / tree clusters) pays the
+        # collision weight even when its centreline cells are clear - the
+        # centreline-only fraction let the car brush a guardrail at
+        # closest_obs 1.2 m twice in one live bend (2026-09-19).
+        _bbad, _btot, _bnear = _path_body_collision(scene, path)
+        if _btot:
+            if _bbad:
+                _bfrac = min(1.0, _bbad / max(1, _btot))
+                cost += self.w_body_collision * min(
+                    1.0, _bfrac / self.body_collision_full_frac)
+            elif _bnear:
+                # half weight: adjacent-cell proximity is the
+                # wedged-against-the-box precursor
+                cost += 0.5 * self.w_body_collision * min(
+                    1.0, _bnear / max(1, _btot))
+        return cost
+
+
     def score(self, scene: Scene, candidate) -> tuple[float, bool]:
         """Return (cost, feasible)."""
         path = candidate.path
@@ -262,6 +300,15 @@ class Constraints:
         # still inside (full-vehicle projection, not centre-point proxy).
         if body_lane_cross_dist_m(scene, path) > 0.0:
             return self._reject('body_cross')
+        if getattr(scene, "strict_perception", False):
+            road = path_surface_evidence(scene.grid, path, scene.pos)
+            if road["state"] != "on_road":
+                return self._reject("path_surface_" + road["state"])
+            # A free interval elsewhere in a row cannot authorise this
+            # candidate to intersect a pole, wall or alternating slits.
+            sweep = forward_sweep_path(path, scene.pos)
+            if math.isfinite(swept_grid_clearance_m(sweep, scene.grid, max_dist=15.)):
+                return self._reject("swept_obstacle")
         # Hard drivable-surface gate: never leave the road (grass/terrain
         # is not an obstacle cell, so the collision layer cannot catch it).
         _bdrv, _tdrv, _nbdrv, _ntdrv = _path_off_drivable(
@@ -306,22 +353,7 @@ class Constraints:
                 bands=self.corridor_bands):
             feasible = False
         cost += self.w_collision * col
-        # Body-swept obstacle cost: a candidate whose full footprint
-        # overlaps roadside boxes (guardrail / tree clusters) pays the
-        # collision weight even when its centreline cells are clear - the
-        # centreline-only fraction let the car brush a guardrail at
-        # closest_obs 1.2 m twice in one live bend (2026-09-19).
-        _bbad, _btot, _bnear = _path_body_collision(scene, path)
-        if _btot:
-            if _bbad:
-                _bfrac = min(1.0, _bbad / max(1, _btot))
-                cost += self.w_body_collision * min(
-                    1.0, _bfrac / self.body_collision_full_frac)
-            elif _bnear:
-                # half weight: adjacent-cell proximity is the
-                # wedged-against-the-box precursor
-                cost += 0.5 * self.w_body_collision * min(
-                    1.0, _bnear / max(1, _btot))
+        cost += self._body_collision_cost(scene, path)
         cost += self.w_curvature * cost_curvature(path)
         if _has_lane_reference(scene):
             align = cost_lane_align(scene, path)
@@ -371,6 +403,71 @@ def _grid_cells(grid, xs, ys):
             rows[i], cols[i] = cell
             ok[i] = True
     return rows, cols, ok
+
+
+def path_surface_evidence(grid, path, pos, *, near_m=NEAR_PATH_M):
+    """Measure continuous, observed pavement across the actual near path.
+
+    The front camera may miss the bonnet. Require a supported strip starting
+    within one body length of the ego centre, never the footprint underneath
+    the car. A known negative is a veto even if other cells are unknown.
+    Samples are spaced by grid resolution, independent of waypoint density.
+    """
+    answer = {"state": "unknown", "observed": 0, "off": 0, "unknown": 0,
+              "supported_rows": 0, "supported_until_m": None}
+    drv = getattr(grid, "drivable", None)
+    seen = getattr(grid, "observed", None)
+    if (drv is None or seen is None or seen.shape != drv.shape
+            or path is None or len(path) < 2):
+        return answer
+    pts = forward_sweep_path(path, pos)
+    step = float(grid.res)
+    if len(pts) < 2 or not math.isfinite(step) or step <= 0:
+        return answer
+    segments = np.diff(pts, axis=0)
+    lengths = np.linalg.norm(segments, axis=1)
+    arc = np.r_[0., np.cumsum(lengths)]
+    s = np.arange(HALF_LENGTH_M, min(near_m, arc[-1]) + 1e-8, step)
+    if not len(s):
+        return answer
+    i = np.minimum(np.searchsorted(arc[1:], s, side="left"), len(segments) - 1)
+    direction = segments[i] / lengths[i, None]
+    centres = pts[i] + (s - arc[i])[:, None] * direction
+    left = np.stack([-direction[:, 1], direction[:, 0]], axis=1)
+    n = int(math.ceil(HALF_WIDTH_M / step))
+    offsets = np.linspace(-HALF_WIDTH_M, HALF_WIDTH_M, 2 * n + 1)
+    xy = centres[:, None, :] + offsets[None, :, None] * left[:, None, :]
+    r, c, ok = _grid_cells(grid, *xy.reshape(-1, 2).T)
+    known = np.zeros_like(ok, dtype=bool)
+    road = np.zeros_like(known)
+    values = seen[r[ok], c[ok]]
+    known[ok] = np.isfinite(values) & (values > 0)
+    values = drv[r[ok], c[ok]]
+    road[ok] = np.isfinite(values) & (values > 0)
+    # One cell cannot vote twice, even on a diagonal or folded polyline.
+    key = r * drv.shape[1] + c
+    answer.update(observed=int(np.unique(key[known]).size),
+                  unknown=int(np.unique(key[ok & ~known]).size + (~ok).sum()),
+                  off=int(np.unique(key[known & ~road]).size))
+    full = (known & road).reshape(len(s), -1).all(axis=1)
+    run = set()
+    for dist, covered, cell in zip(s, full, key.reshape(len(s), -1)[:, n]):
+        if not covered:
+            if len(run) >= 3:
+                break
+            run.clear()
+            continue
+        if not run and dist > 2 * HALF_LENGTH_M:
+            break
+        run.add(int(cell))
+        answer["supported_rows"] = max(len(run), answer["supported_rows"])
+        if len(run) >= 3:
+            answer["supported_until_m"] = float(dist)
+    if answer["off"]:
+        answer["state"] = "off_road"
+    elif answer["supported_until_m"] is not None:
+        answer["state"] = "on_road"
+    return answer
 
 
 def _path_infractions(scene: Scene, path, span: float = 2.0) -> list:

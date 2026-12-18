@@ -69,6 +69,7 @@ def test_strict_fallback_is_rescored_even_when_corridor_is_clear():
 def test_strict_verified_hold_remains_available():
     scene, candidates = _scene()
     scene.grid.drivable[:] = 1
+    scene.grid.observed[:] = 1
 
     class RejectOriginal:
         def score(self, sc, candidate):
@@ -194,6 +195,7 @@ def test_missing_speed_profile_is_recorded_not_swallowed(monkeypatch):
 
     scene, candidates = _scene()
     scene.grid.drivable[:] = 1.0
+    scene.grid.observed[:] = 1.0
     scene.target_speed = 6.0
     for cand in candidates.candidates:
         cand.speed_profile = None
@@ -205,3 +207,51 @@ def test_missing_speed_profile_is_recorded_not_swallowed(monkeypatch):
     path, meta = select_trajectory(scene, candidates, Constraints())
     assert path is not None, "剖面失败不能把轨迹一起丢掉"
     assert "profile exploded" in meta.get("speed_profile_error", ""), meta
+
+
+@pytest.mark.parametrize("mode", [
+    "unknown", "two_good", "two_bad", "centre_only", "one_side_off", "alternating", "post",
+])
+def test_strict_lane_does_not_substitute_for_swept_surface_and_free_space(mode):
+    from beamng_autopilot.planning.constraints import path_surface_evidence
+
+    scene, candidates = _scene()
+    g = scene.grid
+    g.drivable[0, 0] = g.observed[0, 0] = 1
+    if mode.startswith("two"):
+        for x in (3., 4.):
+            cell = g.world_to_cell(x, 0.)
+            g.observed[cell] = 1
+            g.drivable[cell] = float(mode == "two_good")
+    if mode == "centre_only":
+        g.observed[:, 30] = g.drivable[:, 30] = 1
+    if mode in ("one_side_off", "alternating", "post"):
+        g.drivable[:] = g.observed[:] = 1
+        if mode == "one_side_off":
+            g.drivable[:, 31] = 0
+        elif mode == "post":
+            g.obstacle[g.world_to_cell(3., -.65)] = 1
+        else:
+            g.obstacle[10:24:2, :30] = 1
+            g.obstacle[11:24:2, 30:] = 1
+    report = path_surface_evidence(g, scene.lane_ref, scene.pos)
+    if mode == "one_side_off":
+        assert report["state"] == "off_road" and report["off"] > 0
+    if mode in ("centre_only", "unknown", "two_good"):
+        assert report["state"] == "unknown"
+    path, _ = select_trajectory(scene, candidates, Constraints())
+    assert path is None
+
+
+def test_front_camera_blind_bonnet_does_not_block_verified_pavement_ahead():
+    from beamng_autopilot.planning.constraints import path_surface_evidence
+
+    scene, candidates = _scene()
+    g = scene.grid
+    g.drivable[:24, 27:33] = g.observed[:24, 27:33] = 1.
+    g.obstacle[:, :27] = g.obstacle[:, 33:] = 1
+    road = path_surface_evidence(g, scene.lane_ref, scene.pos)
+    assert road["state"] == "on_road" and road["supported_rows"] >= 3
+    assert road["unknown"] > 0
+    path, _ = select_trajectory(scene, candidates, Constraints())
+    assert path is not None
