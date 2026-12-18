@@ -8,6 +8,8 @@ telemetry flow driven by the parsed CLI arguments.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from dataclasses import dataclass
 import json
 import hashlib
 import logging
@@ -15,6 +17,7 @@ import math
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -52,7 +55,7 @@ from beamng_autopilot.drive.scene import (
     scenario_extent_geometry, scenario_reference_exhausted,
 )
 from beamng_autopilot.drive.telemetry import (
-    _perception_age_s, _sensor_snapshot_age,
+    _checked_age, _perception_age_s, _sensor_snapshot_age,
     build_fsd_shadow_provenance, consumed_from_head_sched,
     substep_digest, vis_should_write, watchdog_verdict,
 )
@@ -84,10 +87,12 @@ from beamng_autopilot.planning import (
 from beamng_autopilot.planning.arbiter import (
     bearing_diff_deg, polyline_bearing,
 )
-from beamng_autopilot.planning.constraints import _boundary_lateral
+from beamng_autopilot.planning.constraints import (
+    NEAR_BODY_TRAVEL_M, _boundary_lateral, near_path_obstructed, path_surface_evidence,
+)
 from beamng_autopilot.vehicle_body import (
     HALF_LENGTH_M, HALF_WIDTH_M, body_pose_cross_depth_m,
-    footprint_corners,
+    footprint_corners, forward_sweep_path,
 )
 from beamng_autopilot.planning.longitudinal import (
     LongitudinalPlanner, horizon_speed_cap,
@@ -107,11 +112,13 @@ from beamng_autopilot.roadnet import RoadNetwork
 from beamng_autopilot.autopilot import nearest_route_point
 from beamng_autopilot.planner import (
     LocalPlanner,
+    contact_envelope_speed_mps,
     emergency_speed_limit_mps,
     emergency_stop_clearance_m,
     path_grid_clearance_m,
 )
-from beamng_autopilot.safety_monitor import SafetyMonitor, STALE_PIPELINE_S
+from beamng_autopilot.planner.obstacles import near_bumper_clearance_m
+from beamng_autopilot.safety_monitor import SafetyMonitor, STALE_PIPELINE_S, STALE_RANGE_S
 from beamng_autopilot.traffic import select_signal_rule
 from beamng_autopilot.vision.heads import (
     LaneTopologyHead, ObjectHead, SemanticHead, TrafficSignalHead,
@@ -120,7 +127,7 @@ from beamng_autopilot.vision.heads.traffic import merge_signal_vision
 from beamng_autopilot.watchdog import (
     arm as wd_arm,
     disarm as wd_disarm,
-    heartbeat as wd_heartbeat,
+    heartbeat_receipt as wd_heartbeat,
 )
 from beamng_autopilot.vision.lanes import (
     PLC_ON_SENSOR_LANE,
@@ -640,6 +647,39 @@ def _project_body_cross(marks, pos, heading):
         return False, _projection_error(exc)
 
 
+def _bumper_clearance(out, pos, heading):
+    raw = near_bumper_clearance_m(getattr(out, "ray_hits", None), pos, heading)
+    # A front corner may lie beyond the 2.5 m radial raw-hit band, but
+    # still inside the LiDAR clustering exclusion rectangle. A measured
+    # contact there remains a stop until this range sample is replaced.
+    timing = out.meta.get("range_timing") or {}
+    return min(raw, timing.get("lidar_bumper_m", math.inf))
+
+
+def _execution_clearance(out, path, grid, pos, strict, speed=0.):
+    """Inspect the final steering path after all lateral corrections."""
+    surface = path_surface_evidence(grid, path, pos, near_m=12.)
+    out.meta["execution_surface"] = surface
+    if grid is None or path is None or len(path) < 2:
+        return math.inf, bool(strict)
+    forward = forward_sweep_path(path, pos)
+    distance = path_grid_clearance_m(forward, grid, half_width=HALF_WIDTH_M,
+                                     from_bumper=True)
+    if not strict:
+        return distance, False
+    near = _bumper_clearance(out, pos, grid.heading)
+    surface["near_bumper_m"] = near if math.isfinite(near) else None
+    distance = min(near, distance)
+    room = max(0., (surface["supported_until_m"] or 0.) - HALF_LENGTH_M)
+    surface["free_travel_m"] = room
+    surface["speed_cap_mps"] = contact_envelope_speed_mps(room, 1. / REALTIME_CTRL_HZ)
+    surface["swept_obstacle"] = bool(distance <= NEAR_BODY_TRAVEL_M)
+    # Three observed rows establish a strip, not unlimited runway. Inside
+    # the braking reserve even a nonzero speed cap would arrive too late.
+    return distance, (surface["state"] != "on_road"
+                      or room <= emergency_stop_clearance_m(speed) + 1e-8)
+
+
 def _stop_who(pl_fail_closed, painted_body_cross, minimal) -> str:
     """Attribution label for a force-stop trigger (empty = no stop)."""
     if pl_fail_closed:
@@ -662,10 +702,8 @@ def _painted_body_cross(marks, pos, heading) -> bool:
     the corner and the line reads as a huge lateral overshoot - the car
     was flagged as crossing a line 3.55 m ahead of its own nose.
 
-    So a hit only counts on a segment that runs along travel.  Everything
-    else here keeps the established thresholds untouched: this ADDS a
-    qualifier, it never loosens the 0.05 m overshoot or the left-side
-    requirement.
+    Only longitudinal segments count. A right edge is not a centreline,
+    but the right side of the body can cross it too.
     """
     marks = marks or []
     p2 = np.asarray(pos[:2], dtype=float)
@@ -683,93 +721,124 @@ def _painted_body_cross(marks, pos, heading) -> bool:
         near = mw[np.linalg.norm(mw - p2, axis=1) < PAINTED_BODY_SEARCH_M]
         if len(near) < PAINTED_BODY_MIN_POINTS:
             continue
-        # A marking visibly left of the ego is the centre/left boundary
-        # under right-hand traffic.  Do not treat a right-edge marking as
-        # a centreline.
-        if float(np.mean((near - p2) @ left)) <= PAINTED_BODY_LEFT_MLAT:
-            continue
+        # A stripe under the centre can have either sign. Require the body
+        # to span both sides before declaring a crossing in that case.
+        offset = float(np.mean((near - p2) @ left))
+        signs = set()
+        if float((mw[-1] - mw[0]) @ fwd) < 0.:
+            mw = mw[::-1]
         for corner in corners:
             clat, cov = _boundary_lateral(
                 float(corner[0]), float(corner[1]), mw, fwd)
-            if not (cov and clat > PAINTED_BODY_CROSS_CLAT):
+            if not (cov and abs(clat) > PAINTED_BODY_CROSS_CLAT):
                 continue
             if _nearest_seg_along_cos(mw, corner, fwd) >= PAINTED_SEG_ALONG_COS:
-                return True
+                signs.add(clat > 0.)
+                if (len(signs) == 2 or
+                        (offset > PAINTED_BODY_LEFT_MLAT and clat > 0.) or
+                        (offset < -PAINTED_BODY_LEFT_MLAT and clat < 0.)):
+                    return True
             # Segment runs across travel: not a lane line, its distance is
             # longitudinal.  Keep looking at the other corners.
     return False
 
 
-def _map_body_edge_over(nav_route, road_left, road_right, pos, heading):
-    """Map-truth metres any body corner lies beyond the pavement edge.
+def _observed_body_edges(out, pos, heading) -> dict:
+    """Keep partial positive crossings, but never certify unseen corners."""
+    corners = footprint_corners(pos, heading)
+    report = {}
+    for side, sign in (("left", 1.), ("right", -1.)):
+        boundary = getattr(out, "lane_" + side, None)
+        covered = []
+        reason = "missing_boundary" if boundary is None else "outside_observation"
+        if boundary is not None:
+            try:
+                for x, y in corners:
+                    lat, ok = _boundary_lateral(x, y, boundary, None)
+                    if ok and math.isfinite(lat):
+                        covered.append(float(lat))
+            except (TypeError, ValueError, IndexError, AttributeError) as exc:
+                reason = type(exc).__name__
+        worst = max(covered, key=lambda v: sign * v) if covered else None
+        hit = worst is not None and sign * worst > PAINTED_BODY_CROSS_CLAT
+        complete = len(covered) == 4
+        report[side] = {"covered": len(covered), "complete": complete,
+                        "reason": None if complete else reason,
+                        "lat": worst, "cross": int(hit) if hit or complete else None}
+    return report
 
-    This is a METRIC only (AGENTS.md allows map geometry as truth), never a
-    lateral reference.  Unlike ``body_cross_*`` it does not read a perceived
-    boundary, so losing lane perception cannot turn it into a zero.  Returns
-    None when the map geometry is unavailable: absence is UNKNOWN, not 0.
+
+def _map_measurements(nav_route, road_left, road_right, pos, heading):
+    """Independent pavement measurements, never input to steering.
+
+    Project each point onto a finite segment and interpolate both measured
+    edges there. An endpoint is covered, an extension past it is not. A
+    tie between non-neighbouring route branches is ambiguous.
     """
-    if nav_route is None or len(nav_route) < 2 \
-            or road_left is None or road_right is None:
-        return None
+    result = {"route_dist": None, "edge_over": None, "body_edge_over": None,
+              "corners": 0, "known_over_m": None}
+    if nav_route is None or len(nav_route) < 2:
+        return result
     try:
-        route = np.asarray(nav_route[:, :2], dtype=float)
-        worst = None
-        for corner in footprint_corners(np.asarray(pos[:2], dtype=float),
-                                        float(heading)):
-            distances = np.linalg.norm(route - corner[None, :], axis=1)
-            index = int(np.argmin(distances))
-            if index >= len(road_left) or index >= len(road_right):
-                return None
-            left = np.asarray(road_left[index], dtype=float)[:2]
-            right = np.asarray(road_right[index], dtype=float)[:2]
-            if not np.isfinite(left).all() or not np.isfinite(right).all():
-                return None
-            half = 0.5 * float(np.linalg.norm(left - right))
-            tangent = route[min(index + 1, len(route) - 1)] - route[index]
-            length = float(np.linalg.norm(tangent))
-            if length <= 1e-9 or half <= 1e-6:
-                return None
-            lateral = float(
-                (corner - route[index])
-                @ np.array([-tangent[1], tangent[0]]) / length)
-            over = max(0.0, abs(lateral) - half)
-            worst = over if worst is None else max(worst, over)
-        return None if worst is None else round(float(worst), 3)
-    except (TypeError, ValueError, IndexError):
-        return None
+        route = np.asarray(nav_route, dtype=float)[:, :2]
+        points = np.vstack((np.asarray(pos, dtype=float)[:2], footprint_corners(pos, heading)))
+        if not np.isfinite(points).all() or not np.isfinite(route).all():
+            return result
+        segments = np.diff(route, axis=0)
+        length2 = np.sum(segments ** 2, axis=1)
+        valid = length2 > 1e-12
+        if not valid.any():
+            return result
+        diff = points[:, None, :] - route[None, :-1, :]
+        t = np.sum(diff * segments, axis=2) / np.where(valid, length2, 1.)
+        residual = diff - np.clip(t, 0., 1.)[:, :, None] * segments
+        d2 = np.sum(residual ** 2, axis=2)
+        d2[:, ~valid] = np.inf
+        result["route_dist"] = float(math.sqrt(d2[0].min()))
+        if road_left is None or road_right is None:
+            return result
+        edges = np.asarray([road_left, road_right], dtype=float)[:, :, :2]
+        if edges.shape[1:] != route.shape:
+            return result
+        for j, point in enumerate(points):
+            tied = np.flatnonzero(d2[j] <= d2[j].min() + 1e-9)
+            if tied[-1] - tied[0] > 1:
+                continue
+            inside = tied[(t[j, tied] >= -1e-9) & (t[j, tied] <= 1. + 1e-9)]
+            if not len(inside):
+                continue
+            k = int(inside[0])
+            f = float(np.clip(t[j, k], 0., 1.))
+            sides = (1. - f) * edges[:, k] + f * edges[:, k + 1]
+            if not np.isfinite(sides).all():
+                continue
+            axis = segments[k] / math.sqrt(length2[k])
+            normal = np.array([-axis[1], axis[0]])
+            lo, hi = sorted((sides - route[k]) @ normal)
+            if hi - lo <= 1e-6 or lo > 0 or hi < 0:
+                continue
+            lat = (point - route[k]) @ normal
+            over = float(max(lo - lat, lat - hi, 0.))
+            if j == 0:
+                result["edge_over"] = over
+            else:
+                result["corners"] += 1
+                result["known_over_m"] = max(over, result["known_over_m"] or 0.)
+        if result["corners"] == 4:
+            result["body_edge_over"] = result["known_over_m"]
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return result
+    return result
+
+
+def _map_body_edge_over(nav_route, road_left, road_right, pos, heading):
+    return _map_measurements(nav_route, road_left, road_right, pos, heading)["body_edge_over"]
 
 
 def _map_edge_metrics(nav_route, road_left, road_right, pos, heading):
-    """Map-truth metrics: centre distance plus body/centre pavement overshoot.
-
-    Returns ``(route_dist, edge_over, body_edge_over)``.  Every value is
-    only a METRIC (never a lateral reference) and ``None`` means the map
-    geometry could not measure it - UNKNOWN, never "on the road".
-    """
-    route_dist = None
-    edge_over = None
-    if nav_route is not None and len(nav_route) >= 2:
-        route = np.asarray(nav_route[:, :2], dtype=float)
-        point = np.asarray(pos[:2], dtype=float)
-        dist = np.linalg.norm(route - point[None, :], axis=1)
-        index = int(np.argmin(dist))
-        route_dist = round(float(dist[index]), 3)
-        if (road_left is not None and road_right is not None
-                and index < len(road_left) and index < len(road_right)):
-            left = np.asarray(road_left[index], dtype=float)[:2]
-            right = np.asarray(road_right[index], dtype=float)[:2]
-            if np.isfinite(left).all() and np.isfinite(right).all():
-                half = 0.5 * float(np.linalg.norm(left - right))
-                tangent = route[min(index + 1, len(route) - 1)] - route[index]
-                length = float(np.linalg.norm(tangent))
-                if length > 1e-9 and half > 1e-6:
-                    lateral = float(
-                        (point - route[index])
-                        @ np.array([-tangent[1], tangent[0]]) / length)
-                    edge_over = round(max(0.0, abs(lateral) - half), 3)
-    body_edge_over = _map_body_edge_over(
-        nav_route, road_left, road_right, pos, heading)
-    return route_dist, edge_over, body_edge_over
+    """Independent centre distance and centre/body pavement overshoot."""
+    m = _map_measurements(nav_route, road_left, road_right, pos, heading)
+    return m["route_dist"], m["edge_over"], m["body_edge_over"]
 
 
 def _semantic_label_from_outputs(sem_out, frame):
@@ -1077,23 +1146,97 @@ def _spawn_traffic(conn, nav_route, n: int,
     return placed
 
 
-def _snapshot_age_at_send(out, recv_mono: float | None) -> float:
-    """Required-modality age advanced to the final-send boundary.
+def _elapsed(now, started) -> float:
+    """A bad source clock cannot make a result fresh."""
+    if not math.isfinite(_checked_age(started)) or not math.isfinite(now) or now < started:
+        return math.inf
+    return float(now - started)
 
-    Published head/BEV/lane ages freeze at publish time and do not advance
-    with downstream planning / safety / neural-head / arbitration work (the
-    2026-10-11 review measured a send-time proxy age of 6.16 s against a
-    published 0.27 s on a stalled tick).  The elapsed part is a pure
-    monotonic delta, so adding it to a published age is clock-basis safe and
-    never double-counts compute.  Without a real sensor capture timestamp
-    the result stays a LOWER BOUND on the true age - it is never reported as
-    a capture age.  A non-finite base (invalid/missing evidence) is returned
-    unchanged: that decision belongs to SafetyMonitor's stale path.
+
+def _snapshot_age_at_send(out, recv_mono: float | None, *, now=None) -> float:
+    """Oldest required evidence at the wire, including work inside tick().
+
+    Acquisition start and acquisition return bracket the sensor poll, not
+    the device exposure. Cached results retain the originating tick's clock.
+    Max combines overlapping intervals without adding inference time twice.
     """
     base = _sensor_snapshot_age(out)
-    if not math.isfinite(base) or recv_mono is None:
+    if not math.isfinite(base) or base < 0:
+        return math.inf
+    if recv_mono is None:
         return base
-    return base + max(0.0, time.monotonic() - float(recv_mono))
+    now = time.monotonic() if now is None else now
+    meta = getattr(out, "meta", None) or {}
+    # This diagnostic is a lower bound even on a clock rollback. The wire
+    # gate separately requires a non-negative elapsed plan time.
+    if not math.isfinite(_checked_age(recv_mono)) or not math.isfinite(now):
+        return math.inf
+    age = base + max(0., now - recv_mono)
+    semantic = (meta.get("head_sched") or {}).get("semantic") or {}
+    for source, key in ((meta, "tick_started_mono"), (semantic, "source_started_mono")):
+        if key in source:
+            age = max(age, _elapsed(now, source[key]))
+    return age
+
+
+@dataclass(frozen=True)
+class _CommandEvidence:
+    """One immutable set of source clocks for the main send and its substeps."""
+
+    out: object
+    started: float
+    received: float
+    strict: bool
+    speed: float
+    plan_id: int | None = None
+
+    def check(self, now, max_plan_age_s=None) -> dict:
+        out = self.out
+        meta = out.meta
+        snap = getattr(out, "snapshot", None)
+        errors = getattr(snap, "errors", None) or {}
+        plan = _elapsed(now, self.received)
+        pipeline = max(_elapsed(now, self.started),
+                       _snapshot_age_at_send(out, self.received, now=now))
+        # Poll start includes waits for IO, clustering and cache reuse.
+        # A recent publication alone cannot establish a fresh measurement.
+        source = meta.get("range_source_mono")
+        seq = meta.get("range_seq")
+        published = getattr(snap, "range_age_s", None)
+        rng = max(_checked_age(published) + plan, _elapsed(now, source))
+        sem = (meta.get("head_sched") or {}).get("semantic") or {}
+        camera_clock = sem.get("source_started_mono")
+        head_age = (getattr(snap, "head_age_s", None) or {}).get("semantic")
+        reason = None
+        if self.strict and ("range" in errors or meta.get("range_fault")
+                            or meta.get("range_quality") != "valid" or source is None
+                            or type(seq) is not int or seq <= 0 or published is None):
+            reason = "range_unavailable"
+        elif self.strict and ("ring" in errors or "semantic" in errors):
+            reason = "perception_unavailable"
+        elif (not math.isfinite(plan) or pipeline > STALE_PIPELINE_S
+              or not math.isfinite(_elapsed(self.received, self.started))):
+            reason = "stale_snapshot"
+        elif self.strict and (not math.isfinite(rng) or rng > STALE_RANGE_S
+                              or not math.isfinite(_elapsed(self.received, source))):
+            reason = "stale_range"
+        elif self.strict and (head_age is None or getattr(snap, "bev_age_s", None) is None
+                              or not math.isfinite(_elapsed(self.received, camera_clock))
+                              or sem.get("result_available") is not True
+                              or type(sem.get("source_seq")) is not int or sem["source_seq"] < 0
+                              or type(sem.get("result_seq")) is not int or sem["result_seq"] < 1):
+            reason = "perception_unavailable"
+        elif max_plan_age_s is not None and plan > max_plan_age_s:
+            reason = "stale_plan"
+        return {"reason": reason, "range_seq": seq, "plan_id": self.plan_id,
+                "range_source_mono": source,
+                "semantic_source_mono": camera_clock,
+                "semantic_result_seq": sem.get("result_seq"),
+                "semantic_source_seq": sem.get("source_seq"),
+                "checked_mono": now if math.isfinite(now) else None,
+                "pipeline_age_s": pipeline if math.isfinite(pipeline) else None,
+                "range_age_s": rng if math.isfinite(rng) else None,
+                "plan_age_s": plan if math.isfinite(plan) else None}
 
 
 def _pose_geometry_ok(out, pos, heading: float, pts: np.ndarray,
@@ -1718,6 +1861,21 @@ class _SpeedCap(float):
         return obj
 
 
+def _invalid_controls(controls, strict):
+    """Validate the command after all branches, including pedal/steering slew."""
+    try:
+        for key, low in (("throttle", 0.), ("brake", 0.), ("steering", -1.),
+                         ("parkingbrake", 0.)):
+            value = controls.get(key, 0.)
+            if isinstance(value, bool) or not low <= value <= 1.:
+                return True
+        gear = controls.get("gear")
+        return gear is not None and (not isinstance(gear, (int, np.integer))
+                                     or isinstance(gear, bool) or (strict and gear <= 0))
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
 class _CommandStream:
     """One receipt stream for tick, substep and protective control sends."""
 
@@ -1737,17 +1895,41 @@ class _CommandStream:
         self.controls: dict = {}
         self.gap_s: float | None = None
         self.send_ms: float | None = None
+        self.guard: dict = {}
 
-    def send(self, **controls) -> dict:
-        now = self.clock()
-        verdict = watchdog_verdict(now, self.monotonic_t, self.max_gap_s)
-        braked = bool(self.enabled and verdict["due"])
-        actual = dict(controls)
-        if braked:
-            actual.update(throttle=0.0, brake=1.0,
-                          steering=0.0, parkingbrake=1.0)
-        self.conn.control(**actual)
+    @property
+    def stopped(self) -> bool:
+        return bool(self.braked or self.guard.get("reason"))
+
+    def send(self, *, evidence: _CommandEvidence | None = None,
+             max_plan_age_s=None, stop_reason=None, **controls) -> dict:
+        actual = {"parkingbrake": 0.0, **controls}
+        # BeamNGConnector.control takes this same RLock. Check *after* any
+        # contention with a sensor read, not before waiting for the lock.
+        with getattr(self.conn, "io_lock", None) or nullcontext():
+            now = self.clock()
+            verdict = watchdog_verdict(now, self.monotonic_t, self.max_gap_s)
+            braked = bool(self.enabled and verdict["due"])
+            guard = evidence.check(now, max_plan_age_s) if evidence else {}
+            if stop_reason:
+                guard["reason"] = stop_reason
+            if evidence and _invalid_controls(actual, evidence.strict):
+                guard["reason"] = guard.get("reason") or "invalid_controls"
+                actual.pop("gear", None)
+                actual.update(throttle=0., brake=1., steering=0., parkingbrake=0.)
+            if evidence and self.monotonic_t is not None and now < self.monotonic_t:
+                guard["reason"] = "command_clock_reversed"
+            if evidence and (actual.get("brake", 0.0) > 0 or actual.get("parkingbrake", 0.0) > 0):
+                # Independent pedal slew limits can otherwise overlap
+                # when changing from a hard stop to cruise and back.
+                actual["throttle"] = 0.0
+            if braked or guard.get("reason"):
+                actual.update(throttle=0.0, brake=1.0, steering=0.0)
+                if braked or evidence is None or evidence.speed < 0.6:
+                    actual["parkingbrake"] = 1.0
+            self.conn.control(**actual)
         # Failed sends never advance the receipt or refresh the deadline.
+        self.guard = guard
         self.seq += 1
         self.sent_t = self.wall_clock()
         finished = self.clock()
@@ -1770,10 +1952,61 @@ class _CommandStream:
             "watchdog_gap_s": self.verdict["gap_s"],
             "watchdog": self.verdict["action"],
             "watchdog_braked": self.braked,
-            "target_speed": 0.0 if self.braked else float(target_speed),
+            "send_guard": self.guard,
+            "target_speed": 0.0 if self.stopped else float(target_speed),
             "consumed": consumed_from_head_sched(head_sched, self.sent_t),
             **self.controls,
         }
+
+
+def _park_after_drive(conn, gear, record):
+    """Leave the vehicle watchdog armed if the transport is lost."""
+    controls = dict(throttle=0.0, brake=1.0, steering=0.0, gear=gear, parkingbrake=1.0)
+    stop = record["final_brake"] = {
+        "write_returned": False, "stepped": False, "disarm_requested": False,
+        "disarm_confirmed": False}
+    try:
+        conn.control(**controls)
+        stop.update(write_returned=True, cmd_monotonic_t=time.monotonic(), **controls)
+        conn.step(3)
+        stop["stepped"] = True
+    except Exception as exc:
+        stop["error"] = f"{type(exc).__name__}: {exc}"
+        if record.get("exit_code") == 0:
+            record.update(exit_code=2, termination="final_brake_unconfirmed")
+        return
+    # This is a completed write, not a measurement of the car's speed.
+    try:
+        stop["disarm_requested"] = True
+        stop["disarm_confirmed"] = wd_disarm(conn) is True
+    except Exception as exc:
+        stop["disarm_error"] = str(exc)
+    if not stop["disarm_confirmed"] and record.get("exit_code") == 0:
+        record.update(exit_code=2, termination="watchdog_disarm_unconfirmed")
+
+
+def _record_controller(record, conn, args):
+    """Bind each row and its separate audit to one driving session."""
+    vid = getattr(getattr(conn, "vehicle", None), "vid", None)
+    port = getattr(getattr(conn, "bng", None), "port", None)
+    record["control_owner"] = {
+        "pid": os.getpid(), "vehicle": str(vid) if vid is not None else None,
+        "port": int(port) if port is not None else config.runtime_port(args.runtime)}
+
+
+def _record_model(record):
+    """Fingerprint the selected weights before driving, outside tick timing."""
+    model = record.get("segmentation") or {}
+    if model.get("loaded") is not True or not model.get("path"):
+        return
+    try:
+        digest = hashlib.sha256()
+        with Path(model["path"]).open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        model["sha256"] = digest.hexdigest()
+    except OSError as exc:
+        model["hash_error"] = str(exc)
 
 
 def exclusivity_preflight(*, pid=None, procs=None) -> dict:
@@ -1807,7 +2040,8 @@ def record_exclusivity_preflight(record: dict, gate: dict) -> int | None:
     missing psutil or a failed enumeration is ``unknown`` and refuses.
     """
     record["exclusivity"] = dict(gate)
-    if gate.get("ok") is True and gate.get("status") == "ok":
+    if (gate.get("ok") is True and gate.get("status") == "ok"
+            and gate.get("others") == []):
         return None
     status = str(gate.get("status") or "unknown")
     record["exit_code"] = 7
@@ -1843,6 +2077,19 @@ class FSDriveSession:
         # 侧车就是 `{"loaded": False, "reason": "runtime not initialised"}`，
         # 六趟跑因此被当成「模型成绩」审计（docs/T16_SEG_DEPLOY_AUDIT_20261201.md）。
         self._seg_record: dict | None = None
+        self._vehicle_beats: list[dict] = []
+
+    def _heartbeat(self, conn, phase: str, frame: int | None = None) -> bool:
+        """Retain placement and aborted ticks even if no frame is published."""
+        beat = {"phase": phase, "frame_index": frame, "confirmed": False,
+                "was_engaged": None}
+        self._vehicle_beats.append(beat)
+        receipt = wd_heartbeat(conn)
+        beat["received_mono"] = time.monotonic()
+        if receipt is None:
+            return False
+        beat.update(confirmed=True, was_engaged=receipt["was_engaged"])
+        return True
 
     def _set_seg_status(self, status: dict) -> None:
         """Replace the effective perception source, updating the record.
@@ -2848,13 +3095,14 @@ class FSDriveSession:
             return out, False, 2
         if wall_hit():
             return out, False, 3
-        conn.control(throttle=0.0, brake=0.0, steering=0.0,
-                     parkingbrake=0.0, gear=fwd_gear)
+        # Placement is not an approved plan. In strict mode retain both
+        # brakes through warm-up until a fresh driving command arrives.
+        hold = float(_strict_sensor_mode(self.args))
+        conn.control(throttle=0.0, brake=hold, steering=0.0,
+                     parkingbrake=hold, gear=fwd_gear)
         conn.step(3)
-        try:
-            wd_heartbeat(conn)
-        except Exception:
-            pass
+        if not self._heartbeat(conn, "placed") and hold:
+            return out, False, 2
         return out, placed, 0
 
     def _prewarm_and_place(self, conn, stack, nav_route, fwd_gear,
@@ -2888,10 +3136,8 @@ class FSDriveSession:
                           flush=True)
                     return _pw_out, False, 3
                 _elapsed = time.time() - _pw_t0
-                try:
-                    wd_heartbeat(conn)
-                except (OSError, RuntimeError, ValueError, TypeError):
-                    pass
+                if not self._heartbeat(conn, "placement") and _strict_sensor:
+                    raise RuntimeError("watchdog lost during placement")
                 _pw_state = conn.get_state()
                 _pw_route = local_route(
                     np.asarray(_pw_state.pos[:2], dtype=float),
@@ -3114,6 +3360,7 @@ class FSDriveSession:
         _run_config = json.loads(json.dumps(vars(args), default=str))
         _run_record = {
             "schema": "fsd-session-v1", "config": _run_config,
+            "run_id": uuid.uuid4().hex, "evidence_version": 2,
             "config_hash": hashlib.sha256(json.dumps(
                 _run_config, sort_keys=True).encode()).hexdigest(),
             "requested_pose": getattr(args, "teleport", None),
@@ -3124,6 +3371,7 @@ class FSDriveSession:
         }
         # Same object, so _set_seg_status keeps the sidecar truthful.
         self._seg_record = _run_record["segmentation"]
+        self._vehicle_beats = _run_record["vehicle_heartbeats"] = []
         from beamng_autopilot.experiments.reproducibility import source_snapshot
         _run_record["source_before"] = source_snapshot(config.PROJECT_ROOT)
         _drive_monotonic_t = None
@@ -3165,10 +3413,16 @@ class FSDriveSession:
                                     hyst_mps=SPEED_HYST_MPS)
         monitor = SafetyMonitor(max_speed=args.speed,
                                 capture_geometry=bool(getattr(args, "probe_geometry", False)))
+        from beamng_autopilot.run_manifest import ControlLease
+        lease = ControlLease(config.runtime_port(args.runtime))
         try:
             _exc_rc = refuse_unless_exclusive(_run_record)
             if _exc_rc is not None:
                 return _exc_rc
+            claim = _run_record["control_lease"] = lease.acquire()
+            if not claim["acquired"]:
+                return record_exclusivity_preflight(_run_record, dict(
+                    ok=False, status=claim["status"], others=[], reason=claim["reason"]))
             _launch_t = time.time()
             conn.open(launch=not args.attach)
             if not args.attach:
@@ -3183,6 +3437,7 @@ class FSDriveSession:
                         conn.load_scenario()
                 except Exception:
                     conn.load_scenario()
+            _record_controller(_run_record, conn, args)
             _scenario_ready = self._setup_scenario_and_env(
                 conn, args, _run_record)
             try:
@@ -3228,7 +3483,8 @@ class FSDriveSession:
             # killed, the game keeps applying the last controls - the Lua
             # watchdog stops the car once the heartbeat goes stale.
             try:
-                if wd_arm(conn):
+                _run_record["watchdog_armed"] = wd_arm(conn) is True
+                if _run_record["watchdog_armed"]:
                     print("[fsd-drive] input watchdog armed")
                 else:
                     print("[fsd-drive] WATCHDOG FAILED TO ARM; aborting")
@@ -3379,11 +3635,14 @@ class FSDriveSession:
                         except Exception as _wb:
                             _warm["bc"] = {"error": f"{type(_wb).__name__}: {_wb}"}
             _run_record["warmup"] = _warm
+            _record_model(_run_record)
             if not _percep_ok:
                 print("[fsd-drive] painted line not perceived; keeping the "
                       "ground-safe route snap")
-            _commands.send(throttle=0.0, brake=0.0, steering=0.0,
-                           parkingbrake=0.0, gear=fwd_gear)
+            _hold = float(_strict_sensor_mode(args))
+            _commands.send(throttle=0.0, brake=_hold, steering=0.0,
+                           parkingbrake=_hold, gear=fwd_gear)
+            _run_record["startup_command"] = _commands.receipt({}, 0.0)
             conn.step(3)
             print(f"[fsd-drive] gearbox realistic, forward gear input = {fwd_gear}")
             rguard = ReverseGuard(threshold_mps=REVERSE_THRESHOLD_MPS,
@@ -3446,6 +3705,7 @@ class FSDriveSession:
             sig_rule_state = None   # game signal state on the current link
             sig_rule_t = 0.0        # last road-link signal poll time
             rev_thr = REV_THR_BASE  # reverse-escape throttle ramp state
+            _run_record["startup_cmd_seq"] = _commands.seq
             t_end = time.time() + args.seconds
             _drive_monotonic_t = time.monotonic()
             _run_record.update(drive_started=True, drive_started_wall_t=time.time(), exit_code=0,
@@ -3539,7 +3799,7 @@ class FSDriveSession:
                     _run_record.update(exit_code=4, termination="drive_wall_timeout")
                     break
                 try:
-                    if not wd_heartbeat(conn):
+                    if not self._heartbeat(conn, "drive", frames):
                         watchdog_lost = True
                         print("[fsd-drive] WATCHDOG HEARTBEAT LOST; "
                               "braking and aborting", flush=True)
@@ -3604,12 +3864,11 @@ class FSDriveSession:
                 # (before the next, possibly long, tick) so no more distance
                 # is added uncontrolled; the tick below re-plans and resumes.
                 if _wall_dt > STALE_CTRL_S and v > 1.0:
-                    try:
-                        _commands.send(throttle=0.0, brake=0.5,
-                                       steering=prev_steer, gear=fwd_gear)
-                        _protective_receipts.append(_commands.receipt({}, 0.0))
-                    except Exception:
-                        pass
+                    # A failed protective write aborts this plan and goes
+                    # directly to the independent teardown brake.
+                    _commands.send(throttle=0.0, brake=0.5,
+                                   steering=prev_steer, gear=fwd_gear, parkingbrake=0.0)
+                    _protective_receipts.append(_commands.receipt({}, 0.0))
                 rev_brk, reversing = rguard.decide(signed, dt=dt)
                 # Yaw rate for the steering damper: a low-speed car at full
                 # lock keeps rotating for seconds after the wheel is centred
@@ -4857,7 +5116,7 @@ class FSDriveSession:
                 if _wall_dt > STALE_CTRL_S:
                     target = min(target, _SpeedCap(STALE_CTRL_SPEED_MPS, "stale_tick"))
                 _yaw_steer, _yaw_work = abs(_sent_steer), time.time() - _f0; _yaw_cap = open_loop_yaw_cap_mps(_yaw_steer, _yaw_work, period_s=1.0 / REALTIME_CTRL_HZ); target = min(target, _SpeedCap(_yaw_cap, "open_loop_yaw"))
-                # Safety clearance along the CHOSEN path (FSD vector-space
+                # Safety clearance along the EXECUTED path (FSD vector-space
                 # safety layer): the grid obstacle layer the planner itself
                 # scored against is the authority, so a wall beside the nose
                 # that the chosen arc turns away from does not park the car
@@ -4889,8 +5148,19 @@ class FSDriveSession:
                 clear_valid = False
                 clear_age = None
                 if chosen.path is not None and len(chosen.path) >= 2:
-                    fwd_clear = path_grid_clearance_m(chosen.path, grid)
-                    clear_src = "path_grid"
+                    fwd_clear, _surface_stop = _execution_clearance(
+                        out, steer_path, grid, pos, _strict_lane, v)
+                    if _surface_stop:
+                        force_stop = True
+                        target = _SpeedCap(0.0, "path_surface")
+                    elif _strict_lane and out.meta["execution_surface"]["swept_obstacle"]:
+                        force_stop = True
+                        target = _SpeedCap(0.0, "swept_obstacle")
+                    elif _strict_lane:
+                        target = min(target, _SpeedCap(
+                            out.meta["execution_surface"]["speed_cap_mps"], "path_surface"))
+                    clear_src = ("raw_bumper" if out.meta["execution_surface"].get(
+                        "near_bumper_m") == fwd_clear else "path_grid")
                     # The grid is fused from the LiDAR sweep and the BEV
                     # layer, so the reading is only as fresh as the older
                     # of the two - and a missing grid is unknown, not
@@ -4918,7 +5188,7 @@ class FSDriveSession:
                 if np.isfinite(fwd_clear_guarded):
                     need = emergency_stop_clearance_m(v)
                     clearance_stop, cap = emergency_speed_limit_mps(fwd_clear_guarded, need)
-                    force_stop = bool(force_stop or clearance_stop)
+                    force_stop = bool(force_stop or clearance_stop or cap <= 0.)
                     target = min(target, _SpeedCap(cap if not force_stop else 0.0, "clearance"))
                 _tgt_who, target = getattr(target, "who", "?"), float(target)  # unwrap: type() stays float
                 # D8: shrink target to what the path can still stop on (pure min; abstains on unknown). D7 unchanged.
@@ -5266,6 +5536,8 @@ class FSDriveSession:
                     thr = 0.0
                 final_stop = bool(
                     force_stop or off_recover
+                    or (rem_end is not None and rem_end < END_STOP_M
+                        and v < .5 and pb == 1. and thr == 0.)
                     or (not args.no_signal and _sig_final == "red")
                     or (not rm.active and (chosen.path is None
                                            or len(chosen.path) < 2)))
@@ -5285,28 +5557,20 @@ class FSDriveSession:
                 if _wall_hit():
                     _run_record.update(exit_code=4, termination="drive_wall_timeout")
                     break
-                # 最终发送前的时效重判（2026-10-11 复核 P0）：发布期年龄不含
-                # 规划/安全/神经头/仲裁的下游耗时，过期控制不得沿用——按既有
-                # 硬停契约收尾并记录原因。阈值沿用 STALE_PIPELINE_S（健康观测
-                # 之上、看门狗之下），不改既有 0.8 s 模态门的标定。
-                _send_age_s = _snapshot_age_at_send(out, _out_mono)
-                if _send_age_s > STALE_PIPELINE_S:
-                    out.meta["stale_at_send_s"] = round(float(_send_age_s), 3)
-                    if not final_stop:
-                        out.meta["send_stale_stop_reason"] = "stale_snapshot"
-                    final_stop = True
-                    thr, brk, steer, pb = _final_stop_controls(
-                        thr, brk, steer, pb, stop=True, speed=v)
+                _evidence = _CommandEvidence(out, _frame_monotonic_t, _out_mono,
+                                             bool(args.strict), v, plan_id=frames)
                 _sent = _commands.send(
-                    throttle=thr, brake=brk, steering=steer,
+                    evidence=_evidence, throttle=thr, brake=brk, steering=steer,
                     gear=gear_use, parkingbrake=pb)
+                if _commands.guard.get("reason"):
+                    out.meta["send_stale_stop_reason"] = _commands.guard["reason"]
+                    out.meta["stale_at_send_s"] = _commands.guard["pipeline_age_s"]
                 # 完整计时（复核方案阶段一第 3 项）：感知返回→发送完成的后链
                 # 时长；tick_wall_ms 的终点在 stack.tick 后，不含这段。
-                # 发布年龄 + 本时长的和即 stale_at_send_s 的下界，不重复计。
                 out.meta["send_chain_ms"] = round(
                     (time.monotonic() - _out_mono) * 1000.0, 1)
                 thr, brk, steer, pb, _sent_steer = _sent["throttle"], _sent["brake"], _sent["steering"], _sent["parkingbrake"], float(_sent["steering"])
-                final_stop = bool(final_stop or _commands.braked)
+                final_stop = bool(final_stop or _commands.stopped)
                 if final_stop:
                     target_sm = 0.0
                 prev_thr, prev_brk = thr, brk
@@ -5379,73 +5643,18 @@ class FSDriveSession:
                         lat_right = round(float(_lr), 3) if _cr else None
                     except (TypeError, ValueError, IndexError):
                         pass
-                # BODY-aware lateral position: a yawed car crosses the line
-                # with its body while the centre point still reads in-lane
-                # (town run 2026-09-06: crossC=0 while the user photographed
-                # the left wheels ON the line).  Boundary heading ~= route
-                # bearing; footprint halves are the etk800's.
-                # FULL-BODY projection: the four corners of the ego footprint
-                # (half 2.2 x 0.9 m) in world space, each tested against the
-                # detected lane boundaries - ANY corner beyond a boundary is
-                # a body crossing (the centre point + lateral-extent
-                # approximation missed yawed-body crossings).
-                body_cross_l = body_cross_r = 0
-                try:
-                    _cy, _sy = math.cos(heading), math.sin(heading)
-                    _fwd = np.array([_cy, _sy])
-                    _corners = footprint_corners(pos[:2], float(heading))
-                    if out.lane_left is not None:
-                        for _c in _corners:
-                            _lc, _cov = _boundary_lateral(
-                                float(_c[0]), float(_c[1]), out.lane_left,
-                                _fwd)
-                            if _cov and _lc > 0.05:
-                                body_cross_l += 1
-                    if out.lane_right is not None:
-                        for _c in _corners:
-                            _rc, _cov = _boundary_lateral(
-                                float(_c[0]), float(_c[1]), out.lane_right,
-                                _fwd)
-                            if _cov and _rc < -0.05:
-                                body_cross_r += 1
-                except (TypeError, ValueError, IndexError):  # 吞编程错误=少报压线
-                    pass
-                # Body overshoot past each DETECTED boundary: the worst of
-                # the four corners, measured straight against the boundary
-                # polyline - the same perception-only footprint the gates
-                # above use.  (The old version projected a route bearing
-                # from the map onto the centre offset; no map in the
-                # lateral metric any more.)
-                body_lat_left = body_lat_right = None
-                try:
-                    _corners3 = footprint_corners(pos[:2], float(heading))
-                    if out.lane_left is not None:
-                        _l_lat = []
-                        for _c in _corners3:
-                            _lc, _cov = _boundary_lateral(
-                                float(_c[0]), float(_c[1]), out.lane_left, None)
-                            if _cov:
-                                _l_lat.append(float(_lc))
-                        if _l_lat:
-                            body_lat_left = round(max(_l_lat), 3)
-                    if out.lane_right is not None:
-                        _r_lat = []
-                        for _c in _corners3:
-                            _rc, _cov = _boundary_lateral(
-                                float(_c[0]), float(_c[1]), out.lane_right, None)
-                            if _cov:
-                                _r_lat.append(float(_rc))
-                        if _r_lat:
-                            body_lat_right = round(min(_r_lat), 3)
-                except (TypeError, ValueError, IndexError):
-                    pass
-                # Honest off-pavement metrics (MAP used as a METRIC only,
-                # never as a lateral reference): route_dist = distance
-                # from the road centreline; edge_over = metres beyond the
-                # road's own edge polylines (0.0 while between them).
-                _route_dist, _edge_over, _body_edge_over =\
-                    _map_edge_metrics(
-                        nav_route, road_left, road_right, pos, heading)
+                # A partial view can establish a crossing, never all-clear.
+                _coverage = _observed_body_edges(out, pos[:2], float(heading))
+                body_cross_l = _coverage["left"]["cross"]
+                body_cross_r = _coverage["right"]["cross"]
+                body_lat_left = _coverage["left"]["lat"]
+                body_lat_right = _coverage["right"]["lat"]
+                # Independent statistics only. Never feed map edges into
+                # lateral positioning, path acceptance or steering.
+                _truth = _map_measurements(nav_route, road_left, road_right, pos, heading)
+                _route_dist = _truth["route_dist"]
+                _edge_over = _truth["edge_over"]
+                _body_edge_over = _truth["body_edge_over"]
                 # snapshot for offline stability evaluation (safe / degraded
                 # ratio over a long route); written once at the end.
                 _vis_flag = bool(
@@ -5553,7 +5762,7 @@ class FSDriveSession:
                 (prev_thr, prev_brk, substeps, prev_steer,
                  _steer_final_clamped, _sub_receipts,
                  _sub_skip, _sent_steer) = self._apply_control_substeps(
-                    _authority_cap=_authority_cap, _commands=_commands,
+                    _authority_cap=_authority_cap, _commands=_commands, _evidence=_evidence,
                     _f0=_f0, _run_record=_run_record, _sig_final=_sig_final, _sent_steer=_sent_steer,
                     _substep=_substep, _wall_hit=_wall_hit, chosen=chosen,
                     climb=climb, conn=conn, final_stop=final_stop,
@@ -5613,14 +5822,17 @@ class FSDriveSession:
                 hold_offers=hold_offers, rec=rec, t0=t0,
                 run_record=_run_record)
         finally:
-            self._finalize_session(
-                conn=conn, stack=locals().get("stack"), hist=hist,
-                _vis_index=_vis_index, args=args, _run_record=_run_record,
-                _pids_before=_pids_before, _launch_t=_launch_t,
-                _drive_monotonic_t=_drive_monotonic_t, _wall_t0=_wall_t0,
-                fwd_gear=locals().get("fwd_gear"),
-                watchdog_lost=locals().get("watchdog_lost", False),
-                exc=sys.exc_info(), source_snapshot=source_snapshot)
+            try:
+                self._finalize_session(
+                    conn=conn, stack=locals().get("stack"), hist=hist,
+                    _vis_index=_vis_index, args=args, _run_record=_run_record,
+                    _pids_before=_pids_before, _launch_t=_launch_t,
+                    _drive_monotonic_t=_drive_monotonic_t, _wall_t0=_wall_t0,
+                    fwd_gear=locals().get("fwd_gear"),
+                    watchdog_lost=locals().get("watchdog_lost", False),
+                    exc=sys.exc_info(), source_snapshot=source_snapshot)
+            finally:
+                lease.close()
         return int(_run_record["exit_code"])
     # ------------------------------------------------------------------
     def _end_zone_steer_path(self, *, rem_end, pos, heading, out,
@@ -5910,12 +6122,24 @@ class FSDriveSession:
         v = ns["v"]
         verd = ns["verd"]
         yaw_rate = ns["yaw_rate"]
+        session = ns["_run_record"]
+        semantic = (getattr(out, "head_outputs", None) or {}).get("semantic")
+        semantic_meta = getattr(semantic, "meta", None) or {}
         return {
+            "run_id": session["run_id"], "frame_index": ns["frames"],
+            "control_owner": session["control_owner"],
+            "config_hash": session["config_hash"],
+            "frame_started_mono": ns["_frame_monotonic_t"],
+            "tick_returned_mono": ns["_out_mono"],
+            "command": _commands.receipt(out.meta.get("head_sched"), target_sm),
+            "vehicle_heartbeat": self._vehicle_beats[-1],
+            "road_mask_valid": semantic_meta.get("road_mask_valid"),
+            "reverse_enabled": bool(rman.enabled),
             "t": round(time.time() - t0, 3),
-            "pos": [round(float(p), 3) for p in pos[:3]],
+            "pos": [float(p) for p in pos[:3]],
             "heading": round(float(heading), 4),
-            "speed": round(float(v), 3),
-            "signed": round(float(signed), 3),
+            "speed": float(v),
+            "signed": float(signed),
             "level": str(verd.level),
             "reason": verd.reason or "-",
             "no_path_mechanism": _no_path_mech,
@@ -6031,8 +6255,11 @@ class FSDriveSession:
             "cls_tree_d": _cls_near.get("tree"),
             "body_lat_left": body_lat_left,
             "body_lat_right": body_lat_right,
-            "body_cross_l": int(body_cross_l > 0),
-            "body_cross_r": int(body_cross_r > 0),
+            "body_cross_l": body_cross_l,
+            "body_cross_r": body_cross_r,
+            "boundary_coverage": ns["_coverage"],
+            "map_corner_count": ns["_truth"]["corners"],
+            "map_known_over_m": ns["_truth"]["known_over_m"],
             "painted_body_cross": int(painted_body_cross),
             "plc_rejected": int(plc_rejected),
             "end_rejected": int(end_rejected),
@@ -6087,6 +6314,7 @@ class FSDriveSession:
             "watchdog_gap_s": _wd["gap_s"],
             "watchdog": _wd["action"],
             "watchdog_braked": bool(_commands.braked),
+            "send_guard": _commands.guard,
             "budget_s": round(float(_budget), 3),
             "budget_skips": list(
                 out.meta.get("tick_budget_skips") or []),
@@ -6142,11 +6370,14 @@ class FSDriveSession:
                 None if not np.isfinite(fwd_clear_guarded)
                 else round(float(fwd_clear_guarded), 3)),
             "clear_src": str(clear_src),
+            "clear_origin": ("front_bumper" if clear_src in ("path_grid", "raw_bumper")
+                             else "ego_centre"),
+            "execution_surface": out.meta.get("execution_surface"),
             "clear_guard": clear_read.digest(),
             "emergency": int(bool(force_stop)),
             # collision evidence: None means the Damage
             # sensor was not attached this run
-            "damage_total": (round(float(_damage_total), 4)
+            "damage_total": (float(_damage_total)
                              if _damage_total is not None
                              else None),
             "stuck": int(bool(stuck)),
@@ -6233,7 +6464,7 @@ class FSDriveSession:
             # Near-field drivable evidence (P1-1): which input mode
             # ran, what it cost, and the 0-4 m coverage the planner
             # actually saw (None = nothing observed = UNKNOWN).
-            "nearfield_mode": out.meta.get("nearfield_mode"),
+            "nearfield_mode": out.meta.get("nearfield_mode", "off"),
             "nearfield_ms": out.meta.get("nearfield_ms"),
             "nearfield_road_px": out.meta.get("nearfield_road_px"),
             "nearfield_skipped": out.meta.get("nearfield_skipped"),
@@ -6277,6 +6508,13 @@ class FSDriveSession:
             "head_sched": out.meta.get("head_sched"),
             "range_sched": out.meta.get("range_sched"),
             "range_timing": out.meta.get("range_timing"),
+            "range_rejected": out.meta.get("range_rejected"),
+            "range_quality": out.meta.get("range_quality"),
+            "range_fault": out.meta.get("range_fault"),
+            "range_seq": out.meta.get("range_seq"),
+            "range_source_mono": out.meta.get("range_source_mono"),
+            "tick_started_mono": out.meta.get("tick_started_mono"),
+            "acquire_returned_mono": out.meta.get("acquire_returned_mono"),
             "range_age_basis": out.meta.get("range_age_basis"),
             # Line-evidence provenance (plan phase E3): the fused
             # line mask keeps historical support, and these say
@@ -6381,7 +6619,7 @@ class FSDriveSession:
             "edge_over": _edge_over,
             "body_edge_over": _body_edge_over,
             "off_recover": int(off_recover),
-            "rem_end": (round(float(rem_end), 2)
+            "rem_end": (float(rem_end)
                         if rem_end is not None else None),
             "mon_target": round(float(verd.target_speed), 2),
             # --- consumption side of the traceability contract
@@ -6488,7 +6726,8 @@ class FSDriveSession:
 
 
 
-    def _apply_control_substeps(self, *,_authority_cap, _commands, _f0, _run_record, _sig_final, _substep,
+    def _apply_control_substeps(self, *, _authority_cap, _commands, _evidence, _f0,
+                             _run_record, _sig_final, _substep,
                              _wall_hit, chosen, climb, conn, final_stop, fwd_gear, _sent_steer,
                              gear_use, off_recover, out, pb, pp, rem_end,
                              reversing, rm, route_local, scene, speed_ctrl,
@@ -6512,10 +6751,8 @@ class FSDriveSession:
             and not rm.active and not reversing and not off_recover
             and not (rem_end is not None and rem_end < END_STOP_M)
             and _sig_final != "red")
-        # Cache the plan this sub-step run may drive: the tick
-        # timestamp (age zero) and the tracked obstacles the risk
-        # re-check uses.  Sub-steps never update either.
-        _plan_t = time.time()
+        # Reuse the original plan receipt and source clocks. Starting a
+        # substep is never a new observation.
         _sub_tracks = list(getattr(out, "tracks", None) or [])
         _sub_receipts = []
         _sub_skip = ("disabled" if SUBSTEP_HZ <= 0.0
@@ -6525,61 +6762,63 @@ class FSDriveSession:
             _sub_until = min(_f0 + 1.0 / REALTIME_CTRL_HZ, t_end)
             _sub_last = time.time()
             while time.time() < _sub_until:
-                if _wall_hit():
-                    _run_record.update(exit_code=4,
-                                       termination="drive_wall_timeout")
-                    _commands.send(throttle=0.0, brake=1.0, steering=0.0,
-                                   gear=fwd_gear, parkingbrake=1.0)
-                    break
                 _sub_t0 = time.time()
-                try:
-                    _ss = conn.get_state()
-                except Exception:
-                    _sub_skip = "state_unavailable"
-                    break
-                _sp = np.asarray(_ss.pos, dtype=float)
-                _sh = float(_ss.heading)
-                _sv = float(_ss.speed)
                 _sdt = min(0.5, max(0.02, _sub_t0 - _sub_last))
                 _sub_last = _sub_t0
-                _now = time.time()
-                _age = _now - _plan_t
-                _cross_now = False
-                if scene is not None:
+                _stop_reason = None
+                _fault = None
+                if _wall_hit():
+                    _run_record.update(exit_code=4, termination="drive_wall_timeout")
+                    _stop_reason = "drive_wall_timeout"
+                else:
                     try:
-                        _cross_now = body_pose_crosses_lane(
-                            scene, _sp, _sh,
-                            half_len=HALF_LENGTH_M + 0.25,
+                        _stage = "state_unavailable"
+                        _ss = conn.get_state()
+                        _sp = np.asarray(_ss.pos, dtype=float)
+                        _sh, _sv = float(_ss.heading), float(_ss.speed)
+                        if (_sp.size < 2 or not np.isfinite(_sp).all()
+                                or not math.isfinite(_sh) or not math.isfinite(_sv)):
+                            raise ValueError("invalid vehicle pose")
+                        _stage = "boundary_error"
+                        _cross_now = scene is not None and body_pose_crosses_lane(
+                            scene, _sp, _sh, half_len=HALF_LENGTH_M + 0.25,
                             half_width=HALF_WIDTH_M + 0.25)
-                    except Exception:
-                        _cross_now = True   # unknown -> hand back
-                _risk = None
-                try:
-                    _risk = assess_obstacles(
-                        _sub_tracks, _sp, _sh, _sv,
-                        path=np.asarray(steer_path, dtype=float)
-                        if steer_path is not None
-                        and len(steer_path) >= 2 else None)
-                except Exception:
-                    _risk = None
-                _dec = _substep.decide(
-                    plan_age_s=_age, target_speed=target_sm,
-                    pose_crosses=bool(_cross_now),
-                    risk_stop=bool(_risk is not None and _risk.stop),
-                    risk_cap=(float(_risk.target_speed_cap)
-                              if _risk is not None else None))
-                if not _dec.ok:
-                    _sub_skip = _dec.reason
-                    break
-                if _dec.stop:
-                    _commands.send(throttle=0.0, brake=1.0,
-                                   steering=prev_steer, gear=gear_use,
-                                   parkingbrake=1.0)
+                        _stage = "risk_error"
+                        _risk = assess_obstacles(
+                            _sub_tracks, _sp, _sh, _sv,
+                            path=np.asarray(steer_path, dtype=float)
+                            if steer_path is not None and len(steer_path) >= 2 else None)
+                        _cap = float(_risk.target_speed_cap)
+                        if math.isnan(_cap) or _cap < 0:
+                            raise ValueError("invalid obstacle cap")
+                        _stage = "sweep_error"
+                        _blocked = (_evidence.strict and scene is not None and (
+                            near_path_obstructed(scene.grid, steer_path, _sp, _sh)
+                            or math.isfinite(_bumper_clearance(out, _sp, _sh))))
+                        _dec = _substep.decide(
+                            plan_age_s=_elapsed(time.monotonic(), _evidence.received),
+                            target_speed=target_sm, pose_crosses=bool(_cross_now),
+                            risk_stop=bool(_risk.stop or _blocked), risk_cap=_cap)
+                        if not _dec.ok:
+                            _sub_skip = _dec.reason
+                            break
+                        if _dec.stop or _dec.target_speed <= 0:
+                            _stop_reason = "swept_obstacle" if _blocked else _dec.reason or "zero_target"
+                    except Exception as exc:
+                        _stop_reason = _stage
+                        _fault = f"{type(exc).__name__}: {exc}"
+                if _stop_reason:
+                    _commands.send(evidence=_evidence, stop_reason=_stop_reason,
+                                   throttle=0.0, brake=1.0, steering=0.0,
+                                   gear=gear_use, parkingbrake=pb)
                     prev_thr, prev_brk = 0.0, 1.0
+                    prev_steer = _sent_steer = 0.0
+                    steer_shaper.force_state(0.0)
                     substeps += 1
-                    _sub_receipts.append(_commands.receipt(
-                        out.meta.get("head_sched"), 0.0))
-                    _sub_skip = _dec.reason
+                    _sub_receipts.append(_commands.receipt(out.meta.get("head_sched"), 0.0))
+                    if _fault:
+                        _sub_receipts[-1]["error"] = _fault
+                    _sub_skip = _stop_reason
                     break
                 _s_steer = steer
                 if steer_path is not None and len(steer_path) >= 2:
@@ -6623,6 +6862,7 @@ class FSDriveSession:
                 _sthr, _sbrk = rate_limit_pedal(
                     _sthr, _sbrk, prev_thr, prev_brk, _sdt)
                 _sub_sent = _commands.send(
+                    evidence=_evidence, max_plan_age_s=_substep.stale_plan_s,
                     throttle=_sthr, brake=_sbrk,
                     steering=_s_steer, gear=gear_use, parkingbrake=pb)
                 _sent_steer = float(_sub_sent["steering"])
@@ -6632,8 +6872,10 @@ class FSDriveSession:
                 _sub_receipts.append(_commands.receipt(
                     out.meta.get("head_sched"), _dec.target_speed))
                 _sub_skip = ""
-                if _commands.braked:
-                    _sub_skip = "command_deadline"
+                if _commands.stopped:
+                    _sub_skip = _commands.guard.get("reason") or "command_deadline"
+                    prev_steer = _sent_steer
+                    steer_shaper.force_state(prev_steer)
                     break
                 _sl = (1.0 / SUBSTEP_HZ) - (time.time() - _sub_t0)
                 if _sl > 0.0:
@@ -6757,6 +6999,7 @@ class FSDriveSession:
                                error=str(exc[1]))
         elif watchdog_lost:
             _run_record.update(exit_code=2, termination="watchdog_lost")
+        _run_record["watchdog_lost"] = bool(watchdog_lost)
         if _drive_monotonic_t is not None:
             _run_record["drive_elapsed_s"] = max(
                 0.0, time.monotonic() - _drive_monotonic_t)
@@ -6769,19 +7012,9 @@ class FSDriveSession:
         _chan = self._report_channel_stats()
         if _chan:
             _run_record["forensic_channels"] = _chan
-        # input watchdog must always be lifted, even on a crash, so a
-        # later attach is not blocked by a stale Lua-frame timer
-        try:
-            wd_disarm(conn)
-        except Exception:
-            pass
-        # ensure the car stops
-        try:
-            conn.control(throttle=0.0, brake=1.0, steering=0.0,
-                         gear=fwd_gear)
-            conn.step(3)
-        except Exception:
-            pass
+        # A refused preflight never acquired control of the vehicle.
+        if "control_owner" in _run_record:
+            _park_after_drive(conn, fwd_gear, _run_record)
         # Remove the Tech camera/LiDAR sensors so a next attach process
         # does not pile up sensors in the running game (leftover sensors
         # made later camera polls fail intermittently).
@@ -6830,10 +7063,20 @@ class FSDriveSession:
         if hist and args.out:
             try:
                 Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-                Path(args.out).write_text(
-                    json.dumps(hist, ensure_ascii=False), encoding="utf-8")
+                raw = json.dumps(hist, ensure_ascii=False)
+                # Preserve missing values as null, never zero. In particular
+                # infinite sensor ages must not produce non-standard JSON.
+                if "Infinity" in raw or "NaN" in raw:
+                    raw = json.dumps(json.loads(raw, parse_constant=lambda _: None),
+                                     ensure_ascii=False, allow_nan=False)
+                data = raw.encode("utf-8")
+                Path(args.out).write_bytes(data)
+                _run_record["telemetry_sha256"] = hashlib.sha256(data).hexdigest()
                 print(f"[fsd-drive] telemetry -> {args.out} ({len(hist)} frames)")
             except Exception as _e:
+                _run_record["telemetry_error"] = str(_e)
+                if _run_record["exit_code"] == 0:
+                    _run_record.update(exit_code=2, termination="telemetry_write_failed")
                 print(f"[fsd-drive] telemetry write failed: {_e}")
         if args.out:
             try:
@@ -6844,12 +7087,18 @@ class FSDriveSession:
                     and _run_record["source_before"]["sha256"]
                     == _run_record["source_after"]["sha256"])
                 _audit_path = Path(str(args.out) + ".session.json")
+                if "control_owner" not in _run_record and _audit_path.exists():
+                    # A refused contender must not overwrite another run's sidecar.
+                    _audit_path = Path(str(args.out) + "." + _run_record["run_id"]
+                                       + ".refused.session.json")
                 _audit_path.parent.mkdir(parents=True, exist_ok=True)
-                _audit_tmp = _audit_path.with_suffix(".json.tmp")
+                _audit_tmp = _audit_path.with_suffix("." + _run_record["run_id"] + ".tmp")
                 _audit_tmp.write_text(json.dumps(
                     _run_record, ensure_ascii=False, indent=2), encoding="utf-8")
                 os.replace(_audit_tmp, _audit_path)
             except Exception as _audit_e:
+                if _run_record["exit_code"] == 0:
+                    _run_record.update(exit_code=2, termination="audit_write_failed")
                 print(f"[fsd-drive] session audit write failed: {_audit_e}",
                       flush=True)
 

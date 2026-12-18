@@ -1474,3 +1474,78 @@ def test_the_control_rate_is_recorded_on_every_frame():
     src = inspect.getsource(fsd_drive)
     assert '"ctrl_rate_hz": round(float(REALTIME_CTRL_HZ), 3)' in src, (
         "运行记录里没有写下实际生效的控制节奏")
+
+
+def test_measured_edges_use_real_asymmetric_sides_and_finite_segment_coverage():
+    route, left, right = _map_edges()
+    left[:, 1] = 4.
+    right[:, 1] = -2.
+    metrics = fsd_drive._map_edge_metrics
+    assert metrics(route, left, right, [20., -2.], 0.) == pytest.approx((2., 0., .9))
+    assert metrics(route, left, right, [20., -2.5], 0.) == pytest.approx((2.5, .5, 1.4))
+    # Last measured point is usable, its extension is unknown.
+    assert metrics(route, left, right, [60., -2.1], 0.)[1] == pytest.approx(.1)
+    assert metrics(route, left, right, [61., 0.], 0.)[1] is None
+    partial = fsd_drive._map_measurements(route, left, right, [59., -2.], 0.)
+    assert partial["corners"] == 2
+    assert partial["body_edge_over"] is None
+    assert partial["known_over_m"] == pytest.approx(.9)
+
+
+def test_sparse_segment_interpolation_and_branch_ambiguity():
+    route = np.array([[0., 0.], [20., 0.]])
+    left = np.array([[0., 3.], [20., 5.]])
+    right = np.array([[0., -3.], [20., -3.]])
+    dist, edge, body = fsd_drive._map_edge_metrics(route, left, right, [10., 4.2], 0.)
+    assert dist == pytest.approx(4.2)
+    assert edge == pytest.approx(.2)
+    assert body == pytest.approx(1.32)
+    route = np.array([[-4., -4.], [4., 4.], [-4., 4.], [4., -4.]])
+    assert fsd_drive._map_edge_metrics(
+        route, route + [0., 3.], route - [0., 3.], [0., 0.], 0.)[1] is None
+
+
+def test_unseen_corners_are_unknown_while_a_measured_violation_survives():
+    xs = np.linspace(0., 15., 16)
+    out = SimpleNamespace(lane_left=np.column_stack([xs, np.full(16, .5)]),
+                          lane_right=np.column_stack([xs, np.full(16, -2.)]))
+    body = fsd_drive._observed_body_edges(out, [0., 0.], 0.)
+    assert body["left"]["covered"] == body["right"]["covered"] == 2
+    assert body["left"]["cross"] == 1 and body["right"]["cross"] is None
+    body = fsd_drive._observed_body_edges(out, [6., 0.], 0.)
+    assert body["right"]["complete"] and body["right"]["cross"] == 0
+
+
+def test_cannot_disarm_or_claim_park_if_step_fails(monkeypatch):
+    calls = []
+
+    def lost(*args):
+        raise OSError("step failed")
+
+    conn = SimpleNamespace(control=lambda **kw: calls.append("stop"), step=lost)
+    record = {"exit_code": 0}
+    monkeypatch.setattr(fsd_drive, "wd_disarm", lambda c: calls.append("disarm"))
+    fsd_drive._park_after_drive(conn, 2, record)
+    assert calls == ["stop"]
+    assert record["exit_code"] != 0
+    assert record["final_brake"]["write_returned"]
+    assert not record["final_brake"]["stepped"]
+
+
+@pytest.mark.parametrize("age", [float("nan"), float("inf"), -1., False, "0", 1 << 2000])
+def test_an_invalid_source_age_cannot_hide_behind_a_fresh_semantic_head(age):
+    from types import SimpleNamespace
+
+    snap = SimpleNamespace(valid=True, head_age_s={"semantic": .2}, bev_age_s=age)
+    out = SimpleNamespace(snapshot=snap, meta={
+        "snapshot": {"freshness": {"semantic": .2, "bev": age}}})
+    assert math.isinf(fsd_drive._sensor_snapshot_age(out))
+    assert fsd_drive._perception_age_s(out, ("semantic", "bev")) is None
+
+
+@pytest.mark.parametrize("others", [None, [{"pid": 311}]])
+def test_startup_refuses_contradictory_exclusivity(others):
+    rec = {}
+    gate = dict(ok=True, status="ok", others=others)
+    assert fsd_drive.record_exclusivity_preflight(rec, gate) == 7
+    assert rec["exclusivity"] == gate

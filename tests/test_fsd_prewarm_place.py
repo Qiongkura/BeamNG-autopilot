@@ -60,12 +60,10 @@ def _out(frame=None, *, object_head=True):
 
 
 def _session(**args):
-    session = object.__new__(fd.FSDriveSession)
     values = dict(strict=False, lane_mode="map", allow_unplaced=False,
                   pairing_probe_out=None, pairing_probe_frames_dir=None)
     values.update(args)
-    session.args = SimpleNamespace(**values)
-    return session
+    return fd.FSDriveSession(SimpleNamespace(**values))
 
 
 def _route():
@@ -85,9 +83,14 @@ def test_centred_pose_releases_brake_and_reports_placed(monkeypatch):
     stack = FakeStack(out)
     monkeypatch.setattr(fd, "_sensor_lane_is_centered", lambda *a, **k: True)
 
-    tick, placed, code = _run(monkeypatch, _session(), conn, stack)
+    session = _session()
+    tick, placed, code = _run(monkeypatch, session, conn, stack)
 
     assert (tick, placed, code) == (out, True, 0)
+    # The map-mode fixture has no vehicle VM. Unconfirmed must stay
+    # distinct from a healthy heartbeat with no intervention.
+    assert [b["phase"] for b in session._vehicle_beats] == ["placement", "placed"]
+    assert all(not b["confirmed"] and b["was_engaged"] is None for b in session._vehicle_beats)
     assert conn.commands[-1]["brake"] == 0.0
     assert conn.commands[-1]["parkingbrake"] == 0.0
     assert conn.steps == [3]

@@ -179,3 +179,12 @@ def test_no_existing_gate_was_loosened():
     assert fd.PAINTED_BODY_LEFT_MLAT == pytest.approx(0.1)
     assert fd.PAINTED_BODY_MIN_POINTS == 4
     assert fd.PAINTED_BODY_SEARCH_M == pytest.approx(25.0)
+
+
+@pytest.mark.parametrize("offset", [-.55, 0., .55])
+@pytest.mark.parametrize("backwards", [True, False])
+def test_both_edges_and_centre_stripe_are_checked_in_either_point_order(offset, backwards):
+    mark = _straight(offset, -20., 20.)
+    if backwards:
+        mark = _mark(*mark.world[::-1])
+    assert fd._painted_body_cross([mark], ORIGIN, 0.)

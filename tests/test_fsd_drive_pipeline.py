@@ -123,9 +123,12 @@ class Stack:
         out.best_speed = 6.0
         out.meta = {
             "lane_src_sel": "sensor", "lane_src": "sensor",
+            "range_quality": "valid", "range_seq": self.index + 1,
+            "range_source_mono": source_t,
             "object_head": 1, "snapshot": snapshot.meta(),
             "head_sched": {"semantic": {
                 "source_seq": self.index, "result_seq": self.index + 1,
+                "source_started_mono": source_t,
                 "source_t": source_t, "publish_t": self.clock.value,
                 "state": "ran", "result_available": True}},
         }
@@ -152,7 +155,7 @@ def drive(monkeypatch, tmp_path, *, caps=(3.3,), delays=None,
           max_wall_s=None, expected_rc=0, expected_frames=None, probe_geometry=False,
           attach=True, replay_capture=False, provide_scene=True,
           downstream_stall_s=None, e2e_rt=None, pw_out=None,
-          meta_extra=None, reasons=None):
+          meta_extra=None, reasons=None, heartbeat=None):
     clock = Clock()
     delays = list(delays or [0.5] * len(caps))
     state = SimpleNamespace(pos=np.array([0.0, lateral, 0.0]), heading=heading,
@@ -206,7 +209,7 @@ def drive(monkeypatch, tmp_path, *, caps=(3.3,), delays=None,
     monkeypatch.setattr(fd, "SafetyMonitor", Monitor)
     monkeypatch.setattr(fd.gearbox, "forward_gear_input", lambda conn: 2)
     monkeypatch.setattr(fd, "wd_arm", lambda conn: True)
-    monkeypatch.setattr(fd, "wd_heartbeat", lambda conn: True)
+    monkeypatch.setattr(fd, "wd_heartbeat", heartbeat or (lambda conn: {"was_engaged": False}))
     monkeypatch.setattr(fd, "wd_disarm", lambda conn: True)
     monkeypatch.setattr(fd.FSDriveSession, "_build_route",
                         lambda self, conn, **kwargs: (route, route, None, None))
@@ -255,6 +258,21 @@ def drive(monkeypatch, tmp_path, *, caps=(3.3,), delays=None,
     conn.fixture_stack = stack
     conn.fixture_monitors = created_monitors
     return frames, conn
+
+
+def test_vehicle_intervention_survives_the_next_heartbeat(monkeypatch, tmp_path):
+    replies = iter([True, False])
+    frames, conn = drive(monkeypatch, tmp_path, caps=(3., 3.), speed=2.,
+                         delays=(3., .5), heartbeat=lambda conn: {"was_engaged": next(replies)})
+    side = json.loads((tmp_path / "drive.json.session.json").read_text(encoding="utf8"))
+    beats = side["vehicle_heartbeats"]
+    assert [r["vehicle_heartbeat"] for r in frames] == beats
+    assert [b["was_engaged"] for b in beats] == [True, False]
+    assert all(b["confirmed"] and b["phase"] == "drive" for b in beats)
+    assert [b["frame_index"] for b in beats] == [r["frame_index"] for r in frames]
+    assert all("parkingbrake" in cmd for _, cmd in conn.commands)
+    protective, = frames[1]["protective_commands"]
+    assert protective["brake"] == .5 and protective["parkingbrake"] == 0.
 
 
 def test_default_loop_sends_lower_cap_and_serializes_evidence(monkeypatch, tmp_path):
@@ -745,3 +763,358 @@ def test_perception_off_road_tolerates_bad_geometry_but_not_bugs(monkeypatch):
                             RuntimeError("bug")))
     with pytest.raises(RuntimeError):
         fd._perception_off_road_m(out, pos, 0.0)
+
+
+@pytest.mark.parametrize("watchdog", [True, False])
+@pytest.mark.parametrize("delay,stall", [(2., 0.), (.2, 2.), (.9, .7)])
+def test_send_counts_acquisition_and_downstream_without_an_optional_watchdog(
+        monkeypatch, tmp_path, watchdog, delay, stall):
+    monkeypatch.setattr(fd, "CTRL_WATCHDOG_ENABLED", watchdog)
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,), delays=(delay,),
+                         downstream_stall_s=stall)
+    frame = frames[0]
+    assert frame["send_guard"]["pipeline_age_s"] == pytest.approx(delay + stall)
+    assert frame["send_stale_stop_reason"] == "stale_snapshot"
+    assert frame["brake"] == 1. and frame["steer"] == 0.
+    assert not frame["substep_commands"]
+    assert all(not c["throttle"] for _, c in conn.commands)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ({"range_fault": "scan crashed"}, "range_unavailable"),
+    ({"range_quality": "single"}, "range_unavailable"),
+    ({"range_quality": "legacy"}, "range_unavailable"),
+    ({"range_quality": None}, "range_unavailable"),
+    ({"range_seq": 0}, "range_unavailable"),
+    ({"range_seq": True}, "range_unavailable"),
+    ({"range_source_mono": None}, "range_unavailable"),
+    ({"range_source_mono": float("nan")}, "stale_range"),
+    ({"range_source_mono": 98.1}, "stale_range"),
+    ({"range_source_mono": 200.}, "stale_range"),
+    ({"head_sched": {"semantic": {"source_started_mono": 98.}}}, "stale_snapshot"),
+    ({"head_sched": {}}, "perception_unavailable"),
+    ({"head_sched": {"semantic": {"source_started_mono": 100., "result_available": False}}},
+     "perception_unavailable"),
+])
+def test_source_veto_survives_a_monitor_allowing_cruise(monkeypatch, tmp_path, fault, reason):
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,), delays=(.2,), meta_extra=fault)
+    assert frames[0]["send_guard"]["reason"] == reason
+    assert frames[0]["brake"] == 1. and not frames[0]["substep_commands"]
+    assert all(not c["throttle"] for _, c in conn.commands)
+
+
+@pytest.mark.parametrize("watchdog", [True, False])
+@pytest.mark.parametrize("case", ["slow_risk", "failed_risk", "slow_pedals", "contact"])
+def test_substep_revalidates_after_risk_and_after_pedals(
+        monkeypatch, tmp_path, watchdog, case):
+    monkeypatch.setattr(fd, "CTRL_WATCHDOG_ENABLED", watchdog)
+    monkeypatch.setattr(fd, "REALTIME_CTRL_HZ", 2.)
+    monkeypatch.setattr(fd, "SUBSTEP_HZ", 15.)
+    real_update = fd.SpeedController.update
+    entered = []
+
+    def risk(*a, **kw):
+        entered.append(1)
+        if case == "failed_risk":
+            raise OSError("risk data lost")
+        if case == "slow_risk":
+            fd.time.sleep(1.65)
+        return SimpleNamespace(stop=case == "contact", target_speed_cap=6.)
+
+    def slow_update(controller, *a, **kw):
+        if entered and case == "slow_pedals":
+            fd.time.sleep(1.25)  # Above plan limit, still within tick limit.
+        return real_update(controller, *a, **kw)
+
+    monkeypatch.setattr(fd, "assess_obstacles", risk)
+    monkeypatch.setattr(fd.SpeedController, "update", slow_update)
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,), delays=(.2,))
+    assert frames[0]["throttle"] > 0
+    assert len(entered) == 1
+    cmd, = frames[0]["substep_commands"]
+    assert cmd["throttle"] == cmd["steering"] == cmd["target_speed"] == 0.
+    assert cmd["brake"] == 1.
+    assert cmd["send_guard"]["reason"]
+    if case == "failed_risk":
+        assert cmd["send_guard"]["reason"] == "risk_error"
+        assert "risk data lost" in cmd["error"]
+    if case == "slow_pedals":
+        assert cmd["send_guard"]["reason"] == "stale_plan"
+    assert conn.commands[-2][1]["brake"] == 1.
+
+
+def test_fresh_main_and_substeps_can_drive_with_valid_cached_range(monkeypatch, tmp_path):
+    monkeypatch.setattr(fd, "REALTIME_CTRL_HZ", 2.)
+    monkeypatch.setattr(fd, "SUBSTEP_HZ", 15.)
+    frames, _ = drive(monkeypatch, tmp_path, caps=(6.,), delays=(.2,),
+                      meta_extra={"range_source_mono": 99., "range_seq": 8})
+    frame = frames[0]
+    assert frame["throttle"] > 0 and frame["substep_commands"]
+    for cmd in frame["substep_commands"]:
+        assert cmd["throttle"] > 0 and cmd["brake"] == 0
+        assert cmd["send_guard"]["range_seq"] == 8
+        assert 1.1 < cmd["send_guard"]["range_age_s"] < 1.6
+
+
+def test_unconfirmed_final_brake_is_recorded_and_does_not_disarm(monkeypatch, tmp_path):
+    ordinary = Connection.control
+
+    def fail_final(self, **kw):
+        if self.commands and any(c["throttle"] > 0 for _, c in self.commands):
+            raise OSError("lost at teardown")
+        ordinary(self, **kw)
+
+    monkeypatch.setattr(Connection, "control", fail_final)
+    frames, _ = drive(monkeypatch, tmp_path, caps=(6.,), expected_rc=2)
+    audit = json.loads((tmp_path / "drive.json.session.json").read_text(encoding="utf-8"))
+    assert frames[0]["throttle"] > 0
+    assert audit["termination"] == "final_brake_unconfirmed"
+    assert audit["final_brake"]["write_returned"] is False
+    assert not audit["final_brake"]["disarm_requested"]
+    assert "lost at teardown" in audit["final_brake"]["error"]
+
+
+@pytest.mark.parametrize("lateral,stop", [(.65, True), (-.65, True), (3.25, False)])
+def test_final_pedals_use_the_full_width_at_a_single_post(monkeypatch, tmp_path, lateral, stop):
+    original = Stack.tick
+
+    def with_post(self, **kwargs):
+        out = original(self, **kwargs)
+        g = out.scene.grid
+        g.obstacle[g.world_to_cell(3., lateral)] = 1
+        return out
+
+    monkeypatch.setattr(Stack, "tick", with_post)
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,), speed=6.)
+    frame = frames[0]
+    assert frame["final_stop"] == stop
+    assert frame["clear_origin"] == "front_bumper"
+    if stop:
+        assert frame["brake"] == 1. and not frame["throttle"]
+        assert frame["fwd_clear_guarded"] < .5
+        assert all(not c["throttle"] for _, c in conn.commands)
+    else:
+        assert frame["brake"] < 1.
+
+
+def test_final_path_has_to_prove_pavement_after_monitor_allows_cruise(monkeypatch, tmp_path):
+    original = Stack.tick
+
+    def blind(self, **kwargs):
+        out = original(self, **kwargs)
+        out.scene.grid.observed[:] = 0
+        return out
+
+    monkeypatch.setattr(Stack, "tick", blind)
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,))
+    assert frames[0]["execution_surface"]["state"] == "unknown"
+    assert frames[0]["brake"] == 1.
+    assert all(not c["throttle"] for _, c in conn.commands)
+
+
+def test_postprocessed_steering_path_can_revoke_a_clear_nominal_path(monkeypatch, tmp_path):
+    original = fd.FSDriveSession._end_zone_steer_path
+    tick = Stack.tick
+
+    def lane_change(self, **kw):
+        path, *rest = original(self, **kw)
+        return (np.asarray(path) + np.array([0., 1.5]), *rest)
+
+    def with_post(self, **kwargs):
+        out = tick(self, **kwargs)
+        g = out.scene.grid
+        g.obstacle[g.world_to_cell(3., 1.8)] = 1
+        return out
+
+    monkeypatch.setattr(Stack, "tick", with_post)
+    monkeypatch.setattr(fd.FSDriveSession, "_end_zone_steer_path", lane_change)
+    frames, _ = drive(monkeypatch, tmp_path, caps=(6.,), speed=6.)
+    assert frames[0]["final_stop"] and frames[0]["brake"] == 1.
+
+
+def test_session_binds_receipts_to_the_actual_telemetry_bytes(monkeypatch, tmp_path):
+    import hashlib
+
+    frames, _ = drive(monkeypatch, tmp_path, caps=(6., 6.))
+    audit = json.loads((tmp_path / "drive.json.session.json").read_text(encoding="utf-8"))
+    assert audit["evidence_version"] == 2
+    assert audit["watchdog_armed"] and not audit["watchdog_lost"]
+    assert audit["final_brake"]["disarm_confirmed"]
+    assert audit["startup_command"]["brake"] == audit["startup_command"]["parkingbrake"] == 1.
+    assert audit["startup_command"]["throttle"] == 0.
+    assert audit["telemetry_sha256"] == hashlib.sha256((tmp_path / "drive.json").read_bytes()).hexdigest()
+    for i, row in enumerate(frames):
+        assert row["frame_index"] == i and row["run_id"] == audit["run_id"]
+        assert row["control_owner"] == audit["control_owner"]
+        assert row["control_owner"]["vehicle"] == "ego"
+        assert row["config_hash"] == audit["config_hash"]
+        assert row["body_cross_l"] is None and row["body_cross_r"] is None
+        assert row["boundary_coverage"]["left"]["covered"] == 0
+        assert row["command"]["cmd_seq"] == row["cmd_seq"]
+        assert round(row["command"]["throttle"], 4) == row["throttle"]
+    assert audit["final_brake"]["write_returned"] and audit["final_brake"]["stepped"]
+
+
+def test_second_session_cannot_attach_brake_or_overwrite_the_first(monkeypatch, tmp_path):
+    from beamng_autopilot.run_manifest import ControlLease
+
+    lease = ControlLease(fd.config.runtime_port("tech"))
+    conn = Connection(Clock(), None)
+    monkeypatch.setattr(fd, "BeamNGConnector", lambda *a, **kw: conn)
+    monkeypatch.setattr(fd, "exclusivity_preflight",
+                        lambda: dict(ok=True, status="ok", others=[]))
+    output = tmp_path / "drive.json"
+    prior = tmp_path / "drive.json.session.json"
+    prior.write_text("original sidecar", encoding="utf-8")
+    args = SimpleNamespace(runtime="tech", attach=True, map=None, speed=6.,
+                           lane_mode="sensor", strict=True, out=str(output))
+    try:
+        assert lease.acquire()["acquired"]
+        assert fd.FSDriveSession(args).run() == 7
+        assert conn.startup_calls == [] and conn.commands == []
+        assert prior.read_text(encoding="utf-8") == "original sidecar"
+        refusal, = tmp_path.glob("*.refused.session.json")
+        audit = json.loads(refusal.read_text(encoding="utf-8"))
+        assert audit["termination"] == "exclusivity_conflict"
+        assert not audit["control_lease"]["acquired"]
+        assert "control_owner" not in audit and "final_brake" not in audit
+    finally:
+        lease.close()
+
+
+def test_goal_hold_is_a_full_stop_with_a_matching_receipt(monkeypatch, tmp_path):
+    frames, _ = drive(monkeypatch, tmp_path, caps=(6.,), route_end=4., heading=0.)
+    f = frames[0]
+    assert f["rem_end"] < fd.END_STOP_M and f["final_stop"]
+    assert f["brake"] == f["command"]["parkingbrake"] == 1.
+    assert f["throttle"] == f["steer"] == 0. and not f["substep_commands"]
+    assert f["command"]["send_guard"]["plan_id"] == f["frame_index"]
+    assert f["command"]["send_guard"]["range_source_mono"] == f["range_source_mono"]
+
+
+@pytest.mark.parametrize("speed,seen_until,stop", [(0., 3.5, True), (6., 5., True),
+                                                     (0., 5., False), (6., 12., False)])
+def test_verified_strip_must_cover_braking_reserve(monkeypatch, tmp_path, speed, seen_until, stop):
+    original = Stack.tick
+
+    def truncated(self, **kwargs):
+        out = original(self, **kwargs)
+        g = out.scene.grid
+        x = g.max_x - (np.arange(g.observed.shape[0]) + .5) * g.res
+        g.observed[x > seen_until] = 0
+        return out
+
+    monkeypatch.setattr(Stack, "tick", truncated)
+    frames, conn = drive(monkeypatch, tmp_path, speed=speed, caps=(6.,))
+    row = frames[0]
+    surface = row["execution_surface"]
+    assert surface["state"] == "on_road"
+    assert surface["supported_until_m"] <= seen_until
+    assert row["final_stop"] is stop
+    assert row["final_target_speed"] <= surface["speed_cap_mps"] + .0001
+    if stop:
+        assert row["brake"] == 1. and not row["substep_commands"]
+        assert all(not c["throttle"] for _, c in conn.commands)
+    elif not speed:
+        assert row["throttle"] > 0.
+
+
+def test_a_close_post_cannot_authorize_creep_from_rest(monkeypatch, tmp_path):
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,), obstacle=4.)
+    assert frames[0]["execution_surface"]["swept_obstacle"]
+    assert frames[0]["final_stop"] and frames[0]["brake"] == 1.
+    assert all(cmd["throttle"] == 0. for _, cmd in conn.commands)
+
+
+def test_a_new_substep_pose_can_revoke_an_earlier_clearance(monkeypatch, tmp_path):
+    monkeypatch.setattr(fd, "REALTIME_CTRL_HZ", 2.)
+    monkeypatch.setattr(fd, "SUBSTEP_HZ", 15.)
+    real_get = Connection.get_state
+    original = Stack.tick
+    after_tick = []
+
+    def ready(self, **kwargs):
+        out = original(self, **kwargs)
+        after_tick.append(1)
+        return out
+
+    def moved(conn):
+        st = real_get(conn)
+        if after_tick:
+            return SimpleNamespace(pos=np.array([2., 0., 0.]), heading=0., speed=2.)
+        return st
+
+    monkeypatch.setattr(Stack, "tick", ready)
+    monkeypatch.setattr(Connection, "get_state", moved)
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,), delays=(.2,), obstacle=9.)
+    assert frames[0]["throttle"] > 0.
+    cmd, = frames[0]["substep_commands"]
+    assert cmd["send_guard"]["reason"] == "swept_obstacle"
+    assert cmd["brake"] == 1. and cmd["throttle"] == cmd["steering"] == 0.
+    assert conn.commands[-2][1]["brake"] == 1.
+
+
+def test_a_raw_bumper_hit_must_not_disappear_when_the_grid_is_clear(monkeypatch, tmp_path):
+    original = Stack.tick
+
+    def close_return(self, **kwargs):
+        out = original(self, **kwargs)
+        # Once published the canonical snapshot backs FSDTick.ray_hits.
+        out.snapshot.ray_hits = [(2.3, -.65)]
+        assert out.ray_hits == out.snapshot.ray_hits
+        out.forward_clearance = 2.3
+        return out
+
+    monkeypatch.setattr(Stack, "tick", close_return)
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,))
+    assert frames[0]["clear_origin"] == "front_bumper"
+    assert frames[0]["clear_src"] == "raw_bumper"
+    assert frames[0]["fwd_clear"] == pytest.approx(2.3)  # from ego centre
+    assert frames[0]["execution_surface"]["near_bumper_m"] == pytest.approx(.1)
+    assert frames[0]["fwd_clear_guarded"] == pytest.approx(.1)
+    assert frames[0]["final_stop"] and frames[0]["brake"] == 1.
+    assert all(not c["throttle"] for _, c in conn.commands)
+
+
+@pytest.mark.parametrize("point, clearance", [
+    ((2.3, -.65, .7), .1), ((2.4, .8, .7), .2),
+    # Fixture origin is z=0, so pavement is at -0.17 m.
+    ((2.3, .5, .40 - .17), .1), ((2.3, .5, .34 - .17), None),
+    ((2.3, .65, 0.), None), ((2.1, .65, .7), None)])
+def test_tech_cloud_to_wire_in_the_front_self_filter(monkeypatch, tmp_path, point, clearance):
+    from threading import RLock
+    from beamng_autopilot.runtime import range_quality
+    from beamng_autopilot_tech import providers as tech
+
+    provider = tech.TechRangeProvider.__new__(tech.TechRangeProvider)
+    provider.conn = SimpleNamespace(bng=None, io_lock=RLock(),
+                                    vehicle=SimpleNamespace(state=dict(dir=[1., 0., 0.])))
+    provider.lidar = SimpleNamespace(poll=lambda: {"pointCloud": [point]})
+    provider._ego_half_len, provider._ego_half_w = 2.2, .9
+
+    def empty_fan(*args, raycast_status, **kw):
+        raycast_status.update(ok=True, rays_returned=0)
+        return [], []
+
+    original = Stack.tick
+
+    def with_cloud(self, **kw):
+        out = original(self, **kw)
+        sample = provider.scan(self.state.pos)
+        assert range_quality(sample, require_sources=True).state == "valid"
+        out.snapshot.ray_hits = sample.ray_hits
+        out.meta["range_timing"] = sample.meta
+        return out
+
+    monkeypatch.setattr(tech, "scan_obstacles_all", empty_fan)
+    monkeypatch.setattr(Stack, "tick", with_cloud)
+    frames, conn = drive(monkeypatch, tmp_path, caps=(6.,))
+    cmd = frames[0]["command"]
+    assert cmd["send_guard"]["reason"] is None
+    if clearance is None:
+        assert cmd["throttle"] > 0. and cmd["brake"] == 0.
+    else:
+        assert frames[0]["clear_src"] == "raw_bumper"
+        assert frames[0]["fwd_clear_guarded"] == pytest.approx(clearance)
+        assert cmd["brake"] == 1. and cmd["steering"] == cmd["throttle"] == 0.
+        assert all(c["throttle"] == 0. for _, c in conn.commands)

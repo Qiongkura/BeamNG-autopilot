@@ -79,7 +79,7 @@ def world(monkeypatch):
     session = fd.FSDriveSession(args)
     monkeypatch.setattr(fd, "time", clock)
     monkeypatch.setattr(fd, "PLACEMENT_SKIP_TICKS", 1)
-    monkeypatch.setattr(fd, "wd_heartbeat", lambda conn: True)
+    monkeypatch.setattr(fd, "wd_heartbeat", lambda conn: {"was_engaged": False})
     monkeypatch.setattr(fd, "_sensor_lane_is_centered", lambda *args: True)
     route = np.array([[0.0, 0.0], [20.0, 0.0]])
     return clock, conn, session, route
@@ -119,12 +119,13 @@ def test_placement_exception_is_failure_even_in_collection_mode(world):
     assert_held(conn)
 
 
-def test_centered_placement_without_cap_preserves_release(world):
+def test_centered_placement_without_cap_holds_until_a_verified_plan(world):
     clock, conn, session, route = world
     stack = Stack(clock, delay=1000.0)
     out, placed, rc = session._prewarm_and_place(conn, stack, route, 2)
     assert out is stack.tick_result and placed and rc == 0
-    assert conn.commands[-1]["brake"] == 0.0
+    assert_held(conn)
+    assert conn.commands[-1]["parkingbrake"] == 1.0
 
 
 def test_placement_deadline_precedes_allow_unplaced(world):
@@ -184,3 +185,27 @@ def test_unplaceable_session_has_audit_even_without_telemetry(world, monkeypatch
 def test_cli_exposes_max_wall_s() -> None:
     cli = Path(__file__).resolve().parents[1] / "scripts" / "m5_fsd_drive.py"
     assert "--max-wall-s" in cli.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("lost_after", [0, 1])
+def test_no_strict_start_with_a_missing_watchdog_heartbeat(world, monkeypatch, lost_after):
+    clock, conn, session, route = world
+    answers = iter([{"was_engaged": False}] * lost_after)
+    monkeypatch.setattr(fd, "wd_heartbeat", lambda conn: next(answers, None))
+    _, placed, code = session._prewarm_and_place(conn, Stack(clock), route, 2)
+    assert not placed and code == 2
+    assert session._vehicle_beats[-1]["confirmed"] is False
+    assert session._vehicle_beats[-1]["was_engaged"] is None
+    assert_held(conn)
+
+
+def test_placement_intervention_persists_even_when_wall_timeout_prevents_driving(
+        world, monkeypatch, tmp_path):
+    output = tmp_path / "pose.json"
+    monkeypatch.setattr(fd, "wd_heartbeat", lambda conn: {"was_engaged": True})
+    rc, _ = run_world(world, monkeypatch, cap=1., delay=1., output=output)
+    assert rc == 3
+    audit = json.loads(output.with_suffix(".json.session.json").read_text(encoding="utf8"))
+    beat, = audit["vehicle_heartbeats"]
+    assert beat["phase"] == "placement" and beat["frame_index"] is None
+    assert beat["confirmed"] and beat["was_engaged"]
