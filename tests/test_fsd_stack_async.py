@@ -9,6 +9,7 @@ car there (the same rule the tick-budget governor already enforces).
 
 from __future__ import annotations
 
+import threading
 import time
 
 import numpy as np
@@ -251,15 +252,21 @@ def test_teleport_drops_a_pre_teleport_async_result() -> None:
 class _StatefulSlowHead(_SlowHead):
     """Writes internal state at the END of a slow run (teleport race)."""
 
-    def __init__(self, seconds: float):
-        super().__init__("object", seconds)
+    def __init__(self):
+        super().__init__("object", 0.)
         self.state = None
         self.resets = 0
+        self.started = threading.Event()
+        self.finish_old = threading.Event()
+        self.start_states = []
 
     def run(self, ctx):
         self.runs += 1
-        time.sleep(self.seconds)
-        self.state = "stale-pose"
+        self.start_states.append(self.state)
+        if self.runs == 1:
+            self.started.set()
+            assert self.finish_old.wait(5.)
+            self.state = "stale-pose"
         h, w = ctx.frame_rgb.shape[:2]
         return TaskOutput(masks={"road": np.ones((h, w), dtype=bool)},
                           meta={"slow_head": self.name})
@@ -269,16 +276,19 @@ class _StatefulSlowHead(_SlowHead):
         self.state = "reset"
 
 
-def test_teleport_while_running_and_pending_drops_both() -> None:
+@pytest.mark.parametrize("finish_during_poll", [False, True])
+def test_teleport_while_running_and_pending_drops_both(monkeypatch, finish_during_poll) -> None:
     """The running job cannot be killed, but neither job may land.
 
     The runner's generation fence drops the old result; the pending job
     is discarded outright; a head whose slow run writes internal state
     is reset again before its next post-teleport output is accepted.
     """
-    slow = _StatefulSlowHead(0.3)
+    slow = _StatefulSlowHead()
     st = _stack(slow)
+    st.object_every_n = 1
     st.tick()
+    assert slow.started.wait(3.)
     runner = st._head_workers["object"]
     assert runner.busy
     pending_token = runner.submit(lambda: "pending-old-pose")
@@ -291,16 +301,30 @@ def test_teleport_while_running_and_pending_drops_both() -> None:
     assert getattr(st, "_range_job_t", 0.0) == 0.0
     # The head was reset immediately, but the old run can still write;
     # the tick while it is busy serves nothing.
-    while runner.busy:
+    assert st.tick().meta["head_age_s"]["object"] is None
+    assert runner.busy
+    poll = runner.poll
+
+    def finish():
+        slow.finish_old.set()
+        assert runner.join(timeout=3.)
+        assert slow.state == "stale-pose"
+        assert runner.discarded == 1
+        assert poll() is None
+
+    with monkeypatch.context() as staged:
+        if finish_during_poll:
+            # Complete between the first reset check and head dispatch.
+            staged.setattr(runner, "poll", finish)
+        else:
+            finish()
         out = st.tick()
-        assert out.meta["head_age_s"]["object"] is None
-    # Once the worker is idle the control thread resets the head again,
-    # AFTER the stale write and BEFORE any post-teleport job.
-    out = st.tick()
+    assert runner.join(timeout=3.)
+    assert slow.start_states == [None, "reset"]
     assert slow.state == "reset"
     assert out.meta["head_age_s"]["object"] is None
     assert runner.discarded == 1
-    assert runner.poll() is None
+    assert runner.poll().ok
     assert pending_token > 0
 
 
@@ -626,3 +650,124 @@ def test_async_adoption_keeps_job_source_and_actual_finish_time(monkeypatch):
     assert newer["source_seq"] == 1 and newer["source_t"] == 1001.0
     assert newer["finish_t"] == 1001.5
     assert newer["result_seq"] == 2
+
+
+@pytest.mark.parametrize("value", [None, OSError("first scan lost")])
+def test_range_first_failure_is_preserved_without_fabricating_a_timestamp(monkeypatch, value):
+    st = _stack()
+
+    def scan(pos):
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    st.range_prov.scan = scan
+    out = st.tick()
+    assert out.errors["range"] == ("first scan lost" if value else "no range sample")
+    assert out.snapshot.errors["range"] == out.meta["range_fault"]
+    assert out.meta["range_seq"] == 0
+    assert out.snapshot.range_age_s is None
+    assert out.meta["range_source_mono"] is None
+
+
+def _received(t, *, wall=False, lidar=True, lua=True):
+    from beamng_autopilot.runtime import RangeSample
+
+    sample = _SplitRange()._points() if wall else RangeSample()
+    sample.meta = {
+        "schema": "range-timing-v1", "source_poll_started_t": t,
+        "source_started_t": {"lidar": t, "lua": t}, "fetch_finished_t": t,
+        "source_valid": {"lidar": lidar, "lua": lua}, "finite_cloud_points": int(lidar),
+        "scan_radius_m": 55., "lua_fan": {"ok": lua},
+        "source_errors": {} if lua else {"lua": "lost"}}
+    return sample
+
+
+@pytest.mark.parametrize("mode", ["sync", "forced", "async"])
+def test_range_stays_stopped_until_new_observation_and_never_loses_wall(monkeypatch, mode):
+    now = [1000.]
+    monkeypatch.setattr(fs.time, "time", lambda: now[0])
+    monkeypatch.setattr(fs.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(fs, "SCHED_KEEPALIVE_ENABLED", True)
+    monkeypatch.setattr(fs, "ASYNC_RANGE_ENABLED", mode == "async")
+    st = _stack()
+    provider = st.range_prov = _SplitRange()
+    provider.range_source_receipts = True
+    provider.scan = lambda pos: _received(now[0], wall=True)
+    first = st.tick()
+    assert first.meta["range_seq"] == 1
+    assert first.ray_hits
+    now[0] += fs.RANGE_KEEPALIVE_S + .1
+    if mode == "forced":
+        st._range_skip = 4
+    provider.scan = lambda pos: _received(now[0], lidar=False, lua=False)
+    provider.fetch = lambda pos: provider.scan(pos)
+    provider.process = lambda payload, pos: payload
+    bad = st.tick()
+    assert bad.snapshot.errors["range"] == "no valid range source"
+    assert bad.meta["range_seq"] == 1
+    assert bad.meta["range_rejected"]["source_errors"]["lua"] == "lost"
+    assert bad.ray_hits == first.ray_hits
+    assert bad.meta["range_source_mono"] == 1000.
+    assert st._last_range_t == 1000.
+    if mode == "async":
+        assert bad.meta["range_sched"]["submitted"]
+        assert st._range_worker.join(timeout=2.)
+    now[0] += .1
+    provider.scan = lambda pos: _received(now[0], wall=True)
+    recovered = st.tick()
+    if mode == "async":
+        # A *submission* alone is never a recovery.
+        assert recovered.meta["range_seq"] == 1
+        assert "range" in recovered.errors
+        assert st._range_worker.join(timeout=2.)
+        now[0] += .1
+        provider.scan = lambda pos: _received(now[0])
+        recovered = st.tick()
+    assert recovered.ray_hits == first.ray_hits
+    assert recovered.meta["range_seq"] == 2
+    assert "range" not in recovered.errors
+    if mode == "async":
+        assert st._range_worker.join(timeout=2.)
+    now[0] += .1
+    provider.scan = lambda pos: _received(now[0])
+    clear = st.tick()
+    assert not clear.ray_hits
+    assert clear.meta["range_seq"] == 3
+    assert "range" not in clear.errors
+    if mode == "async":
+        assert st._range_worker.join(timeout=2.)
+
+
+def test_range_source_replay_future_late_single_and_worker_fault_do_not_get_a_vote(monkeypatch):
+    from types import SimpleNamespace
+
+    st = _stack()
+    st.range_prov = _SplitRange()
+    st.range_prov.range_source_receipts = True
+    now = [1000.]
+    monkeypatch.setattr(fs.time, "time", lambda: now[0])
+    monkeypatch.setattr(fs.time, "monotonic", lambda: now[0])
+    original = st._adopt_range(_received(1000., wall=True), 1000., 1000.)
+    for sample in [_received(1000.), _received(999.), _received(1001.)]:
+        with pytest.raises(ValueError, match="out-of-order"):
+            st._adopt_range(sample, 1000., 1000.)
+    now[0] = 1004.
+    for sample in [_received(1001.), _received(1004., lua=False),
+                   _received(1004., lidar=False)]:
+        with pytest.raises(ValueError):
+            st._adopt_range(sample, sample.meta["source_poll_started_t"], 1001.)
+    result = SimpleNamespace(ok=False, error="worker failed")
+    st._range_worker = SimpleNamespace(poll=lambda: result, busy=True)
+    rng, err, sched = st._range_async_step(np.zeros(3), None, 1004., [])
+    assert err == "worker failed" and not sched["adopted"]
+    assert rng.ray_hits == original.ray_hits and st._last_range is original
+    assert st._range_seq == 1 and st._last_range_mono == 1000.
+
+
+def test_teleport_resets_provider_tracking_even_without_async_worker():
+    stack = _stack()
+    resets = []
+    stack.range_prov.reset_tracking = lambda: resets.append(True)
+    stack.reset_temporal()
+    assert resets == [True]

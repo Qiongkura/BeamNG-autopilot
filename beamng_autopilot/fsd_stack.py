@@ -76,6 +76,8 @@ from beamng_autopilot.lane.pavement import paved_edge_lane_center
 from beamng_autopilot.config import EGO_ORIGIN_GROUND_GAP_M
 from beamng_autopilot.runtime import (
     RangeSample,
+    range_quality,
+    range_receipt_quality,
     build_camera_ring_provider,
     build_range_provider,
 )
@@ -979,6 +981,11 @@ class FSDStack:
         self._range_skip = 0
         self._last_range = None
         self._last_range_t = 0.0
+        self._last_range_mono = None
+        self._range_fault = None
+        self._range_attempt = {}
+        self._range_pending = False
+        self._range_seq = 0
         # Last accepted own-lane reference + hold start, for the bounded
         # tick-to-tick slew (see ``limit_reference_slew``).
         self._lane_ref_prev = None
@@ -1086,6 +1093,49 @@ class FSDStack:
         self._trk_t0: float | None = None
 
     # ------------------------------------------------------------------
+    def _adopt_range(self, sample, started, mono):
+        """Only trusted observations may replace a cached scan or reset its age."""
+        quality = range_quality(
+            sample, require_sources=getattr(self.range_prov, "range_source_receipts", False))
+        meta = getattr(sample, "meta", {}) or {}
+        self._range_attempt = dict(meta) if isinstance(meta, dict) else {}
+        if not quality.usable:
+            raise ValueError(quality.reason)
+        # Neither source alone is certified to clear a previously seen
+        # obstacle (in particular the fan and cloud have different FOVs).
+        if quality.state == "single":
+            raise ValueError("range degraded: " + quality.reason + " only")
+        stamp = float(meta.get("source_poll_started_t", started))
+        last = getattr(self, "_last_range", None)
+        last_t = getattr(self, "_last_range_t", 0.0)
+        prev = (getattr(last, "meta", {}) or {}).get("source_poll_started_t")
+        prev_mono = getattr(self, "_last_range_mono", None)
+        elapsed = time.monotonic() - mono
+        now = time.time()
+        # A late job, a replayed source, or time moving backwards cannot
+        # grant steering/throttle authority. Keep poll times for diagnostics.
+        if (not math.isfinite(started) or not math.isfinite(elapsed)
+                or not math.isfinite(now) or now - started > RANGE_REUSE_MAX_DT_S
+                or elapsed < 0 or elapsed > RANGE_REUSE_MAX_DT_S
+                or stamp > now or stamp < started
+                or (meta.get("schema") == "range-timing-v1" and meta["fetch_finished_t"] > now)
+                or (quality.state == "valid" and prev_mono is not None and mono <= prev_mono)
+                or (last is not None and started < last_t)
+                or (prev is not None and stamp <= prev)):
+            raise ValueError("stale or out-of-order range sample")
+        self._last_range, self._last_range_t = sample, started
+        self._last_range_mono = mono
+        self._range_seq = getattr(self, "_range_seq", 0) + 1
+        self._range_fault = None
+        self._range_quality = quality.state
+        return sample
+
+    def _scan_range(self, pos):
+        mono = time.monotonic()
+        started = time.time()
+        self._range_attempt = {}
+        return self._adopt_range(self.range_prov.scan(pos), started, mono)
+
     def _range_async_step(self, pos, budget, tick_t0, budget_skips):
         """Off-thread scan step (plan A4): fetch here, cluster in a worker.
 
@@ -1117,21 +1167,28 @@ class FSDStack:
         _first_sample = False
         result = runner.poll()
         if result is not None:
+            self._range_pending = False
             if result.ok:
-                self._last_range = result.value
-                # Poll-start proxy includes fetch and worker waiting. The
-                # actual sensor capture timestamp is not available here.
-                self._last_range_t = float(
-                    getattr(self, "_range_job_t", 0.0) or time.time())
-                rng = result.value
+                try:
+                    rng = self._adopt_range(
+                        result.value, self._range_job_t, self._range_job_mono)
+                except ValueError as exc:
+                    error = str(exc)
                 ran_ms = round(float(result.duration_s) * 1000.0, 1)
-                _adopted = True
+                _adopted = rng is not None
             else:
-                error = str(result.error)
+                self._range_attempt = {}
+                error = str(result.error) or "range worker failed"
         if rng is None:
             _dt = time.time() - float(getattr(self, "_last_range_t", 0.0))
-            rng = compensate_range_motion(
-                getattr(self, "_last_range", None), _dt)
+            cached = getattr(self, "_last_range", None)
+            # Static hits are already in world coordinates. Predict only
+            # moving boxes and never advance the source time on a cache hit.
+            if cached is not None and any(
+                    getattr(ob, "velocity", None) is not None for ob in cached.obstacles):
+                rng = compensate_range_motion(cached, _dt)
+            else:
+                rng = cached
         _age = (time.time() - float(getattr(self, "_last_range_t", 0.0))
                 if getattr(self, "_last_range", None) is not None else None)
         if not runner.busy:
@@ -1151,15 +1208,12 @@ class FSDStack:
             # not wait for the fenced worker: that result belongs to the
             # old pose anyway.
             _t_scan = time.perf_counter()
-            _scan_started_t = time.time()
-            rng = self.range_prov.scan(pos)
+            rng = self._scan_range(pos)
             ran_ms = round(
                 (time.perf_counter() - _t_scan) * 1000.0, 1)
-            self._last_range = rng
-            self._last_range_t = _scan_started_t
             _scanned = True
             _first_sample = True
-        elif not runner.busy:
+        elif not runner.busy and not getattr(self, "_range_pending", False):
             if (budget is not None and (time.time() - tick_t0) > budget
                     and not _forced):
                 # over budget this tick: keep the compensated cache, fetch
@@ -1168,27 +1222,39 @@ class FSDStack:
                 _deferred = True
             else:
                 payload = None
+                _fetch_mono = time.monotonic()
                 _fetch_started_t = time.time()
                 try:
                     payload = self.range_prov.fetch(pos)
                 except Exception as exc:
-                    error = str(exc)
+                    self._range_attempt = {}
+                    error = str(exc) or type(exc).__name__
                 if payload is not None:
+                    if getattr(self.range_prov, "range_source_receipts", False):
+                        # The IO thread already knows if a source failed.
+                        # Never allow another positive command while waiting
+                        # for the worker to report that same failure.
+                        receipt = getattr(payload, "meta", {})
+                        check = range_receipt_quality(receipt)
+                        if check.state != "valid":
+                            self._range_attempt = dict(receipt) if isinstance(receipt, dict) else {}
+                            error = ("range degraded: " + check.reason + " only"
+                                     if check.state == "single" else check.reason)
                     self._range_job_t = _fetch_started_t
+                    self._range_job_mono = _fetch_mono
                     runner.submit(self.range_prov.process, payload, pos)
+                    self._range_pending = True
                     _submitted = True
-                else:
+                elif error is None:
                     # the provider declared a split but produced no
                     # payload: fall back to the synchronous scan
                     _t_scan = time.perf_counter()
-                    _scan_started_t = time.time()
-                    rng = self.range_prov.scan(pos)
+                    rng = self._scan_range(pos)
                     ran_ms = round(
                         (time.perf_counter() - _t_scan) * 1000.0, 1)
-                    self._last_range = rng
-                    self._last_range_t = _scan_started_t
                     _scanned = True
         if error is not None:
+            self._range_fault = error
             state = "error"
         elif _forced and (_submitted or _scanned):
             state = "keepalive_forced"
@@ -1209,6 +1275,8 @@ class FSDStack:
         _age = (time.time() - float(getattr(self, "_last_range_t", 0.0))
                 if getattr(self, "_last_range", None) is not None else None)
         return rng, error, {"state": state, "age_s": _age,
+                            "forced": _forced, "submitted": _submitted,
+                            "adopted": _adopted or _scanned,
                             "compute_ms": ran_ms}
 
     # ------------------------------------------------------------------
@@ -1369,7 +1437,7 @@ class FSDStack:
                         _job.get("frame_t", _frames.get(_name, _tick_cost0)))
                     _result_trace[_name] = {
                         key: _job.get(key) for key in (
-                            "source_seq", "source_t", "eligible_t",
+                            "source_seq", "source_t", "source_started_mono", "eligible_t",
                             "dispatch_t", "finish_t")}
                     _result_trace[_name]["publish_t"] = time.time()
                     _new_heads.add(_name)
@@ -1384,9 +1452,15 @@ class FSDStack:
                     else max(0.0, time.time() - float(_stamp)))
                 _dispatch_t = None
                 if _due and not _runner.busy:
+                    # The old job may have finished during polling,
+                    # after the tick's first reset check. Discard its last
+                    # state write before dispatching a post-teleport job.
+                    if _name in getattr(self, "_head_reset_pending", ()):
+                        self._settle_head_resets()
                     _dispatch_t = time.time()
                     _job_trace = {
                         "source_seq": _tick_num, "source_t": _source_t,
+                        "source_started_mono": out.meta.get("tick_started_mono"),
                         "eligible_t": _eligible_t,
                         "dispatch_t": _dispatch_t, "finish_t": None,
                         "frame_t": float(_tick_cost0)}
@@ -1492,6 +1566,7 @@ class FSDStack:
                 _res_seq[_name] = _res_seq.get(_name, 0) + 1
                 _result_trace[_name] = {
                     "source_seq": _tick_num, "source_t": _source_t,
+                    "source_started_mono": out.meta.get("tick_started_mono"),
                     "eligible_t": _eligible_t,
                     "dispatch_t": _dispatch_t, "finish_t": _finish_t,
                     "publish_t": time.time()}
@@ -1531,7 +1606,7 @@ class FSDStack:
             _record["result_available"] = _name in heads
             if _name in heads:
                 _trace = _result_trace.get(_name, {})
-                for _key in ("source_seq", "source_t", "eligible_t",
+                for _key in ("source_seq", "source_t", "source_started_mono", "eligible_t",
                              "dispatch_t", "finish_t", "publish_t"):
                     _record[_key] = _trace.get(_key)
             else:
@@ -1616,6 +1691,7 @@ class FSDStack:
         # A/B compares the same measurement.
         out.meta["nearfield_cov"] = nearfield_coverage(
             grid, pos, heading, ahead_m=NEARFIELD_BAND_AHEAD_M)
+        rng = None
         try:
             # getattr defaults keep __new__-built test stubs
             # (no __init__) working: they always scan.
@@ -1669,12 +1745,9 @@ class FSDStack:
                         "compute_ms": None}
                 else:
                     _t_scan = time.perf_counter()
-                    _scan_started_t = time.time()
-                    rng = self.range_prov.scan(pos)
+                    rng = self._scan_range(pos)
                     _scan_ms = round(
                         (time.perf_counter() - _t_scan) * 1000.0, 1)
-                    self._last_range = rng
-                    self._last_range_t = _scan_started_t
                     self._range_skip = max(
                         0, int(getattr(self, 'range_every_n', 1)) - 1)
                     out.meta["range_sched"] = {
@@ -1691,12 +1764,9 @@ class FSDStack:
                     # fixing the throttle alone only handed the
                     # starvation to the budget gate.
                     _t_scan = time.perf_counter()
-                    _scan_started_t = time.time()
-                    rng = self.range_prov.scan(pos)
+                    rng = self._scan_range(pos)
                     _scan_ms = round(
                         (time.perf_counter() - _t_scan) * 1000.0, 1)
-                    self._last_range = rng
-                    self._last_range_t = _scan_started_t
                     self._range_skip = max(
                         0, int(getattr(self, 'range_every_n', 1)) - 1)
                     out.meta["range_sched"] = {
@@ -1709,8 +1779,17 @@ class FSDStack:
                     out.meta["range_sched"] = {
                         "state": "every_n_reuse", "age_s": _dt,
                         "compute_ms": None}
+        except Exception as exc:
+            # Preserve the original failure, including first-scan failures.
+            # A previous wall may still be useful for diagnosis and braking.
+            self._range_fault = str(exc) or type(exc).__name__
+            self._range_skip = 0
+            out.meta["range_sched"] = {"state": "error", "compute_ms": None}
+            rng = getattr(self, "_last_range", None)
+        try:
             if rng is None:
-                raise RuntimeError("no range sample")
+                raise RuntimeError(getattr(self, "_range_fault", None)
+                                   or "no range sample")
             out.meta["range_timing"] = dict(getattr(rng, "meta", {}) or {})
             out.meta["range_age_basis"] = "poll_start_proxy"
             out.ray_hits = list(getattr(rng, "ray_hits", []) or [])
@@ -1741,7 +1820,17 @@ class FSDStack:
             self._cls_counts, self._cls_nearest = obstacle_class_counts(
                 rng.obstacles, pos)
         except Exception as exc:
-            out.errors["range"] = str(exc)
+            self._range_fault = str(exc) or type(exc).__name__
+        fault = getattr(self, "_range_fault", None)
+        if fault:
+            out.errors["range"] = fault
+            out.meta["range_rejected"] = dict(getattr(self, "_range_attempt", {}))
+        out.meta["range_fault"] = fault
+        out.meta["range_quality"] = (
+            "single" if fault and fault.startswith("range degraded:") else
+            "invalid" if fault else getattr(self, "_range_quality", None))
+        out.meta["range_seq"] = getattr(self, "_range_seq", 0)
+        out.meta["range_source_mono"] = getattr(self, "_last_range_mono", None)
         # YOLO object head: fuse detected vehicles/pedestrians into
         # the same vector space as the LiDAR clusters (the head may
         # be throttled by object_every_n; its world-space obstacles
@@ -1843,6 +1932,7 @@ class FSDStack:
         is the nav route to plan along (defaults to straight ahead).
         """
         out = FSDTick()
+        out.meta["tick_started_mono"] = time.monotonic()
         if st is None:
             st = self.conn.get_state()
         # T05: the MEASURED attitude (quaternion) and the ONE ground plane
@@ -1897,6 +1987,7 @@ class FSDStack:
         # The provider exposes no exposure timestamp.  This is the observed
         # acquisition-return boundary, not a claim about sensor capture time.
         _source_t = time.time()
+        out.meta["acquire_returned_mono"] = time.monotonic()
         if snap:
             _tw = self._perceive_heads(
                 snap=snap, out=out, pos=pos, heading=heading,
@@ -1937,12 +2028,14 @@ class FSDStack:
         # phantom wall nor a vanished one).
         occ_filter = getattr(self, "occ_filter", None)
         if occ_filter is not None:
-            now = time.time()
+            now = time.monotonic()
             t0 = getattr(self, "_tick_t0", None)
             dt = (now - t0) if t0 is not None else 0.0
-            if dt < 0 or dt > 5.0:
+            if not math.isfinite(dt) or dt < 0 or dt > 5.0:
+                occ_filter.clear()
                 dt = 0.0
             self._tick_t0 = now
+            occ_filter.align_pose(pos, heading)
             occ_filter.update(out.bev, dt)
             out.bev = occ_filter.raster()
             # mark the fused occupancy back into the grid obstacle layer so
@@ -2945,6 +3038,11 @@ class FSDStack:
         self._last_range = None
         self._last_range_t = 0.0
         self._range_skip = 0
+        self._last_range_mono = None
+        self._range_fault = None
+        self._range_attempt = {}
+        self._range_quality = None
+        self._range_pending = False
         # The accepted lane reference is location-bound as well: after a
         # teleport the previous polyline is somewhere else entirely and
         # must not be held against the new tick's selection.
@@ -2972,6 +3070,9 @@ class FSDStack:
                 # the first tick after the worker is idle.
                 _reset_after_stale.add(str(_n))
         self._head_reset_pending = _reset_after_stale
+        reset_tracking = getattr(getattr(self, "range_prov", None), "reset_tracking", None)
+        if callable(reset_tracking):
+            reset_tracking()
         _rr = getattr(self, "_range_worker", None)
         if _rr is not None:
             _invalidate = getattr(_rr, "invalidate", None)
