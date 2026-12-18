@@ -3,15 +3,16 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **591** 篇：交接 5 / 其它 145 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 180 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 180；预注册↔结果已配对 **252** 篇；**54** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **592** 篇：交接 5 / 其它 146 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 180 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 180；预注册↔结果已配对 **252** 篇；**55** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
-## T16（483）
+## T16（484）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
 | — | 计划 | [T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md](T16_CROSS_DOMAIN_LANE_DEVELOPMENT_PLAN.md) | T16 游戏与现实跨域道路感知：开发总纲与进度账本 |  | 7 |
+| 2026-12-18 | 其它 | [T16_FAST_CACHE_RECOVERY_20261218.md](T16_FAST_CACHE_RECOVERY_20261218.md) | T16 快速缓存误删事故与重建取证（2026-12-18） |  | 0 |
 | 2026-12-17 | 其它 | [T16_NATIVE536_MAINLINE_OFFLINE_DIAG_20261217.md](T16_NATIVE536_MAINLINE_OFFLINE_DIAG_20261217.md) | 原生 536×403 主线只读诊断：s51_x236 下游转化与 s57 耗时/短停拆解（2026-12-17） |  | 1 |
 | 2026-12-17 | 其它 | [T16_NATIVE536_P1_SCALEUP_OPTION_A_GEAR_DIAG_20261217.md](T16_NATIVE536_P1_SCALEUP_OPTION_A_GEAR_DIAG_20261217.md) | T16 Native536 P1 Scaleup Option A — Johnson Valley `gear R/N` 只读诊断（2026-12-17） |  | 0 |
 | 2026-12-17 | 其它 | [T16_NATIVE536_P1_SCALEUP_OPTION_A_PRESCREEN_20261217.md](T16_NATIVE536_P1_SCALEUP_OPTION_A_PRESCREEN_20261217.md) | T16 Native536 P1 Scaleup Option A 只读预筛结果（2026-12-17） |  | 1 |
@@ -818,7 +819,7 @@
 | --- | --- | --- | --- | --- | ---: |
 | 2026-09-20 | 其它 | [tech_ab_20260920.md](tech_ab_20260920.md) | Tech 实车基线与开关 A/B（2026-09-20，town 场景） |  | 2 |
 
-## 无正文入口（54）
+## 无正文入口（55）
 
 这些文档没有任何正文引用（不含本索引）。要么在相关报告里补链，要么确认为历史归档；两种处理都不改变文件本身。
 
@@ -834,6 +835,7 @@
 | 2026-09-25 | 其它 | [T14_W2_W5_W3_W6_PROGRESS_20260925.md](T14_W2_W5_W3_W6_PROGRESS_20260925.md) | T14 开发方案：W2 / W5 / W3 / W6 执行报告（2026-09-25 第二批） |
 | 2026-09-24 | 其它 | [T14_NEXT_STAGE_20260924.md](T14_NEXT_STAGE_20260924.md) | 下一阶段进展（2026-09-24 起）：可信标线评价 → 真正的后台循环 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |
+| 2026-12-18 | 其它 | [T16_FAST_CACHE_RECOVERY_20261218.md](T16_FAST_CACHE_RECOVERY_20261218.md) | T16 快速缓存误删事故与重建取证（2026-12-18） |
 | 2026-12-17 | 其它 | [T16_NATIVE536_P1_SCALEUP_OPTION_A_GEAR_DIAG_20261217.md](T16_NATIVE536_P1_SCALEUP_OPTION_A_GEAR_DIAG_20261217.md) | T16 Native536 P1 Scaleup Option A — Johnson Valley `gear R/N` 只读诊断（2026-12-17） |
 | 2026-12-17 | 结果 | [T16_NATIVE536_P1_SCALEUP_RESULT_20261217.md](T16_NATIVE536_P1_SCALEUP_RESULT_20261217.md) | T16 原生 536×403 P1 Scaleup 结果（2026-12-17） |
 | 2026-12-17 | 结果 | [T16_NATIVE536_PAIRING_GEOMETRY_STAGE1_RESULT_20261217.md](T16_NATIVE536_PAIRING_GEOMETRY_STAGE1_RESULT_20261217.md) | T16 s51 pair 几何铺站 Stage 1 实施与离线复验结果（2026-12-17） |
