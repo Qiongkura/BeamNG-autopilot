@@ -367,7 +367,7 @@ def test_surface_scope_counts_and_cost():
     """
     from beamng_autopilot.experiments.candidate_metrics import (
         SURFACE_OFF_ROAD_MAX, surface_scope)
-    rows = [{"candidates": [
+    rows = [{"P_frame": True, "candidates": [
         {"matched": True, "reference_available": True, "off_road_frac": 0.0,
          "role_agrees": True},
         {"matched": True, "reference_available": True, "off_road_frac": 0.8,
@@ -389,6 +389,39 @@ def test_surface_scope_counts_and_cost():
     # 空输入：比率 None（不写 0）
     e = surface_scope([])
     assert e["candidate_identity_rate"] is None and e["matched_lost"] == 0
+
+
+def test_surface_partitions_only_reference_eligible_matches():
+    match = {"reference_available": True, "matched": True, "role_agrees": None}
+    cands = [{**match, "off_road_frac": x} for x in (0, 0.5, None)]
+    cands += [{**match, "reference_available": False, "off_road_frac": x}
+              for x in (0.25, 1)]
+    cands.append({**match, "matched": False, "off_road_frac": 0.49})
+    rows = [{"counts": _scene(1, 6, 4, 3), "candidates": cands},
+            {"P_frame": False, "candidates": cands},
+            {"candidates": cands}]
+    report = cm.surface_scope(rows)
+    assert report["schema"] == "t16-surface-v2"
+    assert report["counts"] == _scene(1, 3, 2, 1, 0, 0, 6)
+    assert report["matched_lost"] == 1 and report["unreferenced_matches"] == 2
+    assert report["unknown_frames"] == 1 and report["unclassified_candidates"] == 6
+    assert report["inconsistent_frames"] == 0
+    for key in "CRM":
+        removed = report["matched_lost" if key == "M" else f"excluded_{key}"]
+        assert report[f"unknown_{key}"] == 1
+        assert report["counts"][key] + removed + 1 == rows[0]["counts"][key]
+    assert report["candidate_identity_rate"] == 0.5
+    assert report["left_right_role_agreement"] is None
+
+
+def test_surface_does_not_impute_invalid_fractions_or_missing_p():
+    malformed = [None, -0.01, 1.01, float("nan"), float("inf"), "0", False]
+    cands = [{"off_road_frac": f} for f in malformed] + [{}]
+    result = cm.surface_scope([{"P_frame": True, "candidates": cands}])
+    assert result["unknown_C"] == len(cands)
+    assert result["counts"]["C"] == result["excluded_C"] == 0
+    assert result["candidate_identity_rate"] is None
+    assert cm.positive_frame({"P_frame": None, "counts": {"P_frames": 1}}) is None
 
 
 def test_frame_structure_density_is_label_only():

@@ -47,38 +47,74 @@ RATIO_SPECS = {
 SURFACE_OFF_ROAD_MAX = 0.5
 
 
-def surface_scope(rows: list) -> dict:
-    """逐帧探针行 -> 表面范围口径的计数与比率（纯函数，可单测）。
+SURFACE_SCHEMA = "t16-surface-v2"
+SURFACE_EXTRAS = ("excluded_C", "excluded_R", "matched_lost",
+                  "unknown_C", "unknown_R", "unknown_M", "unknown_frames",
+                  "unclassified_candidates", "unreferenced_matches",
+                  "inconsistent_frames")
 
-    输入行的形状与探针 ``probe()['rows']`` 一致：每行含 ``candidates``
-    （逐候选 dict，带 ``matched``/``reference_available``/``off_road_frac``/
-    ``role_agrees``）。``matched_lost`` = 横向匹配但像素在背景上的候选数——
-    **这是表面口径的召回代价**，必须与收益并列报告，不许只报收益。
+
+def positive_frame(row: dict) -> bool | None:
+    flag = row.get("P_frame", (row.get("counts") or {}).get("P_frames"))
+    return bool(flag) if flag in (0, 1) else None
+
+
+def eligible_match(candidate: dict) -> bool:
+    return bool(candidate.get("reference_available") and candidate.get("matched"))
+
+
+def surface_bucket(candidate: dict) -> str:
+    """Partition only P-frame candidates. Missing background evidence is unknown."""
+    frac = candidate.get("off_road_frac")
+    if (isinstance(frac, bool) or not isinstance(frac, (float, int))
+            or not 0 <= frac <= 1):
+        return "unknown"
+    return "retained" if frac < SURFACE_OFF_ROAD_MAX else "excluded"
+
+
+def _partition_candidate(c: dict, primary: dict, acc: dict, extra: dict) -> None:
+    ref = bool(c.get("reference_available"))
+    matched = eligible_match(c)
+    extra["unreferenced_matches"] += int(bool(c.get("matched")) and not ref)
+    bucket = surface_bucket(c)
+    for key, increment in (("C", 1), ("R", int(ref)), ("M", int(matched))):
+        primary[key] += increment
+        if bucket == "retained":
+            acc[key] += increment
+        elif bucket == "excluded" and key == "M":
+            extra["matched_lost"] += increment
+        else:
+            extra[f"{bucket}_{key}"] += increment
+    if bucket == "retained" and matched and c.get("role_agrees") is not None:
+        acc["L"] += 1
+        acc["A"] += int(bool(c["role_agrees"]))
+
+
+def surface_scope(rows: list) -> dict:
+    """Split primary C/R/M into retained, excluded and unknown on each P frame.
+
+    A match without a same-side reference is a diagnostic, never a numerator.
+    Keep non-P candidates separate and expose mismatches with recorded counts.
     """
     acc = empty()
-    extra = {"excluded_C": 0, "excluded_R": 0, "matched_lost": 0}
-    for r in rows or []:
-        for c in (r.get("candidates") or []):
-            on_surface = float(c.get("off_road_frac") or 0.0) < SURFACE_OFF_ROAD_MAX
-            matched = bool(c.get("matched"))
-            if on_surface:
-                acc["C"] += 1
-                if c.get("reference_available"):
-                    acc["R"] += 1
-                if matched:
-                    acc["M"] += 1
-                    if c.get("role_agrees") is not None:
-                        acc["L"] += 1
-                        if c.get("role_agrees"):
-                            acc["A"] += 1
-            else:
-                extra["excluded_C"] += 1
-                if c.get("reference_available"):
-                    extra["excluded_R"] += 1
-                if matched:
-                    extra["matched_lost"] += 1
-    rt = ratios(acc)
-    return {"counts": dict(acc), **extra, **rt,
+    extra = dict.fromkeys(SURFACE_EXTRAS, 0)
+    for row in rows or []:
+        candidates = row.get("candidates") or []
+        in_p = positive_frame(row)
+        if in_p is None:
+            extra["unknown_frames"] += 1
+            extra["unclassified_candidates"] += len(candidates)
+            continue
+        acc["P_frames"] += int(in_p)
+        primary = {"P_frames": int(in_p), "C": 0, "R": 0, "M": 0,
+                   "C_outside_P": 0 if in_p else len(candidates)}
+        acc["C_outside_P"] += primary["C_outside_P"]
+        for c in candidates if in_p else ():
+            _partition_candidate(c, primary, acc, extra)
+        recorded = row.get("counts") or {}
+        if any(recorded[k] != v for k, v in primary.items() if k in recorded):
+            extra["inconsistent_frames"] += 1
+    return {"schema": SURFACE_SCHEMA, "counts": acc, **extra, **ratios(acc),
             "scope": "candidates_on_labelled_surface",
             "off_road_max": SURFACE_OFF_ROAD_MAX,
             "reported_only": True}

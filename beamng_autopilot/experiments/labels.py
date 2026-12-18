@@ -373,3 +373,67 @@ def audit_summary(audits: list[LabelAudit]) -> dict:
     out["paint_usable_frac"] = (None if n == 0
                                 else round(out["paint_usable_frames"] / n, 4))
     return out
+
+
+# T16 paired recall audit for the annotated line channel.
+RECALL_SCHEMA = "t16-paired-recall-v2"
+RECALL_SCOPES = ("label", "paint", "excluded")
+RECALL_FIELDS = ("tp", "fn", "truth_px")
+
+
+def array_hash(array: np.ndarray) -> str:
+    """Include dimensions and dtype so a reshaped mask cannot pass as identical."""
+    a = np.ascontiguousarray(array)
+    h = hashlib.sha256(f"{a.dtype.str}:{a.shape}:".encode("ascii"))
+    h.update(a.tobytes())
+    return h.hexdigest()
+
+
+def frame_recall(frame: str, colour, label, line) -> dict:
+    """Paint is a restriction of the line truth, never a filter on predictions."""
+    rgb = np.asarray(colour)
+    truth = np.asarray(label) == 2
+    pred = np.asarray(line, dtype=bool)
+    if (rgb.ndim != 3 or rgb.shape[2] != 3 or truth.ndim != 2
+            or rgb.shape[:2] != truth.shape or pred.shape != truth.shape):
+        raise ValueError(f"misaligned pixel audit inputs for {frame}")
+    from beamng_autopilot.vision.paint_appearance import paint_like_mask
+    paint = paint_like_mask(rgb)
+    row = {"frame": frame, "colour_sha256": array_hash(rgb),
+           "label_sha256": array_hash(label), "line_sha256": array_hash(pred),
+           "paint_sha256": array_hash(paint)}
+    for name, mask in zip(RECALL_SCOPES, (truth, truth & paint, truth & ~paint)):
+        row[name] = {"tp": int((mask & pred).sum()), "fn": int((mask & ~pred).sum()),
+                     "truth_px": int(mask.sum())}
+    return row
+
+
+def recall_summary(rows: list, *, source: str) -> dict:
+    """Reject duplicates and broken partitions before pooling integer counts."""
+    counts = {s: dict.fromkeys(RECALL_FIELDS, 0) for s in RECALL_SCOPES}
+    seen = set()
+    for row in rows:
+        frame = row["frame"]
+        if frame in seen:
+            raise ValueError(f"duplicate frame: {frame}")
+        seen.add(frame)
+        for k in RECALL_FIELDS:
+            if row["label"][k] != row["paint"][k] + row["excluded"][k]:
+                raise ValueError(f"broken {k} partition: {frame}")
+        for s in RECALL_SCOPES:
+            d = row[s]
+            if (any(type(d[k]) is not int or d[k] < 0 for k in RECALL_FIELDS)
+                    or d["tp"] + d["fn"] != d["truth_px"]):
+                raise ValueError(f"invalid {s} counts: {frame}")
+            for k in RECALL_FIELDS:
+                counts[s][k] += d[k]
+    truth = counts["label"]["truth_px"]
+    report = {"schema": RECALL_SCHEMA, "source": source, "frames": len(rows),
+              "counts": counts, "truth_px": truth,
+              "truth_paint_px": counts["paint"]["truth_px"],
+              "nonpaint_frac": (round(counts["excluded"]["truth_px"] / truth, 4)
+                                if truth else None)}
+    for s, d in counts.items():
+        report[f"recall_{s}"] = (round(d["tp"] / d["truth_px"], 4)
+                                  if d["truth_px"] else None)
+    return report
