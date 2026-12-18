@@ -406,3 +406,68 @@ def test_lineage_does_not_swallow_unexpected_errors(monkeypatch):
     import pytest
     with pytest.raises(RuntimeError):
         run_manifest.own_process_lineage(pid=1234)
+
+
+def test_entrypoint_is_case_insensitive_and_not_a_substring_of_an_argument():
+    procs = [_FakeProc(100 + i, argv) for i, argv in enumerate([
+        ["python", r"I:\scripts\M5_FSD_DRIVE.PY"],
+        ["python.exe", "-B", "-u", "-m", "scripts.m5_cq_fsd_drive"],
+        ["py", "-3.11", "m5_collect_seg.py"],
+        ["python", "m5_native536_p1_scaleup_collect_v2.py"],
+        ["python", "test_fsd_drive_helpers.py"],
+        ["python", "-m", "pytest", "tests/test_fsd_drive_pipeline.py"],
+        ["python", "metrics.py", "--file", "m5_fsd_drive.py"],
+        ["pwsh", "-Command", "Get-Content scripts/m5_fsd_drive.py"],
+    ])]
+    assert [p["pid"] for p in other_controller_processes(kin=set(), procs=procs)] == [
+        100, 101, 102, 103]
+
+
+def test_cannot_claim_exclusivity_with_an_unreadable_interpreter():
+    hidden = _FakeProc(415555, None)
+    assert exclusivity(pid=22, procs=[hidden])["status"] == "unknown"
+    rival = _FakeProc(425555, ["python", "m5_autopilot.py"])
+    assert exclusivity(pid=22, procs=[hidden, rival])["status"] == "conflict"
+
+
+def test_control_port_is_exclusive_until_release_and_survives_a_crash(tmp_path, monkeypatch):
+    import tempfile
+    from beamng_autopilot.run_manifest import ControlLease
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    child = """
+import os, sys, tempfile
+from beamng_autopilot.run_manifest import ControlLease
+tempfile.tempdir = sys.argv[1]
+lock = ControlLease(47000)
+receipt = lock.acquire()
+os._exit(0 if receipt["acquired"] else 7 if receipt["status"] == "conflict" else 8)
+"""
+
+    def contender():
+        return subprocess.run([sys.executable, "-B", "-c", child, str(tmp_path)],
+                              cwd=Path(__file__).resolve().parents[1], timeout=30).returncode
+
+    a, b = ControlLease(47000), ControlLease(47001)
+    try:
+        assert a.acquire()["acquired"]
+        assert b.acquire()["acquired"]  # separate simulator
+        assert contender() == 7
+        assert ControlLease(47000).acquire()["status"] == "conflict"
+        a.close()
+        assert contender() == 0  # holder exited without cleanup
+        assert a.acquire()["acquired"]
+    finally:
+        b.close()
+        a.close()
+
+
+def test_controller_lock_io_failure_is_unknown_not_alone(tmp_path, monkeypatch):
+    import tempfile
+    from beamng_autopilot.run_manifest import ControlLease
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "absent"))
+    lease = ControlLease(47000)
+    result = lease.acquire()
+    assert not result["acquired"] and result["status"] == "unknown"
+    lease.close()

@@ -27,10 +27,12 @@ list) as arguments so it can be tested without a running BeamNG.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -78,9 +80,11 @@ ENVIRONMENT_VARS = (
 )
 DECLARED_SWITCHES = BEHAVIOUR_SWITCHES + ENVIRONMENT_VARS
 
-# Entry points that mean "a controller is driving a vehicle".
+# Known entry points able to write controls, teleport or start vehicle AI.
+# Presence is a potential conflict, not proof of an input being applied.
 CONTROLLER_MARKERS = (
     "m5_fsd_drive",
+    "m5_cq_fsd_drive",
     "m5_fsd_benchmark",
     "m5_drive_test",
     "m5_e2e_test",
@@ -88,6 +92,16 @@ CONTROLLER_MARKERS = (
     "m5_autopilot",
     "m5_launcher",
     "fsd_drive",
+    "m5_collect_seg", "m5_collect_seg_ring",
+    "m5_native536_p1_pilot_collect", "m5_native536_p1_pilot_collect_v2",
+    "m5_native536_p1_scaleup_collect", "m5_native536_p1_scaleup_collect_v2",
+    "m5_native536_p1_prescreen", "m5_native536_p1_scaleup_prescreen_v2",
+    "m5_controlled_scenes", "m5_ctrl_probe", "m5_emergency_stop",
+    "m5_gearbox_diag", "m5_handover_test", "m5_live_planner_diag",
+    "m5_live_route_probe", "m5_loop_probe", "m5_map_frame_dump",
+    "m5_map_photo_tour", "m5_natural_lane_probe", "m5_obstacle_test",
+    "m5_steer_sign_probe", "m5_twitch_verify", "m5_wall_route_probe",
+    "m5_watchdog_probe",
 )
 
 
@@ -245,6 +259,87 @@ def own_process_lineage(pid: int | None = None) -> set:
     return kin
 
 
+def _entrypoint(argv) -> str:
+    """Match the invoked script/module, never a test path or output name."""
+    def leaf(arg):
+        return str(arg).strip('"').replace("\\", "/").rsplit("/", 1)[-1].casefold()
+
+    exe = leaf(argv[0]).removesuffix(".exe")
+    if not re.fullmatch(r"(?:py|pythonw?)(?:[0-9.]+)?", exe):
+        return exe.removesuffix(".py")
+    args = iter(argv[1:])
+    for arg in args:
+        if arg in ("-c", "-"):
+            return ""
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+            next(args, None)
+        elif arg == "-m":
+            return str(next(args, "")).rsplit(".", 1)[-1].casefold()
+        elif not str(arg).startswith("-"):
+            return leaf(arg).removesuffix(".py").removesuffix(".pyw")
+    return ""
+
+
+class ControlLease:
+    """Non-blocking process lock for one local BeamNG control port.
+
+    Reserve the port before a map load or attach can change the active
+    vehicle. A reader does not need a lease. Retain the file in the OS
+    temp directory: unlinking it would let another opener lock a new inode
+    while the old one is still held. Process exit releases the kernel lock.
+    """
+
+    def __init__(self, port: int):
+        if type(port) is not int or not 0 < port <= 65535:
+            raise ValueError("invalid simulator port")
+        self.port = port
+        self._file = None
+
+    def acquire(self) -> dict:
+        if self._file is not None:
+            raise RuntimeError("controller already owns this lease")
+        result = {"port": self.port, "pid": os.getpid(), "acquired": False}
+        try:
+            path = Path(tempfile.gettempdir()) / f"beamng-autopilot-{self.port}.lock"
+            self._file = path.open("a+b")
+            self._file.seek(0)
+            self._try_lock(self._file.fileno())
+        except (OSError, ImportError) as exc:
+            busy = self._file is not None and getattr(exc, "errno", None) in (
+                errno.EAGAIN, errno.EACCES, errno.EDEADLK)
+            self.close()
+            return dict(result, status="conflict" if busy else "unknown", reason=str(exc))
+        return dict(result, acquired=True, status="ok")
+
+    @staticmethod
+    def _try_lock(fd):
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def close(self):
+        if self._file is not None:
+            self._file.close()
+            self._file = None
+
+
+def _process_snapshot() -> list:
+    try:
+        import psutil
+    except ImportError as exc:
+        raise ExclusivityUnavailable(
+            "psutil missing; controller exclusivity is UNKNOWN") from exc
+    try:
+        return list(psutil.process_iter(
+            attrs=["pid", "name", "cmdline", "create_time"]))
+    except psutil.Error as exc:
+        raise ExclusivityUnavailable(
+            f"process enumeration failed: {exc}") from exc
+
+
 def other_controller_processes(pid: int | None = None,
                                procs=None, kin: set | None = None
                                ) -> list[dict]:
@@ -256,21 +351,11 @@ def other_controller_processes(pid: int | None = None,
     log mtimes, which only fires when the two runs overlap to the second.
     ``procs`` injects a fake process list; ``kin`` is the self-pid set.
     """
-    me = os.getpid() if pid is None else int(pid)
     kin = own_process_lineage(pid) if kin is None else set(kin)
     found: list[dict] = []
+    unreadable = []
     if procs is None:
-        try:
-            import psutil
-        except ImportError as exc:
-            raise ExclusivityUnavailable(
-                "psutil missing; controller exclusivity is UNKNOWN") from exc
-        try:
-            procs = list(psutil.process_iter(
-                attrs=["pid", "name", "cmdline", "create_time"]))
-        except psutil.Error as exc:
-            raise ExclusivityUnavailable(
-                f"process enumeration failed: {exc}") from exc
+        procs = _process_snapshot()
     for p in procs or ():
         try:
             info = p.info if hasattr(p, "info") else dict(p)
@@ -284,14 +369,22 @@ def other_controller_processes(pid: int | None = None,
         if ppid in kin:
             continue
         cmd = info.get("cmdline") or []
-        joined = " ".join(str(c) for c in cmd)
-        if not any(m in joined for m in CONTROLLER_MARKERS):
+        if not cmd or not isinstance(cmd, (list, tuple)):
+            # OS services regularly hide their arguments. An unreadable
+            # Python process may be the competing controller itself.
+            if re.fullmatch(r"(?:py|pythonw?)(?:[0-9.]+)?(?:\.exe)?",
+                            str(info.get("name") or "").casefold()):
+                unreadable.append(ppid)
+            continue
+        if _entrypoint(cmd) not in CONTROLLER_MARKERS:
             continue
         rec = {"pid": ppid, "cmdline": [str(c) for c in cmd]}
         ct = info.get("create_time")
         if isinstance(ct, (int, float)):
             rec["create_time"] = round(float(ct), 3)
         found.append(rec)
+    if unreadable and not found:
+        raise ExclusivityUnavailable(f"unreadable Python command line: {unreadable}")
     return sorted(found, key=lambda r: r["pid"])
 
 
