@@ -10,10 +10,17 @@ reused by ``scripts/m5_fsd_eval.py`` (one-command run + report).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import re
+from collections import defaultdict
 from typing import Iterable
 
 from beamng_autopilot.fsd_realism import SRC_SENSOR
+from beamng_autopilot.config import FSD_SUBSTEP_STALE_PLAN_S
+from beamng_autopilot.runtime import range_receipt_quality
+from beamng_autopilot.safety_monitor import STALE_PIPELINE_S, STALE_RANGE_S
 
 
 # --- thresholds -------------------------------------------------------
@@ -876,3 +883,353 @@ def score_many(assessed: list[dict], require_goal: bool = False) -> dict:
             "collision_run_ratio": (round(sum(1 for c in measured if c)
                                           / len(measured), 3)
                                     if measured else None)}
+
+
+# --- strict-v2 run acceptance -----------------------------------------
+def finite(v):
+    """A JSON number, excluding bool, overflow, NaN and infinities."""
+    try:
+        return type(v) in (int, float) and math.isfinite(v)
+    except OverflowError:
+        return False
+
+
+def _point(p):
+    return isinstance(p, (tuple, list)) and len(p) >= 2 and all(map(finite, p))
+
+
+def _map(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _sha(value):
+    return isinstance(value, str) and re.fullmatch("[a-fA-F0-9]{64}", value) is not None
+
+
+def _digest(value, *, config=False):
+    try:
+        payload = json.dumps(value, ensure_ascii=config, sort_keys=config, allow_nan=False)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class _Audit:
+    """Missing data cannot cancel violations measured on other frames."""
+
+    def __init__(self):
+        self.missing = defaultdict(list)
+        self.violations = defaultdict(list)
+        self.unfinished = defaultdict(list)
+        self.i = None
+        self.seq = None
+        self.time = None
+        self.previous_range = None
+        self.row = {}
+        self.integrated_m = None
+        self.integral_tolerance_m = None
+
+    def require(self, condition, name):
+        if not condition:
+            self.missing[name].append(self.i)
+        return bool(condition)
+
+    def forbid(self, condition, name):
+        if condition:
+            self.violations[name].append(self.i)
+
+    def session(self, rows, side):
+        self.require(type(side.get("evidence_version")) is int
+                     and side["evidence_version"] == 2, "evidence_version")
+        self.require(bool(rows), "empty_telemetry")
+        total = side.get("telemetry_frames")
+        self.require(type(total) is int and total == len(rows), "telemetry_frames")
+        run = side.get("run_id")
+        self.require(isinstance(run, str) and run.strip(), "run_id")
+        expected = side.get("telemetry_sha256")
+        self.require(_sha(expected) and expected == _digest(rows), "telemetry_sha256")
+        owner = _map(side.get("control_owner"))
+        self.require(type(owner.get("pid")) is int and owner["pid"] > 0
+                     and type(owner.get("port")) is int and 0 < owner["port"] <= 65535
+                     and isinstance(owner.get("vehicle"), str) and owner["vehicle"].strip(),
+                     "control_owner")
+        lease = _map(side.get("control_lease"))
+        self.require(lease.get("acquired") is True and lease.get("status") == "ok"
+                     and all(type(lease.get(k)) is int and lease[k] == owner.get(k)
+                             for k in ("pid", "port")), "control_lease")
+        config = _map(side.get("config"))
+        self.require(_sha(side.get("config_hash"))
+                     and side["config_hash"] == _digest(config, config=True), "config_hash")
+        self.require(_point(config.get("goal")), "navigation_goal")
+        self.require(all(k in config for k in ("runtime", "strict", "lane_mode")), "config")
+        self.forbid(config.get("strict") is False or config.get("lane_mode") not in (None, "sensor")
+                    or config.get("runtime") not in (None, "tech")
+                    or any(config.get(k) for k in ("allow_legacy_map_lane", "allow_unplaced",
+                                                   "allow_classic_cv")), "non_strict_drive")
+        self.require(config.get("strict") is True and config.get("runtime") == "tech"
+                     and config.get("lane_mode") == "sensor", "strict_tech_sensor")
+        self.require(side.get("placed") is True and side.get("drive_started") is True,
+                     "placement_or_start")
+        model = _map(side.get("segmentation"))
+        self.require(model.get("loaded") is True and model.get("kind") in ("default", "pinned")
+                     and _sha(model.get("sha256")),
+                     "model_identity")
+        before, after = (_map(side.get(k)) for k in ("source_before", "source_after"))
+        self.require(side.get("source_unchanged") is True and before.get("complete") is True
+                     and after.get("complete") is True and _sha(before.get("sha256"))
+                     and before["sha256"] == after.get("sha256"), "source_identity")
+        exc = _map(side.get("exclusivity"))
+        self.require(exc.get("status") == "ok" and exc.get("ok") is True
+                     and exc.get("others") == [], "exclusivity")
+        self.forbid(bool(exc.get("others")) or exc.get("status") == "conflict", "rival_controller")
+        self.require(type(side.get("exit_code")) is int, "exit_code")
+        self.require(side.get("termination") is not None, "termination")
+        self.forbid(side.get("termination") not in (None, "completed")
+                    or (finite(side.get("exit_code")) and side["exit_code"] != 0), "aborted")
+        self.require(side.get("watchdog_armed") is True and side.get("watchdog_lost") is False,
+                     "vehicle_watchdog")
+        first = self.command(side.get("startup_command"), protection=True, stop=True)
+        self.require(type(side.get("startup_cmd_seq")) is int and self.seq == 1
+                     and self.seq == side["startup_cmd_seq"]
+                     and finite(first.get("parkingbrake")) and first["parkingbrake"] == 1,
+                     "startup_command")
+
+    def command(self, value, *, protection=False, substep=False, stop=False):
+        cmd = _map(value)
+        seq = cmd.get("cmd_seq")
+        if self.require(type(seq) is int and seq > 0, "cmd_seq"):
+            self.require(self.seq is None or seq == self.seq + 1, "command_gap")
+            self.seq = seq
+        t = cmd.get("cmd_monotonic_t")
+        previous = self.time
+        if self.require(finite(t) and finite(cmd.get("cmd_t")), "command_time"):
+            self.require(self.time is None or t >= self.time, "command_order")
+            self.time = t
+        guard = _map(cmd.get("send_guard"))
+        if not protection:
+            stop |= self.deadline(guard, previous, t, substep)
+            consumed = _map(_map(cmd.get("consumed")).get("semantic"))
+            self.require(type(consumed.get("source_seq")) is int and consumed["source_seq"] >= 0
+                         and type(consumed.get("result_seq")) is int and consumed["result_seq"] > 0
+                         and consumed["source_seq"] == guard.get("semantic_source_seq")
+                         and consumed["result_seq"] == guard.get("semantic_result_seq")
+                         and finite(consumed.get("age_s")) and consumed["age_s"] >= 0,
+                         "semantic_receipt")
+            self.require(type(cmd.get("watchdog_braked")) is bool
+                         and "reason" in guard, "send_verdict")
+        stop |= bool(guard.get("reason") or cmd.get("watchdog_braked"))
+        if not protection:
+            target = cmd.get("target_speed")
+            self.require(finite(target) and target >= 0, "target_speed")
+            self.forbid(stop and finite(target) and target > 0, "stop_target")
+        self.pedals(cmd, stop=stop, protection=protection)
+        return cmd
+
+    def deadline(self, guard, previous, sent, substep):
+        start, recv, source = (self.row.get(k) for k in (
+            "frame_started_mono", "tick_returned_mono", "range_source_mono"))
+        self.require(type(guard.get("plan_id")) is int and guard["plan_id"] == self.i
+                     and type(guard.get("range_seq")) is int
+                     and guard["range_seq"] == self.row.get("range_seq")
+                     and finite(guard.get("range_source_mono"))
+                     and guard["range_source_mono"] == source, "command_source")
+        checked, pipeline, rng, plan = (guard.get(k) for k in
+            ("checked_mono", "pipeline_age_s", "range_age_s", "plan_age_s"))
+        camera = guard.get("semantic_source_mono")
+        if not self.require(all(finite(a) and a >= 0 for a in
+                                (checked, pipeline, rng, plan, start, recv, source, camera, sent)),
+                            "command_age"):
+            return False
+        self.require(start <= recv <= checked <= sent and max(source, camera) <= recv
+                     and (previous is None or previous <= checked), "command_check_time")
+        # Reported ages may include a still older cached result. They
+        # cannot be younger than the acquisition and return timestamps.
+        self.require(pipeline + 1e-6 >= checked - min(start, camera)
+                     and rng + 1e-6 >= checked - source
+                     and abs(plan - (checked - recv)) <= 1e-6, "age_mismatch")
+        return (max(pipeline, checked - min(start, camera)) > STALE_PIPELINE_S
+                or max(rng, checked - source) > STALE_RANGE_S
+                or (substep and max(plan, checked - recv) > FSD_SUBSTEP_STALE_PLAN_S))
+
+    def pedals(self, cmd, *, stop=False, protection=False):
+        thr, brk, steer = (cmd.get(k) for k in ("throttle", "brake", "steering"))
+        if not self.require(all(map(finite, (thr, brk, steer))), "control_values"):
+            return
+        self.forbid(not (0 <= thr <= 1 and 0 <= brk <= 1 and -1 <= steer <= 1),
+                    "control_range")
+        self.forbid(thr > 0 and brk > 0, "opposed_pedals")
+        self.forbid(protection and (thr > 0 or brk <= 0), "protective_command")
+        self.forbid(stop and (thr != 0 or brk != 1 or steer != 0), "stop_command")
+        self.require(type(cmd.get("gear")) is int, "gear")
+        self.forbid(finite(cmd.get("gear")) and cmd["gear"] <= 0, "reverse_gear")
+        parking = cmd.get("parkingbrake")
+        if not protection or parking is not None:
+            self.require(finite(parking) and 0 <= parking <= 1, "parkingbrake")
+            self.forbid(finite(parking) and parking > 0 and thr > 0, "opposed_pedals")
+
+    def boundaries(self, r, edge_limit):
+        coverage = _map(r.get("boundary_coverage"))
+        for side, key, sign in (("left", "body_cross_l", 1.), ("right", "body_cross_r", -1.)):
+            reading = _map(coverage.get(side))
+            lat = r.get("body_lat_" + side)
+            self.require(reading.get("complete") is True and reading.get("covered") == 4
+                         and finite(lat) and finite(reading.get("lat")) and lat == reading["lat"]
+                         and finite(reading.get("cross")) and reading["cross"] == r.get(key),
+                         "coverage_" + side)
+            self.forbid(finite(lat) and sign * lat > .05, "measured_cross_" + side)
+        self.require(r.get("map_corner_count") == 4, "map_coverage")
+        self.require(r.get("body_cov_status") == "on_road"
+                     and r.get("lane_ref_two_sided") in (True, 1), "body_on_road")
+        self.forbid(r.get("body_cov_status") == "off_road", "body_off_road")
+        for key in ("edge_over", "body_edge_over", "map_known_over_m"):
+            value = r.get(key)
+            self.require(finite(value) and value >= 0, key)
+            self.forbid(finite(value) and value > edge_limit, key)
+        for key in ("damage_total", "road_off", "body_cross_l", "body_cross_r",
+                    "painted_body_cross", "ref_flip", "ref_side_flips"):
+            value = r.get(key)
+            self.require(finite(value) and value >= 0, key)
+            self.forbid(finite(value) and value > 0, key)
+        self.require(r.get("road_mask_valid") is True, "road_mask_valid")
+        self.require(finite(r.get("pl_fail_closed")) and r["pl_fail_closed"] == 0
+                     and not r.get("painted_line_error")
+                     and finite(r.get("pl_mask")) and r.get("pl_mask") in (0, 1)
+                     and (not r["pl_mask"] or r.get("pl_marks") == 1), "paint_projection")
+
+    def range_evidence(self, r):
+        stamp, seq = r.get("range_source_mono"), r.get("range_seq")
+        timing = _map(r.get("range_timing"))
+        wall = timing.get("source_poll_started_t")
+        healthy = (r.get("range_quality") == "valid" and not r.get("range_fault")
+                   and finite(stamp) and type(seq) is int and seq > 0)
+        self.require(healthy, "valid_range")
+        self.require(range_receipt_quality(timing).state == "valid", "range_receipts")
+        if healthy and finite(wall):
+            if self.previous_range is not None:
+                old_seq, old_stamp, old_wall = self.previous_range
+                self.require((seq == old_seq and stamp == old_stamp and wall == old_wall)
+                             or (seq > old_seq and stamp > old_stamp and wall > old_wall),
+                             "range_relabelled")
+            self.previous_range = (seq, stamp, wall)
+        return healthy
+
+    def frame(self, r, side, edge_limit):
+        self.row = r
+        for key in ("run_id", "config_hash", "control_owner"):
+            self.require(r.get(key) == side.get(key) and key in r, key)
+        self.require(type(r.get("frame_index")) is int and r["frame_index"] == self.i, "frame_index")
+        self.require(r.get("lane_mode") == "sensor", "lane_mode")
+        self.forbid(r.get("lane_src") == "map" or r.get("lane_mode") == "map"
+                    or r.get("nearfield_mode") == "band", "map_or_injected_evidence")
+        self.require(r.get("reverse_enabled") is False, "reverse_authority")
+        self.forbid(r.get("reverse_enabled") is True, "reverse_authority")
+        for key in ("signed", "reversing", "rev_active"):
+            value = r.get(key)
+            self.require(finite(value), key)
+            self.forbid(finite(value) and (value < 0 if key == "signed" else value != 0), "reverse")
+        self.boundaries(r, edge_limit)
+        healthy = self.range_evidence(r)
+        stop = r.get("final_stop")
+        self.require(type(stop) is bool, "final_stop")
+        self.forbid((stop or not healthy) and finite(r.get("throttle")) and r["throttle"] > 0,
+                    "unsafe_throttle")
+        protective, subs = r.get("protective_commands"), r.get("substep_commands")
+        if self.require(isinstance(protective, list), "protective_commands"):
+            for cmd in protective:
+                self.command(cmd, protection=True)
+        cmd = self.command(r.get("command"), stop=bool(stop or not healthy))
+        self.require(type(r.get("cmd_seq")) is int and cmd.get("cmd_seq") == r["cmd_seq"]
+                     and finite(r.get("cmd_monotonic_t")) and finite(r.get("cmd_t"))
+                     and cmd.get("cmd_monotonic_t") == r.get("cmd_monotonic_t")
+                     and cmd.get("cmd_t") == r.get("cmd_t"), "command_binding")
+        for key, wire in (("steer", "steering"), ("brake", "brake"), ("throttle", "throttle")):
+            self.require(finite(cmd.get(wire)) and finite(r.get(key))
+                         and round(cmd[wire], 4) == r[key], "command_mismatch")
+        self.forbid(bool(stop) and bool(subs), "substeps_after_stop")
+        if self.require(isinstance(subs, list), "substep_commands"):
+            self.require(type(r.get("substeps_executed")) is int
+                         and r["substeps_executed"] == len(subs), "substep_count")
+            for sub in subs:
+                self.command(sub, substep=True, stop=bool(stop or not healthy))
+
+    def finish(self, rows, side, minimum):
+        self.i = None
+        final = _map(side.get("final_brake"))
+        self.require(final.get("write_returned") is True and final.get("stepped") is True
+                     and final.get("disarm_requested") is True and final.get("disarm_confirmed") is True
+                     and finite(final.get("parkingbrake")) and final["parkingbrake"] == 1
+                     and finite(final.get("cmd_monotonic_t"))
+                     and (self.time is None or final["cmd_monotonic_t"] >= self.time), "final_brake")
+        self.pedals(final, stop=True)
+        if not self.require(len(rows) >= 2 and all(
+                _point(r.get("pos")) and finite(r.get("frame_started_mono"))
+                and finite(r.get("rem_end")) and r["rem_end"] >= 0
+                and finite(r.get("speed")) and r["speed"] >= 0
+                for r in rows), "route_samples"):
+            return None
+        integrated = travelled = variation = widest = 0.
+        for i, (a, b) in enumerate(zip(rows, rows[1:]), 1):
+            dt = b["frame_started_mono"] - a["frame_started_mono"]
+            self.i = i
+            if not self.require(dt > 0, "frame_time_order"):
+                continue
+            step = math.dist(a["pos"][:2], b["pos"][:2])
+            # Reject physically inconsistent jumps using the existing 6 m/s²
+            # emergency deceleration envelope and 5 cm measurement tolerance.
+            expected = .5 * (a["speed"] + b["speed"]) * dt
+            tolerance = 3. * dt * dt + .05
+            integrated += expected
+            travelled += step
+            # Bracket trapezoidal integration by the two endpoint speeds.
+            # Allow one sample's timing uncertainty over the run. Repeating
+            # the full jump allowance every frame hides systematic drift.
+            variation += .5 * abs(a["speed"] - b["speed"]) * dt
+            widest = max(widest, tolerance)
+            self.require(finite(step) and finite(expected) and finite(tolerance)
+                         and abs(step - expected) <= tolerance, "position_speed_mismatch")
+            self.require(abs(a["rem_end"] - b["rem_end"]) <= step + tolerance,
+                         "route_position_mismatch")
+        self.integrated_m = integrated if finite(integrated) else None
+        self.i = None
+        budget = variation + widest
+        self.integral_tolerance_m = budget if finite(budget) else None
+        self.require(finite(integrated) and finite(travelled) and finite(budget)
+                     and abs(travelled - integrated) <= budget, "speed_integral")
+        last = rows[-1]
+        progress = rows[0]["rem_end"] - last["rem_end"]
+        self.require(finite(progress) and progress <= travelled + budget,
+                     "route_progress_mismatch")
+        if progress < minimum:
+            self.unfinished["route_progress"].append(None)
+        goal = _map(side.get("config")).get("goal")
+        if (not 0 <= last["rem_end"] < 6. or last["speed"] >= .6 or not last.get("final_stop")
+                or (_point(goal) and math.dist(last["pos"][:2], goal[:2]) >= 6.)):
+            self.unfinished["goal_stop"].append(len(rows) - 1)
+        return progress if finite(progress) else None
+
+
+def strict_acceptance_result(report, rows, side, *, minimum, edge_limit):
+    """Augment the unchanged metric names with independent v2 verdicts."""
+    audit = _Audit()
+    audit.session(rows, side)
+    for i, frame in enumerate(rows):
+        audit.i = i
+        audit.frame(frame, side, edge_limit)
+    progress = audit.finish(rows, side, minimum)
+    if not report["gates"]["distance_m"]["pass"]:
+        audit.unfinished["distance_m"].append(None)
+    valid = not audit.missing
+    safe = not audit.violations
+    complete = not audit.unfinished and progress is not None
+    passed = report["pass"] and valid and safe and complete
+    status = ("PASS" if passed else "FAIL" if not safe else
+              "INCOMPLETE" if not valid else "FAIL")
+    report.update(profile="strict-v2", status=status, record_valid=valid,
+                  behavior=("FAIL" if not safe else "PASS" if valid else "INCOMPLETE"),
+                  route_complete=complete and valid, route_progress_m=progress,
+                  speed_integral_m=audit.integrated_m,
+                  speed_integral_tolerance_m=audit.integral_tolerance_m,
+                  missing=dict(audit.missing), violations=dict(audit.violations),
+                  unfinished=dict(audit.unfinished))
+    report["pass"] = passed
+    return report
