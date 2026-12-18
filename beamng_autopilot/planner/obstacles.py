@@ -128,7 +128,8 @@ def forward_clearance_m(hits, pos, fwd, half_width: float = 1.6,
     return float(np.min(lon[mask]))
 
 
-def near_bumper_clearance_m(hits, pos, heading: float) -> float:
+def near_bumper_clearance_m(hits, pos, heading: float, *,
+                            front_m: float = HALF_LENGTH_M) -> float:
     """Raw returns in the unclustered band just beyond the front bumper.
 
     Both providers exclude a 2.5 m radius from clustering to avoid self
@@ -141,9 +142,9 @@ def near_bumper_clearance_m(hits, pos, heading: float) -> float:
     ux, uy = math.cos(heading), math.sin(heading)
     along = rel[:, 0] * ux + rel[:, 1] * uy
     across = rel[:, 1] * ux - rel[:, 0] * uy
-    near = ((along >= HALF_LENGTH_M - 1e-8) & (np.abs(across) <= HALF_WIDTH_M)
+    near = ((along >= front_m - 1e-8) & (np.abs(across) <= HALF_WIDTH_M)
             & (np.sum(rel ** 2, axis=1) < 2.5 ** 2))
-    return max(0., float(np.min(along[near], initial=math.inf)) - HALF_LENGTH_M)
+    return max(0., float(np.min(along[near], initial=math.inf)) - front_m)
 
 
 def path_grid_clearance_m(path, grid, half_width: float = CORRIDOR_HALF_WIDTH_M,

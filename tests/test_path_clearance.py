@@ -167,3 +167,6 @@ def test_only_returns_beyond_the_body_inside_the_unclustered_band_count(yaw):
     for side in (-1., 1.):
         hit = cloud([[2.3, .65 * side]])
         assert near_bumper_clearance_m(hit, p, yaw) == pytest.approx(.1)
+    shifted = cloud([[2.01, 0.], [2.15, .4], [2.44, .1]])
+    assert near_bumper_clearance_m(shifted, p, yaw, front_m=2.059) == pytest.approx(.091)
+    assert near_bumper_clearance_m(shifted, p, yaw, front_m=2.333) == pytest.approx(.107)
