@@ -3,7 +3,7 @@
 > 生成：`.venv\Scripts\python.exe scripts\m5_docs_index.py --write`；校验：`--check`（过期返回 1）。
 > 手改本文件会被 `--check` 判为过期——要加说明请写进对应文档或生成器。
 
-共 **593** 篇：交接 5 / 其它 147 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 180 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 180；预注册↔结果已配对 **252** 篇；**55** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
+共 **594** 篇：交接 5 / 其它 148 / 协议 4 / 定因 7 / 审计 16 / 报告 13 / 状态 9 / 索引 1 / 结果 180 / 计划 15 / 设计 2 / 证据 3 / 评审 11 / 预注册 180；预注册↔结果已配对 **252** 篇；**55** 篇没有被任何文档（含 README/AGENTS）引用，集中列在文末「无正文入口」。
 
 「被引用」= 其它文档正文里出现该文件名（不含扩展名）的次数；0 表示没有正文入口，需要补链或归档。
 
@@ -496,6 +496,33 @@
 | 2026-09-27 | 其它 | [T16_ORDER4_INIT_AB_20260927.md](T16_ORDER4_INIT_AB_20260927.md) | T16 Order 4：初始化对照（冻结 seeds 42/43/44）2026-09-27 |  | 1 |
 | 2026-09-27 | 其它 | [T16_P0_INIT_SMOKE_20260927.md](T16_P0_INIT_SMOKE_20260927.md) | T16 P0：初始化对照 1-seed 冒烟（2026-09-27） |  | 1 |
 
+## 其它（22）
+
+| 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
+| --- | --- | --- | --- | --- | ---: |
+| — | 其它 | [compose/spec/east-robust-pack.md](compose/spec/east-robust-pack.md) | East Coast Robustness Pack |  | 0 |
+| — | 其它 | [compose/spec/pair-hold-centre.md](compose/spec/pair-hold-centre.md) | Hold Centre-Paint Lanes Across Detection Gaps |  | 0 |
+| — | 其它 | [compose/spec/plc-low-speed.md](compose/spec/plc-low-speed.md) | PLC Low-Speed Engagement |  | 0 |
+| — | 其它 | [compose/spec/s0-experiment-trust.md](compose/spec/s0-experiment-trust.md) | S0 Experiment Trust (provenance + spawn gate) |  | 1 |
+| — | 其它 | [compose/spec/s0-shadow-hygiene.md](compose/spec/s0-shadow-hygiene.md) | S0 Shadow Provenance Hygiene |  | 0 |
+| — | 其它 | [compose/spec/yellow-lane-centre.md](compose/spec/yellow-lane-centre.md) | Double-Paint Own-Lane Centre (US yellow / double solid) |  | 1 |
+| — | 其它 | [compose/spec/yellow-mask-live.md](compose/spec/yellow-mask-live.md) | Live Yellow-Paint Fusion for Painted-Line Geometry |  | 0 |
+| — | 其它 | [compose/spec/yellow-semantic-head.md](compose/spec/yellow-semantic-head.md) | Yellow Paint in Semantic Head LINE Channel |  | 0 |
+| — | 其它 | [fsd_realism.md](fsd_realism.md) | FSD 底层拟真要求(FSD Realism Invariants) |  | 4 |
+| — | 其它 | [paper/README.md](paper/README.md) | T16 论文（英文版 + 中文版 + 补充材料 + 投稿源包） |  | 46 |
+| — | 其它 | [paper/lane_marking/README.md](paper/lane_marking/README.md) | 基于语义分割的车道线检测与评估 |  | 47 |
+| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 28 |
+| — | 其它 | [paper/paper_cq_roadnet.md](paper/paper_cq_roadnet.md) | Abstract |  | 4 |
+| — | 其它 | [paper/paper_zh.md](paper/paper_zh.md) | 摘要 |  | 5 |
+| — | 其它 | [paper/submission/README.md](paper/submission/README.md) | 投稿源包（T16） |  | 47 |
+| — | 其它 | [paper/supplement.md](paper/supplement.md) | Abstract |  | 7 |
+| — | 其它 | [paper/supplement_zh.md](paper/supplement_zh.md) | 摘要 |  | 4 |
+| 2026-09-18 | 其它 | [paved_edge_reference_20260918.md](paved_edge_reference_20260918.md) | 铺装路面边界横向参考（2026-09-18） |  | 0 |
+| 2026-09-16 | 状态 | [line_recognition_status_20260916.md](line_recognition_status_20260916.md) | 标线识别现状与问题清单（2026-09-16） |  | 0 |
+| 2026-09-12 | 其它 | [line_detection_optimization_20260912.md](line_detection_optimization_20260912.md) | 标线检测链路优化验证（2026-09-12） |  | 0 |
+| 2026-09-11 | 其它 | [lateral_reference_diag_20260911.md](lateral_reference_diag_20260911.md) | 归并开启后城镇实车压线/出路面：三个假设的检验（2026-09-11） |  | 2 |
+| 2026-08-14 | 计划 | [planner_baseline_20260814.md](planner_baseline_20260814.md) | Planner 基线记录（2026-08-14） |  | 0 |
+
 ## T14（21）
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
@@ -521,32 +548,6 @@
 | 2026-09-24 | 其它 | [T14_PROGRESS_20260924.md](T14_PROGRESS_20260924.md) | T14 自主迭代：阶段进度与验收（2026-09-24） |  | 3 |
 | 2026-09-24 | 报告 | [T14_PROGRESS_REPORT_20260924.md](T14_PROGRESS_REPORT_20260924.md) | T14 三小时计划执行 + 后续开发报告（2026-09-24） |  | 0 |
 | 2026-09-24 | 定因 | [T14_VARIANCE_ATTRIBUTION_20260924.md](T14_VARIANCE_ATTRIBUTION_20260924.md) | 训练波动归因报告（下一阶段方案第 2 项） |  | 3 |
-
-## 其它（21）
-
-| 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
-| --- | --- | --- | --- | --- | ---: |
-| — | 其它 | [compose/spec/east-robust-pack.md](compose/spec/east-robust-pack.md) | East Coast Robustness Pack |  | 0 |
-| — | 其它 | [compose/spec/pair-hold-centre.md](compose/spec/pair-hold-centre.md) | Hold Centre-Paint Lanes Across Detection Gaps |  | 0 |
-| — | 其它 | [compose/spec/plc-low-speed.md](compose/spec/plc-low-speed.md) | PLC Low-Speed Engagement |  | 0 |
-| — | 其它 | [compose/spec/s0-experiment-trust.md](compose/spec/s0-experiment-trust.md) | S0 Experiment Trust (provenance + spawn gate) |  | 1 |
-| — | 其它 | [compose/spec/s0-shadow-hygiene.md](compose/spec/s0-shadow-hygiene.md) | S0 Shadow Provenance Hygiene |  | 0 |
-| — | 其它 | [compose/spec/yellow-lane-centre.md](compose/spec/yellow-lane-centre.md) | Double-Paint Own-Lane Centre (US yellow / double solid) |  | 1 |
-| — | 其它 | [compose/spec/yellow-mask-live.md](compose/spec/yellow-mask-live.md) | Live Yellow-Paint Fusion for Painted-Line Geometry |  | 0 |
-| — | 其它 | [compose/spec/yellow-semantic-head.md](compose/spec/yellow-semantic-head.md) | Yellow Paint in Semantic Head LINE Channel |  | 0 |
-| — | 其它 | [fsd_realism.md](fsd_realism.md) | FSD 底层拟真要求(FSD Realism Invariants) |  | 4 |
-| — | 其它 | [paper/README.md](paper/README.md) | T16 论文（英文版 + 中文版 + 补充材料 + 投稿源包） |  | 46 |
-| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 28 |
-| — | 其它 | [paper/paper_cq_roadnet.md](paper/paper_cq_roadnet.md) | Abstract |  | 4 |
-| — | 其它 | [paper/paper_zh.md](paper/paper_zh.md) | 摘要 |  | 5 |
-| — | 其它 | [paper/submission/README.md](paper/submission/README.md) | 投稿源包（T16） |  | 47 |
-| — | 其它 | [paper/supplement.md](paper/supplement.md) | Abstract |  | 7 |
-| — | 其它 | [paper/supplement_zh.md](paper/supplement_zh.md) | 摘要 |  | 4 |
-| 2026-09-18 | 其它 | [paved_edge_reference_20260918.md](paved_edge_reference_20260918.md) | 铺装路面边界横向参考（2026-09-18） |  | 0 |
-| 2026-09-16 | 状态 | [line_recognition_status_20260916.md](line_recognition_status_20260916.md) | 标线识别现状与问题清单（2026-09-16） |  | 0 |
-| 2026-09-12 | 其它 | [line_detection_optimization_20260912.md](line_detection_optimization_20260912.md) | 标线检测链路优化验证（2026-09-12） |  | 0 |
-| 2026-09-11 | 其它 | [lateral_reference_diag_20260911.md](lateral_reference_diag_20260911.md) | 归并开启后城镇实车压线/出路面：三个假设的检验（2026-09-11） |  | 2 |
-| 2026-08-14 | 计划 | [planner_baseline_20260814.md](planner_baseline_20260814.md) | Planner 基线记录（2026-08-14） |  | 0 |
 
 ## PROJECT（7）
 
