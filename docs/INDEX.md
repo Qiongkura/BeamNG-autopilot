@@ -511,7 +511,7 @@
 | — | 其它 | [fsd_realism.md](fsd_realism.md) | FSD 底层拟真要求(FSD Realism Invariants) |  | 4 |
 | — | 其它 | [paper/README.md](paper/README.md) | T16 论文（英文版 + 中文版 + 补充材料 + 投稿源包） |  | 46 |
 | — | 其它 | [paper/lane_marking/README.md](paper/lane_marking/README.md) | 基于语义分割的车道线检测与评估 |  | 47 |
-| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 28 |
+| — | 其它 | [paper/paper.md](paper/paper.md) | Abstract |  | 29 |
 | — | 其它 | [paper/paper_cq_roadnet.md](paper/paper_cq_roadnet.md) | Abstract |  | 4 |
 | — | 其它 | [paper/paper_zh.md](paper/paper_zh.md) | 摘要 |  | 5 |
 | — | 其它 | [paper/submission/README.md](paper/submission/README.md) | 投稿源包（T16） |  | 47 |
@@ -692,7 +692,7 @@
 
 | 日期 | 类型 | 文件 | 标题 | 配对 | 被引用 |
 | --- | --- | --- | --- | --- | ---: |
-| 2026-12-18 | 其它 | [CONTROL_SAFETY_20261218.md](CONTROL_SAFETY_20261218.md) | 严格控制的停车条件与回归验收 |  | 1 |
+| 2026-12-18 | 其它 | [CONTROL_SAFETY_20261218.md](CONTROL_SAFETY_20261218.md) | 严格控制的停车条件与回归验收 |  | 2 |
 
 ## DEVELOPMENT（1）
 
