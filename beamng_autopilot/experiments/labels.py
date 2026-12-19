@@ -437,3 +437,65 @@ def recall_summary(rows: list, *, source: str) -> dict:
         report[f"recall_{s}"] = (round(d["tp"] / d["truth_px"], 4)
                                   if d["truth_px"] else None)
     return report
+
+
+def _audit_mask(value, shape=None) -> np.ndarray:
+    a = np.asarray(value)
+    if a.ndim != 2 or a.dtype != np.bool_ or (shape is not None and a.shape != shape):
+        raise ValueError("expected co-registered 2-D boolean masks")
+    return a
+
+
+def lane_counts(truth, prediction, *, valid=None, previous=None) -> dict[str, int]:
+    """Keep all valid negative pixels, including entirely unmarked frames."""
+    truth = _audit_mask(truth)
+    pred = _audit_mask(prediction, truth.shape)
+    region = np.ones_like(truth) if valid is None else _audit_mask(valid, truth.shape)
+    positive = region & truth
+    negative = region & ~truth
+    counts = {
+        "valid": int(region.sum()), "ignored": int((~region).sum()),
+        "tp": int((positive & pred).sum()), "fp": int((negative & pred).sum()),
+        "fn": int((positive & ~pred).sum()), "tn": int((negative & ~pred).sum()),
+    }
+    if previous is not None:
+        old = _audit_mask(previous, truth.shape)
+        gained, lost = pred & ~old, old & ~pred
+        counts.update(recovered=int((positive & gained).sum()),
+                      lost=int((positive & lost).sum()),
+                      added_fp=int((negative & gained).sum()),
+                      removed_fp=int((negative & lost).sum()))
+    return counts
+
+
+def lane_rates(tp: int, fp: int, fn: int) -> dict[str, float | None]:
+    """Undefined quantities stay missing. Aggregate integer counts first."""
+    if min(tp, fp, fn) < 0:
+        raise ValueError("negative confusion counts")
+    return {
+        "precision": tp / (tp + fp) if tp + fp else None,
+        "recall": tp / (tp + fn) if tp + fn else None,
+        "iou": tp / (tp + fp + fn) if tp + fp + fn else None,
+    }
+
+
+def intervention_regions(on, off, neighbor_on, neighbor_off, pavement_on,
+                         pavement_off, *, valid, near) -> dict[str, np.ndarray]:
+    """Disjoint change, preserved neighbor and local pavement evidence.
+
+    Arguments refer to visible, verified pixels. Missing or ambiguous evidence
+    is excluded, never converted to a background target. Registration and
+    annotation quality must be verified separately before use in training.
+    """
+    on = _audit_mask(on)
+    off, n1, n2, p1, p2, valid, near = (
+        _audit_mask(x, on.shape) for x in
+        (off, neighbor_on, neighbor_off, pavement_on, pavement_off, valid, near)
+    )
+    if np.any(valid & ((on & n1) | (off & n2))):
+        raise ValueError("target and neighbor overlap")
+    return {
+        "S": valid & on & ~off & p2 & ~n2,
+        "U": valid & n1 & n2 & ~on & ~off,
+        "V": valid & near & p1 & p2 & ~(on | off | n1 | n2),
+    }
