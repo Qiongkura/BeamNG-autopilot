@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
+from functools import lru_cache
+from numbers import Integral
 
 import numpy as np
 
@@ -577,3 +579,173 @@ def match_lane_instances(iou, *, threshold=0.5) -> dict:
     tp = len(pairs)
     return {"tp": tp, "fp": scores.shape[1] - tp, "fn": scores.shape[0] - tp,
             "matches": pairs}
+
+
+# Cross-dataset evaluation of visible paint. Palette order is source-specific.
+RLMD_PAINT = (4, 5, 7, 8, 9, 10)
+A2D2_PAINT = ("Solid line", "Dashed line")
+A2D2_IGNORE = ("Blurred area", "Rain dirt")
+
+
+def _rgb(a: np.ndarray) -> None:
+    if a.dtype != np.uint8 or a.ndim != 3 or a.shape[2] != 3 or not a.size:
+        raise ValueError("expected a non-empty uint8 HxWx3 RGB image")
+
+
+def _index(value: int, upper: int) -> bool:
+    return isinstance(value, Integral) and not isinstance(value, bool) and 0 <= value < upper
+
+
+@lru_cache(maxsize=2)
+def _colour_table(colours: tuple[tuple[int, int, int], ...]) -> np.ndarray:
+    if not 0 < len(colours) <= IGNORE or len(set(colours)) != len(colours):
+        raise ValueError("palette must contain 1 to 255 unique RGB values")
+    table = np.full(1 << 24, IGNORE, dtype=np.uint8)
+    for i, c in enumerate(colours):
+        if len(c) != 3 or not all(_index(v, 256) for v in c):
+            raise ValueError("invalid RGB colour")
+        r, g, b = map(int, c)
+        table[(r << 16) | (g << 8) | b] = i
+    table.flags.writeable = False
+    return table
+
+
+@dataclass(frozen=True)
+class PaintPalette:
+    """Class ids are positions in the supplied, explicitly ordered palette."""
+
+    colours: tuple[tuple[int, int, int], ...]
+    paint: tuple[int, ...]
+    ignore: tuple[int, ...] = ()
+
+    def __post_init__(self):
+        _colour_table(self.colours)
+        keys = self.paint + self.ignore
+        if (not self.paint or len(set(keys)) != len(keys)
+                or not all(_index(k, len(self.colours)) for k in keys)):
+            raise ValueError("invalid or overlapping paint/ignore ids")
+
+    def decode(self, rgb: np.ndarray) -> np.ndarray:
+        """Unknown colours stay unknown, including interpolated label edges."""
+        _rgb(rgb)
+        key = rgb[:, :, 0].astype(np.uint32)
+        for channel in (1, 2):
+            key <<= 8
+            key |= rgb[:, :, channel]
+        return _colour_table(self.colours)[key]
+
+    def _check_ids(self, ids: np.ndarray) -> None:
+        if ids.ndim != 2 or ids.dtype != np.uint8 or not ids.size:
+            raise ValueError("expected a non-empty uint8 2-D label image")
+        if np.any((ids != IGNORE) & (ids >= len(self.colours))):
+            raise ValueError("id outside palette")
+
+    def truth(self, ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        self._check_ids(ids)
+        return np.isin(ids, self.paint), ~np.isin(ids, self.ignore + (IGNORE,))
+
+    def counts(self, totals: np.ndarray, detected: np.ndarray) -> dict[str, int]:
+        """Reduce native per-class histograms to integer confusion counts.
+
+        Each histogram has 256 bins including unknown at 255. Ignored hits are
+        tracked separately to avoid both phantom negatives and denominator drift.
+        """
+        for h in (totals, detected):
+            if (h.shape != (256,) or h.dtype.kind not in "iu" or np.any(h < 0)
+                    or np.any(h[len(self.colours):IGNORE])):
+                raise ValueError("expected a nonnegative palette histogram")
+        if np.any(detected > totals):
+            raise ValueError("detections exceed class support")
+        pos, skip = list(self.paint), [*self.ignore, IGNORE]
+        positive, tp = int(totals[pos].sum()), int(detected[pos].sum())
+        ignored, ignored_hits = int(totals[skip].sum()), int(detected[skip].sum())
+        valid = int(totals.sum()) - ignored
+        fp = int(detected.sum()) - ignored_hits - tp
+        return dict(tp=tp, fp=fp, fn=positive - tp, tn=valid - positive - fp,
+                    valid=valid, ignored=ignored, ignored_hits=ignored_hits)
+
+
+@dataclass(frozen=True)
+class LaneView:
+    """Original height/width and model height/width, in array order."""
+
+    original: tuple[int, int]
+    canvas: tuple[int, int] = (403, 536)
+    stretch: bool = False
+
+    def __post_init__(self):
+        if (len(self.original) != 2 or len(self.canvas) != 2
+                or any(not _index(v, 1 << 31) or v == 0 for v in self.original + self.canvas)):
+            raise ValueError("expected positive height and width")
+
+    @property
+    def crop(self) -> tuple[slice, slice]:
+        h, w = self.original
+        H, W = self.canvas
+        scale = min(H / h, W / w)
+        rh, rw = (H, W) if self.stretch else (max(1, round(h * scale)), max(1, round(w * scale)))
+        top, left = (H - rh) // 2, (W - rw) // 2
+        return slice(top, top + rh), slice(left, left + rw)
+
+    def prepare(self, rgb: np.ndarray) -> np.ndarray:
+        import cv2
+
+        _rgb(rgb)
+        if rgb.shape[:2] != self.original:
+            raise ValueError("RGB shape differs from view")
+        out = np.zeros((*self.canvas, 3), np.uint8)
+        region = out[self.crop]
+        region[:] = cv2.resize(rgb, region.shape[:2][::-1], interpolation=cv2.INTER_AREA)
+        return out
+
+    def paint_mask(self, logits: np.ndarray) -> np.ndarray:
+        """Remove padding, resample the three logits, then test argmax == 2."""
+        import cv2
+
+        if logits.shape != (*self.canvas, 3) or logits.dtype != np.float32:
+            raise ValueError("expected full-canvas HxWx3 float32 logits")
+        if not np.isfinite(logits).all():
+            raise ValueError("non-finite score")
+        scores = cv2.resize(logits[self.crop], self.original[::-1], interpolation=cv2.INTER_LINEAR)
+        return (scores[:, :, 2] > scores[:, :, 0]) & (scores[:, :, 2] > scores[:, :, 1])
+
+
+def roadside_pairs(road: np.ndarray, curb: np.ndarray, paint: np.ndarray, *,
+                   radius: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return native flat indices for road pixels adjacent to a curb and farther in.
+
+    At each curb-to-road transition, the first r road pixels pair with pixels
+    2r columns farther into the same uninterrupted road run. Discard overlaps
+    when both ends of a short run meet a curb. A visible paint pixel within
+    Euclidean distance r of either member removes both. No predictions enter.
+    """
+    import cv2
+
+    if not _index(radius, 1 << 30) or not radius:
+        raise ValueError("radius must be a positive integer")
+    if any(m.ndim != 2 or m.shape != road.shape or m.dtype != np.bool_
+           for m in (road, curb, paint)) or not road.size:
+        raise ValueError("expected co-registered 2-D boolean masks")
+    if np.any((road & curb) | (road & paint) | (curb & paint)):
+        raise ValueError("classes must be disjoint")
+    r, w = int(radius), road.shape[1]
+    padded = np.pad(road, ((0, 0), (1, 1)), constant_values=False)
+    rows, starts = np.nonzero(~padded[:, :-1] & padded[:, 1:])
+    ends = np.nonzero(padded[:, :-1] & ~padded[:, 1:])[1]  # exclusive
+    width = ends - starts
+    left = (starts > 0) & curb[rows, starts - 1]
+    right = (ends < w) & curb[rows, np.minimum(w - 1, ends)]
+    ok = (width >= 3 * r) & (~(left & right) | (width >= 6 * r))
+    a, b = ok & left, ok & right
+    origins = np.concatenate((rows[a] * w + starts[a], rows[b] * w + ends[b] - 1))
+    if not origins.size:
+        return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp)
+    sign = np.ones(origins.size, dtype=np.intp)
+    sign[a.sum():] = -1
+    near = origins[:, None] + sign[:, None] * np.arange(r)
+    far = near + sign[:, None] * (2 * r)
+    if not paint.any():
+        return near.ravel(), far.ravel()
+    dist = cv2.distanceTransform((~paint).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    keep = (dist.ravel()[near] > r) & (dist.ravel()[far] > r)
+    return near[keep], far[keep]
