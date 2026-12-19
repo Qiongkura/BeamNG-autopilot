@@ -86,8 +86,14 @@ def real_index():
 def decode(buf,*,photo):
     mode=cv2.IMREAD_COLOR|cv2.IMREAD_IGNORE_ORIENTATION if photo else cv2.IMREAD_UNCHANGED
     bgr=cv2.imdecode(np.frombuffer(buf,np.uint8),mode)
-    if bgr is None or bgr.dtype!=np.uint8 or bgr.ndim!=3 or bgr.shape[2]!=3:
+    if bgr is None or bgr.dtype!=np.uint8 or bgr.ndim!=3:
         raise ValueError('missing or malformed image')
+    if not photo and bgr.shape[2]==4:
+        if not np.all(bgr[:,:,3]==255):
+            raise ValueError('non-opaque semantic mask')
+        return cv2.cvtColor(bgr,cv2.COLOR_BGRA2RGB)
+    if bgr.shape[2]!=3:
+        raise ValueError('unexpected channel count')
     return cv2.cvtColor(bgr,cv2.COLOR_BGR2RGB)
 class Real:
     def __init__(self):

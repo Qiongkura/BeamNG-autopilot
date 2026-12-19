@@ -11,6 +11,11 @@ FILES = (
     "archive_inventory.py", "cross_train.py", "lock_train.py", "extra_train.py",
     "fetch_audi.py", "fetch_encoder.py", "fetch_full.py", "inventory_audi.py",
     "study_data.py", "sim_archive.py", "TRAIN.md", "SAMPLE.md", "SENSITIVITY.md",
+    "SCORING.md", "DIRECTION.md", "audit_inputs.py", "check_stages.py",
+    "study_models.py", "predict_transfer.py", "score_transfer.py", "freeze_eval.py",
+    "runtime_check.py", "verify_planes.py", "analysis_core.py", "analyse_real.py",
+    "analyse_sim.py", "curb_audit.py", "analyse_axes.py", "verify_tables.py",
+    "public_sample.py", "reproduce.py",
 )
 
 
