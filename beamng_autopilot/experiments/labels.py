@@ -499,3 +499,81 @@ def intervention_regions(on, off, neighbor_on, neighbor_off, pavement_on,
         "U": valid & n1 & n2 & ~on & ~off,
         "V": valid & near & p1 & p2 & ~(on | off | n1 | n2),
     }
+
+
+def lane_edge_counts(truth, prediction, edge, *, valid, radii=(2, 5, 10)) -> dict:
+    """False pixels near an independently observed or paired reference edge.
+
+    The valid area and every band exclude true paint. A missing reference
+    has zero exposure even at radii larger than the image diagonal. Counts
+    (rather than ratios) distinguish no exposure from a clean measurement.
+    """
+    import cv2
+
+    truth = _audit_mask(truth)
+    pred, edge, valid = (_audit_mask(a, truth.shape) for a in (prediction, edge, valid))
+    radii = tuple(radii)
+    if (any(type(r) is not int or r < 0 for r in radii)
+            or len(set(radii)) != len(radii)):
+        raise ValueError("need distinct nonnegative integer pixel radii")
+    negatives = valid & ~truth
+    fp = pred & negatives
+    source = edge & valid
+    distance = None
+    if source.any():
+        distance = cv2.distanceTransform(
+            (~source).astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    bands = {}
+    for r in radii:
+        region = negatives & (distance <= r) if distance is not None else source
+        bands[r] = {"negative": int(region.sum()), "fp": int((fp & region).sum())}
+    return {"negative": int(negatives.sum()), "fp": int(fp.sum()),
+            "edge": int(source.sum()), "bands": bands}
+
+
+def lane_instance_iou(references, predictions, *, valid) -> np.ndarray:
+    """Rows are visible lane instances, columns are predicted mask instances.
+
+    Ignore pixels are removed from both sides. Refuse invisible instances
+    rather than silently creating a missed line or a false detection.
+    """
+    valid = _audit_mask(valid)
+
+    def visible(masks):
+        instances = [_audit_mask(m, valid.shape) & valid for m in masks]
+        if any(not m.any() for m in instances):
+            raise ValueError("empty lane instance in valid region")
+        return instances
+
+    gt, pred = visible(references), visible(predictions)
+    scores = np.empty((len(gt), len(pred)), dtype=float)
+    gt_sizes = [np.count_nonzero(m) for m in gt]
+    pred_sizes = [np.count_nonzero(m) for m in pred]
+    for i, target in enumerate(gt):
+        for j, proposal in enumerate(pred):
+            intersection = np.count_nonzero(target & proposal)
+            scores[i, j] = intersection / (gt_sizes[i] + pred_sizes[j] - intersection)
+    return scores
+
+
+def match_lane_instances(iou, *, threshold=0.5) -> dict:
+    """Maximize eligible one-to-one matches, then total IoU (offline SciPy).
+
+    The cardinality bonus exceeds the largest possible sum of IoUs.
+    Ineligible edges score zero, including assignments used as padding.
+    """
+    scores = np.asarray(iou, dtype=float)
+    if (scores.ndim != 2 or not np.isfinite(scores).all()
+            or np.any((scores < 0) | (scores > 1)) or not 0 < threshold <= 1):
+        raise ValueError("expected an IoU matrix in [0, 1] and threshold in (0, 1]")
+    eligible = scores >= threshold
+    pairs = []
+    if eligible.any():
+        from scipy.optimize import linear_sum_assignment
+
+        reward = np.where(eligible, scores + min(scores.shape) + 1, 0.)
+        rows, cols = linear_sum_assignment(reward, maximize=True)
+        pairs = [(int(i), int(j)) for i, j in zip(rows, cols) if eligible[i, j]]
+    tp = len(pairs)
+    return {"tp": tp, "fp": scores.shape[1] - tp, "fn": scores.shape[0] - tp,
+            "matches": pairs}
