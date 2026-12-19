@@ -9,11 +9,23 @@
 
 </div>
 
-An autonomous driving research project based on BeamNG.drive + BeamNGpy,采用分层架构（感知/决策/控制），逐步演进到端到端模仿学习与图像强化学习。
+BeamNG-autopilot is a simulation research project built on BeamNG.tech and BeamNGpy. Its modules cover lane marking detection, obstacle perception, planning and control.
 
-- **Layered Architecture**：Clear perception, decision, and control modules for research and extension；
-- **Dual Runtime Support**：Compatible with Steam and BeamNG.tech, with automatic detection and adaptation；
-- **Visual Perception and Obstacle Avoidance**：Integrated YOLO real-time object detection and BEV ground back-projection for visual obstacle avoidance。
+> [!IMPORTANT]
+> Development focuses on **BeamNG.tech**. Updates for the Steam edition are on hold. Some features require Tech.
+
+## Project status · 2026-12-19
+
+**[Lane Marking Detection and Evaluation Using Semantic Segmentation](docs/paper/lane_marking/README.md)** asks whether a paved shoulder can trigger false lane markings and hide nearby paint.
+
+| Area | Evidence and status |
+| --- | --- |
+| Controlled simulation | Across 117 matched views at 20 sites, adding a light shoulder increased false-positive density in an unpainted edge band by **15.28 percentage points** and reduced recall on painted pixels by **6.33 points** for the three original U-Net models. Both effects had the same direction at eight sites on a second setup. |
+| Network comparison | Matched runs are under way for a U-Net with directional convolutions and SegFormer-B0. Both use three seeds, the same augmented inputs and the same update budget. Initialization sensitivity is evaluated separately. [Scripts](scripts/t16_lane_study/) · [Training protocol](scripts/t16_lane_study/TRAIN.md) |
+| Real images | The study has acquired 2,137 labeled RLMD images and 536 front-center Audi A2D2 frames. Eighteen images are reserved for pipeline checks. Each source is evaluated separately. Real images are excluded from training and model selection. [Sampling protocol](scripts/t16_lane_study/SAMPLE.md) |
+| Driving | On December 18 the Tech low-speed trial triggered the reverse-motion criterion at frame six. The vehicle stopped and the `strict-v2` verdict was **FAIL**. Further dynamic trials are paused. The driving model remains unchanged. [Control safety and acceptance](docs/CONTROL_SAFETY_20261218.md) |
+
+[Documentation index](docs/INDEX.md) · [Chinese project overview](README.md)
 
 ## Features
 
