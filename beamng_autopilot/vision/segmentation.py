@@ -519,8 +519,9 @@ def _single_valued_world(worlds, pos2, left, heading: float) -> np.ndarray:
     ``pixels`` 不走这里——它必须保持并集，否则像素级审计看不到被合并的像素。
     """
     fwd = np.array([math.cos(heading), math.sin(heading)])
-    w_all = np.concatenate(worlds, axis=0)
-    rel = w_all[:, :2] - pos2
+    # A second merge may mix ground-plane detections with XYZ polylines
+    # returned by the first merge. Only observed heights contribute to Z.
+    rel = np.concatenate([w[:, :2] for w in worlds], axis=0) - pos2
     s_all = rel @ fwd
     lat_all = rel @ left
     bins = np.round(s_all / 0.5).astype(np.int64)
@@ -528,7 +529,8 @@ def _single_valued_world(worlds, pos2, left, heading: float) -> np.ndarray:
             float(np.median(lat_all[bins == b]))) for b in np.unique(bins)]
     pts = np.asarray(sorted(pts), dtype=float)
     flat = pos2 + pts[:, 0:1] * fwd + pts[:, 1:2] * left
-    z_med = float(np.median(w_all[:, 2])) if w_all.shape[1] > 2 else 0.0
+    heights = [w[:, 2] for w in worlds if w.shape[1] > 2]
+    z_med = float(np.median(np.concatenate(heights))) if heights else 0.0
     return np.column_stack([flat, np.full(len(flat), z_med, dtype=float)])
 
 
@@ -653,6 +655,9 @@ def merge_close_candidates(markings, *, pos=None, heading=None,
         # width p90 5.53 -> 5.29 -- every dimension improves, so this is not
         # trading accuracy for coverage.  ``pixels`` stays the union: the
         # pixel-level audits must keep seeing every pixel that was merged.
+        if not _single_value and len({w.shape[1] for w in worlds}) > 1:
+            # Legacy point union retains the shared ground-plane coordinates.
+            worlds = [w[:, :2] for w in worlds]
         world_out = (_single_valued_world(worlds, pos2, left, h)
                      if (worlds and len(g) > 1 and _single_value)
                      else (np.concatenate(worlds, axis=0) if worlds

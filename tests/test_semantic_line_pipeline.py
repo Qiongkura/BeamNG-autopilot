@@ -675,6 +675,33 @@ class TestOptionalSurfaceGate:
 
 # ------------------------------------------------- 同侧近邻候选合并（路线 b）
 
+def test_second_merge_accepts_mixed_ground_plane_and_xyz(monkeypatch):
+    from beamng_autopilot.vision.lanes import LaneMarking
+    from beamng_autopilot.vision.segmentation import merge_close_candidates
+
+    def mark(lat, col, xyz):
+        w = np.array([[4., lat], [5., lat]])
+        if xyz:
+            w = np.column_stack([w, [7., 9.]])
+        return LaneMarking(world=w, pixels=np.array([[col, 10], [col, 12]]))
+
+    def merge(*marks):
+        return merge_close_candidates(marks, pos=(0., 0., 0.), heading=0.,
+                                      max_gap_m=1., enable=True)[0]
+
+    monkeypatch.setenv("BEAMNG_LINE_MERGE_SINGLE", "1")
+    first, = merge(mark(1.2, 1, True), mark(1.4, 2, True))
+    other = mark(1., 3, False)
+    final, = merge(first, other)
+    np.testing.assert_allclose(final.world, [[4., 1.15, 8.], [5., 1.15, 8.]])
+    assert len(np.unique(final.pixels, axis=0)) == 6
+    assert other.world.shape == (2, 2)
+    monkeypatch.setenv("BEAMNG_LINE_MERGE_SINGLE", "0")
+    union, = merge(first, other)
+    assert union.world.shape == (4, 2)
+    assert len(merge(first, mark(-0.1, 4, False))) == 2
+
+
 def test_merge_close_candidates_same_side_only():
     """同侧 <1.5 m 合并成一条（并集），异侧/远距不动，可关。
 
